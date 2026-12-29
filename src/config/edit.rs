@@ -339,7 +339,7 @@ impl Draft {
             let id = upstream.get("id").and_then(id_of);
             channels.extend(id);
             off.extend(id.filter(|_| closed(upstream)));
-            for account in rows(upstream, "account").iter() {
+            for account in rows(upstream, "account") {
                 let id = account.get("id").and_then(id_of);
                 accounts.extend(id);
                 off.extend(id.filter(|_| closed(account)));
