@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use elaina_plugin::{event, operation, outcome};
+use elaina_plugin::{agent, event, operation, outcome};
 use hyper::HeaderMap;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::CONTENT_LENGTH;
@@ -20,7 +20,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
-use crate::forward::proxy::{PLAIN_BUDGET, generates};
+use crate::forward::proxy::{PLAIN_BUDGET, QUEUE_LIMIT, generates};
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
@@ -393,6 +393,8 @@ pub(crate) struct Answer {
     tail_bytes: usize,
     /// 有一个事件只交出去了一半。
     torn: bool,
+    /// 上游还在排队时就提交了：到这个时刻还没有正文就结束。
+    pub(crate) queued: Option<Instant>,
 }
 
 impl Answer {
@@ -408,6 +410,7 @@ impl Answer {
             tail: Vec::new(),
             tail_bytes: 0,
             torn: false,
+            queued: None,
         }
     }
 
@@ -572,8 +575,12 @@ impl Relay {
             broken: None,
             opened: false,
         };
-        relay.opened = !relay.answer.ready.is_empty();
+        relay.opened = !relay.answer.ready.is_empty() && !relay.answer.tap.as_ref().is_some_and(Tap::quiet);
         relay.watch();
+        if relay.answer.queued.is_some() {
+            // 客户端干等到现在，马上给它第一个字节。
+            relay.ping();
+        }
         relay
     }
 
@@ -624,8 +631,11 @@ impl Relay {
     }
 
     fn emit(&mut self) {
-        // 保活也走这里，那时最近的动静是网关自己，不能往回拨。
-        self.spoke = self.spoke.max(self.heard);
+        // 保活也走这里，那时最近的动静是网关自己，不能往回拨。排队时直通的注释不算数：Codex 只认事件，
+        // 网关要按自己的节奏发。
+        if self.answer.queued.is_none() {
+            self.spoke = self.spoke.max(self.heard);
+        }
         self.emitting = true;
         self.asked = 0;
     }
@@ -638,7 +648,7 @@ impl Relay {
         if let Err(reason) = self.answer.feed(chunk) {
             return self.cut(reason);
         }
-        self.opened |= !self.answer.ready.is_empty();
+        self.opened |= !self.answer.ready.is_empty() && !self.answer.tap.as_ref().is_some_and(Tap::quiet);
         self.watch();
     }
 
@@ -646,6 +656,11 @@ impl Relay {
     fn watch(&mut self) {
         let Some(tap) = &mut self.answer.tap else { return };
         let over = tap.ended() || tap.failed().is_some();
+        if self.answer.queued.is_some() && tap.started() {
+            self.answer.queued = None;
+            self.timer = None;
+            self.log.first_content();
+        }
         // 已经提交，插件报错也挽回不了这个请求。错误记在插件自己的账上。
         if let Some(headers) = tap.take_headers() {
             let _ = self.log.upstream_headers(&headers, true);
@@ -659,9 +674,12 @@ impl Relay {
     /// 上游没有新字节。返回 Ready 表示状态变了，再看一遍。
     fn wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
-            let converting = matches!(self.answer.pipe, Pipe::Convert(_));
+            // 直通流平时不补保活，排队时例外。
+            let keeping = matches!(self.answer.pipe, Pipe::Convert(_)) || self.answer.queued.is_some();
+            let queued = self.answer.queued.filter(|_| self.linger.is_none());
             let silent = self.linger.unwrap_or(self.heard + self.idle);
-            let next = if converting { silent.min(self.spoke + KEEPALIVE) } else { silent };
+            let mut next = if keeping { silent.min(self.spoke + KEEPALIVE) } else { silent };
+            next = queued.map_or(next, |limit| next.min(limit));
             let timer = self.timer.get_or_insert_with(|| Box::pin(sleep_until(next)));
             if timer.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
@@ -674,21 +692,33 @@ impl Relay {
             self.timer = None;
             if self.linger.is_some() {
                 self.finish();
+            } else if queued.is_some_and(|limit| now >= limit) {
+                self.cut(Said::new("attempt.queued").with("seconds", QUEUE_LIMIT.as_secs()));
             } else if now >= silent {
                 self.cut(Said::new("attempt.silent").with("seconds", self.idle.as_secs()));
             } else {
                 self.spoke = now;
-                let ping: &[u8] = match self.log.record().req.protocol {
-                    Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
-                    // Codex 按事件算空闲时间，注释行不算；它忽略不认识的 type。OpenAI SDK 的流助手
-                    // 要求第一个事件是 `response.created`，之前还是发注释。
-                    Protocol::Responses if self.opened => b"data: {\"type\":\"keepalive\"}\n\n",
-                    _ => b": keepalive\n\n",
-                };
-                self.answer.ready.push_back(Bytes::from_static(ping));
+                self.ping();
             }
             return Poll::Ready(());
         }
+    }
+
+    /// 给客户端补一个保活。
+    fn ping(&mut self) {
+        // 半个事件已经交出去时插话会拼坏它。
+        if self.answer.torn {
+            return;
+        }
+        let req = &self.log.record().req;
+        let ping: &[u8] = match req.protocol {
+            Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            // Codex 按事件算空闲时间，注释行不算；它忽略不认识的 type，`response.created` 之前也一样。OpenAI SDK
+            // 的流助手要求第一个事件是 `response.created`，别的客户端在那之前发注释。
+            Protocol::Responses if self.opened || req.agent == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
+            _ => b": keepalive\n\n",
+        };
+        self.answer.ready.push_back(Bytes::from_static(ping));
     }
 
     /// 这个路径的流说完时一定有结束标记。图片、语音这类子资源各有各的结尾，不替它们下结论。

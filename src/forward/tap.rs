@@ -549,6 +549,17 @@ impl Tap {
         }
     }
 
+    /// 一个事件都还没有，最多收到过注释。
+    pub fn quiet(&self) -> bool {
+        self.watch.events == 0
+    }
+
+    /// 回答开始了：见过正文、停下的原因、结束事件或错误。
+    pub fn started(&self) -> bool {
+        let w = &self.watch;
+        w.content || w.finished || w.ended || w.failed.is_some()
+    }
+
     /// 上游说了停下的原因，或者发了结束事件。
     pub fn finished(&self) -> bool {
         self.watch.finished

@@ -51,6 +51,12 @@ const BLOCKING_BODY: usize = 256 * 1024;
 const STREAM_BUDGET: Duration = Duration::from_secs(240);
 /// 压缩请求也用它：上游要先读完整段对话，很久才出第一个字。
 pub(crate) const PLAIN_BUDGET: Duration = Duration::from_secs(600);
+/// DeepSeek 忙时先回 200，之后只发 `: keep-alive` 排队。流式请求只收到注释满这么久（从发给上游算起）就提交，
+/// 客户端先拿到回复头和保活。取 60 秒：在此之前上游失败仍由网关换账号，又远小于客户端 300 秒的空闲超时。
+const QUEUE_COMMIT: Duration = Duration::from_secs(60);
+/// 排队提交以后，从发给上游算起这么久还没有正文就结束。取 10 分钟：DeepSeek 限流页写明这么久没开始推理，
+/// 服务器就关连接。<https://api-docs.deepseek.com/quick_start/rate_limit>
+pub(crate) const QUEUE_LIMIT: Duration = Duration::from_secs(600);
 /// 非流式正文收到这么多还没完，就不再等，直接提交。
 const MAX_WHOLE: usize = 32 * 1024 * 1024;
 /// 上游错误正文读这么多就够判定了，剩下的边收边交给客户端。
@@ -1042,7 +1048,15 @@ impl Flow<'_> {
         loop {
             let sse = answer.sse;
             let patient = !sse || self.collect || self.log.compacts().is_some();
-            let deadline = self.begin + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
+            let mut deadline = self.begin + if patient { PLAIN_BUDGET } else { STREAM_BUDGET };
+            let queued = !patient
+                && !self.rewritten
+                && heard.is_some()
+                && self.streaming()
+                && answer.tap.as_ref().is_some_and(Tap::quiet);
+            if queued {
+                deadline = deadline.min(self.sent_at + QUEUE_COMMIT);
+            }
             let patience = match heard {
                 _ if patient => deadline,
                 None => self.sent_at + self.log.first_timeout(),
@@ -1052,6 +1066,7 @@ impl Flow<'_> {
             let frame = match timeout_at(patience.min(deadline), source.frame()).await {
                 Ok(frame) => frame,
                 Err(_) if sse && !self.rewritten && !self.collect && heard.is_some() && Instant::now() >= deadline => {
+                    answer.queued = queued.then(|| self.sent_at + QUEUE_LIMIT);
                     return Held::Commit;
                 }
                 Err(_) if sse && heard.is_none() => {
