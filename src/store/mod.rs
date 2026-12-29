@@ -29,6 +29,7 @@ use crate::now_ms;
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::secrets::Secrets;
+use crate::store::cost::Cost;
 use crate::store::parse::usage_of;
 use crate::store::redact::{HeaderRules, keep_credentials};
 use crate::store::sqlite::{Db, DbError, Tx};
@@ -61,8 +62,9 @@ struct HourKey {
     account: u32,
     /// 发给上游的模型名。没有选出渠道时是客户端要的。
     model: String,
+    /// 访问密钥。不是客户端发的就是空的。
     client: Arc<str>,
-    /// 不是客户端发的，`client` 就是空的。表里不分是谁。
+    /// 表里只分是不是网关自己发的（见 `Origin::is_own`）。
     origin: Origin,
     /// 客户端用的接口。
     protocol: Protocol,
@@ -72,35 +74,35 @@ struct HourKey {
 struct Hour {
     n: u64,
     errors: u64,
-    /// 网关自己发的（见 `Origin::is_own`）条数和其中没成功的，看板的失败数和成功率不算它们。
-    /// 库里的列名仍是 `n_probe`、`n_probe_err`。
-    probes: u64,
-    probe_errors: u64,
-    no_detail: u64,
+    /// 没算出价钱的条数。
+    unpriced: u64,
     usage: Usage,
+    /// 只算流式的：不是流式的，首字和整段回答一起到。
     ttft_sum: u64,
     ttft_n: u64,
     /// 首字之后的毫秒数，和这段时间里的输出。
     gen_ms: u64,
     gen_tokens: u64,
-    gw_sum: u64,
-    gw_n: u64,
+    /// 十亿分之一美元。
+    cost: i64,
 }
 
 impl Hour {
     fn add(&mut self, o: &Hour) {
         self.n += o.n;
         self.errors += o.errors;
-        self.probes += o.probes;
-        self.probe_errors += o.probe_errors;
-        self.no_detail += o.no_detail;
+        self.unpriced += o.unpriced;
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;
         self.ttft_n += o.ttft_n;
         self.gen_ms += o.gen_ms;
         self.gen_tokens += o.gen_tokens;
-        self.gw_sum += o.gw_sum;
-        self.gw_n += o.gw_n;
+        self.cost = self.cost.saturating_add(o.cost);
+    }
+
+    fn bill(&mut self, cost: Cost) {
+        self.cost = cost.nano.unwrap_or_default();
+        self.unpriced = if cost.nano.is_none() { self.n } else { 0 };
     }
 }
 
@@ -240,17 +242,7 @@ impl Queue {
             origin: r.origin.clone(),
             protocol: r.req.protocol,
         };
-        let bad = failed(r.status, r.outcome);
-        let own = r.origin.is_own();
-        let one = Hour {
-            n: 1,
-            errors: u64::from(bad),
-            probes: u64::from(own),
-            probe_errors: u64::from(own && bad),
-            no_detail: 1,
-            usage,
-            ..Hour::default()
-        };
+        let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), usage, ..Hour::default() };
         self.lost.entry(key).or_default().add(&one);
         self.lost_plugins = Some(r.plugins.clone());
     }
@@ -290,7 +282,8 @@ struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
     status: Mutex<Status>,
-    reader: Mutex<Option<Db>>,
+    /// 两条只读连接：合计在扫全表时，列表和详情不用等它。
+    readers: [Mutex<Option<Db>>; 2],
     live: broadcast::Sender<Option<Arc<RequestView>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     bodies_lost: AtomicU64,
@@ -329,7 +322,7 @@ impl Store {
             queue: Mutex::default(),
             wake: Condvar::new(),
             status: Mutex::default(),
-            reader: Mutex::default(),
+            readers: Default::default(),
             live: broadcast::channel(256).0,
             writer: Mutex::default(),
             bodies_lost: AtomicU64::new(0),
@@ -372,7 +365,8 @@ impl Store {
     /// 只读查询，不占写线程，也不占转发线程。至多 5 秒。
     pub fn read<T>(&self, work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
         block_in_place(|| {
-            let mut slot = lock(&self.shared.reader);
+            let free = self.shared.readers.iter().find_map(|reader| reader.try_lock().ok());
+            let mut slot = free.unwrap_or_else(|| lock(&self.shared.readers[0]));
             let db = match slot.take() {
                 Some(db) => db,
                 None => Db::open(&self.shared.path, true)?,
@@ -448,7 +442,7 @@ impl Store {
         let mut writer = lock(&self.shared.writer);
         let Some(handle) = writer.take() else { return };
         // 写线程最后一个关连接，WAL 才会并回主文件。
-        *lock(&self.shared.reader) = None;
+        self.shared.readers.iter().for_each(|reader| *lock(reader) = None);
         lock(&self.shared.queue).closing = Some(Instant::now() + EXIT_LIMIT);
         self.shared.wake.notify_one();
         if handle.join().is_err() {

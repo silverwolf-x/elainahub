@@ -1,10 +1,10 @@
 import { t } from "nsh/i18n";
-import { Text, View } from "nsh";
-import { Toggle } from "nsh/base";
+import { computed, Text, View } from "nsh";
+import { Button as Base, Toggle } from "nsh/base";
 import { BRANDS } from "./brands";
 import { BrandMark, type BrandName, Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
-import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, type Tone } from "./tokens";
+import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, textWidth, type Tone } from "./tokens";
 
 export interface PillSpec { text: string; tone?: PillTone; tip?: string }
 
@@ -13,7 +13,7 @@ export function Pill(props: PillSpec) {
   const look = () => PILL[props.tone ?? "default"];
   return (
     <View testID="pill" tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center self-start ${SIZE.pill} ${look().box}`}>
-      <Text class={`truncate text-xs font-medium ${look().text}`}>{props.text}</Text>
+      <Text class={`truncate text-xs ${look().text}`}>{props.text}</Text>
     </View>
   );
 }
@@ -27,6 +27,17 @@ export function FilterChip(props: { text: string; on: boolean; icon?: IconName; 
       <Text class={`text-sm ${props.on ? "text-brand" : "text-foreground"}`}>{props.text}</Text>
       <If when={props.count !== undefined}><Text class="text-xs tabular-nums text-muted-foreground">{String(props.count)}</Text></If>
     </Toggle>
+  );
+}
+
+/** 正在用的一个条件，点一下去掉。 */
+export function FilterTag(props: { name: string; value: string; onRemove: () => void }) {
+  const text = () => t("common.pair", { name: props.name, value: props.value });
+  return (
+    <Base accessibilityLabel={t("ui.clear_of", { name: text() })} tooltip={tip(t("ui.clear_of", { name: text() }))} onPress={() => props.onRemove()}
+      class={`max-w-full flex-row items-center border border-brand-line bg-brand-soft hover:border-brand ${SIZE.buttonSmall} ${PRESS} ${RING}`}>
+      <Text class="truncate min-w-0 shrink text-xs text-brand">{text()}</Text><Icon name="close" size="xs" tone="brand" />
+    </Base>
   );
 }
 
@@ -49,22 +60,26 @@ const FACES: { id: Protocol; text: string; short: string; full: string }[] = [
 ];
 
 /** 接口药丸。表格的 pills 直接用 protocolPill。 */
-export const protocolPill = (id: Protocol): PillSpec => ({ text: FACES.find((one) => one.id === id)?.full ?? id, tone: id });
+const VENDOR: Record<Protocol, PillTone> = { chat: "openai", responses: "openai", messages: "anthropic", gemini: "google" };
+export const protocolPill = (id: Protocol): PillSpec => ({ text: FACES.find((one) => one.id === id)?.full ?? id, tone: VENDOR[id] });
 export function ProtocolPill(props: { protocol: Protocol; brief?: boolean }) {
   const spec = () => protocolPill(props.protocol);
   const brief = () => (props.brief ? FACES.find((one) => one.id === props.protocol)?.text : undefined);
   return <Pill text={brief() ?? spec().text} tip={brief() && spec().text} tone={spec().tone} />;
 }
 
-/** 四种接口各占一个固定位置，没有的空着，上下行才对得齐。 */
-export function Protocols(props: { list: Protocol[]; compact?: boolean }) {
-  const width = (id: Protocol) => (props.compact ? "w-11" : { chat: "w-11", responses: "w-20.5", messages: "w-19.5", gemini: "w-15" }[id]);
+/** 一排接口药丸多宽：每个是字加左右各 7，间隔 4。 */
+export const protocolsWidth = (list: Protocol[], ws?: boolean, compact?: boolean) =>
+  [...FACES.filter((one) => list.includes(one.id)).map((one) => (compact ? one.short : one.text)), ...(ws && list.includes("responses") ? ["WS"] : [])].reduce((sum, text) => sum + textWidth(text) + 18, 0);
+/** 有哪几种接口就从左往右排哪几种。ws 是 Responses 走 WebSocket，写成旁边的一个 WS 药丸。 */
+export function Protocols(props: { list: Protocol[]; ws?: boolean; compact?: boolean }) {
   return (
     <View accessibilityLabel={t("ui.protocols")} class="flex-row items-center gap-1">
-      <Each of={FACES} key={(one) => one.id}>
+      <Each of={FACES.filter((one) => props.list.includes(one.id))} key={(one) => one.id}>
         {(one) => (
-          <View class={width(one().id)}>
-            <If when={props.list.includes(one().id)}><Pill text={props.compact ? one().short : one().text} tone={one().id} tip={one().full} /></If>
+          <View class="flex-row items-center gap-1">
+            <Pill text={props.compact ? one().short : one().text} tone={VENDOR[one().id]} tip={one().full} />
+            <If when={props.ws && one().id === "responses"}><Pill {...transportPill("ws")} /></If>
           </View>
         )}
       </Each>
@@ -72,13 +87,12 @@ export function Protocols(props: { list: Protocol[]; compact?: boolean }) {
   );
 }
 
-/** 流式、非流式，或接口列里的 WS。 */
-export function StreamPill(props: { kind: "stream" | "sync" | "ws" }) {
-  return <Pill text={props.kind === "ws" ? "WS" : props.kind === "sync" ? t("ui.sync") : t("ui.stream")} tip={props.kind === "ws" ? "WebSocket" : undefined} />;
-}
+export type Transport = "ws" | "stream" | "sync";
+/** 传输方式的药丸，三选一。WS 只指网关到上游这一段。 */
+export const transportPill = (kind: Transport): PillSpec => (kind === "ws" ? { text: "WS", tone: "openai", tip: t("ui.over_ws") } : kind === "stream" ? { text: t("ui.stream") } : { text: t("ui.sync") });
 
-const EFFORT: Record<string, PillTone> = { medium: "effortMid", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
-/** 思考强度的药丸：由浅到深，字重都一样。表格的 pills 直接用它。 */
+const EFFORT: Record<string, PillTone> = { minimal: "effortLow", low: "effortLow", medium: "effortMedium", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
+/** 推理强度的药丸：一个紫色，越高越深；none 和认不出的是灰。表格的 pills 直接用它。 */
 export const effortPill = (effort: string): PillSpec => ({ text: effort, tone: EFFORT[effort], tip: t("ui.effort") });
 
 const CLIENTS: Record<string, BrandName> = {
@@ -86,26 +100,70 @@ const CLIENTS: Record<string, BrandName> = {
   "cherry-studio": "cherrystudio", "open-webui": "openwebui",
 };
 const TILE = {
-  sm: { box: "size-4 rounded-sm", mark: "size-3", text: "text-xs" },
-  md: { box: "size-4.5 rounded-sm", mark: "size-3.25", text: "text-xs" },
-  lg: { box: "size-8.5 rounded-lg", mark: "size-5.75", text: "text-base" },
-};
+  sm: { box: "size-4 rounded-sm", mark: "size-3", text: "text-xs", icon: "xs" },
+  md: { box: "size-4.5 rounded-sm", mark: "size-3.25", text: "text-xs", icon: "sm" },
+  lg: { box: "size-8.5 rounded-lg", mark: "size-5.75", text: "text-base", icon: "lg" },
+} as const;
+/** 不是哪家公司的两种渠道。 */
+const GLYPH = new Map<string, IconName>([["site", "site"], ["custom", "address"]]);
 
-/** 品牌方块。认不出的用名字的第一个字，中转站用站点图标。 */
-export function Brand(props: { name: string; title?: string; size?: keyof typeof TILE }) {
+export const isBrand = (name: string): name is BrandName => Object.hasOwn(BRANDS, name);
+export const brandTitle = (name: string) => (isBrand(name) ? BRANDS[name].title : name === "site" ? t("ui.site") : name);
+
+const FAMILY: [RegExp, BrandName][] = [[/claude/, "anthropic"], [/gpt|^o\d|codex/, "openai"], [/gemini/, "gemini"], [/deepseek/, "deepseek"], [/kimi|moonshot/, "kimi"], [/glm|zhipu/, "zhipu"], [/qwen/, "qwen"], [/grok/, "xai"], [/minimax/, "minimax"], [/doubao/, "doubao"]];
+/** 模型是哪家的，认不出就原样还回来。 */
+export const modelBrand = (model: string): string => { const name = model.toLowerCase(); return FAMILY.find(([test]) => test.test(name))?.[1] ?? model; };
+/** 这些模型是哪几家的，模型多的在前，一样多的照 FAMILY 的次序，认不出的不算。O(模型数)。 */
+export function modelBrands(models: string[]) {
+  const count = new Map<string, number>(FAMILY.map(([, name]) => [name, 0]));
+  for (const name of models.map(modelBrand)) if (count.has(name)) count.set(name, count.get(name)! + 1);
+  return [...count].filter(([, n]) => n).sort((a, b) => b[1] - a[1]).map(([name]) => name);
+}
+
+/** 品牌方块。认不出的用名字的第一个字，中转站和自定义渠道画图标。plain 是外面已经写了名字，自己不再说。 */
+export function Brand(props: { name: string; title?: string; size?: keyof typeof TILE; plain?: boolean }) {
   const size = () => TILE[props.size ?? "md"];
-  const known = () => (Object.hasOwn(BRANDS, props.name) ? (props.name as BrandName) : undefined);
-  const label = () => props.title ?? (known() ? BRANDS[known()!].title : props.name === "site" ? t("ui.site") : props.name);
+  const known = () => (isBrand(props.name) ? props.name : undefined);
+  const label = () => props.title ?? brandTitle(props.name);
   return (
-    <View role="image" accessibilityLabel={label()} tooltip={tip(label())} class={`shrink-0 items-center justify-center border border-border bg-card ${size().box}`}>
+    <View role={props.plain ? undefined : "image"} accessibilityLabel={props.plain ? undefined : label()} tooltip={tip(props.plain ? undefined : label())} class={`shrink-0 items-center justify-center border border-border bg-card ${size().box}`}>
       <If when={known()} else={
-        <If when={props.name === "site"} else={<Text class={`font-semibold text-muted-foreground ${size().text}`}>{(label() || "?").slice(0, 1)}</Text>}>
-          <Icon name="site" size="sm" />
+        <If when={GLYPH.get(props.name)} else={<Text class={`font-semibold text-muted-foreground ${size().text}`}>{(label() || "?").slice(0, 1)}</Text>}>
+          {(name) => <Icon name={name()} size={size().icon} tone="muted" />}
         </If>
       }>
         {(name) => <BrandMark name={name()} class={size().mark} />}
       </If>
     </View>
+  );
+}
+
+/** 可能混着几家的图标：最多并排两个，其余写 +N，悬停和读屏有全部名字。 */
+export function Brands(props: { names: string[]; size?: "sm" | "md" }) {
+  const names = computed(() => props.names);
+  const all = () => names().map(brandTitle).join(", ");
+  return (
+    <If when={names().length > 1} else={<Brand name={names()[0] ?? "site"} size={props.size} />}>
+      <View role="image" accessibilityLabel={all()} tooltip={tip(all())} class="shrink-0 flex-row items-center gap-0.5">
+        <Each of={names().slice(0, 2)} key={(name) => name}>{(name) => <Brand plain name={name()} size={props.size} />}</Each>
+        <If when={names().length > 2}><Text class="text-xs tabular-nums text-muted-foreground">{`+${names().length - 2}`}</Text></If>
+      </View>
+    </If>
+  );
+}
+
+/** 名字要上下对齐的表里分两处放：名字前只放第一家，悬停和读屏有全部名字。 */
+export const BrandLead = (props: { names: string[] }) => <Brand name={props.names[0] ?? "site"} title={props.names.map(brandTitle).join(", ") || undefined} />;
+/** 其余几家放在名字后面，放不下就从后往前省。开头那个空格子占住第一行，放不下的图标都折到看不见的下一行，不会剩半个。 */
+export function BrandRest(props: { names: string[] }) {
+  const rest = computed(() => props.names.slice(1));
+  return (
+    <If when={rest().length}>
+      <View tooltip={tip(props.names.map(brandTitle).join(", "))} class="-ml-1 h-4.5 min-w-0 shrink-1000 flex-row flex-wrap gap-x-1 overflow-hidden">
+        <View class="h-4.5 w-0" />
+        <Each of={rest()} key={(name) => name}>{(name) => <Brand plain name={name()} />}</Each>
+      </View>
+    </If>
   );
 }
 

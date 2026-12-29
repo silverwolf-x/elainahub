@@ -2,12 +2,13 @@ id = "bodies"
 version = "0.1.0"
 order = 730
 group = "record"
+icon = "file"
 default = true
 needs = ["body"]
 tick = true
 name = { zh = "失败请求留存", en = "Failed request retention" }
 about = { zh = "在本机保留失败请求的完整内容 7 天，内容包含提示词。", en = "Stores the full content of failed requests, including prompts, on this device for 7 days." }
-off = { zh = "不再保留失败请求内容", en = "Bodies of failed requests are no longer kept" }
+off = { zh = "不再保留失败请求内容", en = "Content of failed requests is no longer kept" }
 
 [text]
 settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }
@@ -17,7 +18,7 @@ request_missing = { zh = "request 必须为请求 ID", en = "request must be a r
 unzip_failed = { zh = "解压失败：%{detail}", en = "Decompression failed: %{detail}" }
 deleted = { zh = "已删除", en = "Deleted" }
 zip_failed = { zh = "请求体压缩失败，已按原文保存：%{detail}", en = "Compression failed, stored the original: %{detail}" }
-trimmed = { zh = "超过存储上限，已删除最早的 %{gone} 条内容", en = "Over the limit, deleted the %{gone} oldest bodies" }
+trimmed = { zh = "超过存储上限，已删除最早的 %{gone} 条内容", en = "Over the storage limit. Deleted the %{gone} oldest records" }
 column_missing = { zh = "缺少列", en = "A column is missing" }
 
 [[source]]
@@ -33,7 +34,7 @@ type = "int"
 default = 256
 min = 1
 max = 10240
-label = { zh = "存储上限（MiB，超出后删除最早记录）", en = "Size limit in MiB; the oldest are deleted first" }
+label = { zh = "存储上限（MiB，超出后删除最早记录）", en = "Storage limit (MiB, oldest records are deleted first)" }
 
 # 相同的正文只存一份。data 是文字就是原文，是 blob 就是压缩过的，NULL 表示删掉了。
 # state 是几个标志相加：1 截断过，2 压缩失败，存的是原文。
@@ -51,7 +52,7 @@ keep_days = 7
 
 [[view]]
 slot = "request"
-label = { zh = "请求内容", en = "Bodies" }
+label = { zh = "请求内容", en = "Request content" }
 sql = """
 SELECT CASE r.kind WHEN 0 THEN 'request' ELSE 'error' END AS kind, b.raw_len,
   CASE WHEN b.data IS NULL THEN 'gone' WHEN b.state & 1 THEN 'truncated' WHEN b.state & 2 THEN 'raw' ELSE 'whole' END AS note,
@@ -59,10 +60,10 @@ SELECT CASE r.kind WHEN 0 THEN 'request' ELSE 'error' END AS kind, b.raw_len,
 FROM ft_bodies_ref r LEFT JOIN ft_bodies b ON b.hash = r.hash
 WHERE r.time_ms = (?1 >> 10) AND r.request_id = ?1 ORDER BY r.kind"""
 columns = [
-    { key = "kind", kind = "tag", label = { zh = "类型", en = "Which" }, values = { request = { zh = "请求", en = "Request" }, error = { zh = "上游错误", en = "Upstream error" } } },
-    { key = "raw_len", kind = "number", label = { zh = "字节", en = "Bytes" } },
+    { key = "kind", kind = "tag", label = { zh = "类型", en = "Type" }, values = { request = { zh = "请求", en = "Request" }, error = { zh = "上游错误", en = "Upstream error" } } },
+    { key = "raw_len", kind = "number", label = { zh = "大小（字节）", en = "Size (bytes)" } },
     { key = "note", kind = "tag", label = { zh = "说明", en = "Note" }, values = { whole = { zh = "完整", en = "Complete" }, truncated = { zh = "内容过长，仅保留开头部分", en = "Too long, only the beginning is kept" }, raw = { zh = "压缩失败，按原文存储", en = "Compression failed, stored as is" }, gone = { zh = "已删除", en = "Deleted" } } },
-    { key = "text", kind = "text", label = { zh = "内容", en = "Content" }, empty = { zh = "内容较长，请点击「展开」查看", en = "Long; use Expand" } },
+    { key = "text", kind = "text", label = { zh = "内容", en = "Content" }, empty = { zh = "内容较长，点击“展开”查看", en = "Long content. Click Expand to view" } },
 ]
 
 [[view]]
@@ -72,9 +73,9 @@ sql = """
 SELECT count(*) AS n, ifnull(sum(raw_len), 0) AS raw, ifnull(sum(length(data)), 0) AS stored, min(time_ms) AS oldest
 FROM ft_bodies WHERE data IS NOT NULL"""
 columns = [
-    { key = "n", kind = "number", label = { zh = "记录数", en = "Bodies" } },
-    { key = "raw", kind = "number", label = { zh = "原始字节", en = "Bytes before compression" } },
-    { key = "stored", kind = "number", label = { zh = "占用字节", en = "Bytes stored" } },
+    { key = "n", kind = "number", label = { zh = "记录数", en = "Records" } },
+    { key = "raw", kind = "number", label = { zh = "原始大小（字节）", en = "Original size (bytes)" } },
+    { key = "stored", kind = "number", label = { zh = "占用大小（字节）", en = "Stored size (bytes)" } },
     { key = "oldest", kind = "time", label = { zh = "最早记录", en = "Oldest" } },
 ]
 
@@ -87,8 +88,8 @@ FROM ft_bodies_ref r JOIN ft_bodies b ON b.hash = r.hash
 WHERE b.data IS NOT NULL ORDER BY r.time_ms DESC, r.request_id DESC, r.kind LIMIT 100"""
 columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
-    { key = "kind", kind = "tag", label = { zh = "类型", en = "Which" }, values = { request = { zh = "请求", en = "Request" }, error = { zh = "上游错误", en = "Upstream error" } } },
-    { key = "raw_len", kind = "number", label = { zh = "字节", en = "Bytes" } },
+    { key = "kind", kind = "tag", label = { zh = "类型", en = "Type" }, values = { request = { zh = "请求", en = "Request" }, error = { zh = "上游错误", en = "Upstream error" } } },
+    { key = "raw_len", kind = "number", label = { zh = "大小（字节）", en = "Size (bytes)" } },
     { key = "request", kind = "text", label = { zh = "请求 ID", en = "Request id" } },
 ]
 
@@ -101,4 +102,4 @@ label = { zh = "展开", en = "Expand" }
 [[action]]
 id = "clear"
 label = { zh = "清空", en = "Clear" }
-confirm = { zh = "删除全部已保存的请求内容，此操作无法撤销", en = "Deletes every saved body. This cannot be undone" }
+confirm = { zh = "将删除全部已保存的请求内容。此操作无法撤销。", en = "This deletes all saved request content. This action cannot be undone." }

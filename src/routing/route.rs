@@ -12,7 +12,7 @@ use elaina_plugin::{Candidate, agent, operation};
 use hyper::StatusCode;
 use tokio::sync::Notify;
 
-use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit};
+use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit, op_of};
 use crate::channels::names::{Names, is_marked};
 use crate::config::{Channel, Config, ModelConfig};
 use crate::plugins::{Advice, Plugins};
@@ -357,7 +357,7 @@ impl Route {
     fn skip<C: Fn(Protocol) -> bool>(&self, ask: &Ask<'_, C>, lane: &Lane, seat: &Seat, guess: bool) -> Option<Skip> {
         let (req, now_ms) = (ask.req, ask.now_ms);
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
-        let job = Job { model, op: req.operation, login: req.login };
+        let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
         if seat.account.kind != AccountKind::ApiKey {
             // 存着的登录给任何客户端用；客户端自带的登录只能用请求里带来的。
             if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
@@ -653,24 +653,18 @@ impl Source {
             Chat => &[Responses, Messages, Gemini],
             Gemini => &[Responses, Messages, Chat],
         };
-        // 渠道按客户端接口设过的话只用那一个，设成不接就没有账号可用。
-        let set = self.channel.convert.get(&from).copied();
         let mut all = std::iter::once(&from).chain(others);
-        let target = match set {
-            None => all.find_map(|protocol| Some((*protocol, self.prefix(*protocol)?))),
-            Some(to) => to.filter(|to| !native || *to == from).and_then(|to| Some((to, self.prefix(to)?))),
-        };
+        let target = all.find_map(|protocol| Some((*protocol, self.prefix(*protocol)?)));
         let seat = |account: &Arc<Account>| {
             let (protocol, prefix) = match account.kind {
                 AccountKind::ApiKey => target.clone()?,
                 // 存着的登录账号，后端只有一个接口：Codex 是 Responses，Claude 是 Messages。
                 kind @ (AccountKind::Codex | AccountKind::Claude) => {
                     let only = if kind == AccountKind::Codex { Responses } else { Messages };
-                    ((!native || from == only) && set.is_none_or(|to| to == Some(only))).then_some(())?;
+                    (!native || from == only).then_some(())?;
                     (only, oauth::official(kind, only)?)
                 }
-                kind if set.is_none_or(|to| to == Some(from)) => (from, oauth::official(kind, from)?),
-                _ => return None,
+                kind => (from, oauth::official(kind, from)?),
             };
             let config = account.config();
             Some(Seat {

@@ -1,7 +1,8 @@
 import { t } from "nsh/i18n";
 import { cleanup, effect, Overlay, safeAreaInsets, signal, Text, windowSize } from "nsh";
 import { Button as Base, Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
-import { why } from "../api";
+import { locked, why } from "../api";
+import { floating } from "./Float";
 import { Icon } from "./Icon";
 import { RING, WASH } from "./tokens";
 
@@ -28,6 +29,8 @@ const dismiss = (id: string) => {
 /** 在底部说一句话。时间到自己走，悬停时不走。 */
 export function toast(options: ToastOptions | string) {
   const given = typeof options === "string" ? { text: options } : options;
+  // 登录失效时登录页已经写了原因，后台刷新跟着失败的不再弹。
+  if (locked() && given.tone === "red") return console.warn(given.text);
   const action = given.action ?? (given.undo && { text: t("ui.undo"), onPress: given.undo });
   const id = `toast-${++next}`;
   if (action) presses.set(id, action.onPress);
@@ -71,8 +74,8 @@ export function Toaster() {
 
 function Stack(props: { layer: number }) {
   const insets = safeAreaInsets();
-  // 窄屏要让开底部导航（高 55）；抽屉和对话框里要让开底部按钮条。
-  const lift = () => insets().bottom + (props.layer || windowSize().width < 760 ? 67 : 20);
+  // 窄屏要让开底部导航（高 55）；抽屉和对话框里要让开底部按钮条；勾了行时要让开操作条。
+  const lift = () => insets().bottom + (props.layer || windowSize().width < 760 ? 67 : 20) + (!props.layer && floating() ? 72 : 0);
   return (
     <If when={layers().at(-1) === props.layer}>
     {/* 用 bottom 抬高，不用内边距：内边距那一块会挡住下面的导航和抽屉按钮。 */}
@@ -90,7 +93,7 @@ function Stack(props: { layer: number }) {
                 <If when={value().tone !== "default"}><Icon name={value().tone === "red" ? "bad" : "ok"} tone="tip" /></If>
                 <Text class="flex-1 text-sm text-tip-foreground">{value().text}</Text>
                 <If when={value().action}>
-                  <Base onPress={() => { presses.get(one().id)?.(); dismiss(one().id); }} class={`h-7 justify-center rounded-md bg-tip-foreground/15 px-2.5 hover:bg-tip-foreground/25 ${WASH} ${RING}`}>
+                  <Base onPress={() => { presses.get(one().id)?.(); dismiss(one().id); }} class={`h-7 justify-center rounded-md bg-tip-foreground/15 px-2.5 hover:bg-tip-foreground/25 active:bg-tip-foreground/35 ${WASH} ${RING}`}>
                     <Text class="text-sm font-semibold text-tip-foreground">{value().action}</Text>
                   </Base>
                 </If>

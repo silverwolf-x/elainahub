@@ -15,6 +15,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::state;
 use crate::App;
+use crate::config::Channel;
 use crate::notice::{Banner, frame};
 use crate::plugins::Event;
 use crate::server::Body;
@@ -180,7 +181,9 @@ impl Feed {
 
 /// `phone` 是请求用的手机口令，电脑上的页面是 None。
 pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
-    let hello = frame("hello", &json!({ "revision": app.config().revision }));
+    let config = app.config();
+    let version = env!("CARGO_PKG_VERSION");
+    let hello = frame("hello", &json!({ "revision": config.revision, "language": config.language, "version": version }));
     // 新打开的页面先拿到全部在途。
     let flying = app.flights.all();
     let ids: Vec<u64> = flying.iter().map(|f| f.id).collect();
@@ -228,7 +231,8 @@ impl Seen {
 
     /// 时间 O(账号数 + 插件消息数)，消息至多 200 条。
     fn step(&mut self, app: &App) {
-        let revision = app.config().revision;
+        let config = app.config();
+        let revision = config.revision;
         let checks = app.checks().clone();
         // 检测进度变了，页面也要重读一次。
         let checked = checks != self.checks;
@@ -236,7 +240,7 @@ impl Seen {
             self.revision = revision;
             self.checks = checks;
             // 检测进度变了版本号不变，要另外说一声，页面才会重读。
-            push(app, "config", json!({ "revision": revision, "checks": checked }));
+            push(app, "config", json!({ "revision": revision, "language": config.language, "checks": checked }));
         }
         let accounts = accounts(app);
         for (id, now) in &accounts {
@@ -274,8 +278,11 @@ impl Seen {
 /// 每个账号一份。每个 `TICK` 都要取，变了的才转成 JSON。
 fn accounts(app: &App) -> BTreeMap<u32, (u32, AccountView)> {
     let config = app.config();
-    let views = |channel: u32| app.pool.views(channel).into_iter().map(move |a| (a.id, (channel, a)));
-    config.channels.iter().flat_map(|c| views(c.id)).collect()
+    let views = |channel: &Channel| {
+        let id = channel.id;
+        app.pool.views(channel).into_iter().map(move |a| (a.id, (id, a)))
+    };
+    config.channels.iter().flat_map(views).collect()
 }
 
 pub(crate) async fn pump(app: Arc<App>) {

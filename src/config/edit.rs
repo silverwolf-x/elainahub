@@ -1,4 +1,5 @@
 //! 在 TOML 原文上改字段。没碰到的字节，包括注释、空行和换行符，原样保留。
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value as Json;
@@ -52,6 +53,8 @@ pub(crate) struct Prepared {
     pub(crate) config: Config,
     /// 落盘前要先存好的密钥。
     pub(crate) secrets: Vec<(String, Secret)>,
+    /// 原文里不认识、没有生效的键。
+    pub(super) ignored: Vec<Problem>,
 }
 
 /// 把原文里的明文密钥换成引用，再解析检查。
@@ -62,7 +65,7 @@ pub(super) fn prepare(
     secrets: &Secrets,
 ) -> Result<Prepared, Problem> {
     let text = scrub(text, &mut staged, secrets);
-    let config = {
+    let (config, ignored) = {
         let lookup = |reference: &str| {
             let fresh = reference
                 .strip_prefix("secret:")
@@ -72,7 +75,7 @@ pub(super) fn prepare(
         read(&text, &cache, &lookup)?
     };
     cache.retain(|id, _| config.channel(*id).is_some());
-    Ok(Prepared { text, cache, config, secrets: staged })
+    Ok(Prepared { text, cache, config, secrets: staged, ignored })
 }
 
 /// 改了一半的配置。
@@ -83,21 +86,50 @@ pub(crate) struct Draft {
     text: String,
     doc: DocumentMut,
     secrets: Vec<(String, Secret)>,
-    next_id: u32,
+    /// 这次改动里已经发出去的编号。
+    issued: Vec<u32>,
+    /// 内容是从备份放回来的，里面不认识的键是用户自己以前写的，不拦。
+    restored: bool,
 }
 
 impl Draft {
     pub(super) fn new(text: &str, cache: &Cache, now: Arc<Config>) -> Result<Draft, EditError> {
-        let doc = text.trim_start_matches('\u{feff}').parse::<DocumentMut>();
-        let doc = doc.map_err(|e| EditError::Invalid(Said::new("config.toml").with("detail", e.message())))?;
-        Ok(Draft { next_id: now.next_id, now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
+        let doc = parse(text)?;
+        Ok(Draft { restored: false, issued: Vec::new(), now, cache: cache.clone(), text: text.to_owned(), doc, secrets: Vec::new() })
     }
 
-    /// 渠道和账号共用一套编号，用过的不再用，否则旧日志会算到新账号头上。
+    /// 渠道、账号和站点共用的随机编号，写成三十六进制正好 6 位。编号里看不出先后。
+    /// 范围有二十一亿多个，不记删掉过哪些。时间 O(现有条目数)。
     pub(crate) fn new_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id = id.saturating_add(1);
-        id
+        const LOW: u32 = 36u32.pow(5);
+        const SPAN: u64 = (36u32.pow(6) - LOW) as u64;
+        loop {
+            let mut buf = [0u8; 8];
+            aws_lc_rs::rand::fill(&mut buf).expect("系统取不到随机数");
+            let id = LOW + (u64::from_le_bytes(buf) % SPAN) as u32;
+            let used = self.issued.contains(&id)
+                || self.now.channel(id).is_some()
+                || self.now.account(id).is_some()
+                || self.now.sites.iter().any(|site| site.id == id);
+            if !used {
+                self.issued.push(id);
+                return id;
+            }
+        }
+    }
+
+    /// 新渠道的名字：和现有的重名就在后面加 2、3……。用户自己改名不走这里。时间 O(渠道数²)。
+    pub(crate) fn free_name(&self, name: &str) -> String {
+        let added = self.doc.get("upstream").and_then(Item::as_array_of_tables);
+        let added = added.into_iter().flat_map(ArrayOfTables::iter).filter_map(|t| t.get("name").and_then(Item::as_str));
+        let taken: BTreeSet<&str> = self.now.channels.iter().map(|c| c.name.as_str()).chain(added).collect();
+        let mut free = name.to_owned();
+        let mut n = 1;
+        while taken.contains(free.as_str()) {
+            n += 1;
+            free = format!("{name} {n}");
+        }
+        free
     }
 
     /// 和这次改动一起保存一个密钥。配置里用 `secret:名字` 引用它。
@@ -111,17 +143,33 @@ impl Draft {
         set(self.doc.as_table_mut(), Level::Root, path, value)
     }
 
-    /// `upstream.1.name`；`upstream` 本身写编号列表是给渠道排先后；名字里有点号时写成 `/model/gpt-4.1/targets`，其中 `~1` 是斜杠，`~0` 是波浪号。
+    /// `upstream.1.name`；`upstream` 本身写编号列表是给渠道排先后，`upstream.1` 写 `null` 是删掉这个渠道；名字里有点号时写成 `/model/gpt-4.1/targets`，其中 `~1` 是斜杠，`~0` 是波浪号。
     pub(crate) fn set_path(&mut self, path: &str, value: &Json) -> Result<(), EditError> {
         let parts = split(path);
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        if matches!(parts.as_slice(), ["schema" | "next_id", ..]) {
+        if matches!(parts.as_slice(), ["schema", ..]) {
             return Err(EditError::Invalid(Said::new("config.path_fixed").with("path", path)));
         }
         match (parts.as_slice(), value) {
             (["upstream"], Json::Array(ids)) => self.order(ids),
+            (["upstream", id], Json::Null) => {
+                self.unused(id)?;
+                self.set(&parts, value)
+            }
             _ => self.set(&parts, value),
         }
+    }
+
+    /// 改之前还有模型指着的渠道不能删，说出是哪些。时间 O(模型数 × 目标数)。
+    fn unused(&self, id: &str) -> Result<(), EditError> {
+        let Some(channel) = id.parse().ok().and_then(|id| self.now.channel(id)) else { return Ok(()) };
+        let users = self.now.models.iter().filter(|m| m.targets.iter().any(|t| t.upstream == channel.id));
+        let users: Vec<&str> = users.map(|m| m.name.as_str()).collect();
+        if users.is_empty() {
+            return Ok(());
+        }
+        let say = Said::new("error.channel_in_use").with("channel", channel.name.as_str()).with("models", users);
+        Err(EditError::Invalid(say))
     }
 
     /// 按这些编号重新排渠道，没写到的留在后面。渠道的先后就是选路的先后。时间 O(渠道数²)。
@@ -135,6 +183,48 @@ impl Draft {
         tables.iter_mut().for_each(unplace);
         *all = tables.into_iter().collect();
         Ok(())
+    }
+
+    /// 把删掉的渠道（有 `owner` 时是那个渠道的账号）按一份备份原样放回原来的位置，已经在的不动。
+    /// 备份里不全时什么都不改，回 `false`。`dropped` 是删渠道时丢掉的探测结果。时间 O(备份字节数)。
+    pub(crate) fn put_back(
+        &mut self,
+        (owner, ids): (Option<u32>, &BTreeSet<u32>),
+        backup: &str,
+        dropped: &Cache,
+    ) -> Result<bool, EditError> {
+        let mut old = parse(backup)?;
+        let Some(old) = siblings(&mut old, owner)? else { return Ok(false) };
+        let Some(all) = siblings(&mut self.doc, owner)? else { return Ok(false) };
+        let here: BTreeSet<u32> = all.iter().filter_map(number).collect();
+        let there: BTreeSet<u32> = old.iter().filter_map(number).collect();
+        if !ids.iter().all(|id| here.contains(id) || there.contains(id)) {
+            return Ok(false);
+        }
+        self.restored = true;
+        // 放在备份里它后面第一个还在的前面，没有就放最后。
+        let (mut before, mut waiting) = (BTreeMap::new(), Vec::new());
+        for table in old.iter() {
+            let Some(id) = number(table) else { continue };
+            if here.contains(&id) {
+                before.insert(id, std::mem::take(&mut waiting));
+            } else if ids.contains(&id) {
+                waiting.push(table.clone());
+            }
+        }
+        let mut tables: Vec<Table> = Vec::new();
+        for table in std::mem::take(all) {
+            tables.extend(number(&table).and_then(|id| before.remove(&id)).unwrap_or_default());
+            tables.push(table);
+        }
+        tables.append(&mut waiting);
+        tables.iter_mut().for_each(unplace);
+        *all = tables.into_iter().collect();
+        if owner.is_none() {
+            let found = ids.iter().filter(|id| !here.contains(id)).filter_map(|id| Some((*id, dropped.get(id)?.clone())));
+            self.cache.extend(found);
+        }
+        Ok(true)
     }
 
     /// 渠道地址改了，原来在旧地址（同协议、主机、端口）上的手写接口跟着搬到新地址，路径不变：
@@ -177,13 +267,39 @@ impl Draft {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, secrets: &Secrets) -> Result<Prepared, EditError> {
-        if self.next_id != self.now.next_id {
-            self.set(&["next_id"], &self.next_id.into())?;
-        }
+    pub(super) fn finish(self, secrets: &Secrets) -> Result<Prepared, EditError> {
         let text = weave(&self.text, &self.doc.to_string());
-        Ok(prepare(&text, self.cache, self.secrets, secrets)?)
+        let cache = self.cache.clone();
+        let next = prepare(&text, self.cache, self.secrets, secrets)?;
+        // 手改时放过的不认识的键，接口新写进来的仍然拒绝：只比改动前后多了哪些。时间 O(文件字节数 + 键数²)。
+        if !self.restored && !next.ignored.is_empty() {
+            let mut before = prepare(&self.text, cache, Vec::new(), secrets)?.ignored;
+            for one in &next.ignored {
+                let Some(at) = before.iter().position(|old| old.say == one.say) else {
+                    return Err(EditError::Invalid(one.say.clone()));
+                };
+                before.swap_remove(at);
+            }
+        }
+        Ok(next)
     }
+}
+
+fn parse(text: &str) -> Result<DocumentMut, EditError> {
+    let doc = text.trim_start_matches('\u{feff}').parse::<DocumentMut>();
+    doc.map_err(|e| EditError::Invalid(Said::new("config.toml").with("detail", e.message())))
+}
+
+/// 渠道和账号的编号。
+fn number(table: &Table) -> Option<u32> {
+    table.get("id")?.as_integer()?.try_into().ok()
+}
+
+/// 全部渠道，或者 `owner` 这个渠道的全部账号；没有这个渠道是 `None`。
+fn siblings(doc: &mut DocumentMut, owner: Option<u32>) -> Result<Option<&mut ArrayOfTables>, EditError> {
+    let all = entries(doc.as_table_mut(), "upstream")?;
+    let Some(owner) = owner else { return Ok(Some(all)) };
+    all.iter_mut().find(|table| number(table) == Some(owner)).map(|table| entries(table, "account")).transpose()
 }
 
 /// `协议://主机:端口` 这一段；不是网址就是空串。

@@ -1,38 +1,45 @@
 import { t } from "nsh/i18n";
-import { Scroll, Text, View } from "nsh";
+import { computed, Scroll, Text, View } from "nsh";
 import * as T from "../../text";
 import { go } from "../../shell/routes";
-import { Bar, Brand, Button, Card, Empty, Tap } from "../../ui";
-import { accounts } from "./data";
+import { Brands, Button, Card, Empty, Label, Mini, PressArea, tip } from "../../ui";
+import { brandsOf, gaugeOf, Level, usable, windowName, windowsOf, windowTone } from "../channels/cells";
+import { channels } from "../channels/state";
 
-export const signedOut = () => accounts().filter((one) => one.account.enabled && one.account.status.state === "needs_login");
-export const openAccount = (channel: number, account: number) => go("channels", String(channel), "accounts", String(account));
+/** 一行一个渠道，用得最多的在前。算法和渠道页一样：各账号已用的平均。 */
+export const quotas = computed(() => channels().filter((one) => one.enabled).flatMap((channel) => {
+  const windows = windowsOf(channel.accounts).flatMap((label) => { const now = gaugeOf(channel.accounts, label); return now ? [{ label, now }] : []; });
+  return windows.length ? [{ id: channel.id, channel, windows, peak: Math.max(...windows.map((one) => one.now.used)) }] : [];
+}).sort((a, b) => b.peak - a.peak));
 
 export function Quota() {
-  const list = () => accounts().filter((one) => one.account.kind === "codex" || one.account.kind === "claude");
   return (
-    <Card title={t("common.quota")} flush>
-      <Scroll class="h-80">
-        <If when={list().length} else={<Empty icon="account" title={t("board.no_accounts")}><Button text={t("board.go_add")} onPress={() => go("channels")} /></Empty>}>
-          <Each of={list()} key={(one) => one.account.id}>
+    <Card title={t("common.quota")} icon="quota" flush actions={<Label size="xs" tone="muted" text={t("board.used")} />}>
+      <Scroll class="h-81">
+        <If when={quotas().length} else={<Empty icon="account" title={t("board.no_accounts")}><Button text={t("channels.add")} onPress={() => go("channels", "new")} /></Empty>}>
+          <Each of={quotas()} key={(one) => one.id}>
             {(one) => (
-              <Tap label={t("board.see_account")} onPress={() => openAccount(one().channel, one().account.id)}>
-                <View class="w-full gap-1 border-b border-line px-4 py-2">
-                  <View class="flex-row items-center gap-1.5"><Brand name={one().account.kind === "claude" ? "anthropic" : "openai"} size="sm" /><Text class="truncate text-sm text-card-foreground">{T.accountName(one().account)}</Text></View>
-                  <If when={one().account.windows.length} else={<Text class="text-xs text-muted-foreground">{t("board.no_quota")}</Text>}>
-                    <Each of={one().account.windows} key={(w) => w.label}>
-                      {(w) => (
-                        <View class="h-4.5 flex-row items-center gap-2">
-                          <Text class="truncate w-8 text-xs text-muted-foreground">{w().label}</Text>
-                          <View class="min-w-0 flex-1"><Bar label={t("board.used", { name: w().label })} value={w().used_permille / 1000} tone={w().used_permille >= 1000 ? "red" : w().used_permille >= 800 ? "yellow" : "default"} /></View>
-                          <Text class="w-10 text-right text-xs tabular-nums text-foreground">{T.percent(w().used_permille / 1000)}</Text>
-                          <Text class="truncate w-20 text-right text-xs text-muted-foreground">{w().reset_at_ms ? T.until(w().reset_at_ms) : "–"}</Text>
-                        </View>
-                      )}
-                    </Each>
-                  </If>
+              <PressArea accessibilityLabel={one().channel.name} onPress={() => go("channels", String(one().id))} class="w-full flex-row items-center gap-3 border-b border-line px-4 py-2 hover:bg-accent active:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+                <View class="min-w-0 flex-1 gap-0.5">
+                  <View class="flex-row items-center gap-2"><Brands names={brandsOf(one().channel)} size="sm" /><Label strong text={one().channel.name} tip={one().channel.name} /></View>
+                  <View class="h-4 flex-row items-center gap-2 pl-7">
+                    <Mini icon="account" text={`${usable(one().channel.accounts).length}/${one().channel.accounts.length}`} tip={t("channels.accounts_of", { usable: usable(one().channel.accounts).length, total: one().channel.accounts.length })} />
+                    <If when={one().channel.accounts.length === 1}><Label size="xs" tone="muted" text={T.accountName(one().channel.accounts[0])} /></If>
+                  </View>
                 </View>
-              </Tap>
+                <View class="w-53 shrink-0">
+                  <Each of={one().windows.slice(0, 3)} key={(window) => window.label}>
+                    {(window) => (
+                      <View tooltip={tip(window().now.tip)} class="h-4.5 flex-row items-center gap-2">
+                        <Text class="truncate w-10 text-xs text-muted-foreground">{windowName(window().label)}</Text>
+                        <View class="flex-1"><Level value={window().now.used / 1000} tone={windowTone(window().now.used)} /></View>
+                        <Text class={`w-9 text-right text-xs tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(window().now.used)]}`}>{T.percent(window().now.used / 1000)}</Text>
+                        <View class="w-11"><If when={window().now.reset > Date.now()}><Mini icon="refresh" text={T.brief(window().now.reset - Date.now())} tip={t("channels.resets", { when: T.until(window().now.reset) })} /></If></View>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </PressArea>
             )}
           </Each>
         </If>

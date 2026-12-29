@@ -134,29 +134,19 @@ SQLite 不按表给页数（系统的 `winsqlite3.dll` 有没有 `dbstat` 没有
 
 ## 站点导入
 
-识别 new-api 和 sub2api，登录，列分组、倍率和模型，列出或创建密钥，每个分组存成普通渠道。同步时上游删掉的只停用，不删。遇到验证码或两步验证就提示改用令牌，不绕过。
-
-后端已做（`src/channels/sites.rs`、`src/admin/sites.rs`，配置 `[[site]]`），已编译并合进 `dev`，没连过真实站点。密码或令牌存进 `secrets.dat`。
-
-| 接口 | 请求 | 回答 |
-|---|---|---|
-| `GET /api/sites` | 无 | `{items: [{id, kind: "new_api"\|"sub2api", base_url, user, groups: {分组名: 渠道编号}}]}` |
-| `POST /api/sites/look` | `{base_url, user?, secret, user_id?}`。`user` 空着时 `secret` 是访问令牌 | `{kind, base_url, groups: [{name, description, ratio: number\|null, models: string[], keys: number}]}`。sub2api 的 `models` 是空的，导入后由渠道探测补上 |
-| `POST /api/sites/import` | 同上，另加 `groups?: string[]`（不写是全部）；缺密钥的分组会在站点上新建一把 | `{id: number\|null, channels: {分组名: 渠道编号}, skipped: [{group, why: Said}]}` |
-| `POST /api/sites/{id}/sync` | 无 | `{disabled: string[], rekeyed: string[], deleted_here: string[], new: string[], skipped: [{group, why: Said}]}`。`new` 只列出，不自动导入 |
+识别 new-api 和 sub2api，登录，列出站点上已有的密钥，选中的存成普通渠道。对站点只读，不建、不改、不删密钥。遇到验证码或两步验证就提示改用令牌，不绕过。密码或令牌存进 `secrets.dat`。规则、接口和存储见 110，代码在 `src/channels/sites.rs`、`src/admin/sites.rs`。
 
 出处（`tmp/ref`）：
 
 - new-api：`router/api-router.go:28,81,99-101,292-300`；登录 `controller/user.go:63,159`、`service/auth_session.go:44`、两步验证 `service/login_verification.go:15`；分组和倍率 `controller/group.go:26`；模型 `controller/user.go:638`；密钥 `controller/token.go:132,190,299`、`model/token.go:17`；验证码 `controller/misc.go:73`。
-- sub2api（`backend/`）：`internal/server/routes/auth.go:243`、`routes/user.go:83-96`；登录 `internal/handler/auth_handler.go:76,234,286`；分组和倍率 `internal/handler/api_key_handler.go:322,344`、`dto/types.go:56,93`；建密钥 `api_key_handler.go:34`；验证码开关 `dto/settings.go:62,65`。
+- sub2api（`backend/`）：`internal/server/routes/auth.go:243`、`routes/user.go:83-96`；登录 `internal/handler/auth_handler.go:76,234,286`；分组和倍率 `internal/handler/api_key_handler.go:322,344`、`dto/types.go:56,93`；验证码开关 `dto/settings.go:62,65`。
 
-没做：读旧版 new-api 的会话 Cookie 登录（账号密码拿不到 `access_token` 时提示改用令牌）；登录时要求加密密码的 new-api 站点同样只能用令牌；增加分组要删掉站点条目重新导入，界面上还没有删除站点的接口。
+没做：读旧版 new-api 的会话 Cookie 登录（账号密码拿不到 `access_token` 时提示改用令牌）；登录时要求加密密码的 new-api 站点同样只能用令牌；还没有删除站点条目的接口。
 
 ## 没核实
 
 - 倍率和站点接口只读过各家源码，没有连过真实站点。
 - WebSocket 的上游行为只看过 AxonHub 等项目的代码。
-- 任务栏面板的新样子用现有画法能不能做到，没有试过。
 
 ## 没做的想法（原 70，已删，一行一条）
 

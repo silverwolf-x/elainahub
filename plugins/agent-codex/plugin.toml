@@ -2,9 +2,10 @@ id = "agent-codex"
 version = "0.1.0"
 order = 101
 group = "client"
-name = { zh = "Codex 识别", en = "Codex" }
-about = { zh = "识别 Codex 请求并向其提供模型列表。", en = "Recognizes Codex requests and gives it a model list." }
-off = { zh = "无法识别 Codex，且不向其提供模型列表", en = "Codex is not recognised and gets no model list" }
+icon = "client"
+name = { zh = "Codex 识别", en = "Codex detection" }
+about = { zh = "识别 Codex 请求并向其提供模型列表。", en = "Detects Codex requests and serves its model list." }
+off = { zh = "不再识别 Codex，也不向其提供模型列表", en = "Codex is not detected and gets no model list" }
 default = true
 
 [[source]]

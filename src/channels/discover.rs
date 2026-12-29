@@ -169,7 +169,6 @@ pub fn preset(id: &str) -> Option<&'static Preset> {
 const BODY_CAP: usize = 4 * 1024 * 1024;
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);
-const HIDDEN_TOKEN_THRESHOLD: u32 = 100;
 
 /// 完整端点的结尾，长的在前。
 const ENDPOINT_SUFFIXES: [&str; 6] =
@@ -212,6 +211,7 @@ pub fn classify(status: u16, content_type: &str, body: &[u8]) -> Verdict {
 pub(crate) struct Reply {
     pub(crate) status: u16,
     content_type: String,
+    pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
     truncated: bool,
     latency_ms: u32,
@@ -247,7 +247,14 @@ impl Reply {
         match message {
             Some(m) => {
                 let shown = if key.is_empty() { m } else { m.replace(key, "***") };
-                let short: String = shown.chars().take(80).collect();
+                let mut short: String = shown.chars().take(80).collect();
+                // 密钥可能正好跨在截断处，剩半截就遮不住了，所以截断处的半个词不要。
+                if short.len() < shown.len() {
+                    short.truncate(short.trim_end_matches(|c: char| c.is_ascii_graphic()).len());
+                }
+                if short.is_empty() {
+                    return self.brief();
+                }
                 Said::new("detect.http_said").with("status", self.status).with("detail", short)
             }
             None => self.brief(),
@@ -289,7 +296,8 @@ pub(crate) async fn exchange(
         return Err(Failure { connect: got.unreachable, proxy: got.proxy, message });
     }
     let content_type = got.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-    Ok(Reply { status: got.status, content_type, body: got.body, truncated: !got.whole, latency_ms: got.head_ms })
+    let (truncated, latency_ms) = (!got.whole, got.head_ms);
+    Ok(Reply { status: got.status, content_type, headers: got.headers, body: got.body, truncated, latency_ms })
 }
 
 /// 密钥已经在 `discover` 开头查过，都能放进请求头。
@@ -504,25 +512,38 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     }
 }
 
-/// 只有登录账号的渠道读不到模型列表和接口，按账号种类定它走哪个官方接口；别的渠道是空的。
-pub(crate) fn login_protocol(channel: &Channel) -> Option<Protocol> {
-    if !channel.discovery.models.is_empty() || channel.accounts.iter().any(|a| a.kind == AccountKind::ApiKey) {
-        return None;
+/// 一把密钥能用的模型，排好序、不重复。没问到就是原因。
+pub(crate) async fn key_models(client: &HttpClient, base: &str, key: &str) -> Result<Vec<String>, Said> {
+    let found = list_models(client, base, key).await?;
+    if let Some(why) = found.problem {
+        return Err(why);
     }
-    match channel.accounts.first()?.kind {
+    let mut models = found.models;
+    models.sort_unstable();
+    models.dedup();
+    Ok(models)
+}
+
+/// 渠道里的登录账号走哪个官方接口，按账号种类定；没有登录账号是空的。
+pub(crate) fn login_protocol(channel: &Channel) -> Option<Protocol> {
+    channel.accounts.iter().find_map(|a| match a.kind {
         AccountKind::Codex => Some(Protocol::Responses),
         AccountKind::Claude => Some(Protocol::Messages),
         AccountKind::ClientLogin if channel.preset == "anthropic" => Some(Protocol::Messages),
         AccountKind::ClientLogin => Some(Protocol::Responses),
         AccountKind::ApiKey => None,
-    }
+    })
 }
 
-/// 这个渠道列出哪些型号：读到的列表，只有登录账号的用预设的 `login_names`。
+/// 这个渠道列出哪些型号：自己的列表；只有登录账号又没有列表的，用预设的 `login_names`。
 /// 只管列出和挑测试模型，选路放行仍看 `channel.discovery`，没列出的官方模型照样能请求。
 pub(crate) fn listed_models(channel: &Channel) -> &[String] {
+    let own = &channel.discovery.models;
+    if !own.is_empty() || channel.has_api_key() {
+        return own;
+    }
     let id = match login_protocol(channel) {
-        None => return &channel.discovery.models,
+        None => return own,
         Some(Protocol::Responses) => "codex",
         Some(_) => "anthropic",
     };
@@ -664,11 +685,8 @@ pub(crate) struct Asked {
     /// 请求记录的编号。
     pub(crate) id: u64,
     pub(crate) sent: Sent,
-    pub(crate) status: u16,
     pub(crate) usage: Usage,
     reported: bool,
-    pub(crate) ttft_ms: Option<u32>,
-    pub(crate) duration_ms: u32,
 }
 
 impl Asked {
@@ -713,15 +731,7 @@ pub(crate) async fn ask(
     let url = endpoint_url(protocol, prefix, Some(model.strip_prefix("models/").unwrap_or(model)));
     if url.parse::<Uri>().is_err() {
         // 什么都没发，不开记录，编号是 0。
-        return Asked {
-            id: 0,
-            sent: Err(bad_url()),
-            status: 0,
-            usage: Usage::default(),
-            reported: false,
-            ttft_ms: None,
-            duration_ms: 0,
-        };
+        return Asked { id: 0, sent: Err(bad_url()), usage: Usage::default(), reported: false };
     }
     let (url, headers) = (&url, &headers);
     let post = |body: Value| async move {
@@ -741,17 +751,8 @@ pub(crate) async fn ask(
             reply.body = whole.into();
         }
         let (id, outcome) = (log.record().req.id, log.record().outcome);
-        let this = log.this();
-        let (usage, state) = usage_of(this, outcome);
-        Asked {
-            id,
-            sent,
-            status: this.status,
-            usage,
-            reported: state != UsageState::Missing,
-            ttft_ms: this.ttft_ms,
-            duration_ms: this.duration_ms,
-        }
+        let (usage, state) = usage_of(log.this(), outcome);
+        Asked { id, sent, usage, reported: state != UsageState::Missing }
     };
     // Gemini 的推理开关在 generationConfig 里面。
     let inner = |body: &mut Value, key: &str, value: Option<Value>| -> Option<Value> {
@@ -891,7 +892,7 @@ async fn balance_quota(client: &HttpClient, base: &str, key: &str) -> Vec<Said> 
 }
 
 /// 先看域名，再看模型名。认不出是 `other`。
-fn vendor(host: &str, models: &[String]) -> &'static str {
+pub(crate) fn vendor(host: &str, models: &[String]) -> &'static str {
     let starts = |p: &Preset, model: &String| p.models.iter().any(|start| model.starts_with(start.as_str()));
     let on_host = |p: &&Preset| {
         p.hosts.iter().any(|h| host.strip_suffix(h.as_str()).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')))
@@ -902,74 +903,6 @@ fn vendor(host: &str, models: &[String]) -> &'static str {
     found = found.or_else(|| presets().iter().find(marked));
     found = found.or_else(|| presets().iter().find(all));
     found.map_or("other", |p| p.id.as_str())
-}
-
-/// 用渠道已有的地址测一把密钥。先取模型列表；列表看不出密钥对不对时才发一个最小请求，会计费。
-/// `apply` 往请求里放凭据，和转发时放的一样。
-pub(crate) async fn check_key(
-    client: &HttpClient,
-    channel: &Channel,
-    payer: &Payer<'_>,
-    apply: Apply<'_>,
-) -> (Result<Said, Said>, Option<(String, String, Reply)>) {
-    let mut answered = None;
-    let result = probe_key(client, channel, payer, apply, &mut answered).await;
-    (result, answered)
-}
-
-/// `answered` 是能说明这把密钥状态的那次回答：接口前缀、模型、回答。
-async fn probe_key(
-    client: &HttpClient,
-    channel: &Channel,
-    payer: &Payer<'_>,
-    apply: Apply<'_>,
-    answered: &mut Option<(String, String, Reply)>,
-) -> Result<Said, Said> {
-    let own = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No && !e.prefix.is_empty());
-    let own = own.map(|e| (e.protocol, e.prefix.trim_end_matches('/')));
-    let default =
-        preset(&channel.preset).into_iter().flat_map(|p| Protocol::ALL.map(|protocol| (protocol, p.prefix(protocol))));
-    let usable = own.chain(default).find(|(_, prefix)| !prefix.is_empty());
-    let (protocol, prefix) = usable.ok_or_else(|| Said::new("detect.no_base"))?;
-    let headers = |keyed: bool| {
-        let mut headers = HeaderMap::new();
-        if protocol == Protocol::Messages {
-            headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
-        }
-        if keyed {
-            apply(protocol, &mut headers);
-        }
-        headers
-    };
-    let url = format!("{prefix}/models");
-    let list = |keyed| exchange(client, Method::GET, &url, headers(keyed), Bytes::new(), PROBE_TIMEOUT, None);
-    // 有些上游不带密钥也给模型列表，所以再不带密钥问一次，两次不一样才算数。
-    let (with, without) = tokio::join!(list(true), list(false));
-    let with = with.map_err(|failure| failure.message)?;
-    let models = &channel.discovery.models;
-    let aliased = || channel.aliases.values().find(|to| !to.is_empty()).map(String::as_str);
-    let price = |model: &str| payer.price(model);
-    let picked = pick_model(protocol, models, &price).or_else(aliased);
-    // 模型列表回 401 时还有模型可试，就试发一次：和真实请求同一个接口，有的上游只是不让读列表。
-    if with.status == 401 && picked.is_none() {
-        let why = Said::new("detect.key_rejected").with("why", with.describe(""));
-        *answered = Some((prefix.to_owned(), String::new(), with));
-        return Err(why);
-    }
-    if with.ok() && without.is_ok_and(|reply| matches!(reply.status, 401 | 403)) {
-        *answered = Some((prefix.to_owned(), String::new(), with));
-        return Ok(Said::new("detect.key_ok"));
-    }
-    let model = picked.ok_or_else(|| Said::new("detect.no_model"))?;
-    let asked = ask(payer, client, (protocol, prefix, model), ("hi", 16), None, None, apply).await;
-    let reply = asked.sent.map_err(|f| f.message)?;
-    let result = if reply.ok() {
-        Ok(Said::new("detect.key_tried").with("model", model).with("ms", reply.latency_ms))
-    } else {
-        Err(Said::new("detect.key_failed").with("model", model).with("why", reply.describe("")))
-    };
-    *answered = Some((prefix.to_owned(), model.to_owned(), reply));
-    result
 }
 
 pub(crate) async fn discover(
@@ -1069,7 +1002,7 @@ pub(crate) async fn discover(
         }
     }
 
-    // 端点和模型已经够接请求了，先交出去；余额、延迟和隐藏提示词随后补上。
+    // 端点和模型已经够接请求了，先交出去；延迟随后补上。
     if let Some(early) = early {
         early(Discovery {
             base_url: base.clone(),
@@ -1077,7 +1010,6 @@ pub(crate) async fn discover(
             endpoints: resolved.iter().map(|r| r.endpoint.clone()).collect(),
             models: models.clone(),
             quota: Vec::new(),
-            hidden_tokens: None,
             latency_ms: None,
             checked_at_ms: now_ms(),
         });
@@ -1085,9 +1017,9 @@ pub(crate) async fn discover(
     if let Some(broken) = flaky() {
         return Err(broken);
     }
-    let quota = balance_quota(client, &base, key).await;
+    // 后台检测不读余额：账号自己会查，再读一遍请求就翻倍。
+    let quota = if early.is_some() { Vec::new() } else { balance_quota(client, &base, key).await };
 
-    let mut hidden_tokens = None;
     let mut latency_ms = None;
     if let Some(first) = resolved.iter_mut().find(|r| r.endpoint.status == Availability::Yes) {
         let protocol = first.endpoint.protocol;
@@ -1095,11 +1027,9 @@ pub(crate) async fn discover(
             (None, Some(model)) => Some(generate(payer, client, protocol, &first.endpoint.prefix, model, key).await),
             (asked, _) => asked,
         };
-        let input = asked.as_ref().and_then(Asked::input);
         let failed = match asked.map(|asked| asked.sent) {
             Some(Ok(reply)) if reply.ok() => {
                 latency_ms = Some(reply.latency_ms);
-                hidden_tokens = input.filter(|&n| n > HIDDEN_TOKEN_THRESHOLD);
                 None
             }
             Some(Ok(reply)) => Some(reply.describe(key)),
@@ -1126,7 +1056,6 @@ pub(crate) async fn discover(
         endpoints: resolved.into_iter().map(|r| r.endpoint).collect(),
         models: list.models,
         quota,
-        hidden_tokens,
         latency_ms,
         checked_at_ms: now_ms(),
     })

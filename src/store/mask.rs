@@ -209,12 +209,8 @@ fn find<'a>(text: &str, known: impl Iterator<Item = &'a str> + Clone) -> Vec<Ran
     hits
 }
 
-pub(crate) fn appears<'a>(text: &str, known: impl Iterator<Item = &'a str> + Clone) -> bool {
-    !find(text, known).is_empty()
-}
-
 /// 先找出全部命中，合并重叠的，再一次换成 `[redacted]`。逐个替换会漏：短的先换掉，长的就只剩半截认不出来。
-pub(crate) fn mask<'a>(text: String, known: impl Iterator<Item = &'a str> + Clone) -> String {
+fn mask<'a>(text: String, known: impl Iterator<Item = &'a str> + Clone) -> String {
     let mut hits = find(&text, known);
     if hits.is_empty() {
         return text;
@@ -244,10 +240,72 @@ fn is_code(text: &str) -> bool {
     text.len() <= 24 && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
-/// 遮住管理接口的一个字段。
-pub(crate) fn mask_field<'a>(field: &str, text: &mut String, known: impl Iterator<Item = &'a str> + Clone) {
-    if !is_code(text) {
-        let prose = PROSE.contains(&field);
-        *text = mask(std::mem::take(text), known.filter(|known| prose || !is_short(known)));
+/// 要找的全部密钥。转发时每个头、管理接口的回答里上万段文字都要查，密钥有几百个，不能逐段逐个比：
+/// 先看文字里有没有哪个密钥的头 8 个字节，没有就放过。密钥变了才重做一份。
+#[derive(Default)]
+pub(crate) struct Known {
+    long: Vec<String>,
+    short: Vec<String>,
+    /// 长密钥的头 8 个字节，从小到大。
+    heads: Vec<[u8; 8]>,
+    /// 出现过的头 2 个字节，每种一位。绝大多数位置看这一位就放过。
+    pairs: Vec<u64>,
+}
+
+impl Known {
+    /// O(密钥数 × log 密钥数)。
+    pub(crate) fn new<'a>(all: impl Iterator<Item = &'a String>) -> Known {
+        let (short, long): (Vec<String>, Vec<String>) = all.cloned().partition(|known| is_short(known));
+        let mut heads: Vec<[u8; 8]> = long.iter().filter_map(|known| known.as_bytes().first_chunk().copied()).collect();
+        heads.sort_unstable();
+        let mut pairs = vec![0; 1 << 10];
+        for head in &heads {
+            let (at, bit) = pair(head);
+            pairs[at] |= bit;
+        }
+        Known { long, short, heads, pairs }
     }
+
+    /// 可能在文字里的长密钥：全部，或者一个都没有。转义过的认不出开头，一律算可能。O(文字长)。
+    fn near(&self, text: &[u8]) -> &[String] {
+        let starts = |head: &[u8; 8]| {
+            let (at, bit) = pair(head);
+            self.pairs.get(at).is_some_and(|some| some & bit != 0) && self.heads.binary_search(head).is_ok()
+        };
+        let may = memchr2(b'\\', b'%', text).is_some() || text.windows(8).filter_map(|w| w.first_chunk()).any(starts);
+        if may { &self.long } else { &[] }
+    }
+
+    pub(crate) fn appears(&self, text: &str) -> bool {
+        !find(text, self.near(text.as_bytes()).iter().chain(&self.short).map(String::as_str)).is_empty()
+    }
+
+    /// 换成 `[redacted]`。`more` 是另外要遮的。
+    pub(crate) fn mask(&self, text: String, more: &[String]) -> String {
+        let long = self.near(text.as_bytes());
+        mask(text, long.iter().chain(&self.short).chain(more).map(String::as_str))
+    }
+
+    /// 遮住管理接口的一个字段。
+    pub(crate) fn mask_field(&self, field: &str, text: &mut String) {
+        if is_code(text) {
+            return;
+        }
+        let long = self.near(text.as_bytes());
+        let short = if PROSE.contains(&field) { &self.short[..] } else { &[] };
+        if !long.is_empty() || !short.is_empty() {
+            *text = mask(std::mem::take(text), long.iter().chain(short).map(String::as_str));
+        }
+    }
+}
+
+/// 只找给出的这几个。
+pub(crate) fn appears(text: &str, known: &[String]) -> bool {
+    !find(text, known.iter().map(String::as_str)).is_empty()
+}
+
+/// 头 2 个字节在 `pairs` 的第几项、哪一位。
+fn pair(head: &[u8; 8]) -> (usize, u64) {
+    let pair = u16::from_le_bytes([head[0], head[1]]);
+    (usize::from(pair >> 6), 1 << (pair & 63))
 }

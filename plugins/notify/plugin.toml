@@ -1,26 +1,27 @@
 id = "notify"
 version = "0.1.0"
 order = 1120
-group = "notify"
+group = "record"
+icon = "info"
 name = { zh = "系统通知", en = "Notifications" }
-about = { zh = "请求全部失败或密钥失效时发送 Windows 通知。", en = "Shows a Windows notification when requests fail or a key stops working." }
-off = { zh = "发生异常时不再发送系统通知", en = "No system notification on problems" }
+about = { zh = "请求全部失败或密钥失效时发送 Windows 通知。", en = "Sends a Windows notification when all channels fail or a key becomes invalid." }
+off = { zh = "发生异常时不再发送系统通知", en = "No system notifications on errors" }
 
 [text]
-down_balance = { zh = "渠道「%{channel}」的账号「%{account}」：余额不足", en = "Account “%{account}” of channel “%{channel}”: insufficient balance" }
-down_payment = { zh = "渠道「%{channel}」的账号「%{account}」：上游要求付费（402）", en = "Account “%{account}” of channel “%{channel}”: the upstream requires payment (402)" }
-down_key = { zh = "渠道「%{channel}」的账号「%{account}」：API 密钥失效（401）", en = "Account “%{account}” of channel “%{channel}”: invalid API key (401)" }
-down_forbidden = { zh = "渠道「%{channel}」的账号「%{account}」：被上游拒绝（403）", en = "Account “%{account}” of channel “%{channel}”: rejected by the upstream (403)" }
-mismatch_body = { zh = "渠道「%{channel}」的账号「%{account}」：请求 %{sent}，上游回报 %{reported}", en = "Account “%{account}” of channel “%{channel}”: asked for %{sent}, the upstream reported %{reported}" }
+down_balance = { zh = "渠道“%{channel}”的账号“%{account}”：余额不足", en = "Account “%{account}” of channel “%{channel}”: insufficient balance" }
+down_payment = { zh = "渠道“%{channel}”的账号“%{account}”：上游要求付费（402）", en = "Account “%{account}” of channel “%{channel}”: the upstream requires payment (402)" }
+down_key = { zh = "渠道“%{channel}”的账号“%{account}”：API 密钥失效（401）", en = "Account “%{account}” of channel “%{channel}”: invalid API key (401)" }
+down_forbidden = { zh = "渠道“%{channel}”的账号“%{account}”：被上游拒绝（403）", en = "Account “%{account}” of channel “%{channel}”: rejected by the upstream (403)" }
+mismatch_body = { zh = "渠道“%{channel}”的账号“%{account}”：请求 %{sent}，上游回报 %{reported}", en = "Account “%{account}” of channel “%{channel}”: requested %{sent}, the upstream reported %{reported}" }
 settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }
 setting_missing = { zh = "缺少设置项 %{key}", en = "Setting %{key} is missing" }
 account_down = { zh = "账号不可用", en = "Account unavailable" }
 no_channel = { zh = "没有可用渠道，请求未发送", en = "No channel was available, so the request was not sent" }
 all_failed = { zh = "该请求尝试的 %{n} 个渠道全部失败，最后一次状态码为 %{status}", en = "All %{n} channels tried for this request failed; the last status was %{status}" }
 model_failed = { zh = "模型 %{model} 请求失败", en = "Request for model %{model} failed" }
-mismatch = { zh = "响应模型不一致", en = "A different model was reported" }
+mismatch = { zh = "响应模型不一致", en = "Model mismatch" }
 test_title = { zh = "通知测试成功", en = "Notifications work" }
-test_body = { zh = "发生异常时将以此方式发送通知", en = "You will be told like this when something goes wrong" }
+test_body = { zh = "发生异常时将以此方式发送通知", en = "Errors will be reported this way" }
 
 [[setting]]
 key = "all_failed"
@@ -38,8 +39,8 @@ label = { zh = "API 密钥失效、被拒绝或余额不足（401、403、402）
 key = "model_changed"
 type = "bool"
 default = false
-label = { zh = "响应模型与请求不一致（需启用「模型一致性检测」）", en = "Upstream reports another model than requested (requires Model consistency check)" }
+label = { zh = "响应模型与请求不一致（需启用“模型一致性检测”）", en = "Upstream reports another model than requested (requires Model consistency check)" }
 
 [[action]]
 id = "test"
-label = { zh = "发送测试通知", en = "Show a test notification" }
+label = { zh = "发送测试通知", en = "Send test notification" }

@@ -13,12 +13,12 @@ use elaina_plugin::outcome;
 
 use super::clean::Cleaner;
 use super::query::{result_name, said};
-use super::{HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock, owed};
+use super::{HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock, next_id, owed};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
-use crate::store::cost::{self, CostState};
+use crate::store::cost::{self, Cost};
 use crate::store::parse::{Parsed, ParsedTry, parse};
 use crate::store::redact::{HeaderList, HeaderRules};
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
@@ -44,38 +44,40 @@ const VOLATILE: [&str; 8] =
 const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
 
 /// 表的版本。改了 `SCHEMA` 就加一：版本不同的库改名留存，另建新的，不升级。
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 /// 库的版本不同。只在程序里用，SQLite 没有这个编号。
 const OTHER_VERSION: i32 = -1;
 
-/// `request` 里渠道和账号的名字是当时的。`key` 是访问密钥，`client` 是客户端程序。
+/// 一个请求两行：`request` 是筛选、排序和合计要用的，行小，全表扫一遍也快；`request_info` 是显示时才读的。
+/// `request_info` 里渠道和账号的名字是当时的。`key` 是访问密钥，`client` 是客户端程序。
+/// `sent` 是最后一次发给上游的模型名，和 `model` 一样时是 NULL。`ttft_ms` 只有流式的才有。
 /// `session` 只存客户端自己带来的编号。强度和档位 NULL 是不知道，空串是没有写。
 /// `origin` 见 `Origin::name`，`plugin` 只有插件代发的才有。
 /// `compact` 见 `CompactKind`，NULL 是没有压缩。`compact_before` 和 `compact_out` 是压缩那一轮的输入和输出。
-/// 索引末尾自带 id，同一个值里就是按时间排的。`unbilled` 见 `owed.rs`。
+/// `cost_nano` 是十亿分之一美元，NULL 是没算出来，原因在 `cost_state`，见 `CostState`。
+/// `usage_hourly` 的 `own` 是网关自己发的（见 `Origin::is_own`）。`unbilled` 见 `owed.rs`。
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE request (
   id INTEGER PRIMARY KEY,
-  duration_ms INTEGER NOT NULL, ttft_ms INTEGER, gw_us INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL, ttft_ms INTEGER,
   key TEXT NOT NULL, client TEXT NOT NULL, protocol INTEGER NOT NULL, operation INTEGER NOT NULL,
-  agent INTEGER NOT NULL, class INTEGER NOT NULL, session INTEGER,
+  class INTEGER NOT NULL, session INTEGER,
   stream INTEGER NOT NULL, status INTEGER NOT NULL, outcome INTEGER NOT NULL,
-  model TEXT NOT NULL, reported TEXT, mismatch INTEGER NOT NULL,
-  channel_id INTEGER NOT NULL, channel TEXT NOT NULL, account_id INTEGER NOT NULL, account TEXT NOT NULL,
-  attempts INTEGER NOT NULL, body_bytes INTEGER NOT NULL, error TEXT, skipped TEXT,
-  effort TEXT, effort_sent TEXT, tier TEXT, tier_used TEXT, transport INTEGER,
+  model TEXT NOT NULL, sent TEXT, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, effort TEXT,
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
-  usage_state INTEGER NOT NULL, origin TEXT NOT NULL, plugin TEXT,
-  compact INTEGER, compact_before INTEGER, compact_out INTEGER);
-CREATE INDEX request_outcome ON request (outcome) WHERE outcome <> 0;
-CREATE INDEX request_channel ON request (channel_id);
+  usage_state INTEGER NOT NULL, origin TEXT NOT NULL, compact INTEGER, compact_before INTEGER,
+  cost_nano INTEGER, cost_state INTEGER NOT NULL);
 CREATE INDEX request_account ON request (account_id);
-CREATE INDEX request_key ON request (key);
-CREATE INDEX request_model ON request (model);
-CREATE INDEX request_compact ON request (compact) WHERE compact IS NOT NULL;
 CREATE INDEX request_session ON request (session) WHERE session IS NOT NULL;
+CREATE TABLE request_info (
+  id INTEGER PRIMARY KEY,
+  gw_us INTEGER NOT NULL, agent INTEGER NOT NULL, reported TEXT, mismatch INTEGER NOT NULL,
+  channel TEXT NOT NULL, account TEXT NOT NULL, attempts INTEGER NOT NULL, body_bytes INTEGER NOT NULL,
+  error TEXT, skipped TEXT, effort_sent TEXT, tier TEXT, tier_used TEXT, transport INTEGER, plugin TEXT,
+  compact_out INTEGER, sent_protocol INTEGER, upstream_ws INTEGER NOT NULL);
+CREATE INDEX request_error ON request_info (error) WHERE error IS NOT NULL;
 CREATE TABLE attempt (
   request_id INTEGER NOT NULL, seq INTEGER NOT NULL,
   channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, model_sent TEXT NOT NULL,
@@ -96,14 +98,13 @@ CREATE TABLE label (kind INTEGER NOT NULL, id INTEGER NOT NULL, name TEXT NOT NU
   PRIMARY KEY (kind, id)) WITHOUT ROWID;
 CREATE TABLE usage_hourly (
   hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
-  model TEXT NOT NULL, client TEXT NOT NULL,
-  n INTEGER NOT NULL, n_err INTEGER NOT NULL, n_no_detail INTEGER NOT NULL,
+  model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
+  n INTEGER NOT NULL, n_err INTEGER NOT NULL, n_unpriced INTEGER NOT NULL,
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
   ttft_sum_ms INTEGER NOT NULL, ttft_n INTEGER NOT NULL, gen_sum_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL,
-  gw_sum_us INTEGER NOT NULL, gw_n INTEGER NOT NULL, protocol INTEGER NOT NULL,
-  n_probe INTEGER NOT NULL, n_probe_err INTEGER NOT NULL,
-  PRIMARY KEY (hour, channel_id, account_id, model, client, protocol)) WITHOUT ROWID;
+  cost_nano INTEGER NOT NULL,
+  PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)) WITHOUT ROWID;
 CREATE TABLE health_state (
   scope TEXT NOT NULL, key TEXT NOT NULL, until_ms INTEGER NOT NULL,
   disabled INTEGER NOT NULL, rule INTEGER NOT NULL,
@@ -116,9 +117,7 @@ CREATE TABLE ft_findings (
   UNIQUE (detector, version, dedup_key));
 CREATE INDEX ft_findings_sample ON ft_findings (sample_request) WHERE sample_request IS NOT NULL;
 CREATE TABLE unbilled (
-  id INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL, request_id INTEGER, seq INTEGER NOT NULL,
-  channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL, model TEXT NOT NULL, client TEXT NOT NULL,
-  n INTEGER NOT NULL, detail TEXT NOT NULL);
+  id INTEGER PRIMARY KEY, request_id INTEGER NOT NULL, seq INTEGER NOT NULL, detail TEXT NOT NULL);
 CREATE INDEX unbilled_request ON unbilled (request_id);
 ";
 
@@ -189,6 +188,8 @@ fn open(path: &Path) -> Result<Db, DbError> {
             tx.run("INSERT INTO meta VALUES ('created_ms', ?1)", &[Value::Int(now_ms())])
         })?;
     }
+    // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
+    db.exec("CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1")?;
     Ok(db)
 }
 
@@ -324,8 +325,13 @@ fn reported(t: &ParsedTry) -> (&str, bool) {
     (odd.or_else(|| given.next()).unwrap_or_default(), odd.is_some())
 }
 
+/// 首字用了多久。不是流式的，首字和整段回答一起到，不算首字。
+fn first(p: &Parsed) -> Option<u32> {
+    p.tries.last().filter(|_| p.stream).and_then(|t| t.facts.ttft_ms)
+}
+
 /// 列表里的一行，不带头。
-fn summary(p: &Parsed) -> RequestView {
+fn summary(p: &Parsed, cost: Cost) -> RequestView {
     let last = p.tries.last();
     let (reported_model, model_mismatch) = last.map(reported).unwrap_or_default();
     let told = |v: Option<&str>| v.map(str::to_owned).or_else(|| p.complete.then(String::new));
@@ -343,7 +349,7 @@ fn summary(p: &Parsed) -> RequestView {
         stream: p.stream,
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
         gw_us: p.gw_us,
-        ttft_ms: last.and_then(|t| t.facts.ttft_ms),
+        ttft_ms: first(p),
         duration_ms: p.duration_ms,
         usage: p.usage,
         error: said(p.error.clone()),
@@ -365,17 +371,16 @@ fn summary(p: &Parsed) -> RequestView {
         tier: told(p.facts.tier.as_deref()),
         tier_used: last.and_then(|t| t.facts.tier_reported.clone()),
         session: p.facts.session_known.then(|| format!("{:016x}", p.facts.session)),
-        cost_usd: None,
-        cost_state: CostState::Off,
-        cost_pending: false,
+        cost_usd: cost.usd(),
+        cost_state: cost.state,
     }
 }
 
 fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let last = p.tries.last();
-    let ttft = last.and_then(|t| t.facts.ttft_ms);
-    // 不是流式的请求，首字和整段回答一起到，速度按总用时算。
-    let timed = ttft.map(|t| if p.stream { t } else { 0 });
+    let ttft = first(p);
+    // 不是流式的，速度按总用时算。
+    let timed = ttft.or_else(|| last.and_then(|t| t.facts.ttft_ms).map(|_| 0));
     let key = HourKey {
         hour: p.time_ms.div_euclid(HOUR_MS),
         channel: p.channel_id,
@@ -385,29 +390,23 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         origin: p.origin.clone(),
         protocol: p.protocol,
     };
-    let bad = failed(p.status, p.outcome);
-    let own = p.origin.is_own();
     let hour = Hour {
         n: 1,
-        errors: u64::from(bad),
-        probes: u64::from(own),
-        probe_errors: u64::from(own && bad),
-        no_detail: 0,
+        errors: u64::from(failed(p.status, p.outcome)),
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
         gen_ms: timed.map_or(0, |t| p.duration_ms.saturating_sub(t)).into(),
         gen_tokens: if timed.is_some() { p.usage.output } else { 0 },
-        gw_sum: p.gw_us.into(),
-        gw_n: u64::from(p.origin.is_client()),
+        ..Hour::default()
     };
     (key, hour)
 }
 
 /// 丢了明细的那些请求，合成一条只有用量的记录给插件，花费才不会漏算。
-pub(super) fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) -> Parsed {
+pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plugins>) -> Parsed {
     Parsed {
-        id: 0,
+        id,
         origin: key.origin.clone(),
         time_ms: key.hour * HOUR_MS,
         client: key.client.clone(),
@@ -446,6 +445,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, plugins: &Arc<Plugins>) ->
 
 struct Inserts<'a> {
     request: Stmt<'a>,
+    info: Stmt<'a>,
     attempt: Stmt<'a>,
     headers: Stmt<'a>,
     pair: Stmt<'a>,
@@ -456,7 +456,10 @@ impl<'a> Inserts<'a> {
         Ok(Inserts {
             request: tx.cached(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29)",
+            )?,
+            info: tx.cached(
+                "INSERT INTO request_info VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             )?,
             attempt: tx.cached(
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
@@ -467,21 +470,19 @@ impl<'a> Inserts<'a> {
         })
     }
 
-    fn add(&mut self, tx: &Tx<'_>, p: &Parsed, cache: &mut Cache, keep_headers: bool) -> Result<(), DbError> {
+    fn add(&mut self, tx: &Tx<'_>, p: &Parsed, cost: Cost, cache: &mut Cache, keep_headers: bool) -> Result<(), DbError> {
         let id = p.id as i64;
-        let view = summary(p);
+        let view = summary(p, cost);
         let skipped = if p.skipped.is_empty() { String::new() } else { serde_json::json!(p.skipped).to_string() };
         let [a, b, c, d, e, f] = tokens(&p.usage);
         self.request.run(&[
             Value::Int(id),
             Value::Int(p.duration_ms.into()),
-            maybe(p.tries.last().and_then(|t| t.facts.ttft_ms)),
-            Value::Int(p.gw_us.into()),
+            maybe(view.ttft_ms),
             Value::Text(&p.client),
             Value::Text(&p.app),
             Value::Int(p.protocol as i64),
             Value::Int(p.operation.into()),
-            Value::Int(p.agent.into()),
             Value::Int(p.class.into()),
             // 位模式不变，读的时候再转回无符号。
             if p.facts.session_known { Value::Int(p.facts.session as i64) } else { Value::Null },
@@ -489,21 +490,10 @@ impl<'a> Inserts<'a> {
             Value::Int(p.status.into()),
             Value::Int(p.outcome.into()),
             Value::Text(&p.model),
-            nonempty(&view.reported_model),
-            Value::Int(view.model_mismatch.into()),
+            if view.upstream_model == p.model { Value::Null } else { nonempty(&view.upstream_model) },
             Value::Int(p.channel_id.into()),
-            Value::Text(&view.channel),
             Value::Int(p.account_id.into()),
-            Value::Text(&view.account),
-            Value::Int(view.attempts.into()),
-            int(p.body_bytes),
-            nonempty(&p.error),
-            nonempty(&skipped),
             known(&view.effort),
-            known(&view.effort_sent),
-            known(&view.tier),
-            known(&view.tier_used),
-            view.transport.map_or(Value::Null, |t| Value::Int(t as i64)),
             a,
             b,
             c,
@@ -512,10 +502,31 @@ impl<'a> Inserts<'a> {
             f,
             Value::Int(state_code(p.usage_state)),
             Value::Text(p.origin.name()),
-            nonempty(&view.plugin),
             p.compact.map_or(Value::Null, |c| Value::Int(c.kind as i64)),
             p.compact.map_or(Value::Null, |c| int(c.before)),
+            cost.nano.map_or(Value::Null, Value::Int),
+            Value::Int(cost.state as i64),
+        ])?;
+        self.info.run(&[
+            Value::Int(id),
+            Value::Int(p.gw_us.into()),
+            Value::Int(p.agent.into()),
+            nonempty(&view.reported_model),
+            Value::Int(view.model_mismatch.into()),
+            Value::Text(&view.channel),
+            Value::Text(&view.account),
+            Value::Int(view.attempts.into()),
+            int(p.body_bytes),
+            nonempty(&p.error),
+            nonempty(&skipped),
+            known(&view.effort_sent),
+            known(&view.tier),
+            known(&view.tier_used),
+            view.transport.map_or(Value::Null, |t| Value::Int(t as i64)),
+            nonempty(&view.plugin),
             p.compact.map_or(Value::Null, |c| int(c.out)),
+            view.upstream_protocol.map_or(Value::Null, |p| Value::Int(p as i64)),
+            Value::Int(view.upstream_ws.into()),
         ])?;
         for t in &p.tries {
             cache.label(tx, 0, t.channel_id, &t.channel)?;
@@ -594,13 +605,12 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
         return Ok(());
     }
     let mut upsert = tx.cached(
-        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
-         ON CONFLICT DO UPDATE SET n = n + ?6, n_err = n_err + ?7, n_no_detail = n_no_detail + ?8,
-         in_uncached = in_uncached + ?9, in_cache_read = in_cache_read + ?10, in_cache_write = in_cache_write + ?11,
-         in_cache_write_1h = in_cache_write_1h + ?12, out_tokens = out_tokens + ?13,
-         out_reasoning = out_reasoning + ?14, ttft_sum_ms = ttft_sum_ms + ?15, ttft_n = ttft_n + ?16,
-         gen_sum_ms = gen_sum_ms + ?17, gen_tokens = gen_tokens + ?18, gw_sum_us = gw_sum_us + ?19, gw_n = gw_n + ?20,
-         n_probe = n_probe + ?22, n_probe_err = n_probe_err + ?23",
+        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+         ON CONFLICT DO UPDATE SET n = n + ?8, n_err = n_err + ?9, n_unpriced = n_unpriced + ?10,
+         in_uncached = in_uncached + ?11, in_cache_read = in_cache_read + ?12, in_cache_write = in_cache_write + ?13,
+         in_cache_write_1h = in_cache_write_1h + ?14, out_tokens = out_tokens + ?15,
+         out_reasoning = out_reasoning + ?16, ttft_sum_ms = ttft_sum_ms + ?17, ttft_n = ttft_n + ?18,
+         gen_sum_ms = gen_sum_ms + ?19, gen_tokens = gen_tokens + ?20, cost_nano = cost_nano + ?21",
     )?;
     for (key, h) in hours {
         let [a, b, c, d, e, f] = tokens(&h.usage);
@@ -610,9 +620,11 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
             Value::Int(key.account.into()),
             Value::Text(&key.model),
             Value::Text(&key.client),
+            Value::Int(key.protocol as i64),
+            Value::Int(key.origin.is_own().into()),
             int(h.n),
             int(h.errors),
-            int(h.no_detail),
+            int(h.unpriced),
             a,
             b,
             c,
@@ -623,11 +635,7 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
             int(h.ttft_n),
             int(h.gen_ms),
             int(h.gen_tokens),
-            int(h.gw_sum),
-            int(h.gw_n),
-            Value::Int(key.protocol as i64),
-            int(h.probes),
-            int(h.probe_errors),
+            Value::Int(h.cost),
         ])?;
     }
     Ok(())
@@ -683,7 +691,15 @@ impl Extra {
     }
 }
 
-/// 一个事务：记录、插件的行、小时汇总、冷却。时间 O(记录数 × 尝试数 × 头数)。
+/// 插件记完账之后，这个请求花了多少。没开花费插件的是 `Off`。
+fn cost_of(tx: &Tx<'_>, p: &Parsed, made: bool) -> Result<Cost, DbError> {
+    if !p.plugins.prices_wanted() {
+        return Ok(Cost::default());
+    }
+    cost::settled(tx, p.id as i64, owed::billed(p).next().is_some(), made)
+}
+
+/// 一个事务：插件的行、记录、小时汇总、冷却。时间 O(记录数 × 尝试数 × 头数)。
 fn save(
     tx: &Tx<'_>,
     records: &[Box<Parsed>],
@@ -696,7 +712,8 @@ fn save(
         None => slot.insert(Cache::load(tx)?),
     };
     let mut errors = Vec::new();
-    let mut hours = extra.lost.clone();
+    let mut hours = Hours::new();
+    let made = cost::made(tx)?;
     // 磁盘满时 SQLite 会自己回滚，再写就成了一条一个事务。
     let alive = || {
         if tx.in_transaction() {
@@ -708,26 +725,32 @@ fn save(
     if !records.is_empty() {
         let mut inserts = Inserts::new(tx)?;
         for p in records {
-            inserts.add(tx, p, cache, keep_headers)?;
-            let (key, hour) = hour_of(p);
-            hours.entry(key).or_default().add(&hour);
+            let (key, mut hour) = hour_of(p);
+            // 插件先记，请求那一行就能带上钱。
             let done = p.plugins.record(p, tx);
             errors.extend(done.errors);
             alive()?;
             if done.unbilled {
-                owed::put(tx, p)?;
+                owed::put(tx, p, &key)?;
             }
+            let cost = cost_of(tx, p, made)?;
+            inserts.add(tx, p, cost, cache, keep_headers)?;
+            hour.bill(cost);
+            hours.entry(key).or_default().add(&hour);
         }
     }
     if let Some(plugins) = &extra.plugins {
         for (key, hour) in &extra.lost {
-            let lost = lost_record(key, hour, plugins);
+            let lost = lost_record(key, hour, next_id(), plugins);
             let done = plugins.record(&lost, tx);
             errors.extend(done.errors);
             alive()?;
             if done.unbilled {
-                owed::put(tx, &lost)?;
+                owed::put(tx, &lost, key)?;
             }
+            let mut hour = *hour;
+            hour.bill(cost_of(tx, &lost, made)?);
+            hours.entry(key.clone()).or_default().add(&hour);
         }
     }
     add_hours(tx, &hours)?;
@@ -961,8 +984,8 @@ impl Writer {
         let opened = {
             // 同一进程的连接共用一份 WAL 索引。只读时打开的读连接还在的话，新连接也只能读。
             // 界面随时会重开读连接，所以打开期间一直占着它的锁。
-            let mut reader = lock(&shared.reader);
-            *reader = None;
+            let mut readers = shared.readers.each_ref().map(lock);
+            readers.iter_mut().for_each(|reader| **reader = None);
             open(&shared.path)
         };
         let checked = opened.and_then(|db| {
@@ -1059,7 +1082,7 @@ impl Writer {
                     self.shared.details_lost.fetch_add(1, Relaxed);
                     self.shared.note(Said::new("error.db.one").with("detail", e.to_string()));
                     let (key, hour) = hour_of(&p);
-                    self.extra.lost.entry(key).or_default().add(&Hour { no_detail: 1, ..hour });
+                    self.extra.lost.entry(key).or_default().add(&hour);
                     self.extra.plugins = Some(p.plugins.clone());
                 }
             }
@@ -1092,12 +1115,12 @@ impl Writer {
     fn written(&self, db: &Db, p: &Parsed, errors: Vec<PluginError>) {
         self.report(errors);
         if self.shared.live.receiver_count() > 0 {
-            let mut view = summary(p);
-            if let Err(e) = cost::fill(db, &p.plugins, std::slice::from_mut(&mut view)) {
+            let cost = cost::of(db, p.id).unwrap_or_else(|e| {
                 self.shared.note(Said::new("error.db.cost").with("detail", e.to_string()));
-            }
+                None
+            });
             // 发送失败只会是最后一个订阅者刚走。
-            let _ = self.shared.live.send(Some(Arc::new(view)));
+            let _ = self.shared.live.send(Some(Arc::new(summary(p, cost.unwrap_or_default()))));
         }
     }
 
@@ -1196,7 +1219,7 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 /// 别的版本建的库和损坏的库都改名留存，不覆盖。
 fn set_aside(shared: &Shared, damaged: bool) -> Result<(), DbError> {
     // 读连接占着文件就改不了名。
-    *lock(&shared.reader) = None;
+    shared.readers.iter().for_each(|reader| *lock(reader) = None);
     let failed = |e: std::io::Error| DbError::new(14, Said::new("error.db.rename").with("detail", e.to_string()));
     let kept = shared.dir.join(format!("telemetry.{}.bad", now_ms()));
     let size = fs::metadata(&shared.path).map_err(failed)?.len();

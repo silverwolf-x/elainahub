@@ -1,4 +1,6 @@
 //! 只读查询和检测接口。
+use std::collections::BTreeSet;
+
 use elaina_plugin::outcome;
 use hyper::StatusCode;
 use serde_json::{Map, Value, json};
@@ -8,11 +10,13 @@ use crate::forward::scan::CLASSES;
 use crate::said::Said;
 use crate::store::put_finding;
 use crate::store::sqlite::{Db, DbError, Value as Cell};
-use crate::types::{Finding, Protocol, RequestQuery, RequestTotals, UsageBy};
+use crate::types::{Finding, Protocol, RequestQuery, RequestSort, ResultFilter, TransportFilter, UsageBy};
 use crate::{App, now_ms, store::cost};
 
 /// 一页最多多少行。
 const PAGE: usize = 1000;
+/// 搜索的字最多多少个。
+const MAX_WORDS: usize = 200;
 const HOUR_MS: i64 = 3_600_000;
 /// 十年。
 const MAX_HOURS: u64 = 24 * 3660;
@@ -24,7 +28,7 @@ impl From<DbError> for Failure {
     }
 }
 
-fn invalid(name: &str, detail: impl Into<String>) -> Failure {
+pub(super) fn invalid(name: &str, detail: impl Into<String>) -> Failure {
     Failure::bad(Said::new("error.param_invalid").with("name", name).with("detail", detail.into()))
 }
 
@@ -76,18 +80,21 @@ impl Query {
     }
 }
 
-/// 新的在前。`result` 的 error 包括一切没有成功的。
-/// 参数和返回的形状见 docs/plans/91-backend-backlog.md。
-pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
-    let query = Query::parse(query)?;
-    let outcomes: &[u8] = match query.text("result") {
-        None => &[],
-        Some("ok") => &[outcome::OK],
-        Some("error") => &[outcome::EMPTY, outcome::ERROR, outcome::CANCELED, outcome::INCOMPLETE],
-        Some("empty") => &[outcome::EMPTY],
-        Some("canceled") => &[outcome::CANCELED],
-        Some("incomplete") => &[outcome::INCOMPLETE],
-        Some(_) => return Err(choice("result", &["ok", "error", "empty", "canceled", "incomplete"])),
+/// 筛选条件，列表和合计共用。`result` 的 error 包括一切没有成功的。
+/// 参数和返回的形状见 docs/plans/101-requests-board.md 和 105-request-filters-and-paging.md。
+/// `limit` 超过一页的上限就按上限取；`offset`、`upto` 不是数或装不下的报 400。
+fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
+    let result = |given: &str| match given {
+        "ok" => Ok(ResultFilter::Ok),
+        "error" => Ok(ResultFilter::Error),
+        "empty" => Ok(ResultFilter::Only(outcome::EMPTY)),
+        "canceled" => Ok(ResultFilter::Only(outcome::CANCELED)),
+        "incomplete" => Ok(ResultFilter::Only(outcome::INCOMPLETE)),
+        _ => Err(choice("result", &["ok", "error", "empty", "canceled", "incomplete"])),
+    };
+    let transport = |given: &str| {
+        let known = serde_json::from_value::<TransportFilter>(given.into());
+        known.map_err(|_| choice("transport", &["ws", "stream", "sync"]))
     };
     let text = |name: &str| query.text(name).map(str::to_owned);
     let protocol = |given: &str| {
@@ -99,62 +106,94 @@ pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
         let known = CLASSES.iter().find(|(name, _)| *name == given).map(|(_, code)| *code);
         known.ok_or_else(|| choice("class", &CLASSES.map(|(name, _)| name)))
     };
-    let mut filter = RequestQuery {
+    let sort = |given: &str| {
+        let known = serde_json::from_value::<RequestSort>(given.into());
+        known.map_err(|_| choice("sort", &["time", "input", "output", "cache_rate", "cost", "duration", "ttft"]))
+    };
+    let q = text("q").map(|q| q.trim().to_owned()).filter(|q| !q.is_empty());
+    if q.as_ref().is_some_and(|q| q.chars().count() > MAX_WORDS) {
+        return Err(Failure::bad(Said::new("error.length").with("name", "q").with("max", MAX_WORDS)));
+    }
+    let filter = RequestQuery {
         limit: query.number::<usize>("limit")?.unwrap_or(100).clamp(1, PAGE),
-        before: query.number("before")?,
+        sort: query.text("sort").map(sort).transpose()?.unwrap_or_default(),
+        asc: query.flag("asc")? == Some(true),
+        offset: query.number("offset")?.unwrap_or(0),
+        upto: query.number("upto")?,
         channel: query.number("channel")?,
         account: query.number("account")?,
         client: text("client"),
-        model: text("model"),
-        outcomes: outcomes.to_vec(),
+        models: query.text("model").map(|name| same_model(app, name)).transpose()?.unwrap_or_default(),
+        result: query.text("result").map(result).transpose()?,
+        status: query.number("status")?,
         origin: text("origin"),
         since: query.number("since")?,
         until: query.number("until")?,
         protocol: query.text("protocol").map(protocol).transpose()?,
-        stream: query.flag("stream")?,
+        transport: query.text("transport").map(transport).transpose()?,
         effort: text("effort").map(|given| if given == "unset" { String::new() } else { given }),
         session: query.text("session").map(session).transpose()?,
         class: query.text("class").map(class).transpose()?,
         key: text("key"),
-        q: text("q"),
+        q,
         unpriced: query.flag("unpriced")? == Some(true),
     };
     let known = ["client", "plugin", "probe", "hidden", "test", "external"];
     if filter.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
         return Err(choice("origin", &known));
     }
-    // 没开计价时没有“该计价却没价钱”的请求。
-    let plugins = app.snapshot().plugins.clone();
-    if filter.unpriced && !plugins.prices_wanted() {
-        let mut answer = json!({ "items": [] });
-        if query.flag("stats")? == Some(true) {
-            answer["stats"] = json!(RequestTotals::default());
+    Ok(filter)
+}
+
+/// 一个官方名的各种写法：按它筛，中转改过写法的也算。O(发过的模型数)。
+fn same_model(app: &App, name: &str) -> Result<Vec<String>, Failure> {
+    let snapshot = app.snapshot();
+    let index = &snapshot.routes.index;
+    let mut all = app.store.models()?;
+    all.retain(|sent| sent != name && index.official(sent).is_some_and(|official| &**official == name));
+    all.push(name.to_owned());
+    Ok(all)
+}
+
+fn priced(app: &App) -> bool {
+    app.snapshot().plugins.prices_wanted()
+}
+
+/// 一页。翻页用 `offset`，用 `upto` 钉住第一页时最新的那条。
+pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
+    let filter = filter(app, &Query::parse(query)?)?;
+    Ok(json!({ "items": app.store.search(&filter, priced(app))? }))
+}
+
+/// 同样条件的合计，不管翻到了哪一页。
+pub(super) fn totals(app: &App, query: Option<&str>) -> Outcome {
+    let filter = filter(app, &Query::parse(query)?)?;
+    Ok(json!(app.store.totals(&filter, priced(app))?))
+}
+
+/// 筛选里能选的值，只列来过的。模型归到官方名。
+pub(super) fn values(app: &App, query: Option<&str>) -> Outcome {
+    let items = match Query::parse(query)?.text("field") {
+        Some("model") => {
+            let snapshot = app.snapshot();
+            let index = &snapshot.routes.index;
+            let name = |sent: String| index.official(&sent).map_or(sent, |official| official.to_string());
+            let names: BTreeSet<String> = app.store.models()?.into_iter().filter(|sent| !sent.is_empty()).map(name).collect();
+            names.into_iter().collect()
         }
-        return Ok(answer);
-    }
-    let mut items = app.store.search(&filter)?;
-    app.store.read(|db| cost::fill(db, &plugins, &mut items))?;
-    let mut answer = json!({ "items": items });
-    if query.flag("stats")? == Some(true) {
-        // 合计不管翻到了哪一页。
-        filter.before = None;
-        answer["stats"] = json!(app.store.totals(&filter, plugins.prices_wanted())?);
-    }
-    Ok(answer)
+        Some("client") => app.store.clients()?,
+        _ => return Err(choice("field", &["model", "client"])),
+    };
+    Ok(json!({ "items": items }))
 }
 
 /// 一条请求和它的账单。插件对它的说法由网页按插件分别查。
 pub(super) fn request(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("error.request_missing");
     let id: u64 = id.parse().map_err(|_| missing())?;
-    let mut detail = app.store.detail(id)?.ok_or_else(missing)?;
+    let mut detail = json!(app.store.detail(id, priced(app))?.ok_or_else(missing)?);
     let plugins = app.snapshot().plugins.clone();
-    let bill = app.store.read(|db| {
-        cost::fill(db, &plugins, std::slice::from_mut(&mut detail.view))?;
-        cost::bill(db, &plugins, id)
-    })?;
-    let mut detail = json!(detail);
-    detail["bill"] = bill.into();
+    detail["bill"] = app.store.read(|db| cost::bill(db, &plugins, id))?.into();
     Ok(detail)
 }
 
@@ -191,7 +230,7 @@ fn rows(db: &Db, sql: &str, args: &[Cell<'_>], names: &[String]) -> Result<Vec<V
     Ok(all)
 }
 
-/// 小时汇总，默认最近 7 天。`from_ms` 指定从什么时候起，按整点算。
+/// 小时汇总，默认最近 7 天。`from_ms` 指定从什么时候起，按整点算。不含网关自己发的，`own=1` 只看它们。
 pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
     let query = Query::parse(query)?;
     let by = query.text("by").unwrap_or("hour");
@@ -203,16 +242,15 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
     };
     // 不含 `to_ms`。汇总按小时存，所以取它前一毫秒所在的那一小时为止。
     let to = query.number::<i64>("to_ms")?.map_or_else(now_ms, |to| to.saturating_sub(1));
+    let own = query.flag("own")? == Some(true);
     let snapshot = app.snapshot();
-    // 用量按发出的名字存，花费按官方名存，读的时候都归到官方名。
+    // 用量按发出的名字存，读的时候归到官方名。
     let by_model = matches!(by, UsageBy::Model | UsageBy::HourModel);
     let rename = |key: String| match snapshot.routes.index.official(&key).filter(|_| by_model) {
         Some(official) => official.to_string(),
         None => key,
     };
-    let mut items = app.store.usage(by, (from, to), &rename)?;
-    app.store.read(|db| cost::usage(db, &snapshot.plugins, by, (from, to), &rename, &mut items))?;
-    Ok(json!({ "items": items }))
+    Ok(json!({ "items": app.store.usage(by, (from, to), own, &rename, priced(app))? }))
 }
 
 /// 同一段时间里各渠道、账号、模型的表现，按尝试统计。`window` 是小时数，默认 24。

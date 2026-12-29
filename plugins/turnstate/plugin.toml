@@ -2,9 +2,10 @@ id = "turnstate"
 version = "0.1.0"
 order = 400
 group = "route"
+icon = "session"
 name = { zh = "会话状态隔离", en = "Turn state isolation" }
-about = { zh = "切换账号时清除上一账号遗留的 Codex 会话状态。", en = "Drops Codex session state left by another account." }
-off = { zh = "切换账号后沿用原会话状态，请求可能失败", en = "The previous account's session state is sent along, which may fail" }
+about = { zh = "切换账号时清除上一账号遗留的 Codex 会话状态。", en = "Clears Codex session state left by the previous account when switching." }
+off = { zh = "切换账号后沿用原会话状态，请求可能失败", en = "The previous account's session state is kept, so requests may fail" }
 edits = true
 default = true
 on_error = "fail"
@@ -20,7 +21,7 @@ label = { zh = "会话状态", en = "Turn state" }
 sql = "SELECT seq, 'removed' AS what FROM ft_turnstate WHERE request = ?1 ORDER BY seq"
 columns = [
     { key = "seq", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
-    { key = "what", kind = "tag", label = { zh = "处理", en = "Action" }, values = { removed = { zh = "非当前账号签发或来源未知，已删除", en = "Removed: issued by another account or by an unknown one" } } },
+    { key = "what", kind = "tag", label = { zh = "处理", en = "Action" }, values = { removed = { zh = "非当前账号签发或来源未知，已删除", en = "Removed: issued by another account or of unknown origin" } } },
 ]
 
 [[source]]

@@ -14,7 +14,7 @@ mod tasks;
 pub mod types;
 mod update;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -59,16 +59,7 @@ pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
-/// 托盘面板的按钮，请求正文就是它：`{"open": 请求编号或 null}` 或 `"quit"`。
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelAction {
-    /// 打开管理页，可以直接到某个请求。
-    Open(Option<u64>),
-    Quit,
-}
-
-type PanelDo = Box<dyn Fn(PanelAction) -> std::io::Result<()> + Send + Sync>;
+type PanelDo = Box<dyn Fn(String) -> std::io::Result<()> + Send + Sync>;
 
 /// 错误和它的每一层原因。hyper 只在最里层写明为什么连不上。
 pub(crate) fn chain(error: &dyn std::error::Error) -> String {
@@ -149,6 +140,8 @@ pub(crate) struct App {
     changed: Notify,
     /// 还没检测完的渠道。
     checks: Mutex<BTreeMap<u32, types::Check>>,
+    /// 正在整站导入，同时只许一个。
+    importing: Mutex<Option<types::Importing>>,
     /// 预热过几轮。
     warmed: AtomicU64,
     pub(crate) admin_token: String,
@@ -156,6 +149,8 @@ pub(crate) struct App {
     panel: OnceLock<PanelDo>,
     /// 打开管理页和托盘面板用的一次性口令，和发出的时间。
     tickets: Mutex<Vec<(String, Instant)>>,
+    /// 登录页上次让这台电脑打开浏览器的时间。
+    opened: Mutex<Option<Instant>>,
     /// 实际监听的地址。端口被占时和配置里的不同。
     pub(crate) addr: SocketAddr,
 }
@@ -165,10 +160,24 @@ impl App {
         self.checks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn importing(&self) -> MutexGuard<'_, Option<types::Importing>> {
+        self.importing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn tickets(&self) -> MutexGuard<'_, Vec<(String, Instant)>> {
         let mut all = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|(_, made)| made.elapsed() < TICKET_LIFE);
         all
+    }
+
+    /// 登录页每 3 秒最多打开一次浏览器。能开就记下时间。
+    pub(crate) fn may_open(&self) -> bool {
+        let mut last = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = last.is_none_or(|at| at.elapsed() >= Duration::from_secs(3));
+        if ready {
+            *last = Some(Instant::now());
+        }
+        ready
     }
 
     /// 口令对就换成管理口令，同一个只能换一次。比摘要，不泄漏比较到第几个字符。
@@ -223,6 +232,26 @@ impl App {
             let _ = self.catch_up(&mut file);
             let next = file.restore(&text)?;
             self.apply(&mut file, next)
+        })
+    }
+
+    /// 撤销删除：从最近一份还有它们的备份里放回渠道，有 `owner` 时是那个渠道的账号。
+    pub(crate) fn put_back(&self, owner: Option<u32>, ids: &BTreeSet<u32>) -> Result<(), EditError> {
+        let (backups, dropped) = block_in_place(|| {
+            let file = self.file();
+            let all = file.backups().map_err(|e| {
+                EditError::Disk(Said::new("error.backups_read").with("detail", e.to_string()))
+            })?;
+            let texts = all.iter().map(|b| file.backup(b.n)).collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, EditError>((texts, file.dropped.clone()))
+        })?;
+        self.update(None, |draft| {
+            for text in &backups {
+                if draft.put_back((owner, ids), text, &dropped)? {
+                    return Ok(());
+                }
+            }
+            Err(EditError::Missing(Said::new("error.backup_missing")))
         })
     }
 
@@ -310,7 +339,8 @@ impl App {
             let (_, users) = targets.entry(key).or_insert_with(new);
             // 还没检测出接口的渠道由检测的横幅说，不重复。
             if !channel.discovery.endpoints.is_empty() {
-                users.insert(channel.id, channel.name.clone());
+                let at = snapshot.config.channels.iter().position(|c| c.id == channel.id).unwrap_or(usize::MAX);
+                users.insert(channel.id, (at, channel.name.clone()));
             }
         }
         let mut dials = JoinSet::new();
@@ -330,10 +360,10 @@ impl App {
             while let Some(done) = dials.join_next().await {
                 // 出错退出的由 `report_panic` 报出来。
                 let Ok(Some((proxy, why, users))) = done else { continue };
-                for (id, name) in users {
+                for (id, (at, name)) in users {
                     let cause = proxy.clone().map_or(Fault::Unreachable, Fault::Proxy);
                     let why = Said::new("upstream.unreachable").with("why", why.clone());
-                    troubles.insert(id, Trouble { name, level: "info", cause, why, usable: true, again: true });
+                    troubles.insert(id, Trouble { at, name, level: "info", cause, why, usable: true, again: true });
                 }
             }
             // 后来又预热过一轮，这一轮的结果就过时了。
@@ -504,10 +534,12 @@ impl Gateway {
             flights: Default::default(),
             changed: Notify::new(),
             checks: Mutex::default(),
+            importing: Mutex::default(),
             warmed: AtomicU64::new(0),
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),
             tickets: Mutex::default(),
+            opened: Mutex::default(),
             addr,
         });
         let (stop, stopped) = watch::channel(false);
@@ -543,15 +575,14 @@ impl Gateway {
         Ok(ticket)
     }
 
-    /// 在浏览器里打开管理页的地址，口令用一次就作废。给了请求编号就直接打开那一条。
-    pub fn open_url(&self, request: Option<u64>) -> Result<String, Said> {
-        let page = request.map(|id| format!("/requests/{id}")).unwrap_or_default();
-        Ok(format!("{}/#o={}{page}", self.address(), self.ticket()?))
+    /// 在浏览器里打开管理页的地址，口令用一次就作废。`page` 是地址里 `#/` 后面那段，空的是首页。
+    pub fn open_url(&self, page: &str) -> Result<String, Said> {
+        Ok(format!("{}/#o={}/{page}", self.address(), self.ticket()?))
     }
 
-    /// 托盘面板里按了按钮时调用 `act`。它在工作线程上跑，不能等。只有第一次登记有效。
-    pub fn on_panel(&self, act: impl Fn(PanelAction) -> std::io::Result<()> + Send + Sync + 'static) {
-        self.app.panel.get_or_init(|| Box::new(act));
+    /// 托盘面板要在浏览器里打开一页时调用 `open`，给的是页名。它在工作线程上跑，不能等。只有第一次登记有效。
+    pub fn on_panel(&self, open: impl Fn(String) -> std::io::Result<()> + Send + Sync + 'static) {
+        self.app.panel.get_or_init(|| Box::new(open));
     }
 
     /// 插件要弹系统通知时调用 `show`，给标题和正文，密钥已遮住。它在写线程上跑，不能等。只有第一次登记有效。

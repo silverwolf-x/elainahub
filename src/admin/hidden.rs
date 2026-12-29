@@ -12,7 +12,7 @@ use crate::types::{HiddenCheck, Origin, Protocol};
 use crate::{App, now_ms};
 
 /// 一句 hi 不该超过这么多 token。
-pub(super) const THRESHOLD: u32 = 100;
+const THRESHOLD: u32 = 100;
 /// 每个账号和模型留多少次测量。
 const PAST: usize = 20;
 /// 界面要的结论文字。
@@ -34,8 +34,13 @@ pub(super) fn view(check: &HiddenCheck) -> Value {
     })
 }
 
-/// 记下一次测量。失败时旧的数值和日期留着，只写原因。
-pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result: Result<(Option<u32>, u64), Said>) {
+/// 记下一次测量，返回给界面的样子。失败时旧的数值和日期留着，只写原因。
+fn note(
+    all: &mut Vec<HiddenCheck>,
+    account: u32,
+    model: &str,
+    result: Result<(Option<u32>, u64), Said>,
+) -> Option<Value> {
     let mine = |c: &HiddenCheck| c.account == account && (c.model == model || c.model.is_empty());
     match result {
         Ok((tokens, request)) => {
@@ -70,6 +75,18 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
             }
         },
     }
+    all.iter().find(|c| mine(c)).map(view)
+}
+
+/// 量一次，记进渠道。上游答错、没答的原因在返回的 `error` 里，出错表示没有记下。
+pub(super) async fn check(app: &Arc<App>, channel: &Channel, account: u32, model: &str) -> Outcome {
+    let measured = measure(app, channel, account, model).await.map_err(|why| app.secrets.mask_said(why, &[]));
+    let mut shown = None;
+    app.update(None, |draft| {
+        shown = note(&mut draft.cache.entry(channel.id).or_default().hidden, account, model, measured);
+        Ok(())
+    })?;
+    Ok(json!(shown))
 }
 
 /// 一个渠道的每项测量：历次结果，今天因此多计多少 token、折合多少美元。
@@ -78,13 +95,13 @@ pub(super) fn note(all: &mut Vec<HiddenCheck>, account: u32, model: &str, result
 pub(super) fn history(app: &App, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
-    let plugins = app.snapshot().plugins.clone();
+    let priced = app.snapshot().plugins.prices_wanted();
     let items = app.store.read(|db| {
         // 今天按本地零点算，和界面其余的“今天”一样。
         let today = db.int("SELECT CAST(strftime('%s', 'now', 'localtime', 'start of day', 'utc') AS INTEGER) / 3600", &[])?;
         let one = |check: &HiddenCheck| {
             let sql = "SELECT sum(n - n_err) FROM usage_hourly
-                WHERE hour >= ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4";
+                WHERE hour >= ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4 AND own = 0";
             let which =
                 [Cell::Int(today), Cell::Int(id.into()), Cell::Int(check.account.into()), Cell::Text(&check.model)];
             let requests = u64::try_from(db.int(sql, &which)?).unwrap_or_default();
@@ -100,8 +117,8 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
             shown["extra_usd_per_request"] = json!(usd);
             shown["extra_usd_today"] = json!(usd.map(|both| both.map(|v| v * requests as f64)));
             shown["past"] = json!(check.past);
-            let spent = crate::store::cost::of(db, &plugins, &[check.request])?;
-            shown["cost_usd"] = json!(spent.get(&check.request).and_then(|cost| cost.usd));
+            let spent = crate::store::cost::of(db, check.request)?.filter(|_| priced);
+            shown["cost_usd"] = json!(spent.and_then(|cost| cost.usd()));
             Ok(shown)
         };
         channel.hidden.iter().map(one).collect::<Result<Vec<_>, DbError>>()
@@ -117,7 +134,7 @@ pub(super) fn default_model(channel: &Channel, price: &dyn Fn(&str) -> Option<f6
 }
 
 /// 发一句 hi。返回上游计的输入 token（没报告用量是空的）和请求编号。
-pub(super) async fn measure(
+async fn measure(
     app: &Arc<App>,
     channel: &Channel,
     account: u32,

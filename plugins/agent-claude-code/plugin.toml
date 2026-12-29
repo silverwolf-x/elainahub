@@ -2,9 +2,10 @@ id = "agent-claude-code"
 version = "0.1.0"
 order = 100
 group = "client"
-name = { zh = "Claude Code 识别", en = "Claude Code" }
-about = { zh = "识别 Claude Code 请求并向其提供模型列表。", en = "Recognizes Claude Code requests and gives it a model list." }
-off = { zh = "无法识别 Claude Code，且不向其提供模型列表", en = "Claude Code is not recognised and gets no model list" }
+icon = "client"
+name = { zh = "Claude Code 识别", en = "Claude Code detection" }
+about = { zh = "识别 Claude Code 请求并向其提供模型列表。", en = "Detects Claude Code requests and serves its model list." }
+off = { zh = "不再识别 Claude Code，也不向其提供模型列表", en = "Claude Code is not detected and gets no model list" }
 default = true
 
 [[source]]

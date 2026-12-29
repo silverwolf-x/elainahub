@@ -20,7 +20,8 @@ use crate::config::{disk, random_hex};
 use crate::notice::Notices;
 use crate::now_ms;
 use crate::said::Said;
-use crate::store::{mask, redact};
+use crate::store::mask::Known;
+use crate::store::redact;
 use crate::types::{Finding, Secret, StorageConfig};
 
 /// 程序自己用的，不属于任何账号或客户端。
@@ -37,13 +38,20 @@ const MAX_SEEN: usize = 256;
 const IN_USE: i64 = i64::MAX;
 const DAY_MS: i64 = 86_400_000;
 
+#[derive(Default)]
+struct Seen {
+    since: BTreeMap<String, i64>,
+    /// `since` 里的全部密钥，做好了查找用的索引。
+    known: Known,
+}
+
 pub struct Secrets {
     /// `None` 表示只在内存里。
     path: Option<PathBuf>,
     notices: Arc<Notices>,
     slots: RwLock<Slots>,
     /// 这次运行里见过的明文和它换下来的时间。换掉或删掉的留到日志过期：用旧密钥发出的请求可能还没写日志。
-    seen: RwLock<BTreeMap<String, i64>>,
+    seen: RwLock<Seen>,
     /// 换下来的密钥留多久，毫秒。
     keep_ms: AtomicI64,
     /// 写文件期间持有，读的人不用等。
@@ -259,19 +267,20 @@ impl Secrets {
             let now = now_ms();
             let mut seen = self.seen.write().unwrap_or_else(PoisonError::into_inner);
             for value in slots.values().flat_map(values) {
-                if let Some(retired) = seen.get_mut(value) {
+                if let Some(retired) = seen.since.get_mut(value) {
                     *retired = now;
                 }
             }
             for value in next.iter().filter(|(name, _)| hides(name)).flat_map(|(_, secret)| values(secret)) {
                 if !value.is_empty() {
-                    seen.insert(value.to_owned(), IN_USE);
+                    seen.since.insert(value.to_owned(), IN_USE);
                 }
             }
-            if seen.len() > MAX_SEEN {
+            if seen.since.len() > MAX_SEEN {
                 let oldest = now.saturating_sub(self.keep_ms.load(Relaxed));
-                seen.retain(|_, retired| *retired >= oldest);
+                seen.since.retain(|_, retired| *retired >= oldest);
             }
+            seen.known = Known::new(seen.since.keys());
         }
         *slots = next;
     }
@@ -284,8 +293,11 @@ impl Secrets {
     /// 从这一刻起，这个值不会再出现在日志、横幅和接口里。
     pub(crate) fn remember(&self, secret: &Secret) {
         for value in values(secret) {
-            if !value.is_empty() && read(&self.seen).get(value) != Some(&IN_USE) {
-                self.seen.write().unwrap_or_else(PoisonError::into_inner).insert(value.to_owned(), IN_USE);
+            if !value.is_empty() && read(&self.seen).since.get(value) != Some(&IN_USE) {
+                let mut seen = self.seen.write().unwrap_or_else(PoisonError::into_inner);
+                if seen.since.insert(value.to_owned(), IN_USE).is_none() {
+                    seen.known = Known::new(seen.since.keys());
+                }
             }
         }
     }
@@ -302,7 +314,7 @@ impl Secrets {
     }
 
     pub fn found_in(&self, text: &str) -> bool {
-        mask::appears(text, read(&self.seen).keys().map(String::as_str))
+        read(&self.seen).known.appears(text)
     }
 
     /// 把见过的每个密钥换成 `[redacted]`。
@@ -312,7 +324,7 @@ impl Secrets {
 
     /// 同上，另外再遮住 `more` 里的值。
     pub fn mask_with(&self, text: String, more: &[String]) -> String {
-        mask::mask(text, read(&self.seen).keys().chain(more).map(String::as_str))
+        read(&self.seen).known.mask(text, more)
     }
 
     /// 遮住一句话的参数，存下来之前用。
@@ -335,7 +347,7 @@ impl Secrets {
 
     /// 遮住管理接口的回答。只动文字值，不动字段名和 `ready` 这类固定的说法，界面还要认它们。
     pub(crate) fn mask_json(&self, value: &mut Value) {
-        self.mask_field("", value);
+        mask_fields(&read(&self.seen).known, "", value);
     }
 
     /// 检测器写的结论，入库前遮住里面的密钥。只留 `verdict` 不动，它是固定的几种。
@@ -345,19 +357,19 @@ impl Secrets {
         serde_json::from_value(value).map_err(raw)
     }
 
-    fn mask_field(&self, field: &str, value: &mut Value) {
-        match value {
-            Value::String(text) => mask::mask_field(field, text, read(&self.seen).keys().map(String::as_str)),
-            Value::Array(all) => all.iter_mut().for_each(|v| self.mask_field(field, v)),
-            Value::Object(all) => all.iter_mut().for_each(|(name, v)| self.mask_field(name, v)),
-            _ => {}
-        }
-    }
-
     /// 能看出“是不是同一个”，看不出是谁。重启后不变。
     pub fn fingerprint(&self, value: &[u8]) -> u64 {
         let tag = hmac::sign(&self.fingerprint, value);
         tag.as_ref().iter().take(8).fold(0, |all, b| all << 8 | u64::from(*b))
+    }
+}
+
+fn mask_fields(known: &Known, field: &str, value: &mut Value) {
+    match value {
+        Value::String(text) => known.mask_field(field, text),
+        Value::Array(all) => all.iter_mut().for_each(|v| mask_fields(known, field, v)),
+        Value::Object(all) => all.iter_mut().for_each(|(name, v)| mask_fields(known, name, v)),
+        _ => {}
     }
 }
 

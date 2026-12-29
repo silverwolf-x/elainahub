@@ -1,5 +1,5 @@
 //! `GET /api/state`：界面一次拿全的数据。里面没有任何密钥。
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
@@ -13,7 +13,7 @@ use crate::types::{ChannelView, Secret};
 use crate::{App, Snapshot};
 
 pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
-    let accounts = app.pool.views(channel.id);
+    let accounts = app.pool.views(channel);
     ChannelView {
         id: channel.id,
         name: channel.name.clone(),
@@ -25,7 +25,6 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         own_sticky: channel.own_sticky,
         own_stream_timeout: channel.own_stream_timeout,
         own_first_timeout: channel.own_first_timeout,
-        convert: channel.convert.clone(),
         proxy: mask_proxy(&channel.proxy),
         discovery: upstreams::shown(channel),
         aliases: channel.aliases.clone(),
@@ -62,7 +61,8 @@ fn clients(app: &App) -> Vec<Value> {
 fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
     let index = &snapshot.routes.index;
     let mut members: Vec<Vec<Value>> = vec![Vec::new(); index.rules.len()];
-    let mut loose: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    // 渠道照配置里的先后放进去，重复的只会挨着。
+    let mut loose: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for channel in &snapshot.config.channels {
         for model in discover::listed_models(channel).iter().map(|model| bare(model)) {
             match index.find(model) {
@@ -71,7 +71,10 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
                     members[at].push(json!({ "channel_id": channel.id, "model": model, "effort": effort }));
                 }
                 None => {
-                    loose.entry(model).or_default().insert(channel.id);
+                    let ids = loose.entry(model).or_default();
+                    if ids.last() != Some(&channel.id) {
+                        ids.push(channel.id);
+                    }
                 }
             }
         }

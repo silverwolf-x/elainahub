@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio::task::{JoinError, JoinSet, block_in_place};
+use tokio::task::{JoinSet, block_in_place};
 use tokio::time::{Instant, sleep_until};
 
 use crate::channels::discover::Broken;
@@ -132,25 +132,19 @@ pub(crate) async fn watch_balances(app: Arc<App>) {
     }
 }
 
-/// 按 `Pool::usage_due` 查登录账号的官方用量，同时最多 4 个。
+/// 按 `Pool::usage_due` 查登录账号的官方用量。
 pub(crate) async fn watch_usage(app: Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
-        for batch in app.pool.usage_due(crate::now_ms()).chunks(BALANCES) {
-            let mut reads = JoinSet::new();
-            for &id in batch {
-                let app = app.clone();
-                // 失败原因记在账号上。
-                reads.spawn(async move { app.pool.usage(id).await });
-            }
-            while let Some(done) = reads.join_next().await {
-                if let Err(e) = done {
-                    app.notices.raise(
-                        "error",
-                        "usage",
-                        Said::new("notice.usage_task").with("detail", e.to_string()),
-                    );
-                }
+        let mut reads = JoinSet::new();
+        for id in app.pool.usage_due(crate::now_ms()) {
+            let app = app.clone();
+            // 失败原因记在账号上。
+            reads.spawn(async move { app.pool.limits(&app, id).await });
+        }
+        while let Some(done) = reads.join_next().await {
+            if let Err(e) = done {
+                app.notices.raise("error", "usage", Said::new("notice.usage_task").with("detail", e.to_string()));
             }
         }
     }
@@ -184,35 +178,31 @@ struct Job {
     broken: Option<Broken>,
 }
 
-/// 存下检测结果。渠道删了、换了地址，或别处已经测完，就不动。
-fn keep(app: &App, id: u32, found: Found) -> Result<(), EditError> {
+/// 存下一批检测结果，只写一次盘。渠道删了、换了地址，或别处已经测完的不动。
+fn keep(app: &App, all: Vec<(u32, Found)>) -> Result<(), EditError> {
+    if all.is_empty() {
+        return Ok(());
+    }
     let models = |found: &Found| found.discovery.as_ref().is_some_and(|d| !d.models.is_empty());
     app.update(None, |draft| {
-        let Some(at) = draft.now.channel(id).filter(|c| c.base_url == found.from) else { return Ok(()) };
-        let old = draft.cache.get(&id).filter(|old| old.from == found.from);
-        let old = old.filter(|old| old.discovery.as_ref().is_some_and(|d| !d.endpoints.is_empty()));
-        // 前半段的结果只能补上空缺，不能盖掉已有的模型。
-        let stale = old.is_some_and(|old| !old.partial || found.partial && (models(old) || !models(&found)));
-        if !stale {
-            draft.cache.insert(id, Found { hidden: at.hidden.clone(), ..found });
+        for (id, found) in all {
+            let Some(at) = draft.now.channel(id).filter(|c| c.base_url == found.from) else { continue };
+            let old = draft.cache.get(&id).filter(|old| old.from == found.from);
+            let old = old.filter(|old| old.discovery.as_ref().is_some_and(|d| !d.endpoints.is_empty()));
+            // 前半段的结果只能补上空缺，不能盖掉已有的模型。
+            let stale = old.is_some_and(|old| !old.partial || found.partial && (models(old) || !models(&found)));
+            if !stale {
+                draft.cache.insert(id, Found { hidden: at.hidden.clone(), ..found });
+            }
         }
         Ok(())
     })
 }
 
-/// 一次检测结束：存下结果，或记下原因，定下什么时候再试。
-fn settle(app: &App, id: u32, job: &mut Job, found: Result<Result<Found, Broken>, JoinError>) {
-    let done = match found {
-        // 检测通了，之前查余额留下的错就过时了。
-        Ok(Ok(found)) => keep(app, id, found)
-            .inspect(|()| app.pool.forget_balance(id, true))
-            .map_err(|e| Broken::later(Fault::Internal, e)),
-        Ok(Err(broken)) => Err(broken),
-        // 出错的位置由 `report_panic` 另外报出来。
-        Err(_) => Err(Broken::fixed(Fault::Internal, Said::new("detect.crashed"))),
-    };
+/// 一次检测结束：记下没成的原因，定下什么时候再试。
+fn settle(app: &App, job: &mut Job, broken: Option<Broken>) {
     job.since = None;
-    job.broken = done.err().map(|broken| Broken {
+    job.broken = broken.map(|broken| Broken {
         why: app.secrets.mask_said(broken.why, &[]),
         again: broken.again && job.failed < RETRIES,
         ..broken
@@ -241,8 +231,10 @@ fn publish(app: &App, config: &Config, jobs: &BTreeMap<u32, Job>, now: Instant) 
         let (cause, reason) = job.broken.as_ref().map(|b| (b.cause.clone(), b.why.clone())).unzip();
         let retry_ms = if state == "failed" { job.retry_ms } else { 0 };
         checks.insert(id, Check { state, account: job.account, cause, reason, retry_ms });
-        if let (Some(broken), Some(channel)) = (&job.broken, config.channel(id)) {
+        let found = config.channels.iter().enumerate().find(|(_, c)| c.id == id);
+        if let (Some(broken), Some((at, channel))) = (&job.broken, found) {
             let trouble = Trouble {
+                at,
                 name: channel.name.clone(),
                 level: "warn",
                 cause: broken.cause.clone(),
@@ -258,7 +250,7 @@ fn publish(app: &App, config: &Config, jobs: &BTreeMap<u32, Job>, now: Instant) 
 }
 
 /// 在后台检测有地址却没测完的渠道：新加的、手写的、`discovery.json` 被删的，和上次测到一半就退出的。
-/// 检测各跑各的，结果都交回这里逐条存，不会互相盖掉。没有要等的重试时，只有改了配置才醒。
+/// 检测各跑各的，结果都交回这里存，不会互相盖掉；同时到的一起存，只写一次盘。没有要等的重试时，只有改了配置才醒。
 /// 每次醒来 O(渠道数)。
 pub(crate) async fn find_endpoints(app: Arc<App>) {
     let mut jobs: BTreeMap<u32, Job> = BTreeMap::new();
@@ -278,7 +270,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             if !channel.discovery.endpoints.is_empty() && !partial.contains(&id) {
                 continue;
             }
-            let Some((account, key)) = admin::usable_key(&app, channel, None) else { continue };
+            let Some((account, key)) = admin::usable_key(&app, channel) else { continue };
             open.insert(id);
             let proxy = proxy_for(&config, channel, "");
             let mark = format!("{}\n{key}\n{proxy}\n{}", channel.base_url, channel.allow_private);
@@ -332,27 +324,54 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             // 先看配置：地址或密钥刚改过，旧结果就作废。
             biased;
             () = app.changed.notified() => {}
-            Some((id, mark, found)) = early_out.recv() => {
-                if let Some(job) = jobs.get_mut(&id).filter(|job| job.mark == mark) {
-                    // 端点和模型先存下，渠道立刻能接请求。
-                    match keep(&app, id, found) {
-                        Ok(()) => app.warm(),
-                        Err(e) => job.broken = Some(Broken::later(Fault::Internal, e)),
+            Some(first) = early_out.recv() => {
+                let more = std::iter::from_fn(|| early_out.try_recv().ok());
+                let current = |id: &u32, mark: u64| jobs.get(id).is_some_and(|job| job.mark == mark);
+                let found = std::iter::once(first).chain(more).filter(|(id, mark, _)| current(id, *mark));
+                let found: Vec<_> = found.map(|(id, _, found)| (id, found)).collect();
+                let ids: Vec<u32> = found.iter().map(|(id, _)| *id).collect();
+                // 端点和模型先存下，渠道立刻能接请求。
+                match keep(&app, found) {
+                    Ok(()) => app.warm(),
+                    Err(e) => {
+                        for id in ids {
+                            if let Some(job) = jobs.get_mut(&id) {
+                                job.broken = Some(Broken::later(Fault::Internal, e.clone()));
+                            }
+                        }
                     }
                 }
             }
-            Some(done) = running.join_next() => match done {
-                Ok((id, mark, found)) => {
-                    if let Some(job) = jobs.get_mut(&id).filter(|job| job.mark == mark) {
-                        settle(&app, id, job, found);
+            Some(first) = running.join_next() => {
+                let mut found = Vec::new();
+                for done in std::iter::once(first).chain(std::iter::from_fn(|| running.try_join_next())) {
+                    let (id, mark, result) = match done {
+                        Ok(done) => done,
+                        Err(e) => {
+                            let say = Said::new("notice.discover_task").with("detail", e.to_string());
+                            app.notices.raise("error", "discover", say);
+                            continue;
+                        }
+                    };
+                    let Some(job) = jobs.get_mut(&id).filter(|job| job.mark == mark) else { continue };
+                    match result {
+                        Ok(Ok(one)) => found.push((id, one)),
+                        Ok(Err(broken)) => settle(&app, job, Some(broken)),
+                        // 出错的位置由 `report_panic` 另外报出来。
+                        Err(_) => settle(&app, job, Some(Broken::fixed(Fault::Internal, Said::new("detect.crashed")))),
                     }
                 }
-                Err(e) => app.notices.raise(
-                    "error",
-                    "discover",
-                    Said::new("notice.discover_task").with("detail", e.to_string()),
-                ),
-            },
+                let ids: Vec<u32> = found.iter().map(|(id, _)| *id).collect();
+                let kept = keep(&app, found);
+                for id in ids {
+                    let Some(job) = jobs.get_mut(&id) else { continue };
+                    if kept.is_ok() {
+                        // 检测通了，之前查余额留下的错就过时了。
+                        app.pool.forget_balance(id, true);
+                    }
+                    settle(&app, job, kept.clone().err().map(|e| Broken::later(Fault::Internal, e)));
+                }
+            }
             () = retry => {}
         }
     }

@@ -20,7 +20,7 @@ use crate::now_ms;
 use crate::said::Said;
 use crate::secrets::hex;
 use crate::store::redact::HeaderRules;
-use crate::types::{AccountConfig, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy};
+use crate::types::{AccountConfig, AccountKind, Discovery, HiddenCheck, StorageConfig, Strategy};
 
 /// 一个渠道的发现缓存。
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -85,6 +85,8 @@ pub struct SiteConfig {
     pub secret: String,
     /// 分组名对渠道编号。
     pub groups: BTreeMap<String, u32>,
+    /// 站点上的密钥编号对账号编号，同步时按它认。
+    pub keys: BTreeMap<String, u32>,
 }
 
 /// 一个渠道，配置文件里叫 `upstream`。
@@ -109,8 +111,6 @@ pub struct Channel {
     /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
     pub own_strategy: Option<Strategy>,
     pub own_sticky: Option<bool>,
-    /// 按客户端接口设的转换：没写是自动，`None` 是不接，写了就只用那个上游接口（和客户端相同即原样）。
-    pub convert: BTreeMap<Protocol, Option<Protocol>>,
     pub proxy: String,
     pub allow_private: bool,
     pub aliases: BTreeMap<String, String>,
@@ -121,6 +121,12 @@ pub struct Channel {
     pub discovery: Discovery,
     /// 隐藏提示词的检测记录。
     pub hidden: Vec<HiddenCheck>,
+}
+
+impl Channel {
+    pub(crate) fn has_api_key(&self) -> bool {
+        self.accounts.iter().any(|a| a.kind == AccountKind::ApiKey)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,7 +216,6 @@ pub struct Config {
     pub strategy: Strategy,
     pub sticky: bool,
     pub close_to_tray: bool,
-    pub next_id: u32,
     pub clients: Vec<ClientConfig>,
     /// 整站导入过的站点。
     pub sites: Vec<SiteConfig>,
@@ -243,7 +248,6 @@ impl Default for Config {
             strategy: Strategy::default(),
             sticky: true,
             close_to_tray: false,
-            next_id: 1,
             clients: Vec::new(),
             sites: Vec::new(),
             channels: Vec::new(),

@@ -18,7 +18,7 @@ use tokio::runtime::Handle;
 use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::App;
-use crate::accounts::{Account, Job};
+use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
 use crate::forward::proxy::{PLAIN_BUDGET, generates};
 use crate::forward::scan::{self, Scan};
@@ -189,7 +189,7 @@ impl Log {
         let Some(record) = self.record.as_deref() else { return };
         let Some(this) = record.tries.last() else { return };
         let pick = &live.pick;
-        let job = Job { model: &this.model_sent, op: record.req.operation, login: record.req.login };
+        let job = Job { model: &this.model_sent, op: op_of(&record.req, pick.protocol), login: record.req.login };
         self.app.pool.succeed(&pick.account, &pick.gate, &job, headers);
     }
 
@@ -209,7 +209,7 @@ impl Log {
         let (Some(live), Some(record)) = (&self.live, self.record.as_deref()) else { return };
         let Some(this) = record.tries.last() else { return };
         let pick = &live.pick;
-        let job = Job { model: &this.model_sent, op: record.req.operation, login: record.req.login };
+        let job = Job { model: &this.model_sent, op: op_of(&record.req, pick.protocol), login: record.req.login };
         self.app.pool.punish(&pick.account, &pick.gate, &job, decision, live.started_ms);
     }
 

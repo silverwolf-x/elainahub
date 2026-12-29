@@ -1,39 +1,42 @@
 //! 渠道：探测、新建、删除、重测。
 use std::sync::Arc;
 
-use hyper::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{Failure, Outcome, accounts, hidden, state};
+use super::{Failure, Outcome, accounts, state};
 use crate::channels::discover::{self, Broken, discover, normalize};
-use crate::config::{Channel, EditError, Found, private_url};
+use crate::config::{Channel, Found, private_url};
 use crate::forward::upstream::mask_proxy;
 use crate::said::Said;
 use crate::store::ledger::Payer;
 use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, ImportReport, Origin, Secret};
 use crate::{App, accounts::oauth, proxy_for};
 
-/// 只有登录账号的渠道没有可读的模型列表和接口，页面上给它 `listed_models` 和唯一的官方接口。
+/// 页面上看到的型号和接口。登录账号的官方接口是写死的，检测不到，在这里补上；
+/// 没有密钥的渠道只有它，手写的别的接口用不了，不列。
 pub(super) fn shown(channel: &Channel) -> Discovery {
     let mut discovery = channel.discovery.clone();
-    let Some(protocol) = discover::login_protocol(channel) else { return discovery };
     discovery.models = discover::listed_models(channel).to_vec();
-    if let Some(prefix) = oauth::official(AccountKind::ClientLogin, protocol) {
-        discovery.endpoints = vec![Endpoint {
+    let Some(protocol) = discover::login_protocol(channel) else { return discovery };
+    let Some(prefix) = oauth::official(AccountKind::ClientLogin, protocol) else { return discovery };
+    let keyed = channel.has_api_key();
+    discovery.endpoints.retain(|e| keyed && (e.protocol != protocol || e.status == Availability::Yes));
+    if discovery.endpoints.iter().all(|e| e.protocol != protocol) {
+        discovery.endpoints.push(Endpoint {
             protocol,
             status: Availability::Yes,
             prefix: prefix.to_string(),
             reason: Said::new("detect.login_fixed"),
             manual: false,
-        }];
+        });
     }
     discovery
 }
 
-/// 探测用哪个账号的密钥：指定的，否则第一个启用的 API 密钥账号。
-pub(crate) fn usable_key(app: &App, channel: &Channel, account: Option<u32>) -> Option<(u32, String)> {
-    let mut accounts: Vec<_> = channel.accounts.iter().filter(|a| account.map_or(a.enabled, |id| a.id == id)).collect();
+/// 探测用哪个账号的密钥：第一个启用的 API 密钥账号。
+pub(crate) fn usable_key(app: &App, channel: &Channel) -> Option<(u32, String)> {
+    let mut accounts: Vec<_> = channel.accounts.iter().filter(|a| a.enabled).collect();
     accounts.sort_by_key(|a| a.priority);
     accounts.into_iter().find_map(|a| match app.secrets.resolve(&a.secret)? {
         Secret::ApiKey(key) => Some((a.id, key)),
@@ -96,7 +99,7 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
     let (base_url, found, proxy, private, payer) = match ask.id {
         Some(id) => {
             let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
-            let found = given.map(|key| (0, key)).or_else(|| usable_key(app, channel, None));
+            let found = given.map(|key| (0, key)).or_else(|| usable_key(app, channel));
             let payer = Payer::of(app, Origin::Probe, channel, found.as_ref().map_or(0, |(id, _)| *id));
             let base_url = ask.base_url.unwrap_or_else(|| channel.base_url.clone());
             (base_url, found, proxy_for(&config, channel, &ask.proxy), channel.allow_private, payer)
@@ -187,14 +190,14 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
         )),
     };
     if let Err(why) = finished {
-        delete(app, channel)?;
+        app.update(None, |draft| draft.set_path(&format!("upstream.{channel}"), &Value::Null))?;
         return Err(why);
     }
     Ok(made)
 }
 
 /// 正文是 `[[upstream]]` 的字段，另加 `keys`（每行一把）和 `discovery`（探测结果，没有就在后台探测）。
-pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
+fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     let text = |value: Option<Value>| match value {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(text)) => Ok(text),
@@ -227,11 +230,15 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
             fields.insert("allow_private".into(), true.into());
         }
     }
+    let family = accounts::family(&text(fields.get("channel").cloned())?, &base_url);
     let mut report = ImportReport::default();
     let id = app.update(None, |draft| {
         let id = draft.new_id();
+        if let Some(name) = fields.get("name").and_then(Value::as_str).map(|name| draft.free_name(name)) {
+            fields.insert("name".into(), name.into());
+        }
         draft.set(&["upstream", &id.to_string()], &Value::Object(fields))?;
-        accounts::paste(app, draft, id, &keys, &mut report)?;
+        accounts::paste(app, draft, (id, family), &keys, &mut report)?;
         if discovery.is_some() {
             draft.cache.insert(id, Found { from: base_url, discovery, ..Found::default() });
         }
@@ -241,84 +248,19 @@ pub(super) fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     Ok(json!({ "id": id, "accounts": report }))
 }
 
-pub(super) fn delete(app: &Arc<App>, id: u32) -> Outcome {
+/// 重新探测。失败时什么都不改。登录账号的接口是写死的，没有东西可探测。
+pub(super) async fn rediscover(app: &Arc<App>, id: u32) -> Outcome {
     let config = app.config();
-    let users = config.models.iter().filter(|m| m.targets.iter().any(|t| t.upstream == id));
-    let users: Vec<&str> = users.map(|m| m.name.as_str()).collect();
-    if !users.is_empty() {
-        return Err(Failure::new(
-            StatusCode::CONFLICT,
-            "in_use",
-            Said::new("error.channel_in_use").with("models", users),
-        ));
-    }
+    let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
+    let (account, key) = usable_key(app, channel).ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
+    let found = discover_channel(app, channel, (account, &key), None).await.map_err(Failure::upstream)?;
     app.update(None, |draft| {
-        let missing = || EditError::Missing(Said::new("error.channel_missing"));
-        draft.now.channel(id).ok_or_else(missing)?;
-        draft.set(&["upstream", &id.to_string()], &Value::Null)
+        draft.cache.insert(id, found);
+        Ok(())
     })?;
+    // 检测通了，之前查余额留下的错就过时了；丢掉后几秒内重新查。和自动检测一样。
+    app.pool.forget_balance(id, true);
     app.warm();
-    Ok(json!({}))
-}
-
-#[derive(Deserialize)]
-pub(super) struct Again {
-    /// 只重测隐藏提示词，不重新探测端点。
-    #[serde(default)]
-    hidden_only: bool,
-    account: Option<u32>,
-    model: Option<String>,
-}
-
-/// 重新探测，再测一次隐藏提示词。探测本身失败时什么都不改。
-pub(super) async fn rediscover(app: &Arc<App>, id: u32, again: Again) -> Outcome {
-    let config = app.config();
-    let old = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
-    let found_key = usable_key(app, old, again.account);
-    // 登录账号没有可探测的地址和列表（见 `shown`），只在能发请求时测隐藏提示词。
-    let login = || {
-        let mut enabled = old.accounts.iter().filter(|a| again.account.map_or(a.enabled, |id| a.id == id));
-        enabled.find(|a| a.kind != AccountKind::ApiKey).map(|a| (a.id, a.kind))
-    };
-    let (account, key) = match found_key {
-        Some((account, key)) => (account, Some(key)),
-        None => {
-            let (account, kind) = login().ok_or_else(|| Failure::bad(Said::new("error.no_key_account")))?;
-            if kind == AccountKind::ClientLogin {
-                return Ok(json!(state::channel(app, old)));
-            }
-            (account, None)
-        }
-    };
-    let mut channel = old.clone();
-    if let Some(key) = key.filter(|_| !again.hidden_only && !channel.base_url.is_empty()) {
-        let found = discover_channel(app, &channel, (account, &key), None).await.map_err(Failure::upstream)?;
-        app.update(None, |draft| {
-            draft.cache.insert(id, found);
-            Ok(())
-        })?;
-        // 检测通了，之前查余额留下的错就过时了；丢掉后几秒内重新查。和自动检测一样。
-        app.pool.forget_balance(id, true);
-        app.warm();
-        let config = app.config();
-        channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?.clone();
-    }
-    let model = again.model.or_else(|| {
-        let snapshot = app.snapshot();
-        hidden::default_model(&channel, &|model| snapshot.routes.index.price(model))
-    });
-    if let Some(model) = model {
-        let measured = hidden::measure(app, &channel, account, &model).await;
-        let measured = measured.map_err(|why| app.secrets.mask_said(why, &[]));
-        app.update(None, |draft| {
-            let entry = draft.cache.entry(id).or_default();
-            if let (Ok((tokens, _)), Some(discovery)) = (&measured, &mut entry.discovery) {
-                discovery.hidden_tokens = tokens.filter(|n| *n > hidden::THRESHOLD);
-            }
-            hidden::note(&mut entry.hidden, account, &model, measured);
-            Ok(())
-        })?;
-    }
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
     Ok(json!(state::channel(app, channel)))

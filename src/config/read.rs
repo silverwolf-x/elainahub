@@ -1,4 +1,5 @@
 //! `config.toml` 到 `Config`。每个错误都说得出在第几行。
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::{Range, RangeInclusive};
@@ -50,6 +51,8 @@ struct Node<'a> {
     text: &'a str,
     table: &'a dyn TableLike,
     span: Option<Range<usize>>,
+    /// 不认识的键都记到这里。
+    ignored: &'a RefCell<Vec<Problem>>,
 }
 
 impl<'a> Node<'a> {
@@ -59,7 +62,8 @@ impl<'a> Node<'a> {
         Problem { line: span.map(|s| line_of(self.text, s.start)), say: say.into() }
     }
 
-    fn known(&self, names: &[&str]) -> Result<(), Problem> {
+    /// 不认识的键不生效，只记下来：新旧版本的程序读同一份配置，多一个键不能让别的设置丢掉。
+    fn known(&self, names: &[&str]) {
         for (key, _) in self.table.iter() {
             if !names.contains(&key) {
                 let near = names.iter().map(|n| (distance(key, n), n)).min().filter(|(d, _)| *d <= 2);
@@ -67,10 +71,9 @@ impl<'a> Node<'a> {
                     Some((_, near)) => Said::new("config.unknown_near").with("near", *near),
                     None => Said::new("config.unknown"),
                 };
-                return Err(self.wrong(key, say.with("key", key)));
+                self.ignored.borrow_mut().push(self.wrong(key, say.with("key", key)));
             }
         }
-        Ok(())
     }
 
     /// `wrong` 是写错时的话，参数 `key` 在这里补上。
@@ -130,18 +133,18 @@ impl<'a> Node<'a> {
     fn child(&self, key: &str) -> Result<Option<Node<'a>>, Problem> {
         let table = self.get(key, Said::new("config.need_table"), |item| item.as_table_like())?;
         let span = self.table.key(key).and_then(Key::span);
-        Ok(table.map(|table| Node { text: self.text, table, span }))
+        Ok(table.map(|table| Node { text: self.text, table, span, ignored: self.ignored }))
     }
 
     /// `[[key]]`，或写成一行的表的列表。
     fn rows(&self, key: &str) -> Result<Vec<Node<'a>>, Problem> {
-        let text = self.text;
+        let (text, ignored) = (self.text, self.ignored);
         let rows = self.get(key, Said::new("config.need_rows"), |item| match item {
             Item::ArrayOfTables(all) => {
-                Some(all.iter().map(|table| Node { text, table, span: table.span() }).collect::<Vec<_>>())
+                Some(all.iter().map(|table| Node { text, table, span: table.span(), ignored }).collect::<Vec<_>>())
             }
             Item::Value(Value::Array(all)) => {
-                all.iter().map(|v| Some(Node { text, table: v.as_inline_table()?, span: v.span() })).collect()
+                all.iter().map(|v| Some(Node { text, table: v.as_inline_table()?, span: v.span(), ignored })).collect()
             }
             _ => None,
         })?;
@@ -245,7 +248,7 @@ fn account(node: &Node<'_>, secret: Lookup<'_>) -> Result<AccountConfig, Problem
         "proxy",
         "headers",
         "note",
-    ])?;
+    ]);
     let id = node.id()?;
     let mut headers = node.map("headers")?;
     for (name, value) in &mut headers {
@@ -297,12 +300,11 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "websocket",
         "stream_timeout",
         "first_timeout",
-        "convert",
         "proxy",
         "allow_private",
         "aliases",
         "account",
-    ])?;
+    ]);
     let id = node.id()?;
     let preset = node.text("channel")?;
     if !preset.is_empty() && discover::preset(&preset).is_none() {
@@ -315,20 +317,31 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
     if !base_url.is_empty() {
         base_url = discover::normalize(&base_url).map_err(|e| node.wrong("base_url", e))?.0;
     }
-    let fresh = found.discovery.filter(|_| found.from == base_url);
+    let accounts: Vec<AccountConfig> = node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?;
+    // 换成只用登录以后，以前拿密钥测到的就不算数了。
+    let keyed = accounts.is_empty() || accounts.iter().any(|a| a.kind == AccountKind::ApiKey);
+    let fresh = found.discovery.filter(|_| keyed && found.from == base_url);
     let mut discovery = fresh.unwrap_or_else(|| Discovery {
         base_url: String::new(),
         vendor: "other".into(),
         endpoints: Vec::new(),
         models: Vec::new(),
         quota: Vec::new(),
-        hidden_tokens: None,
         latency_ms: None,
         checked_at_ms: 0,
     });
     for (name, url) in node.map("endpoints")? {
         let protocol: Protocol = serde_json::from_value(name.as_str().into())
             .map_err(|_| node.wrong("endpoints", Said::new("config.protocol_unknown").with("name", name.as_str())))?;
+        let mut manual = |endpoint: Endpoint| match discovery.endpoints.iter_mut().find(|e| e.protocol == protocol) {
+            Some(old) => *old = endpoint,
+            None => discovery.endpoints.push(endpoint),
+        };
+        let reason = Said::new("detect.manual");
+        if url == "off" {
+            manual(Endpoint { protocol, status: Availability::No, prefix: String::new(), reason, manual: true });
+            continue;
+        }
         let bad = |why: Said| Said::new("config.endpoint_invalid").with("name", name.as_str()).with("why", why);
         // 结尾的 `/` 表示原样使用，整理时会去掉，这里补回来。
         let raw = url.ends_with('/');
@@ -336,17 +349,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         if raw {
             url.push('/');
         }
-        let endpoint = Endpoint {
-            protocol,
-            status: Availability::Yes,
-            prefix: prefix(protocol, &url),
-            reason: Said::new("detect.manual"),
-            manual: true,
-        };
-        match discovery.endpoints.iter_mut().find(|e| e.protocol == protocol) {
-            Some(old) => *old = endpoint,
-            None => discovery.endpoints.push(endpoint),
-        }
+        manual(Endpoint { protocol, status: Availability::Yes, prefix: prefix(protocol, &url), reason, manual: true });
         if base_url.is_empty() {
             base_url = discover::normalize(&url).map_err(|why| node.wrong("endpoints", bad(why)))?.0;
         }
@@ -367,15 +370,6 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         0 => None,
         seconds => Some(seconds),
     };
-    let mut convert = BTreeMap::new();
-    for (from, to) in node.map("convert")? {
-        let protocol = |name: &str| {
-            serde_json::from_value::<Protocol>(name.into())
-                .map_err(|_| node.wrong("convert", Said::new("config.protocol_unknown").with("name", name)))
-        };
-        let target = if to == "off" { None } else { Some(protocol(&to)?) };
-        convert.insert(protocol(&from)?, target);
-    }
     Ok(Channel {
         id,
         name: node.required("name")?,
@@ -390,11 +384,10 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         own_stream_timeout,
         first_timeout: own_first_timeout.unwrap_or(usual.first_timeout),
         own_first_timeout,
-        convert,
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
         aliases: node.map("aliases")?,
-        accounts: node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?,
+        accounts,
         base_url,
         discovery,
         hidden: found.hidden,
@@ -402,7 +395,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
 }
 
 fn client(node: &Node<'_>) -> Result<ClientConfig, Problem> {
-    node.known(&["id", "key", "models", "enabled", "role"])?;
+    node.known(&["id", "key", "models", "enabled", "role"]);
     let id = node.required("id")?;
     if id.chars().count() > 64 || id.chars().any(char::is_control) {
         return Err(node.wrong("id", Said::new("config.client_id")));
@@ -417,10 +410,10 @@ fn client(node: &Node<'_>) -> Result<ClientConfig, Problem> {
 }
 
 fn model(node: &Node<'_>, channels: &[Channel]) -> Result<ModelConfig, Problem> {
-    node.known(&["name", "targets"])?;
+    node.known(&["name", "targets"]);
     let mut targets = Vec::new();
     for target in node.rows("targets")? {
-        target.known(&["upstream", "model"])?;
+        target.known(&["upstream", "model"]);
         let upstream = target.number("upstream", 0u32, 1..=u32::MAX)?;
         if !channels.iter().any(|c| c.id == upstream) {
             return Err(target.wrong("upstream", Said::new("config.channel_unknown").with("id", upstream)));
@@ -431,13 +424,10 @@ fn model(node: &Node<'_>, channels: &[Channel]) -> Result<ModelConfig, Problem> 
 }
 
 fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
-    node.known(&["id", "kind", "base_url", "user", "user_id", "secret", "groups"])?;
-    let groups = match node.child("groups")? {
-        Some(child) => {
-            let ids = child.table.iter().map(|(name, _)| child.number(name, 0, 1..=u32::MAX).map(|id| (name.to_owned(), id)));
-            ids.collect::<Result<_, _>>()?
-        }
-        None => BTreeMap::new(),
+    node.known(&["id", "kind", "base_url", "user", "user_id", "secret", "groups", "keys"]);
+    let ids = |field: &str| -> Result<BTreeMap<String, u32>, Problem> {
+        let Some(child) = node.child(field)? else { return Ok(BTreeMap::new()) };
+        child.table.iter().map(|(name, _)| child.number(name, 0, 1..=u32::MAX).map(|id| (name.to_owned(), id))).collect()
     };
     Ok(SiteConfig {
         id: node.id()?,
@@ -448,12 +438,13 @@ fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
         user: node.text("user")?,
         user_id: node.table.get("user_id").map(|_| node.number("user_id", 0u32, 0..=u32::MAX)).transpose()?.map(u64::from),
         secret: node.text("secret")?,
-        groups,
+        groups: ids("groups")?,
+        keys: ids("keys")?,
     })
 }
 
 /// 解析并检查整份配置。时间和空间都是 O(文件字节数)。
-pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Config, Problem> {
+pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Config, Vec<Problem>), Problem> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.trim().is_empty() {
         return Err(Problem { line: None, say: Said::new("config.empty") });
@@ -462,15 +453,16 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         line: e.span().map(|s| line_of(text, s.start)),
         say: Said::new("config.toml").with("detail", e.message()),
     })?;
-    let root = Node { text, table: doc.as_table(), span: None };
+    let ignored = RefCell::new(Vec::new());
+    let root = Node { text, table: doc.as_table(), span: None, ignored: &ignored };
     root.known(&[
-        "schema", "next_id", "language", "server", "window", "storage", "update", "client", "site", "upstream", "model", "name", "feature", "headers",
-    ])?;
+        "schema", "language", "server", "window", "storage", "update", "client", "site", "upstream", "model", "name", "feature", "headers",
+    ]);
     let schema = root.number("schema", 2u32, 0..=u32::MAX)?;
     if schema != 2 {
         return Err(root.wrong("schema", Said::new("config.schema").with("schema", schema)));
     }
-    let mut config = Config { next_id: root.number("next_id", 1u32, 1..=u32::MAX)?, ..Config::default() };
+    let mut config = Config::default();
     let language = root.text("language")?;
     if !language.is_empty() {
         config.language = language;
@@ -479,7 +471,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         server.known(&[
             "listen", "allowed_hosts", "proxy", "replay_unknown", "sticky_minutes", "quota_percent", "retry_empty",
             "strategy", "sticky", "max_tries", "stream_timeout", "first_timeout",
-        ])?;
+        ]);
         let listen = server.text("listen")?;
         config.listen = if listen.is_empty() { DEFAULT_LISTEN.into() } else { listen };
         check_listen(&config.listen).map_err(|e| server.wrong("listen", e))?;
@@ -496,11 +488,11 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         config.sticky = server.flag("sticky")?.unwrap_or(true);
     }
     if let Some(window) = root.child("window")? {
-        window.known(&["close_to_tray"])?;
+        window.known(&["close_to_tray"]);
         config.close_to_tray = window.flag("close_to_tray")?.unwrap_or(false);
     }
     if let Some(update) = root.child("update")? {
-        update.known(&["channel", "auto"])?;
+        update.known(&["channel", "auto"]);
         config.update.channel = match update.text("channel")?.as_str() {
             "" | "release" => UpdateChannel::Release,
             "prerelease" => UpdateChannel::Prerelease,
@@ -512,7 +504,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         config.update.auto = update.flag("auto")?.unwrap_or(true);
     }
     if let Some(node) = root.child("headers")? {
-        node.known(&["enabled", "keep_days", "unknown_response", "unknown_request", "record"])?;
+        node.known(&["enabled", "keep_days", "unknown_response", "unknown_request", "record"]);
         let show = |key: &str| match node.text(key)?.as_str() {
             "" | "value" => Ok(true),
             "length" => Ok(false),
@@ -531,7 +523,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
         };
     }
     if let Some(storage) = root.child("storage")? {
-        storage.known(&["detail_days", "finding_days", "max_mb"])?;
+        storage.known(&["detail_days", "finding_days", "max_mb"]);
         let usual = StorageConfig::default();
         config.storage = StorageConfig {
             detail_days: storage.number("detail_days", usual.detail_days, 1..=u32::MAX)?,
@@ -578,7 +570,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
     if let Some(all) = root.child("name")? {
         for (name, _) in all.table.iter() {
             let Some(node) = all.child(name)? else { continue };
-            node.known(&["pattern", "enabled", "split"])?;
+            node.known(&["pattern", "enabled", "split"]);
             let pattern = Some(node.text("pattern")?).filter(|pattern| !pattern.is_empty());
             if let Some(pattern) = &pattern {
                 names::compile(pattern).map_err(|why| node.wrong("pattern", why))?;
@@ -605,7 +597,5 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<Conf
             config.features.insert(id.to_owned(), feature);
         }
     }
-    let used = config.channels.iter().map(|c| c.id).chain(config.sites.iter().map(|s| s.id)).chain(accounts).max().unwrap_or(0);
-    config.next_id = config.next_id.max(used.saturating_add(1));
-    Ok(config)
+    Ok((config, ignored.into_inner()))
 }

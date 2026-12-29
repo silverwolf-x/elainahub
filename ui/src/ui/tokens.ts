@@ -1,38 +1,36 @@
 // 语义颜色和动效的唯一出处。颜色值在 theme.json，页面只写 tone，不写颜色。
 
-/** 颜色的意思。brand 是强调色，其余只表示状态、缓存档位和接口。 */
+/** 颜色的意思。brand 是强调色，其余只表示状态和缓存档位。 */
 export type Tone =
-  | "default" | "muted" | "faint" | "brand" | "red" | "yellow" | "blue" | "green" | "purple"
-  | "chat" | "responses" | "messages" | "gemini" | "inverse" | "tip";
+  | "default" | "muted" | "faint" | "brand" | "red" | "yellow" | "blue" | "green"
+  | "inverse" | "tip";
 
 /** 文字颜色。 */
 export const TEXT: Record<Tone, string> = {
   default: "text-foreground", muted: "text-muted-foreground", faint: "text-faint", brand: "text-brand",
-  red: "text-destructive", yellow: "text-warning", blue: "text-info", green: "text-success", purple: "text-special",
-  chat: "text-chat", responses: "text-responses", messages: "text-messages", gemini: "text-gemini",
+  red: "text-destructive", yellow: "text-warning", blue: "text-info", green: "text-success",
   inverse: "text-primary-foreground", tip: "text-tip-foreground",
 };
 
 /** 图标颜色。 */
 export const TINT: Record<Tone, string> = {
   default: "tint-foreground", muted: "tint-muted-foreground", faint: "tint-faint", brand: "tint-brand",
-  red: "tint-destructive", yellow: "tint-warning", blue: "tint-info", green: "tint-success", purple: "tint-special",
-  chat: "tint-chat", responses: "tint-responses", messages: "tint-messages", gemini: "tint-gemini",
+  red: "tint-destructive", yellow: "tint-warning", blue: "tint-info", green: "tint-success",
   inverse: "tint-primary-foreground", tip: "tint-tip-foreground",
 };
 
-/** 药丸的颜色：接口四色、思考四档，其余类别用灰，黄只给要注意的，红只给失败。 */
+/** 药丸的颜色：接口按提出方的主题色，推理强度一个紫色由浅到深，其余类别用灰，黄只给要注意的。 */
 export const PILL = {
   default: { box: "bg-secondary", text: "text-secondary-foreground" },
-  chat: { box: "bg-chat-soft", text: "text-chat" },
-  responses: { box: "bg-responses-soft", text: "text-responses" },
-  messages: { box: "bg-messages-soft", text: "text-messages" },
-  gemini: { box: "bg-gemini-soft", text: "text-gemini" },
-  effortMid: { box: "bg-effort-mid-soft", text: "text-effort-mid" },
+  anthropic: { box: "bg-anthropic-soft", text: "text-anthropic" },
+  openai: { box: "bg-openai-soft", text: "text-openai" },
+  google: { box: "bg-google-soft", text: "text-google" },
+  effortLow: { box: "bg-effort-low-soft", text: "text-effort-low" },
+  effortMedium: { box: "bg-effort-medium-soft", text: "text-effort-medium" },
   effortHigh: { box: "bg-effort-high-soft", text: "text-effort-high" },
   effortXhigh: { box: "bg-effort-xhigh-soft", text: "text-effort-xhigh" },
   effortMax: { box: "bg-effort-max-soft", text: "text-effort-max" },
-  yellow: { box: "bg-warning-soft", text: "text-warning" },
+  yellow: { box: "bg-notice-soft", text: "text-notice" },
   red: { box: "bg-destructive-soft", text: "text-destructive" },
 };
 export type PillTone = keyof typeof PILL;
@@ -53,6 +51,11 @@ export const SIZE = {
   cardTitle: "min-h-11 px-4 py-1 gap-2",
 };
 
+/** List 做的表里一列的宽度，和 DataTable 一个分法：width 是内容要多宽，多出来的按份数分，和宽度无关。表头和行都用它。给了 shrink 的列放不下时能缩。 */
+export const share = (width: number, grow = 1, shrink = 0) => ({ flexBasis: width, flexGrow: grow, flexShrink: shrink, minWidth: 0 });
+/** 估一段字多宽（NSH 没有给应用用的测量函数）：中日韩 14，其他 7.5。偏宽。 */
+export const textWidth = (text: string) => [...text].reduce((sum, one) => sum + (one.charCodeAt(0) > 0x2e7f ? 14 : 7.5), 0);
+
 /** 实心颜色，画进度条和小格。 */
 export const SOLID: Record<"default" | "red" | "yellow" | "blue" | "green", string> = {
   default: "bg-edge", red: "bg-destructive", yellow: "bg-warning", blue: "bg-info", green: "bg-success",
@@ -64,6 +67,8 @@ export const WASH = "transition-colors duration-[120ms] ease-out";
 export const PRESS = "transition duration-[120ms] ease-out active:scale-[0.97] motion-reduce:active:scale-100";
 /** 键盘焦点圈，画在边框外。 */
 export const RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
+/** 分段控件里的一段。 */
+export const SEGMENT = "group h-full flex-row items-center justify-center gap-1.5 rounded-sm px-3";
 /** 弹出层共用的外观和进出场：从触发处长出来，离开更快。 */
 export const POPUP = "rounded-lg border border-border bg-popover shadow-xl transition duration-[140ms] ease-out";
 export const POPUP_START = "opacity-0 scale-[0.97]";

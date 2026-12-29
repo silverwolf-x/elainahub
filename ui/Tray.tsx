@@ -3,7 +3,7 @@ import { mount } from "nsh";
 import { displays, Window } from "nsh/desktop";
 import { Panel } from "./src/tray/Panel";
 
-const SIZE = { width: 380, height: 660 };
+const SIZE = { width: 380, height: 720 };
 const GAP = 8;
 
 /** 贴着托盘图标，留在那块屏幕的工作区里。任务栏可以在四边。屏幕放不下就缩。 */

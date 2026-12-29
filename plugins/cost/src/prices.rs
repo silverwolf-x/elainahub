@@ -69,7 +69,11 @@ fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a [Row]> {
 
 /// 用户写的价格。键是模型，或 `渠道编号/模型`。
 #[derive(Default)]
-pub struct Manual(HashMap<String, Rates>);
+pub struct Manual {
+    rates: HashMap<String, Rates>,
+    /// 配置里的原样，给界面看。
+    pub own: Json,
+}
 
 impl Manual {
     pub fn parse(map: &Json) -> Result<Manual, String> {
@@ -88,7 +92,7 @@ impl Manual {
             let channel = name.split_once('/').and_then(|(id, model)| Some((id.parse::<u32>().ok()?, model)));
             all.insert(channel.map_or_else(|| key(name), |(id, model)| format!("{id}/{}", key(model))), rates);
         }
-        Ok(Manual(all))
+        Ok(Manual { rates: all, own: map.clone() })
     }
 
     /// 用户给这个写法单独定过价。
@@ -97,10 +101,10 @@ impl Manual {
     }
 
     fn find(&self, channel: u32, model: &str) -> Option<Rates> {
-        if self.0.is_empty() {
+        if self.rates.is_empty() {
             return None;
         }
-        self.0.get(&format!("{channel}/{model}")).or_else(|| self.0.get(model)).copied()
+        self.rates.get(&format!("{channel}/{model}")).or_else(|| self.rates.get(model)).copied()
     }
 }
 
@@ -139,7 +143,8 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
     let row = pick(listed(table, &model)?, terms)?;
     let mut note = Vec::new();
     if row.tier != Tier::Standard {
-        note.push(row.tier.name().to_owned());
+        // 写上游报的叫法：`fast` 借用 `priority` 价时仍写 `fast`。
+        note.push(terms.tier.name().to_owned());
     } else if terms.tier != Tier::Standard {
         note.push(format!("no {} price", terms.tier.name()));
     }

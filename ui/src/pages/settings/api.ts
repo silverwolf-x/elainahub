@@ -11,7 +11,6 @@ export const backups = signal<Backup[] | null>(null);
 export const parts = signal<StoragePart[]>([]);
 export const problem = signal("");
 
-
 export async function load() {
   try {
     state.set(await call<SettingsState>("GET", "state"));
@@ -39,6 +38,13 @@ export async function save(set: Record<string, unknown>, undo?: Record<string, u
     return false;
   }
 }
+
+/** 存一项，能撤销。 */
+export const put = (path: string, next: unknown, before: unknown) => save({ [path]: next }, { [path]: before });
+
+/** 要先问一句才做的事。整页共用一个确认框。 */
+export interface Ask { title: string; text: string; action: string; run: () => Promise<unknown> }
+export const ask = signal<Ask | null>(null);
 
 /** 做一件事，然后重读。 */
 export async function act(work: () => Promise<unknown>, done?: string) {

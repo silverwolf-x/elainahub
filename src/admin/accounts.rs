@@ -61,13 +61,12 @@ fn problem(key: &str, value: &str) -> Option<Said> {
 }
 
 /// 官方渠道是哪一家。别的渠道（中转、本地）返回空，密钥的样子不做限制。
-fn family(config: &Config, channel: u32) -> &'static str {
-    let Some(channel) = config.channel(channel) else { return "" };
+pub(super) fn family(preset: &str, base_url: &str) -> &'static str {
     ["anthropic", "openai", "codex"]
         .into_iter()
         .find(|id| {
             let official = discover::preset(id).map(|p| p.base_url.as_str());
-            channel.preset == *id || official.is_some_and(|url| channel.base_url.starts_with(url))
+            preset == *id || official.is_some_and(|url| base_url.starts_with(url))
         })
         .unwrap_or_default()
 }
@@ -90,26 +89,36 @@ fn recognize(family: &str, value: &str) -> Result<bool, Said> {
     }
 }
 
+/// 一行拆成密钥和名称。
+pub(super) fn split(line: &str) -> (&str, &str) {
+    line.split_once([',', '，', '\t']).map_or((line, ""), |(key, label)| (key.trim(), label.trim()))
+}
+
+/// 换掉环境变量引用，并看它有没有问题。
+pub(super) fn checked(app: &App, key: &str) -> Result<String, Said> {
+    let value = real_key(app, key)?;
+    problem(key, &value).map_or(Ok(value), Err)
+}
+
 /// 每行一把密钥，可以写成 `密钥,名称`。空行跳过，重复和写错的逐条说明。时间 O(行数 × 账号数)。
+/// `family` 由调用的人给：刚新建的渠道还不在 `draft.now` 里，这里查不到它是哪一家。
 pub(super) fn paste(
     app: &App,
     draft: &mut Draft,
-    channel: u32,
+    (channel, family): (u32, &str),
     text: &str,
     report: &mut ImportReport,
 ) -> Result<(), EditError> {
     let mut known = known_keys(&draft.now, &app.secrets, channel);
-    let family = family(&draft.now, channel);
     for (line, text) in (1u32..).zip(text.lines()) {
         let text = text.trim();
         if text.is_empty() {
             report.blank += 1;
             continue;
         }
-        let (key, label) = text.split_once([',', '，', '\t']).map_or((text, ""), |(k, l)| (k.trim(), l.trim()));
-        let checked = real_key(app, key).and_then(|value| match (problem(key, &value), known.get(&value)) {
-            (Some(problem), _) => Err(problem),
-            (None, Some(id)) => Err(Said::new("login.key_twice").with("id", *id)),
+        let (key, label) = split(text);
+        let checked = checked(app, key).and_then(|value| match known.get(&value) {
+            Some(id) => Err(Said::new("login.key_twice").with("id", *id)),
             _ if report.added.len() >= MAX_IMPORT => Err(Said::new("login.too_many").with("max", MAX_IMPORT)),
             _ => Ok(value),
         });
@@ -223,7 +232,7 @@ fn replace(app: &App, draft: &mut Draft, id: u32, value: &str) -> Result<(), Edi
             if let Some(why) = problem(value, &real) {
                 return Err(EditError::Invalid(why));
             }
-            if recognize(family(&now, channel.id), &real).map_err(EditError::Invalid)? {
+            if recognize(family(&channel.preset, &channel.base_url), &real).map_err(EditError::Invalid)? {
                 return Err(invalid("login.token_not_key"));
             }
             if let Some(&other) = known_keys(&now, &app.secrets, channel.id).get(&real)
@@ -277,9 +286,12 @@ pub(super) struct NewAccounts {
 pub(super) fn add(app: &Arc<App>, channel: u32, new: NewAccounts) -> Outcome {
     let mut report = ImportReport::default();
     app.update(None, |draft| {
-        exists(&draft.now, channel)?;
+        let now = draft.now.clone();
+        let old = now.channel(channel).ok_or_else(|| EditError::Missing(Said::new("error.channel_missing")))?;
         match new.kind {
-            None | Some(AccountKind::ApiKey) => paste(app, draft, channel, &new.keys, &mut report),
+            None | Some(AccountKind::ApiKey) => {
+                paste(app, draft, (channel, family(&old.preset, &old.base_url)), &new.keys, &mut report)
+            }
             Some(AccountKind::ClientLogin) => {
                 let id = draft.new_id();
                 report.added.push(id);
@@ -459,7 +471,7 @@ pub(super) async fn login(app: &Arc<App>, channel: u32, login: Login) -> Outcome
         tokio::spawn(async move {
             // 查不到额度不影响使用，原因放在横幅里。
             let code = format!("usage.{id}");
-            match app.pool.usage(id).await {
+            match app.pool.limits(&app, id).await {
                 Ok(()) => app.notices.clear(&code),
                 Err(why) => app.notices.raise(
                     "info",
@@ -517,10 +529,9 @@ pub(super) async fn act(app: &Arc<App>, id: u32, action: &str) -> Outcome {
             app.pool.reset(id);
             Ok(None)
         }
-        "test" => app.pool.test(app, id).await.map(Some),
         "reset-credit" => app.pool.use_reset_credit(id).await.map(Some),
         "refresh" => app.pool.refresh(id).await.map(|()| Some(Said::new("login.refreshed"))),
-        _ => app.pool.usage(id).await.map(|()| Some(Said::new("login.usage_updated"))),
+        _ => app.pool.limits(app, id).await.map(|()| Some(Said::new("login.usage_updated"))),
     };
     message.map(|message| json!({ "message": message })).map_err(Failure::upstream)
 }

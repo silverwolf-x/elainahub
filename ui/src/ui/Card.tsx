@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { type JSX, Text, View } from "nsh";
+import { Canvas, type JSX, Text, token, View } from "nsh";
 import { Icon, type IconName } from "./Icon";
 import { SIZE, SOLID } from "./tokens";
 
@@ -43,12 +43,14 @@ export function Bar(props: { value: number; label: string; tone?: keyof typeof S
 
 /** 最近十二次的成败，不足的留空格，总是十二格。 */
 export function Dots(props: { recent: boolean[] }) {
-  const cells = () => Array.from({ length: 12 }, (_, at) => props.recent.slice(-12)[at - 12 + Math.min(12, props.recent.length)]);
+  const list = () => props.recent.slice(-12);
   return (
-    <View role="image" accessibilityLabel={t("ui.recent", { n: Math.min(12, props.recent.length), failed: props.recent.slice(-12).filter((ok) => !ok).length })} class="flex-row gap-0.5">
-      <Each of={cells()} key={(_, at) => at}>
-        {(ok) => <View class={`h-3.5 w-1 rounded-full ${ok() === undefined ? "bg-track" : ok() ? "bg-dot-ok" : "bg-dot-bad"}`} />}
-      </Each>
-    </View>
+    <Canvas class="h-3.5 w-17.5" role="image" accessibilityLabel={t("ui.recent", { n: list().length, failed: list().filter((ok) => !ok).length })} draw={(cx, { height }) => {
+      const blank = 12 - list().length;
+      for (let at = 0; at < 12; at++) {
+        cx.fillStyle = token(at < blank ? "track" : list()[at - blank] ? "dot-ok" : "dot-bad");
+        cx.fillRect(at * 6, 0, 4, height);
+      }
+    }} />
   );
 }

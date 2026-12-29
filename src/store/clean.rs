@@ -148,6 +148,7 @@ fn delete_details(db: &Db, before: i64) -> Result<Option<(i64, i64)>, DbError> {
     db.transaction(|tx| {
         tx.run("DELETE FROM headers WHERE key < ?1", &[Value::Int(header_key(last + 1, 0))])?;
         tx.run("DELETE FROM attempt WHERE request_id <= ?1", &[Value::Int(last)])?;
+        tx.run("DELETE FROM request_info WHERE id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM request WHERE id <= ?1", &[Value::Int(last)])?;
         Ok(Some((last, tx.changes().into())))
     })

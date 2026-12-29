@@ -1,11 +1,12 @@
 id = "translate"
 version = "0.1.0"
 order = 600
-group = "convert"
+group = "route"
+icon = "sync"
 default = true
-name = { zh = "协议转换", en = "API format conversion" }
-about = { zh = "在不同 API 格式之间转换，使渠道可服务其他格式的客户端。", en = "Lets a channel serve clients that speak another API." }
-off = { zh = "渠道仅能服务相同 API 格式的客户端", en = "A channel serves only clients using its own API" }
+name = { zh = "接口格式转换", en = "API format conversion" }
+about = { zh = "在不同接口格式之间转换，使渠道可服务其他格式的客户端。", en = "Lets a channel serve clients that use another API format." }
+off = { zh = "渠道仅能服务相同接口格式的客户端", en = "A channel only serves clients using the same API format" }
 edits = true
 converts = [
     "chat>responses", "chat>messages", "chat>gemini",
@@ -18,27 +19,27 @@ converts = [
 
 [text]
 losses_bad = { zh = "丢失字段列表解析失败：%{detail}", en = "Cannot read the list of losses: %{detail}" }
-tool_unrunnable = { zh = "工具 %{kind} 在格式转换后无法执行。请使用原生渠道，或在协议转换设置中选择“移除后继续”", en = "Nothing can run tool %{kind} after conversion. Use a native channel, or choose to drop it in the conversion settings" }
+tool_unrunnable = { zh = "工具 %{kind} 在格式转换后无法执行。请使用原生渠道，或在“接口格式转换”设置中选择“移除后继续”", en = "Tool %{kind} cannot run after conversion. Use a native channel, or select “Remove tools” in the API format conversion settings" }
 quirk_bad = { zh = "渠道兼容性规则：%{detail}", en = "Channel quirk: %{detail}" }
 not_object = { zh = "请求体不是 JSON 对象", en = "The body is not a JSON object" }
 stored_chat = { zh = "%{key} 引用了厂商侧保存的对话，无法转换", en = "%{key} points to a conversation stored by the vendor and cannot be converted" }
 no_input = { zh = "缺少 input", en = "input is missing" }
 encrypted_history = { zh = "该对话已被原厂压缩为密文，其他厂商无法读取。请新建对话或切换回原渠道", en = "The vendor compacted this conversation into ciphertext that others cannot read. Start a new one, or switch back to the original channel" }
-compact_responses = { zh = "对话压缩仅原厂支持。请切换回支持 Responses 格式的渠道", en = "Only the vendor can compact a conversation. Switch back to a channel that takes Responses requests" }
+compact_responses = { zh = "对话压缩仅原厂支持。请切换回支持 Responses 格式的渠道", en = "Only the vendor can compact a conversation. Switch back to a channel that supports the Responses format" }
 item_reference = { zh = "item_reference 引用了厂商侧保存的内容，无法转换", en = "item_reference points to content stored by the vendor and cannot be converted" }
-no_output = { zh = "上游响应缺少 output", en = "The upstream reply has no output" }
-compact_messages = { zh = "该对话压缩仅 Anthropic 支持。请切换回支持 Messages 格式的渠道", en = "Only Anthropic can compact this conversation. Switch back to a channel that takes Messages requests" }
+no_output = { zh = "上游响应缺少 output", en = "The upstream response has no output" }
+compact_messages = { zh = "该对话压缩仅 Anthropic 支持。请切换回支持 Messages 格式的渠道", en = "Only Anthropic can compact this conversation. Switch back to a channel that supports the Messages format" }
 no_messages = { zh = "缺少 messages", en = "messages is missing" }
 mcp_servers = { zh = "mcp_servers 仅 Anthropic 支持执行，无法转换", en = "Only Anthropic can run mcp_servers; it cannot be converted" }
 cached_content = { zh = "cachedContent 引用了 Google 侧缓存，无法转换", en = "cachedContent points to a cache stored by Google and cannot be converted" }
 candidate_count = { zh = "格式转换不支持 candidateCount 大于 1", en = "candidateCount above 1 cannot be converted" }
 no_contents = { zh = "缺少 contents", en = "contents is missing" }
 gemini_blocked = { zh = "Gemini 拒绝了该输入：%{reason}", en = "Gemini rejected this input: %{reason}" }
-gemini_bad_call = { zh = "Gemini 返回的工具调用格式错误：%{reason}", en = "Gemini produced a broken tool call: %{reason}" }
-no_candidates = { zh = "上游响应缺少 candidates", en = "The upstream reply has no candidates" }
+gemini_bad_call = { zh = "Gemini 返回的工具调用格式错误：%{reason}", en = "Gemini returned a malformed tool call: %{reason}" }
+no_candidates = { zh = "上游响应缺少 candidates", en = "The upstream response has no candidates" }
 n_above_one = { zh = "格式转换不支持 n 大于 1", en = "n above 1 cannot be converted" }
 old_functions = { zh = "不支持转换旧版 functions 字段，请改用 tools", en = "The old functions field cannot be converted; use tools" }
-no_choices = { zh = "上游响应缺少 choices", en = "The upstream reply has no choices" }
+no_choices = { zh = "上游响应缺少 choices", en = "The upstream response has no choices" }
 bad_json = { zh = "JSON 无效：%{detail}", en = "Not valid JSON: %{detail}" }
 too_deep = { zh = "JSON 嵌套超过 %{max} 层", en = "JSON is nested more than %{max} levels" }
 late_arguments = { zh = "上游在工具调用结束后仍发送参数", en = "The upstream sent arguments after the tool call ended" }
@@ -106,7 +107,7 @@ label = { zh = "向 DeepSeek、Kimi、GLM 回传历史推理内容（禁用后�
 key = "custom_tools"
 type = "bool"
 default = true
-label = { zh = "转换客户端执行类工具，如 apply_patch、local_shell、Anthropic bash 与编辑器（禁用后按不可转换工具处理）", en = "Convert special tools the client runs itself, such as apply_patch, local_shell and Anthropic's bash and editor. Off: treated as tools that cannot be converted" }
+label = { zh = "转换客户端执行类工具，如 apply_patch、local_shell、Anthropic bash 与编辑器（禁用后按不可转换工具处理）", en = "Convert client-executed tools, such as apply_patch, local_shell and Anthropic's bash and editor. Off: treated as tools that cannot be converted" }
 
 [[setting]]
 key = "cache_marks"
@@ -118,7 +119,7 @@ label = { zh = "保留 Anthropic 缓存断点，最多 4 个（禁用后全部�
 key = "loss_report"
 type = "bool"
 default = true
-label = { zh = "记录转换丢失字段", en = "Report fields lost in conversion" }
+label = { zh = "记录转换丢失字段", en = "Record fields lost in conversion" }
 
 [[setting]]
 key = "hosted_tools"
@@ -133,4 +134,4 @@ type = "int"
 default = 32000
 min = 1
 max = 1000000
-label = { zh = "Anthropic 默认输出上限（Token，客户端未指定时使用）", en = "Output limit sent to Anthropic when the client gives none" }
+label = { zh = "Anthropic 默认输出上限（Token，客户端未指定时使用）", en = "Default output limit for Anthropic (tokens, used when the client sets none)" }

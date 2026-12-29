@@ -1,4 +1,4 @@
-import { lifecycle, locale, signal, Storage, UrlScheme } from "nsh";
+import { batch, lifecycle, locale, signal, Storage, UrlScheme } from "nsh";
 import { availableLocales, setLocale, t, type TranslationKey } from "nsh/i18n";
 import { accountName, ago, lasted, money, until } from "./text";
 
@@ -59,6 +59,16 @@ export async function signIn(token: string) {
 export async function redeem(ticket: string) {
   await keep((await call<{ token: string }>("POST", "session", { ticket })).token);
 }
+/** 登录前问网关：能不能由它打开浏览器，是不是本机，界面用什么语言。 */
+export interface Session { tray: boolean; local: boolean; language: string }
+export const getSession = () => call<Session>("GET", "session", undefined, "");
+/** 让网关在默认浏览器里打开一页并登录。 */
+export const openSignIn = (open: string) => call<{}>("POST", "session/open", { open }, "");
+/** 别的标签页登录后把口令存进了浏览器，读到新的就用。 */
+export async function adopt() {
+  const token = await Storage.getItem(KEY);
+  if (token && token !== adminToken()) batch(() => { adminToken.set(token); locked.set(false); });
+}
 /** 开机时读回上次的口令。 */
 export async function restore() {
   const language = await Storage.getItem("language");
@@ -76,14 +86,14 @@ function explain(error: unknown) {
 }
 
 /** 调用 /api 下的一个接口。失败抛 Failure。 */
-export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, token = adminToken()): Promise<T> {
+export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, token = adminToken(), wait = method === "GET" ? 15_000 : 180_000): Promise<T> {
   // x-elaina-admin 是本机管理接口认的口令头，不会发给上游。
   const headers: Record<string, string> = { "x-elaina-admin": token };
   if (body !== undefined) headers["content-type"] = "application/json";
   let status = 0;
   let text = "";
   try {
-    const response = await fetch(address(path), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(method === "GET" ? 15000 : 180000) });
+    const response = await fetch(address(path), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(wait) });
     status = response.status;
     text = await response.text();
   } catch (error) {
@@ -96,7 +106,7 @@ export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path:
     throw new Failure(t("api.bad_json", { status }), "bad_json", status);
   }
   if (status >= 200 && status < 300) return data as T;
-  if (status === 403 && data?.error?.code === "forbidden" && token === adminToken()) locked.set(true);
+  if (status === 403 && data?.error?.code === "forbidden" && token && token === adminToken()) locked.set(true);
   throw new Failure(data?.error?.say ? say(data.error.say) : t("api.failed", { status }), data?.error?.code ?? "http", status, data?.error?.say);
 }
 
@@ -112,7 +122,7 @@ export type Protocol = "chat" | "responses" | "messages" | "gemini";
 export interface Usage { input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number }
 export type Result = "ok" | "error" | "empty" | "canceled" | "incomplete";
 export type RequestClass = "main" | "subagent" | "workflow" | "compaction" | "auxiliary" | "unknown";
-/** 上下文压缩，见 docs/plans/94-compaction.md。后端没合进来时 class、compact 和 compactions 这些字段都没有。 */
+/** 上下文压缩，见 docs/plans/94-compaction.md。 */
 export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; after: number | null }
 export interface Row {
   id: number; time_ms: number;
@@ -123,8 +133,6 @@ export interface Row {
   stream: boolean;
   /** 上游走的是 WebSocket。 */
   upstream_ws: boolean;
-  /** ws 后端还没有发，界面先认得。 */
-  transport: "http" | "sse" | "ws" | null;
   /** null 是不知道，"" 是没有写。effort_sent、tier 同。 */
   effort: string | null; effort_sent: string | null;
   tier: string | null; tier_used: string | null;
@@ -135,15 +143,21 @@ export interface Row {
   /** 进行中的行才有：已收字节。 */
   flying?: boolean; bytes?: number;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string;
-  cost_usd: number | null; cost_state: "ok" | "partial" | "unpriced" | "unknown" | "off"; cost_pending: boolean;
+  cost_usd: number | null; cost_state: "ok" | "partial" | "unpriced" | "unknown" | "off";
   class?: RequestClass; compact?: Compact | null;
 }
-export interface Stats {
-  count: number; failed: number; usage: Usage;
-  cache_rate: number | null; cost_usd: number | null; cost_unknown: number | null;
-  ttft_ms: number | null; duration_ms: number | null; first_ms: number | null; last_ms: number | null;
-  account_changes: number | null;
-  compactions?: number; compaction_cost_usd?: number | null;
+/** 输入的总数：没命中的、读缓存的、写缓存的。 */
+export const inputOf = (usage: Usage) => usage.input + usage.cache_read + usage.cache_write;
+/** 缓存命中率。没有输入就没有比例。 */
+export const rateOf = (usage: Usage) => (inputOf(usage) ? usage.cache_read / inputOf(usage) : null);
+/** 平均首字延迟。延迟和速率都给总和，几段合起来还是准的。 */
+export const firstOf = (sum: { ttft_sum_ms: number; ttft_n: number }) => (sum.ttft_n ? sum.ttft_sum_ms / sum.ttft_n : null);
+export const paceOf = (sum: { gen_ms: number; gen_tokens: number }) => (sum.gen_ms ? sum.gen_tokens / (sum.gen_ms / 1000) : null);
+/** 筛选条件下全部请求的合计。 */
+export interface Totals {
+  count: number; failed: number; usage: Usage; cost_usd: number | null; cost_unknown: number; cost_partial: number;
+  ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; first_ms: number | null; last_ms: number | null;
+  account_changes: number; compactions: number; compaction_cost_usd: number | null;
 }
 type Pairs = [name: string, value: string][];
 export interface Try {
@@ -159,20 +173,25 @@ export interface Bill {
 }
 export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; tries: Try[]; bill: Bill[] }
 
+/** 能排序的列。 */
+export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
 export interface RequestQuery {
-  before?: number; limit?: number; since?: number; until?: number; channel?: string; account?: string; model?: string; client?: string; key?: string;
-  protocol?: string; stream?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; stats?: "1"; class?: string; unpriced?: string;
+  since?: number; until?: number; channel?: string; account?: string; model?: string; client?: string; key?: string;
+  protocol?: string; transport?: string; status?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; class?: string; unpriced?: string;
+  /** 只要编号不大于它的。 */
+  upto?: number;
 }
-/** 一页请求，新的在前。往后翻把最后一条的编号给 before。 */
-export function listRequests(query: RequestQuery) {
-  const search = Object.entries(query).filter(([, value]) => value !== undefined && value !== "").map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join("&");
-  return call<{ items: Row[]; stats?: Stats }>("GET", "requests?" + search).then(async (page) => ({ ...page, items: await named(page.items) }));
-}
+const search = (query: object) => Object.entries(query).filter(([, value]) => value !== undefined && value !== "").map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join("&");
+/** 一页请求，默认新的在前。offset 是跳过前面几条。 */
+export const listRequests = async (query: RequestQuery & { limit?: number; offset?: number; sort?: RequestSort; asc?: "1" }) => named((await call<{ items: Row[] }>("GET", "requests?" + search(query))).items);
+export const getTotals = (query: RequestQuery) => call<Totals>("GET", "requests/totals?" + search(query));
+/** 筛选里能选的模型或客户端，只有来过的。 */
+export const getValues = async (field: "model" | "client") => (await call<{ items: string[] }>("GET", "requests/values?field=" + field)).items;
 const known = new Map<number, Parameters<typeof accountName>[0]>();
 /** 从渠道状态里记下这些账号，say 和请求记录照它起名。 */
 export async function learn(ids: number[]) {
   if (ids.every((id) => known.has(id))) return;
-  for (const channel of (await getAccounts()).channels) for (const account of channel.accounts) known.set(account.id, account);
+  for (const channel of (await getState()).channels) for (const account of channel.accounts) known.set(account.id, account);
   for (const id of ids) if (!known.has(id)) known.set(id, { id }); // 删掉的账号不再反复查
 }
 /** 请求记录里只有账号的编号和名字。没名字的从渠道状态里查，页面直接用；账号删了才剩编号。 */
@@ -237,7 +256,8 @@ async function run() {
         heard = Date.now();
         const frames = (pending + decoder.decode(value, { stream: true })).split("\n\n");
         pending = frames.pop()!;
-        frames.forEach(hear);
+        // 一次读到的一起处理，页面只重画一遍：整站导入后一次能来上百条。
+        batch(() => frames.forEach(hear));
       }
     } catch (error) {
       if (!mine.signal.aborted) console.warn("live", error);
@@ -251,14 +271,16 @@ async function run() {
   running = false;
 }
 
-/** 配置版本变了就重读界面语言，别处改的也跟上。返回停止函数。 */
-export function followLanguage() {
-  let seen: number | undefined;
+/** 网关的版本，连上以后才有。 */
+export const version = signal("");
+/** 跟着网关的界面语言走，别处改的也跟上。返回停止函数。 */
+export function followHello() {
+  let seen = "";
   return listen((event, data) => {
-    const revision = (data as { revision?: number } | null)?.revision;
-    if ((event !== "hello" && event !== "config") || revision === seen) return;
-    seen = revision;
-    call<{ language?: string }>("GET", "state").then((state) => useLanguage(state.language ?? "zh")).catch((error) => console.warn("language", error));
+    if (event !== "hello" && event !== "config") return;
+    const { language, version: now } = data as { language: string; version?: string };
+    if (now) version.set(now);
+    if (language !== seen) useLanguage(seen = language);
   });
 }
 
@@ -272,18 +294,17 @@ export interface Official { official: string; vendor: string; pattern: string; b
 export interface Loose { model: string; channel_ids: number[]; enabled: boolean; unsplit: boolean }
 /** 配置里的 [[model]]：别名和分组，targets 前面的先用。 */
 export interface Target { upstream: number; model: string }
-export interface ModelsState { revision: number; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[]; replay_unknown: boolean }
+export interface ModelsState { revision: number; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[] }
 /** 一档价格，美元每百万 token。 */
 export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
 export interface PriceEntry extends Rate { more?: Rate[]; kept?: string }
 export interface Held { name: string; known: boolean; changes: { tier?: string; over?: number; week?: boolean; field: string; old: number | null; new: number | null }[] }
-export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; fetched_ms: number | null; error: Said | null }
+export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; own: Record<string, string> | null; fetched_ms: number | null; error: Said | null }
 export const getModels = () => call<ModelsState>("GET", "state");
 export const getPrices = () => call<Prices>("GET", "prices");
 export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
 export const acceptPrices = (models: string[]) => call<Prices>("POST", "prices/accept", { models });
 export const previewNames = async (name: string, pattern: string) => (await call<{ models: string[] }>("POST", "names/preview", { name, pattern })).models;
-export const tryModel = (channel_id: number, model: string) => call<{ error?: Said | null; duration_ms: number }>("POST", "try", { channel_id, model });
 
 // ---- 渠道，字段照 src/types.rs 的 ChannelView、AccountView 和 LoginStatus
 export type AccountKind = "api_key" | "codex" | "claude" | "client_login";
@@ -305,12 +326,11 @@ export interface Account {
   recent: boolean[];
 }
 export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: Said; manual: boolean }
-export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; hidden_tokens: number | null; latency_ms: number | null; checked_at_ms: number }
+export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; latency_ms: number | null; checked_at_ms: number }
 export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
 export interface Channel {
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
-  own_strategy: Strategy | null; own_sticky: boolean | null; convert: Partial<Record<Protocol, Protocol | "off" | null>>;
-  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
+  own_strategy: Strategy | null; own_sticky: boolean | null;  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   websocket: boolean;
   own_stream_timeout: number | null;
   own_first_timeout: number | null;
@@ -318,19 +338,26 @@ export interface Channel {
 }
 export type LoginWay = "oauth" | "api_key" | "setup_token" | "client";
 export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
-export interface ServerState { revision: number; presets: Preset[]; channels: Channel[] }
+export interface ServerState { revision: number; presets: Preset[]; channels: Channel[]; clients: ClientKey[] }
 export const getState = () => call<ServerState>("GET", "state");
 
 // ---- 整站导入（new-api、sub2api）
-export interface Site { id: number; kind: "new_api" | "sub2api"; base_url: string; user: string; groups: Record<string, number> }
-export interface SiteGroup { name: string; description: string; ratio: number | null; models: string[]; keys: number }
-/** user 空着时 secret 是访问令牌。 */
-export interface SiteLogin { base_url: string; user: string; secret: string; user_id?: number }
-export interface Skipped { group: string; why: Said }
-export interface Synced { disabled: string[]; rekeyed: string[]; deleted_here: string[]; new: string[]; skipped: Skipped[] }
-export const listSites = () => call<{ items: Site[] }>("GET", "sites");
-export const lookSite = (login: SiteLogin) => call<{ kind: Site["kind"]; base_url: string; groups: SiteGroup[] }>("POST", "sites/look", login);
-export const importSite = (login: SiteLogin, groups: string[]) => call<{ id: number | null; channels: Record<string, number>; skipped: Skipped[] }>("POST", "sites/import", { ...login, groups });
+type SiteKind = "new_api" | "sub2api";
+export interface Site { id: number; kind: SiteKind; base_url: string; user: string; groups: Record<string, number>; /** 导过几把密钥。 */ keys: number }
+/** 能导的一把密钥。id 是它在站点上的编号，粘贴来的是第几把。channel 是导进了哪个渠道。能用的也可能有 why：sub2api 没问到模型。 */
+export interface SiteKey { id: number; name: string; key_tail: string; group: string; platform: string; ratio: number | null; models: string[]; channel: number | null; usable: boolean; why: Said | null }
+/** 导过的给编号就行；user 空着时 secret 是访问令牌；keys 是粘贴的密钥，一行一把，可以写“密钥,名称”。 */
+export type SiteSource = { id: number } | { base_url: string; user: string; secret: string; user_id?: number } | { base_url: string; keys: string };
+export interface Importing { done: number; total: number; failed: number }
+export interface Skipped { name: string; why: Said }
+/** 同步停用了哪些：站点上没了的分组，和没了的密钥对应的账号。 */
+export interface Synced { groups: string[]; accounts: { channel: string; id: number; label: string }[] }
+export const listSites = () => call<{ items: Site[]; importing: Importing | null }>("GET", "sites");
+export const stopImport = () => call("POST", "sites/stop");
+/** keyless 是有几个分组没有密钥。粘贴来的不知道是哪种站点，kind 是空的。 */
+export const lookSite = (from: SiteSource) => call<{ kind: SiteKind | null; base_url: string; keys: SiteKey[]; keyless: number }>("POST", "sites/look", from);
+/** 登录来的用 tokens 说导哪几把，粘贴来的只交要导的那几行。几百把要好几分钟，最多等一小时。 */
+export const importSite = (from: SiteSource & { tokens?: number[] }) => call<{ id: number | null; channels: number[]; added: number; skipped: Skipped[] }>("POST", "sites/import", from, undefined, 3_600_000);
 export const syncSite = (id: number) => call<Synced>("POST", `sites/${id}/sync`);
 
 /** 加了、更新了、没加进去的账号。rejected 是第几条和原因，notes 是账号编号和要说的话。 */
@@ -342,12 +369,13 @@ export type LoginStatus = { ticket: string } & (
 export interface NewChannel { name?: string; base_url?: string; keys?: string; discovery?: Discovery; preset?: string; login?: LoginWay; channel?: string }
 export const discover = (base_url: string, key: string) => call<Discovery>("POST", "discover", { base_url, key });
 export const createChannel = (fields: NewChannel) => call<{ id: number; accounts: ImportReport; login?: LoginStatus }>("POST", "upstreams", fields);
-export const deleteChannel = (id: number) => call<unknown>("DELETE", `upstreams/${id}`);
-/** 重新检测接口和模型，再量一次隐藏提示词。hidden_only 只量后面这个。 */
-export const rediscover = (id: number, hidden_only = false, account?: number, model?: string) => call<Channel>("POST", `upstreams/${id}/rediscover`, { hidden_only, account, model });
-export interface Fingerprint { account: number; model: string; valid: number; top: [string, number][]; error: Said | null }
-/** 发 3 个请求让上游报随机数，拿分布和参考库比。记账。 */
-export const fingerprint = (channel_id: number, account_id?: number, model = "") => call<Fingerprint>("POST", "try/fingerprint", { channel_id, account_id, model });
+/** 重新检测接口和模型。 */
+export const rediscover = (id: number) => call<Channel>("POST", `upstreams/${id}/rediscover`);
+/** match 是像它自称的那个模型，mismatch 是不像，unknown 是看不准或参考库里没有，"" 是没有有效样本。 */
+export type Verdict = "match" | "mismatch" | "unknown" | "";
+export interface Fingerprint { account: number; model: string; valid: number; verdict: Verdict; top: [string, number][]; error: Said | null; hidden: HiddenCheck | null }
+/** 测试只有这一种：发 3 个请求让上游报随机数，拿分布和参考库比；hidden 是同时再发一句 hi 量隐藏提示词。都记账。 */
+export const fingerprint = (channel_id: number, account_id?: number, model = "", hidden = true) => call<Fingerprint>("POST", "try", { channel_id, account_id, model, hidden });
 export const addKeys = (id: number, keys: string) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { keys });
 export const addClientLogin = (id: number) => call<ImportReport>("POST", `upstreams/${id}/accounts`, { kind: "client_login" });
 /** content 是登录文件的内容；local 读这台电脑上的登录，只在用户点了以后用。 */
@@ -357,33 +385,22 @@ export const loginStatus = (ticket: string) => call<LoginStatus>("GET", `login/$
 export const deviceLogin = (ticket: string) => call<LoginStatus>("POST", `login/${ticket}/device`);
 export const cancelLogin = (ticket: string) => call<unknown>("DELETE", `login/${ticket}`);
 export const finishLogin = (ticket: string, url: string) => call<LoginStatus>("POST", `login/${ticket}/callback`, { url });
-export const deleteAccount = (id: number) => call<unknown>("DELETE", `accounts/${id}`);
-export const accountAction = (id: number, action: "reset" | "test" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
+export const accountAction = (id: number, action: "reset" | "refresh" | "usage" | "balance" | "reset-credit") => call<{ message?: Said | null; balance?: Balance }>("POST", `accounts/${id}/${action}`);
 /** 账号的凭据原文。不带 value 是查看，带上是改成它。 */
 export const accountSecret = async (id: number, value?: string) => (await call<{ content?: string }>("POST", `accounts/${id}/secret`, { value })).content ?? "";
-export interface Trial { cost_usd: number | null; request_id: number | null; status: number; ttft_ms: number | null; duration_ms: number; model_reported: string | null; text: string; error: Said | null }
-/** 用密钥账号发一句真的话。会计费，也会记进请求。 */
-export const tryChannel = (channel_id: number, account_id?: number, model = "") => call<Trial>("POST", "try", { channel_id, account_id, model });
 
 // ---- 用量和额度（看板、渠道页）
 export type UsageBy = "hour" | "model" | "hour_model" | "upstream" | "account" | "key" | "protocol";
 export interface UsageRow {
   /** 小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
-  requests: number; errors: number; probes: number; usage: Usage;
-  ttft_ms: number | null; tokens_per_s: number | null; cost_usd: number | null; unpriced: number | null;
+  requests: number; errors: number; usage: Usage;
+  ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number; cost_usd: number | null; unpriced: number;
 }
-/** 从 from 到 to（不含，默认到现在），按整点算。 */
+/** 从 from 到 to（不含，默认到现在），按整点算。不含网关自己发的检测和测试。 */
 export const getUsage = (by: UsageBy, from: number, to?: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}${to === undefined ? "" : `&to_ms=${to}`}`);
 /** 从某一刻起的用量，按渠道或账号合并，key 是编号。 */
 export const usageSince = async (by: "upstream" | "account", from: number) => (await getUsage(by, from)).items;
-export interface BoardAccount {
-  id: number; label: string; email: string; key_tail: string; enabled: boolean;
-  kind: "api_key" | "codex" | "claude" | "client_login";
-  status: { state: string };
-  windows: { label: string; used_permille: number; reset_at_ms: number }[];
-}
-export const getAccounts = () => call<{ channels: { id: number; name: string; accounts: BoardAccount[] }[] }>("GET", "state");
 
 /** 网关挂出来的问题，level 是 error、warn、info。最严重的在前。 */
 export interface Banner { code: string; level: string; say: Said; time_ms: number }
@@ -396,7 +413,7 @@ export interface PluginAction { id: string; slot?: string; label: Words; confirm
 export interface Plugin {
   id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: Said | null; warning: Said | null; sha256: string; last_error: Said | null;
   settings: Record<string, unknown> | null;
-  manifest: { name?: Words; about?: Words; off?: Words; edits?: boolean; spends?: boolean; group?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Words }[]; text?: Record<string, Words> };
+  manifest: { name?: Words; about?: Words; off?: Words; edits?: boolean; spends?: boolean; group?: string; icon?: string; setting?: PluginSetting[]; action?: PluginAction[]; view?: { slot: string; label: Words }[]; text?: Record<string, Words> };
 }
 export interface PluginTable { columns: { key: string; kind: string; label: Words; values?: Record<string, Words> }[]; rows: unknown[][]; more?: boolean }
 export interface PluginEvent { time_ms: number; plugin: string; kind: string; title: Said | null; text: Said }
@@ -406,7 +423,7 @@ export interface PluginList { items: Plugin[]; paused: Said | null; events: Plug
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
-  sticky_minutes: number; quota_percent: number; retry_empty: boolean; strategy: Strategy; sticky: boolean; max_tries: number; stream_timeout: number; first_timeout: number;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean; replay_unknown: boolean; strategy: Strategy; sticky: boolean; max_tries: number; stream_timeout: number; first_timeout: number;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
   headers: { enabled: boolean; keep_days: number; unknown_response: "value" | "length"; unknown_request: "value" | "length"; record: string[] };
 }

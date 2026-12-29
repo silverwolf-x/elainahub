@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use elaina_plugin::{
-    Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, clock, hook, op, operation, plugin, task,
+    Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, hook, op, operation, plugin, task,
 };
 use serde_json::{Value as Json, json};
 
@@ -25,8 +25,7 @@ use table::{Rates, Table, Tier, Why, why};
 /// 联不上网时用的那份。
 const EMBEDDED: &str = include_str!("../prices.json");
 
-const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 24 * HOUR_MS;
+const DAY_MS: i64 = 86_400_000;
 /// 价表的日期最多比今天晚几天。时区差一天，电脑的钟再慢一天。
 const AHEAD_DAYS: i64 = 2;
 /// `Tokens::state` 的值。
@@ -66,38 +65,6 @@ fn nano(pico: u128) -> (i64, bool) {
     i64::try_from(nano).map_or((i64::MAX, true), |v| (v, false))
 }
 
-/// 一次尝试要不要计、怎么计。
-struct Bill {
-    channel: u32,
-    account: u32,
-    cost: Option<i64>,
-    price: Option<i64>,
-    state: State,
-}
-
-/// 小时汇总的一格。
-#[derive(Clone, Copy, Default)]
-struct Hour {
-    n: i64,
-    cost: i64,
-    unpriced: i64,
-    unknown: i64,
-    incomplete: i64,
-    estimated: i64,
-}
-
-impl Hour {
-    fn add(&mut self, bill: &Bill, count: i64, estimated: bool) {
-        let one = |state: State| if bill.state == state { count } else { 0 };
-        self.n += count;
-        self.cost = self.cost.saturating_add(bill.cost.unwrap_or(0));
-        self.unpriced += one(State::Unpriced);
-        self.unknown += one(State::Unknown);
-        self.incomplete += one(State::Partial) + one(State::CacheGuessed) + one(State::Capped);
-        self.estimated += if estimated { count } else { 0 };
-    }
-}
-
 struct Cost {
     host: Host,
     manual: Live<Manual>,
@@ -126,27 +93,6 @@ fn fingerprint(model: &str, price: &Price) -> i64 {
         eat(&rate.unwrap_or(u64::MAX).to_le_bytes());
     }
     hash.cast_signed()
-}
-
-/// 加到小时汇总上。清单里写了这几列往上加，所以不用先读旧值；整批回滚时加的也一起撤掉，重写不会多加。
-fn add(view: &RecordView<'_>, bill: &Bill, model: &str, new: Hour, out: &Out) {
-    out.row(
-        "hourly",
-        &[
-            view.time_ms.div_euclid(HOUR_MS).into(),
-            bill.channel.into(),
-            bill.account.into(),
-            model.into(),
-            view.request.client.text().unwrap_or_default().into(),
-            clock::day(clock::local_ms(view.time_ms)).into(),
-            new.n.into(),
-            new.cost.into(),
-            new.unpriced.into(),
-            new.unknown.into(),
-            new.incomplete.into(),
-            new.estimated.into(),
-        ],
-    );
 }
 
 impl Cost {
@@ -228,31 +174,37 @@ impl Cost {
         Ok(id)
     }
 
-    /// `prices` 是这笔账取的那一份手写价和价表：认名字和查价用同一份，中途换表也不会串。
+    /// 算一笔，记一行。`prices` 是这笔账取的那一份手写价和价表：认名字和查价用同一份，中途换表也不会串。
     fn bill(
         &self,
         prices: (&Manual, &Table),
-        model: &str,
+        view: &RecordView<'_>,
+        (seq, channel, model): (u8, u32, &str),
         tokens: &Tokens,
         terms: Terms,
-        blank: Bill,
         out: &Out,
-    ) -> Result<Bill, String> {
-        if tokens.state == MISSING {
-            return Ok(Bill { state: State::Unknown, ..blank });
-        }
-        let Some(price) = find(prices.0, prices.1, blank.channel, model, terms) else {
-            return Ok(Bill { state: State::Unpriced, ..blank });
+    ) -> Result<(), String> {
+        let price = if tokens.state == MISSING { None } else { find(prices.0, prices.1, channel, model, terms) };
+        let (cost, price, state) = match price {
+            None if tokens.state == MISSING => (None, None, State::Unknown),
+            None => (None, None, State::Unpriced),
+            Some(price) => {
+                let (pico, guessed) = charge(tokens, &price.rates);
+                let (cost, capped) = nano(pico);
+                // 价表没有这一档、按标准价算的，和用量不全一样：金额不能当准的。
+                let untiered = price.note.split(", ").any(|part| part.starts_with("no "));
+                let state = match (capped, tokens.state, guessed) {
+                    (true, ..) => State::Capped,
+                    _ if untiered || tokens.state == PARTIAL => State::Partial,
+                    (_, _, true) => State::CacheGuessed,
+                    _ => State::Exact,
+                };
+                (Some(cost), Some(self.price_id(model, &price, terms.time_ms, out)?), state)
+            }
         };
-        let (pico, guessed) = charge(tokens, &price.rates);
-        let (cost, capped) = nano(pico);
-        let state = match (capped, tokens.state, guessed) {
-            (true, ..) => State::Capped,
-            (_, PARTIAL, _) => State::Partial,
-            (_, _, true) => State::CacheGuessed,
-            _ => State::Exact,
-        };
-        Ok(Bill { cost: Some(cost), price: Some(self.price_id(model, &price, terms.time_ms, out)?), state, ..blank })
+        let id = view.request.id;
+        out.row("", &[(id >> 10).into(), id.into(), seq.into(), cost.into(), price.into(), (state as u8).into()]);
+        Ok(())
     }
 
     /// 失败的尝试没报用量就当作没计费。成功却没报用量的，金额未知。
@@ -263,9 +215,9 @@ impl Cost {
         (at, t): (usize, &TryView<'_>),
         model: &str,
         out: &Out,
-    ) -> Result<Option<Bill>, String> {
+    ) -> Result<(), String> {
         if t.tokens.state == MISSING && !(200..300).contains(&t.status) {
-            return Ok(None);
+            return Ok(());
         }
         // 按上游报的档位计价，没报才看请求里写的。
         let tier = [t.tier_reported, t.tier_sent]
@@ -276,20 +228,7 @@ impl Cost {
         let all = n.input.saturating_add(n.cache_read).saturating_add(n.cache_write);
         let context = view.try_context(at).unwrap_or(all);
         let terms = Terms { tier, context, time_ms: view.time_ms, late: view.late() };
-        let blank = Bill { channel: t.channel, account: t.account, cost: None, price: None, state: State::Unknown };
-        let bill = self.bill(prices, model, n, terms, blank, out)?;
-        out.row(
-            "",
-            &[
-                (view.request.id >> 10).into(),
-                view.request.id.into(),
-                t.seq.into(),
-                bill.cost.into(),
-                bill.price.into(),
-                (bill.state as u8).into(),
-            ],
-        );
-        Ok(Some(bill))
+        self.bill(prices, view, (t.seq, t.channel, model), n, terms, out)
     }
 }
 
@@ -320,7 +259,7 @@ impl Plugin for Cost {
             (task::ACTION, Some("prices")) => {
                 let table = self.table.get();
                 let mut all: Json = serde_json::from_str(&table.text).map_err(|e| e.to_string())?;
-                json!({ "updated": &*table.updated, "models": all["models"].take(), "held": all["held"].take() })
+                json!({ "updated": &*table.updated, "models": all["models"].take(), "held": all["held"].take(), "own": &self.manual.get().own })
             }
             _ => return Ok(()),
         };
@@ -349,37 +288,20 @@ impl Plugin for Cost {
         let prices: (&Manual, &Table) = (&manual, &table);
         if view.detail_lost > 0 {
             let model = view.request.model.text().unwrap_or_default();
-            let blank =
-                Bill { channel: view.channel, account: view.account, cost: None, price: None, state: State::Unknown };
             // 合起来的用量超过长上下文的门槛，不说明单个请求超过。档位也不知道。都按标准价。
             let terms = Terms { tier: Tier::Standard, context: 0, time_ms: view.time_ms, late: view.late() };
-            let bill = self.bill(prices, model, &view.tokens, terms, blank, out)?;
-            let mut hour = Hour::default();
-            hour.add(&bill, view.detail_lost.into(), true);
-            add(view, &bill, model, hour, out);
-            return Ok(());
+            return self.bill(prices, view, (0, view.channel, model), &view.tokens, terms, out);
         }
         if !matches!(view.request.operation, operation::GENERATE | operation::COMPACT) {
             return Ok(());
         }
-        let mut hours: Vec<(Bill, &str, Hour)> = Vec::new();
-        for (at, t) in view.tries.items().iter().enumerate() {
+        view.tries.items().iter().enumerate().try_for_each(|(at, t)| {
             // 按官方名计价。用户给中转的写法单独定过价就照他的；官方名没有价（用户自己起的名字）就看原来的写法。
             let sent = t.model_sent.text().unwrap_or_default();
             let official = view.try_official(at).filter(|_| !manual.has(t.channel, sent));
             let model = official.filter(|name| priced(&manual, &table, t.channel, name)).unwrap_or(sent);
-            let Some(bill) = self.attempt(prices, view, (at, t), model, out)? else { continue };
-            let same = |b: &Bill, m: &str| (b.channel, b.account, m) == (bill.channel, bill.account, model);
-            if let Some(at) = hours.iter().position(|(b, m, _)| same(b, m)) {
-                hours[at].2.add(&bill, 1, false);
-            } else {
-                let mut hour = Hour::default();
-                hour.add(&bill, 1, false);
-                hours.push((bill, model, hour));
-            }
-        }
-        hours.iter().for_each(|(bill, model, hour)| add(view, bill, model, *hour, out));
-        Ok(())
+            self.attempt(prices, view, (at, t), model, out)
+        })
     }
 }
 

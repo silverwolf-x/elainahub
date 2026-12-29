@@ -13,7 +13,7 @@
 
 同一个官方渠道里两类账号可以混用，按账号优先级接力。网关里存着的 Codex 和 Claude 登录账号给任何客户端用（用户要求）：后端分别只有 Responses 和 Messages，别家协议走转换，非流式由网关收完再合成。正文要求写在预设的 `[forced]`（对照表见卡 11），身份头和身份提示词不补不改。
 
-`claude setup-token` 的长期令牌按 OAuth 令牌发送（`Authorization: Bearer` 加 `anthropic-beta: oauth-2025-04-20`），不刷新、不查用量；上游回 401 时账号停下，提示重新生成。官方文档见 <https://code.claude.com/docs/en/authentication>（本机打不开该域名，发送方式按现有 OAuth 账号的做法，未对官方实测）。
+`claude setup-token` 的长期令牌按 OAuth 令牌发送（`Authorization: Bearer` 加 `anthropic-beta: oauth-2025-04-20`），不刷新，也没有用量接口。额度从回答的响应头里读：平时靠真实请求，启动后还不知道额度时自动发一句 hi（最便宜的官方型号，最多 1 个 token；额度不存盘，所以每次重启会再发一次），之后手动刷新才再发；上游回 401 时账号停下，提示重新生成。官方文档见 <https://code.claude.com/docs/en/authentication>（本机打不开该域名，发送方式按现有 OAuth 账号的做法，未对官方实测）。
 
 粘贴密钥时按前缀认（只对官方渠道）：`sk-ant-oat` 是长期令牌，`sk-ant-ort` 是刷新令牌（拒收），`sk-proj-`、`sk-svcacct-` 是 OpenAI；`sk-ant-` 开头但不足 80 个字符当作少粘了一截。前缀和长度没有官方文档。
 

@@ -13,28 +13,26 @@ use crate::forward::scan::class_name;
 use crate::now_ms;
 use crate::routing::rules::describe;
 use crate::said::Said;
-use crate::store::cost::CostState;
+use crate::store::cost::{self, Cost, CostState, NANO};
 use crate::store::redact::HeaderList;
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
-    Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestQuery, RequestTotals, RequestView,
-    StorageView, Transport, TryView, Usage, UsageBy, UsageRow, UsageState,
+    Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
+    RequestView, ResultFilter, StorageView, Transport, TransportFilter, TryView, Usage, UsageBy, UsageRow, UsageState,
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
-const LIST: &str = "SELECT r.id, r.protocol, r.channel, r.model, r.reported, r.mismatch, r.status, r.attempts, r.stream,
-    r.outcome, r.gw_us, r.ttft_ms, r.duration_ms, r.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
-    r.in_cache_write_1h, r.out_tokens, r.out_reasoning, r.plugin, r.origin, r.key, r.client, r.channel_id,
-    r.account_id, r.account, a.model_sent, a.protocol, r.transport, r.effort, r.effort_sent, r.tier, r.tier_used, r.session,
-    r.class, r.compact, r.compact_before, r.compact_out, CASE WHEN r.compact IS NULL THEN NULL ELSE (
+/// 一条请求在列表里的样子，按编号取。压缩后多大，看同一个会话里下一条正常的主对话。
+const ONE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mismatch, r.status, i.attempts, r.stream,
+    r.outcome, i.gw_us, r.ttft_ms, r.duration_ms, i.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
+    r.in_cache_write_1h, r.out_tokens, r.out_reasoning, i.plugin, r.origin, r.key, r.client, r.channel_id,
+    r.account_id, i.account, r.sent, i.sent_protocol, i.transport, r.effort, i.effort_sent, i.tier, i.tier_used,
+    r.session, r.class, r.compact, r.compact_before, i.compact_out, CASE WHEN r.compact IS NULL THEN NULL ELSE (
         SELECT n.in_uncached + n.in_cache_read + n.in_cache_write
             - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
-            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, a.upstream_ws
-    FROM request r LEFT JOIN attempt a ON a.request_id = r.id AND a.seq = r.attempts";
-/// `r` 是该计价的请求：生成或压缩，并且有一次尝试报了用量或成功了。和 `cost.rs` 的口径相同。
-const PRICED: &str = "r.operation IN (0, 2) AND EXISTS (SELECT 1 FROM attempt a WHERE a.request_id = r.id
-    AND (a.usage_state <> 2 OR a.status BETWEEN 200 AND 299))";
+            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws, r.cost_nano, r.cost_state
+    FROM request r JOIN request_info i ON i.id = r.id WHERE r.id = ?1";
 
 /// 占用的一类。`bytes` 的算法见 docs/plans/91-backend-backlog.md。
 #[derive(Serialize)]
@@ -78,11 +76,6 @@ fn maybe_text(row: &Stmt<'_>, at: i32) -> Option<String> {
 /// 库里存的一句 `Said`。空的还是空串。
 pub(super) fn said(text: String) -> serde_json::Value {
     serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
-}
-
-/// 数据库算的平均值。一行都没有时为空。
-fn mean(row: &Stmt<'_>, at: i32) -> Option<u32> {
-    if let Value::Real(v) = row.column(at) { Some(v.round() as u32) } else { None }
 }
 
 /// 界面和 `result` 参数的写法。
@@ -191,17 +184,22 @@ fn compact(row: &Stmt<'_>, at: i32) -> Option<Compact> {
     Some(Compact { kind, before: small(row, at + 1), out: small(row, at + 2), after })
 }
 
-fn view(row: &Stmt<'_>) -> RequestView {
+/// `priced` 是花费插件开着。关掉就不显示花费。
+fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
+    let model = row.text(3);
+    let attempts: u8 = small(row, 7);
+    let sent = maybe_text(row, 27).unwrap_or_else(|| if attempts > 0 { model.clone() } else { String::new() });
+    let cost = if priced { cost::cost(row, 41) } else { Cost::default() };
     RequestView {
         id: small(row, 0),
         time_ms: row.int(0) >> 10,
         protocol: protocol(row, 1).unwrap_or(Protocol::Chat),
         channel: row.text(2),
-        model: row.text(3),
+        model,
         reported_model: row.text(4),
         model_mismatch: row.int(5) != 0,
         status: small(row, 6),
-        attempts: small(row, 7),
+        attempts,
         stream: row.int(8) != 0,
         aborted: [outcome::CANCELED, outcome::INCOMPLETE].map(i64::from).contains(&row.int(9)),
         gw_us: small(row, 10),
@@ -219,7 +217,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         channel_id: small(row, 24),
         account_id: small(row, 25),
         account: row.text(26),
-        upstream_model: row.text(27),
+        upstream_model: sent,
         upstream_protocol: protocol(row, 28),
         transport: (!row.is_null(29)).then(|| if row.int(29) == 1 { Transport::Sse } else { Transport::Http }),
         effort: maybe_text(row, 30),
@@ -227,9 +225,8 @@ fn view(row: &Stmt<'_>) -> RequestView {
         tier: maybe_text(row, 32),
         tier_used: maybe_text(row, 33),
         session: (!row.is_null(34)).then(|| format!("{:016x}", row.int(34))),
-        cost_usd: None,
-        cost_state: CostState::Off,
-        cost_pending: false,
+        cost_usd: cost.usd(),
+        cost_state: cost.state,
         upstream_ws: row.int(40) != 0,
     }
 }
@@ -246,141 +243,218 @@ fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<Vec<(u8, [HeaderLi
     Ok(out)
 }
 
-/// 拼出 WHERE 后面的条件和它们的参数。值只走绑定。
-fn conditions<'q>(db: &Db, q: &'q RequestQuery, outcomes: &[u8]) -> Result<(String, Vec<Value<'q>>), DbError> {
+/// 一段 SQL 条件和它的参数。值只走绑定，不拼进句子。
+struct Filter {
+    sql: String,
+    values: Vec<Bound>,
+}
+
+/// 参数的值，自己带着文字。
+#[derive(Clone)]
+enum Bound {
+    Int(i64),
+    Text(String),
+}
+
+impl Bound {
+    fn value(&self) -> Value<'_> {
+        match self {
+            Bound::Int(v) => Value::Int(*v),
+            Bound::Text(v) => Value::Text(v),
+        }
+    }
+}
+
+impl Filter {
+    fn and(&mut self, clause: &str, values: impl IntoIterator<Item = Bound>) {
+        self.sql.push_str(" AND ");
+        self.sql.push_str(clause);
+        self.values.extend(values);
+    }
+
+    fn values(&self) -> Vec<Value<'_>> {
+        self.values.iter().map(Bound::value).collect()
+    }
+}
+
+/// 搜索的字对得上哪些：模型名、渠道名、账号名、报错，会话编号的开头，或整个请求编号。
+/// 名字和报错各查一次小表，每条请求只比模型名和编号。
+fn words(filter: &mut Filter, q: &str) {
+    let like: String = q.chars().flat_map(|c| [Some('\\').filter(|_| "%_\\".contains(c)), Some(c)]).flatten().collect();
+    let like = Bound::Text(format!("%{like}%"));
+    let mut any = String::from(
+        r"r.model LIKE ? ESCAPE '\' OR r.sent LIKE ? ESCAPE '\'
+        OR r.channel_id IN (SELECT id FROM label WHERE kind = 0 AND name LIKE ? ESCAPE '\')
+        OR r.account_id IN (SELECT id FROM label WHERE kind = 1 AND name LIKE ? ESCAPE '\')
+        OR r.id IN (SELECT id FROM request_info WHERE error IS NOT NULL AND error LIKE ? ESCAPE '\')",
+    );
+    let mut values = vec![like; 5];
+    let hex = (6..=16).contains(&q.len()) && q.bytes().all(|b| b.is_ascii_hexdigit());
+    if hex && let Ok(start) = u64::from_str_radix(q, 16) {
+        // 开头相同的编号连成一段。位模式不变地存成有符号数，这一段仍然连着。
+        let rest = 64 - 4 * q.len() as u32;
+        let low = start << rest;
+        let high = low | ((1u64 << rest) - 1);
+        any.push_str(" OR r.session BETWEEN ? AND ?");
+        values.extend([Bound::Int(low as i64), Bound::Int(high as i64)]);
+    }
+    if q.len() >= 13 && let Ok(id) = q.parse() {
+        any.push_str(" OR r.id = ?");
+        values.push(Bound::Int(id));
+    }
+    filter.and(&format!("({any})"), values);
+}
+
+/// 没有成功的，含取消、空响应和不完整。和小时汇总用的 `super::failed` 是同一个口径。三列都不会是 NULL。
+const FAILED: &str = "(r.outcome <> 0 OR r.status = 0 OR r.status >= 400)";
+/// 最后一次尝试走上游 WebSocket 的。条件要和 `writer::open` 里的部分索引一字不差，才用得上它。
+const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
+
+fn conditions(q: &RequestQuery, priced: bool) -> Filter {
     // 边答边压的是主对话，按压缩筛时也要有它。
     let kind = if q.class == Some(class::COMPACTION) { "r.compact IS NOT NULL AND ? >= 0" } else { "r.class = ?" };
-    let number = |v: Option<i64>| v.map(Value::Int);
+    let number = |v: Option<i64>| v.map(Bound::Int);
+    let text = |v: &Option<String>| v.clone().map(Bound::Text);
     let time = |ms: i64| id_at(ms.min(i64::MAX >> 10));
     let given = [
-        ("r.id < ?", number(q.before.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))),
-        ("r.channel_id = ?", number(q.channel.map(i64::from))),
-        ("r.account_id = ?", number(q.account.map(i64::from))),
-        ("r.client = ?", q.client.as_deref().map(Value::Text)),
-        ("r.model = ?", q.model.as_deref().map(Value::Text)),
         ("r.id >= ?", number(q.since.map(time))),
         ("r.id < ?", number(q.until.map(time))),
+        ("r.id <= ?", number(q.upto.map(|id| i64::try_from(id).unwrap_or(i64::MAX)))),
+        ("r.channel_id = ?", number(q.channel.map(i64::from))),
+        ("r.account_id = ?", number(q.account.map(i64::from))),
+        ("r.client = ?", text(&q.client)),
         ("r.protocol = ?", number(q.protocol.map(|p| p as i64))),
-        ("r.stream = ?", number(q.stream.map(i64::from))),
-        ("r.effort = ?", q.effort.as_deref().map(Value::Text)),
+        ("r.status = ?", number(q.status.map(i64::from))),
+        ("r.effort = ?", text(&q.effort)),
         (kind, number(q.class.map(i64::from))),
         ("r.session = ?", number(q.session.map(|v| v as i64))),
-        ("r.key = ?", q.key.as_deref().map(Value::Text)),
-        (
-            "instr(lower(r.model || char(10) || coalesce(r.error, '')), lower(?)) > 0",
-            q.q.as_deref().map(Value::Text),
-        ),
-        ("r.origin = ?", q.origin.as_deref().filter(|o| *o != "external").map(Value::Text)),
+        ("r.key = ?", text(&q.key)),
+        ("r.origin = ?", text(&q.origin).filter(|_| q.origin.as_deref() != Some("external"))),
     ];
-    let mut sql = String::from("1");
-    let mut values = Vec::new();
-    if !outcomes.is_empty() {
-        // 带上 <> 0 才用得到 request_outcome 索引。
-        if !outcomes.contains(&outcome::OK) {
-            sql.push_str(" AND r.outcome <> 0");
-        }
-        sql.push_str(&format!(" AND r.outcome IN ({})", vec!["?"; outcomes.len()].join(",")));
-        values.extend(outcomes.iter().map(|one| Value::Int((*one).into())));
-    }
+    let mut filter = Filter { sql: String::from("1"), values: Vec::new() };
     for (clause, value) in given {
         if let Some(value) = value {
-            sql.push_str(" AND ");
-            sql.push_str(clause);
-            values.push(value);
+            filter.and(clause, [value]);
         }
+    }
+    match q.result {
+        None => {}
+        Some(ResultFilter::Ok) => filter.and(&format!("NOT {FAILED}"), []),
+        Some(ResultFilter::Error) => filter.and(FAILED, []),
+        Some(ResultFilter::Only(code)) => filter.and("r.outcome = ?", [Bound::Int(code.into())]),
+    }
+    match q.transport {
+        None => {}
+        Some(TransportFilter::Ws) => filter.and(&format!("r.id IN {WS}"), []),
+        Some(TransportFilter::Stream) => filter.and(&format!("r.stream <> 0 AND r.id NOT IN {WS}"), []),
+        Some(TransportFilter::Sync) => filter.and(&format!("r.stream = 0 AND r.id NOT IN {WS}"), []),
+    }
+    if !q.models.is_empty() {
+        let names = q.models.iter().cloned().map(Bound::Text);
+        let n = vec!["?"; q.models.len()].join(",");
+        filter.and(&format!("(r.model IN ({n}) OR r.sent IN ({n}))"), names.clone().chain(names));
     }
     if q.origin.as_deref() == Some("external") {
-        sql.push_str(" AND r.origin NOT IN ('probe','hidden','test')");
+        filter.and("r.origin NOT IN ('probe','hidden','test')", []);
     }
     if q.unpriced {
-        // 和 `totals` 的 `cost_unknown` 同一个口径。没有花费表就一条也不算。
-        if has_costs(db)? {
-            sql.push_str(&format!(
-                " AND NOT EXISTS (SELECT 1 FROM ft_cost c WHERE c.time_ms = (r.id >> 10) AND c.request_id = r.id
-                 AND c.cost_nano IS NOT NULL) AND {PRICED}"
-            ));
-        } else {
-            sql.push_str(" AND 0");
+        // 没开花费插件就没有“没算出价钱”这回事。
+        filter.and(if priced { "r.cost_nano IS NULL" } else { "0" }, []);
+    }
+    if let Some(q) = &q.q {
+        words(&mut filter, q);
+    }
+    filter
+}
+
+/// 排序用的列。
+fn sort_key(sort: RequestSort) -> &'static str {
+    match sort {
+        RequestSort::Time => "r.id",
+        RequestSort::Input => "(r.in_uncached + r.in_cache_read + r.in_cache_write)",
+        RequestSort::Output => "r.out_tokens",
+        // 没有输入时除以 0，得 NULL。
+        RequestSort::CacheRate => "(r.in_cache_read * 1.0 / (r.in_uncached + r.in_cache_read + r.in_cache_write))",
+        RequestSort::Cost => "r.cost_nano",
+        RequestSort::Duration => "r.duration_ms",
+        RequestSort::Ttft => "r.ttft_ms",
+    }
+}
+
+/// 一页。先在 `request` 上挑出编号，再按编号取要显示的。没有数的排最后，一样的新的在前。
+fn search(db: &Db, q: &RequestQuery, priced: bool) -> Result<Vec<RequestView>, DbError> {
+    let mut filter = conditions(q, priced);
+    let key = sort_key(q.sort);
+    let way = if q.asc { "ASC" } else { "DESC" };
+    let order = if q.sort == RequestSort::Time { format!("r.id {way}") } else { format!("{key} IS NULL, {key} {way}, r.id DESC") };
+    filter.values.extend([Bound::Int(i64::try_from(q.limit).unwrap_or(i64::MAX)), Bound::Int(q.offset.into())]);
+    let sql = format!("SELECT r.id FROM request r WHERE {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
+    let ids = db.rows(&sql, &filter.values(), |r| r.int(0))?;
+    let mut one = db.prepare(ONE)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        one.bind(1, Value::Int(id))?;
+        // 两次查询之间可能被清理掉了。
+        if one.step()? {
+            out.push(view(&one, priced));
         }
+        one.reset();
     }
-    Ok((sql, values))
-}
-
-/// 插件开过才有这张表，`ft_cost_hourly` 最后建。
-fn has_costs(db: &Db) -> Result<bool, DbError> {
-    Ok(db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_hourly'", &[])? > 0)
-}
-
-/// 每种结果各走一次索引再合并：一条 `IN` 会把命中的全排一遍序。
-fn search(db: &Db, q: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
-    let any: Option<&[u8]> = q.outcomes.is_empty().then_some(&[]);
-    let mut out = Vec::new();
-    for outcomes in q.outcomes.chunks(1).chain(any) {
-        let (filter, mut values) = conditions(db, q, outcomes)?;
-        values.push(Value::Int(i64::try_from(q.limit).unwrap_or(i64::MAX)));
-        out.extend(db.rows(&format!("{LIST} WHERE {filter} ORDER BY r.id DESC LIMIT ?"), &values, view)?);
-    }
-    out.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
-    out.truncate(q.limit);
     Ok(out)
 }
 
 fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbError> {
-    let (filter, values) = conditions(db, q, &q.outcomes)?;
-    let priced = priced && has_costs(db)?;
-    let cost = if priced {
-        "(SELECT sum(c.cost_nano) FROM ft_cost c WHERE c.time_ms = (r.id >> 10) AND c.request_id = r.id)"
-    } else {
-        "NULL"
-    };
+    let filter = conditions(q, priced);
     let sql = format!(
-        "SELECT count(*), sum(outcome <> 0 OR status = 0 OR status >= 400), sum(in_uncached), sum(in_cache_read),
-         sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), avg(ttft_ms),
-         avg(duration_ms), min(id) >> 10, max(id) >> 10, count(cost), total(cost), sum(cost IS NULL AND {PRICED}),
-         sum(compact IS NOT NULL), total(CASE WHEN compact IS NOT NULL THEN cost END)
-         FROM (SELECT r.*, {cost} AS cost FROM request r WHERE {filter}) r"
+        "SELECT count(*), sum({FAILED}), sum(in_uncached), sum(in_cache_read),
+         sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), sum(ttft_ms), count(ttft_ms),
+         sum(duration_ms), min(id) >> 10, max(id) >> 10, total(cost_nano), count(*) - count(cost_nano),
+         count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
+         count(CASE WHEN cost_state = {PARTIAL} THEN 1 END)
+         FROM request r WHERE {}",
+        filter.sql,
+        PARTIAL = CostState::Partial as i64
     );
     let row = |r: &Stmt<'_>| {
-        let usage = usage(r, 2);
-        let input = usage.input + usage.cache_read + usage.cache_write;
-        let (known, unknown): (u64, u64) = (small(r, 12), small(r, 14));
-        let sum = |at| if let Value::Real(v) = r.column(at) { v / 1e9 } else { 0.0 };
-        let costs = priced && (known > 0 || unknown == 0);
+        let (count, unknown): (u64, u64) = (small(r, 0), small(r, 14));
+        let known = priced && (count > unknown || count == 0);
         RequestTotals {
-            count: small(r, 0),
+            count,
             failed: small(r, 1),
-            usage,
-            cache_rate: (input > 0).then(|| usage.cache_read as f64 / input as f64),
-            cost_usd: costs.then(|| sum(13)),
+            usage: usage(r, 2),
+            ttft_sum_ms: small(r, 8),
+            ttft_n: small(r, 9),
+            duration_sum_ms: small(r, 10),
+            first_ms: (!r.is_null(11)).then(|| r.int(11)),
+            last_ms: (!r.is_null(12)).then(|| r.int(12)),
+            cost_usd: known.then(|| cost::real(r, 13) / NANO),
             cost_unknown: priced.then_some(unknown),
+            cost_partial: priced.then(|| small(r, 17)),
             compactions: small(r, 15),
-            compaction_cost_usd: costs.then(|| sum(16)),
-            ttft_ms: mean(r, 8),
-            duration_ms: mean(r, 9),
-            first_ms: (!r.is_null(10)).then(|| r.int(10)),
-            last_ms: (!r.is_null(11)).then(|| r.int(11)),
+            compaction_cost_usd: known.then(|| cost::real(r, 16) / NANO),
             account_changes: None,
         }
     };
-    let mut all = db.rows(&sql, &values, row)?.pop().unwrap_or_default();
+    let mut all = db.rows(&sql, &filter.values(), row)?.pop().unwrap_or_default();
     if q.session.is_some() {
         // 没有选出账号的不算换过。
         let sql = format!(
             "SELECT count(*) FROM (SELECT r.account_id AS now, lag(r.account_id) OVER (ORDER BY r.id) AS old
-             FROM request r WHERE {filter} AND r.account_id <> 0) WHERE now <> old"
+             FROM request r WHERE {} AND r.account_id <> 0) WHERE now <> old",
+            filter.sql
         );
-        all.account_changes = u64::try_from(db.int(&sql, &values)?).ok();
+        all.account_changes = u64::try_from(db.int(&sql, &filter.values())?).ok();
     }
     Ok(all)
 }
 
-fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
+fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbError> {
     let key = i64::try_from(id).unwrap_or(i64::MAX);
-    let mut views = db.rows(&format!("{LIST} WHERE r.id = ?1"), &[Value::Int(key)], view)?;
+    let mut views = db.rows(ONE, &[Value::Int(key)], |r| view(r, priced))?;
     let Some(view) = views.pop() else { return Ok(None) };
     let mut all: HashMap<u8, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
-        "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
+        "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request_info WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
          a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error FROM attempt a
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
@@ -421,7 +495,8 @@ fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     })?;
     let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();
     let mut rest =
-        db.prepare("SELECT operation, agent, outcome, body_bytes, skipped FROM request WHERE id = ?1")?;
+        db.prepare("SELECT r.operation, i.agent, r.outcome, i.body_bytes, i.skipped
+            FROM request r JOIN request_info i ON i.id = r.id WHERE r.id = ?1")?;
     rest.bind(1, Value::Int(key))?;
     if !rest.step()? {
         // 两次查询之间被清理掉了。
@@ -446,31 +521,29 @@ fn usage_rows(
     db: &Db,
     by: UsageBy,
     (from_ms, to_ms): (i64, i64),
+    own: bool,
     rename: &dyn Fn(String) -> String,
+    priced: bool,
 ) -> Result<Vec<UsageRow>, DbError> {
     let ((key, name), group) = (by.columns(), by.group());
     let sql = format!(
-        "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err - n_probe_err), sum(n_no_detail), sum(in_uncached),
-         sum(in_cache_read), sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning),
-         sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), sum(gw_sum_us), sum(gw_n),
-         sum(n_probe) FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 GROUP BY {group} ORDER BY {group}"
+        "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_unpriced), {},
+         sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), total(cost_nano)
+         FROM usage_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3 GROUP BY {group} ORDER BY {group}",
+        TOKENS.split(", ").map(|column| format!("sum({column})")).collect::<Vec<_>>().join(", ")
     );
-    let hours = [Value::Int(from_ms.div_euclid(HOUR_MS)), Value::Int(to_ms.div_euclid(HOUR_MS))];
-    let found = db.rows(&sql, &hours, |r| {
+    let which = [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()].map(Value::Int);
+    let found = db.rows(&sql, &which, |r| {
         let sums = Hour {
             n: small(r, 2),
             errors: small(r, 3),
-            no_detail: small(r, 4),
+            unpriced: small(r, 4),
             usage: usage(r, 5),
             ttft_sum: small(r, 11),
             ttft_n: small(r, 12),
             gen_ms: small(r, 13),
             gen_tokens: small(r, 14),
-            gw_sum: small(r, 15),
-            gw_n: small(r, 16),
-            probes: small(r, 17),
-            // `errors` 在 SQL 里已经扣掉了探测失败。
-            probe_errors: 0,
+            cost: cost::real(r, 15) as i64,
         };
         let (id, key, name) = by.merged(r.text(0), r.text(1), rename);
         (id, key, name, sums)
@@ -485,19 +558,18 @@ fn usage_rows(
             all.push((key, name, sums));
         }
     }
-    let mean = |sum: u64, n: u64| sum.checked_div(n).and_then(|v| u32::try_from(v).ok());
     let row = |(key, name, sums): (String, String, Hour)| UsageRow {
         key,
         name,
         requests: sums.n,
         errors: sums.errors,
-        probes: sums.probes,
-        no_detail: sums.no_detail,
         usage: sums.usage,
-        ttft_ms: mean(sums.ttft_sum, sums.ttft_n),
-        tokens_per_s: (sums.gen_ms > 0).then_some(sums.gen_tokens as f64 * 1000.0 / sums.gen_ms as f64),
-        gw_us: mean(sums.gw_sum, sums.gw_n),
-        ..UsageRow::default()
+        ttft_sum_ms: sums.ttft_sum,
+        ttft_n: sums.ttft_n,
+        gen_ms: sums.gen_ms,
+        gen_tokens: sums.gen_tokens,
+        cost_usd: (priced && sums.n > sums.unpriced).then_some(sums.cost as f64 / NANO),
+        unpriced: priced.then_some(sums.unpriced),
     };
     Ok(all.into_iter().map(row).collect())
 }
@@ -537,29 +609,43 @@ fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
 }
 
 impl Store {
-    /// 新的在前。只按时间、渠道、账号、密钥、模型、会话、失败的结果之一筛是 O(log n + limit)；
-    /// 再加别的条件，要往回扫这一项和时间范围里的记录。
-    pub fn search(&self, query: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
-        self.read(|db| search(db, query))
+    /// 一页请求，顺序和起点见 `RequestQuery`。按时间排时走主键，O(offset + limit + 没筛中的)；按别的列排要扫一遍
+    /// 筛出来的 k 条，O(k log(offset + limit))。`priced` 是花费插件开着，下同。
+    pub fn search(&self, query: &RequestQuery, priced: bool) -> Result<Vec<RequestView>, DbError> {
+        self.read(|db| search(db, query, priced))
     }
 
-    /// 全部符合条件的合计。`priced` 是计价插件开着。O(k log n)，k 是上面说的要扫的记录数；空间 O(1)，按会话筛时 O(k)。
+    /// 全部符合条件的合计，不管翻到哪一页。扫一遍窄表里的 k 条，O(k)；空间 O(1)，按会话筛时 O(k)。
     pub fn totals(&self, query: &RequestQuery, priced: bool) -> Result<RequestTotals, DbError> {
         self.read(|db| totals(db, query, priced))
     }
 
-    pub fn detail(&self, id: u64) -> Result<Option<RequestDetail>, DbError> {
-        self.read(|db| detail(db, id))
+    pub fn detail(&self, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbError> {
+        self.read(|db| detail(db, id, priced))
     }
 
-    /// 小时汇总。`rename` 之后同名的并成一行。O(时间段内的汇总行数)。
+    /// 发给过上游的模型名。O(小时汇总的行数)。
+    pub fn models(&self) -> Result<Vec<String>, DbError> {
+        self.read(|db| db.rows("SELECT DISTINCT model FROM usage_hourly ORDER BY model", &[], |r| r.text(0)))
+    }
+
+    /// 来过的客户端程序。O(请求数)。
+    pub fn clients(&self) -> Result<Vec<String>, DbError> {
+        let sql = "SELECT DISTINCT client FROM request WHERE client <> '' ORDER BY client";
+        self.read(|db| db.rows(sql, &[], |r| r.text(0)))
+    }
+
+    /// 小时汇总。`own` 是只看网关自己发的（检测和测试），否则只看别人发的。`rename` 之后同名的并成一行。
+    /// O(时间段内的汇总行数)。
     pub fn usage(
         &self,
         by: UsageBy,
         range: (i64, i64),
+        own: bool,
         rename: &dyn Fn(String) -> String,
+        priced: bool,
     ) -> Result<Vec<UsageRow>, DbError> {
-        self.read(|db| usage_rows(db, by, range, rename))
+        self.read(|db| usage_rows(db, by, range, own, rename, priced))
     }
 
     /// 各类各占多少字节。要扫一遍头和正文、列一遍数据目录，只在打开存储页时调。O(头和正文的行数 + 文件数)。
@@ -634,6 +720,7 @@ impl Store {
                     tx.run("DELETE FROM headers", &[])?;
                     if all {
                         tx.run("DELETE FROM attempt", &[])?;
+                        tx.run("DELETE FROM request_info", &[])?;
                         tx.run("DELETE FROM request", &[])?;
                     }
                     Ok(())

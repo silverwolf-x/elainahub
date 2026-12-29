@@ -248,7 +248,7 @@ tests/          公开接口测试
 
 ### 11.1 渠道
 
-用户给一个 Base URL，`src/channels/discover.rs` 探测端点和模型，结果缓存在 `discovery.json`，手写的 `endpoints` 和 `models` 优先。new-api 和 sub2api 站点可整站导入（`src/channels/sites.rs`，配置 `[[site]]`）。
+用户给一个 Base URL，`src/channels/discover.rs` 探测端点和模型，结果缓存在 `discovery.json`，手写的 `endpoints` 和 `models` 优先。new-api 和 sub2api 站点上已有的密钥可以导成渠道（`src/channels/sites.rs`，配置 `[[site]]`），也可以粘贴密钥不登录。对站点只读。同一分组的密钥放进一个渠道；先把明文读齐，再把站点和渠道一次写进配置；同时只许一个导入，能停止，导过的站点能接着导。只有登录账号的渠道没有东西可探测，页面上按账号种类给出官方接口。
 
 ### 11.2 凭据来源
 
@@ -260,7 +260,7 @@ API 密钥；Codex 和 Claude 账号登录（`src/accounts/oauth.rs`，自动刷
 
 ## 12. 协议转换
 
-插件 `translate`。清单的 `converts` 列出支持的方向，每对只能有一个插件管；渠道的 `convert` 可按客户端协议指定上游协议或不接。转不了按 R14 换账号。签名、推理回传、自定义工具、缓存断点和丢失报告见 [plans/12](plans/12-translate-parts.md)。
+插件 `translate`。清单的 `converts` 列出支持的方向，每对只能有一个插件管。渠道有客户端用的接口就原样转发，没有才挑一个转换；渠道的 `endpoints` 写 `off` 可以关掉一个接口。转不了按 R14 换账号。签名、推理回传、自定义工具、缓存断点和丢失报告见 [plans/12](plans/12-translate-parts.md)。
 
 ## 13. 往返头记录
 
@@ -329,11 +329,11 @@ API 密钥；Codex 和 Claude 账号登录（`src/accounts/oauth.rs`，自动刷
 
 ## 16. 配置
 
-TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/read.rs`，默认值在 `src/config/mod.rs`，不认识的键报错并给行号。顶层节：`server`、`window`、`storage`、`update`、`headers`、`client`、`site`、`upstream`、`model`、`name`、`feature`。密钥只写引用 `secret:名字`。手改文件会被发现并载入。规则见 [plans/16](plans/16-config-storage.md)。
+TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/read.rs`，默认值在 `src/config/mod.rs`，不认识的键不生效，其余照常，横幅里列出行号和键名；值写错则整份不生效，沿用上一份。接口不能写进新的不认识的键。顶层节：`server`、`window`、`storage`、`update`、`headers`、`client`、`site`、`upstream`、`model`、`name`、`feature`。密钥只写引用 `secret:名字`。手改文件会被发现并载入。规则见 [plans/16](plans/16-config-storage.md)。
 
 ## 17. 存储
 
-`telemetry.db` 用系统的 SQLite。主要的表：`request`、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `src/store/writer.rs`。版本记在 `PRAGMA user_version`，版本不同或损坏的库改名后另建，不迁移。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
+`telemetry.db` 用系统的 SQLite。主要的表：`request`（筛选、排序和合计要用的列）、`request_info`（显示时才读的）、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `src/store/writer.rs`。版本记在 `PRAGMA user_version`，版本不同或损坏的库改名后另建，不迁移。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
 
 ## 18. 价格与费用
 
@@ -341,9 +341,9 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 
 ## 19. 管理接口与界面
 
-接口前缀 `/api/`，请求头 `x-elaina-admin` 带管理令牌（每次启动随机生成）。路由全部列在 `src/admin/mod.rs` 的 `dispatch`：状态和配置、站点、渠道和账号、登录、客户端密钥、更新、请求、用量、对比、事实和结论、存储、价格、插件；另有 `/api/live` 实时推送。请求和用量接口的字段见 [plans/91](plans/91-backend-backlog.md)。
+接口前缀 `/api/`，请求头 `x-elaina-admin` 带管理令牌（每次启动随机生成）。只有换票和登录页用的 `/api/session`、`/api/session/open` 不要令牌（见 [plans/107](plans/107-sign-in-page.md)）。路由全部列在 `src/admin/mod.rs` 的 `dispatch`：状态和配置、站点、渠道和账号、登录、客户端密钥、更新、请求、用量、对比、事实和结论、存储、价格、插件；另有 `/api/live` 实时推送。请求和用量接口的字段见 [plans/91](plans/91-backend-backlog.md)，请求的翻页（`offset`、`upto`）和筛选见 [plans/105](plans/105-request-filters-and-paging.md)。
 
-界面是 `ui/` 的 NSH TSX，六页：仪表盘、请求、渠道、模型、插件、设置。托盘打开网页时带一次性访问令牌（60 秒内有效）。见 [plans/93](plans/93-one-ui.md)。
+界面是 `ui/` 的 NSH TSX，六页：仪表盘、请求、渠道、模型、插件、设置。托盘打开网页时带一次性访问令牌（60 秒内有效）；登录页在本机能让托盘程序这样打开。见 [plans/93](plans/93-one-ui.md)，托盘面板见 [plans/104](plans/104-tray-panel.md)。
 
 ## 20. 安全
 

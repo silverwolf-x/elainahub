@@ -86,7 +86,6 @@ fn many_requests_refresh_once_and_save_first() {
         endpoints: Vec::new(),
         models: Vec::new(),
         quota: Vec::new(),
-        hidden_tokens: None,
         latency_ms: None,
         checked_at_ms: 0,
     };
@@ -117,7 +116,6 @@ fn many_requests_refresh_once_and_save_first() {
         own_first_timeout: None,
         own_strategy: None,
         own_sticky: None,
-        convert: BTreeMap::new(),
         proxy: String::new(),
         allow_private: false,
         aliases: BTreeMap::new(),
@@ -172,9 +170,9 @@ fn many_requests_refresh_once_and_save_first() {
     answer.notify_one();
     runtime.block_on(usage).expect("join").expect("usage");
     let restarted = Pool::new(secrets.clone(), Arc::new(Upstreams::new()));
-    restarted.sync(&[channel], "");
+    restarted.sync(std::slice::from_ref(&channel), "");
     let saved = rows.lock().expect("rows").values().cloned().collect();
     restarted.keep_health(saved, |_| {});
-    assert!(matches!(restarted.views(1)[0].status, AccountStatus::Ready), "重启后又停用了");
+    assert!(matches!(restarted.views(&channel)[0].status, AccountStatus::Ready), "重启后又停用了");
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }

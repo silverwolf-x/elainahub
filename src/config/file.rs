@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::edit::prepare;
 use super::read::Problem;
@@ -47,6 +47,8 @@ pub(crate) struct ConfigFile {
     /// 正在用的原文。里面没有明文密钥。
     pub(super) text: String,
     cache: Cache,
+    /// 这次启动以来删掉的渠道的探测结果，撤销删除时放回去。
+    pub(crate) dropped: Cache,
     stamp: Option<(SystemTime, u64)>,
     /// 磁盘上的 `config.toml` 没有被采用的原因。这时不接受修改，免得盖掉用户正在改的文件。
     pub(super) broken: Option<Said>,
@@ -62,6 +64,7 @@ impl ConfigFile {
             secrets,
             notices,
             text: String::new(),
+            dropped: Cache::new(),
             stamp: None,
             broken: None,
             now: Arc::default(),
@@ -121,6 +124,7 @@ impl ConfigFile {
         self.cache = next.cache;
         self.now = Arc::new(next.config);
         self.stamp = self.stamp_now();
+        self.tell_ignored(&next.ignored);
         self.notices.raise(
             "error",
             "config_unsaved",
@@ -185,6 +189,7 @@ impl ConfigFile {
         self.text = next.text;
         self.now = Arc::new(next.config);
         self.stamp = self.stamp_now();
+        self.tell_ignored(&next.ignored);
         self.mark_broken(why, from);
         Ok(())
     }
@@ -243,14 +248,25 @@ impl ConfigFile {
             disk::replace(&self.path(), next.text.as_bytes()).map_err(|e| failed("config.toml", e))?;
         }
         self.text = next.text.clone();
-        self.cache = next.cache.clone();
+        let old = std::mem::replace(&mut self.cache, next.cache.clone());
+        self.dropped.extend(old.into_iter().filter(|(id, _)| !next.cache.contains_key(id)));
         self.now = Arc::new(Config { revision: self.now.revision + 1, ..next.config.clone() });
         self.stamp = self.stamp_now();
         self.broken = None;
+        self.tell_ignored(&next.ignored);
         for code in ["config", "config_missing", "config_unsaved"] {
             self.notices.clear(code);
         }
         Ok(())
+    }
+
+    /// 现在用的这份配置里哪些键没有生效；改对或删掉后横幅消失。
+    fn tell_ignored(&self, ignored: &[Problem]) {
+        if ignored.is_empty() {
+            return self.notices.clear("config_unknown");
+        }
+        let items: Vec<Value> = ignored.iter().map(|one| one.clone().located().into()).collect();
+        self.notices.raise("warn", "config_unknown", Said::new("notice.config_unknown").with("items", items));
     }
 
     pub(crate) fn stamp_now(&self) -> Option<(SystemTime, u64)> {
@@ -343,8 +359,7 @@ impl ConfigFile {
             let copied = fs::copy(self.path(), self.dir.join("config.bad.toml"));
             copied.map_err(|e| EditError::Disk(Said::new("config.keep_bad_failed").with("detail", e.to_string())))?;
         }
-        let mut draft = Draft::new(text, &self.cache, self.now.clone())?;
-        draft.set(&["next_id"], &self.now.next_id.into())?;
+        let draft = Draft::new(text, &self.cache, self.now.clone())?;
         draft.finish(&self.secrets)
     }
 
