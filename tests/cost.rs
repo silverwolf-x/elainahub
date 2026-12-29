@@ -535,7 +535,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // 换过两次渠道：第一次失败不计费，第二次计了费，第三次成功。
     let mut moved = record(7, "by-hand", samples[0].0, &plugins);
     let last = moved.tries.remove(0);
-    moved.tries.push(Try { channel_id: 3, status: 500, events: Vec::new(), ..last.clone() });
+    moved.tries.push(Try { channel_id: 3, status: 500, ttft_ms: None, events: Vec::new(), ..last.clone() });
     moved.tries.push(Try { seq: 2, channel_id: 2, ..last.clone() });
     moved.tries.push(Try { seq: 3, ..last });
     records.push(moved);
@@ -620,6 +620,37 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(paged.iter().map(rank).collect::<Vec<_>>(), sorted);
     // 关掉插件就没有花费，不是 0。
     assert!(list(&page, false).iter().all(|r| r.cost_usd.is_none() && r.cost_state == CostState::Off));
+
+    // WebSocket 建连成功，流里报错。第一字即使在 0 ms 到达，也不能把随后断掉的尝试当成免费。
+    for (n, delta, state, first) in [(9, "", CostState::Ok, "ok"), (10, "hi", CostState::Partial, "unknown")] {
+        let mut tap = Tap::new(Protocol::Responses);
+        tap.feed(&Bytes::from(format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{delta}\"}}\n\n\
+             data: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\"}}}}\n\n"
+        )));
+        assert!(tap.failed().is_some());
+        let ttft_ms = tap.content().then_some(0);
+        let mut r = record(n, "by-hand", samples[0].0, &plugins);
+        let id = r.req.id;
+        let success = r.tries.remove(0);
+        r.tries.push(Try {
+            upstream_ws: true,
+            protocol: Protocol::Responses,
+            rule: 20,
+            ttft_ms,
+            events: tap.into_events().0,
+            ..success.clone()
+        });
+        r.tries.push(Try { seq: 2, ..success });
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, id)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, Some(samples[0].1)));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        assert_eq!(bill[0]["state"], first);
+        assert_eq!(bill[0]["usd"], if ttft_ms.is_none() { json!(0.0) } else { Value::Null });
+        assert_eq!(bill[1]["state"], "ok");
+    }
 
     store.close();
     drop(store);
