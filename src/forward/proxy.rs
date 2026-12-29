@@ -1402,13 +1402,16 @@ impl Flow<'_> {
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };
                 match converter.open(&opening) {
-                    Ok((mut body, conversion)) => {
+                    Ok((mut body, mut conversion)) => {
                         let session = scan::session_header(&self.log.record().req.headers);
                         if let Some(fixed) = forced.and_then(|f| f.apply(&body, session)) {
                             body = fixed.into();
                         }
+                        // 转换时插件报了强度，不用再扫一遍正文。
+                        let reread = same || forced.is_some_and(Forced::touches_effort);
+                        let effort = if reread { scan::effort(&body) } else { conversion.effort.take() };
                         let seq = self.log.this().seq;
-                        self.log.record().efforts.push((seq, scan::effort(&body)));
+                        self.log.record().efforts.push((seq, effort));
                         let path = if same { path } else { native_path(target, model, stream) };
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
                         return Ok((path, body.into(), Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));

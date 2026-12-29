@@ -540,13 +540,13 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 if let Some(effort) = effort {
                     o.str(
                         "effort",
-                        match effort {
+                        context.send(match effort {
                             Effort::None | Effort::Minimal | Effort::Low => "low",
                             Effort::Medium => "medium",
                             Effort::High => "high",
                             Effort::Xhigh if modern => "xhigh",
                             Effort::Xhigh | Effort::Max => "max",
-                        },
+                        }),
                     );
                 }
                 if let Some(schema) = schema {

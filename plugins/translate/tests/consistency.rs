@@ -45,6 +45,7 @@ extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, _b: Str<'_>) {
     match op {
         op::BYTES => sink.bytes.extend(a.bytes().unwrap_or_default()),
         op::LOSS => sink.losses.push(text()),
+        op::EFFORT => {}
         op::ERROR => sink.error = text(),
         _ => sink.error = format!("转换插件用了操作 {op}"),
     }

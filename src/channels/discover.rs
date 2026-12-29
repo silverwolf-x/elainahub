@@ -89,6 +89,14 @@ pub struct Forced {
 }
 
 impl Forced {
+    /// 会不会改到推理强度。O(字段数)。
+    pub(crate) fn touches_effort(&self) -> bool {
+        let holds = |key: &str| matches!(key, "reasoning" | "reasoning_effort" | "output_config" | "generationConfig");
+        let writes = |value: &Value| value.is_string() || value.get("effort").is_some();
+        self.set.keys().chain(&self.drop).any(|key| holds(key))
+            || self.default.iter().any(|(key, value)| holds(key) && writes(value))
+    }
+
     /// 改成合要求的正文；本来就合要求时是 `None`，原文一个字节都不动。读不懂的也原样发，由上游报错。
     /// 时间和空间 O(正文字节数)。
     pub(crate) fn apply(&self, body: &[u8], session: Option<&[u8]>) -> Option<Vec<u8>> {

@@ -491,7 +491,8 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
                     effort => effort,
                 };
                 let low = reasoning.effort().is_some_and(|e| e <= Effort::Low);
-                o.str("thinkingLevel", listed.map_or(if low { "low" } else { "high" }, |e| context.word(e)));
+                let word = listed.map_or(if low { "low" } else { "high" }, |e| context.word(e));
+                o.str("thinkingLevel", context.send(word));
                 if off {
                     context.lose(Field::Reasoning);
                 }

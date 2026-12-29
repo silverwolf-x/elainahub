@@ -105,6 +105,7 @@ pub enum Op {
     SetHeader(HeaderName, HeaderValue),
     Bytes(Bytes),
     Loss(Box<str>),
+    Effort(Box<str>),
     Row(String, Vec<Cell>),
     Finding(Finding),
     Notify(String, String),
@@ -122,7 +123,7 @@ pub mod allow {
         1 << op::MODEL | 1 << op::IDENTITY | 1 << op::RESPOND;
     pub const PICK: u32 = 1 << op::AVOID;
     pub const OUTBOUND: u32 = 1 << op::REMOVE_HEADER | 1 << op::SET_HEADER;
-    pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS;
+    pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS | 1 << op::EFFORT;
     pub const RECORD: u32 = 1 << op::ROW | 1 << op::FINDING | 1 << op::NOTIFY;
     pub const MODELS: u32 = 1 << op::RESULT;
     pub const TASK: u32 = RECORD | 1 << op::SEND | 1 << op::RESULT | 1 << op::MODELS;
@@ -188,6 +189,7 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
         }
         op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default())),
         op::LOSS => Op::Loss(text(a, "path")?.into()),
+        op::EFFORT => Op::Effort(text(a, "effort")?.into()),
         op::ROW => {
             let row = elaina_plugin::shell::values(b, n).ok_or_else(|| super::coded(Said::new("error.plugin.row_length")))?;
             Op::Row(text(a, "table")?.to_owned(), row.iter().map(Cell::copy).collect::<Result<_, _>>()?)

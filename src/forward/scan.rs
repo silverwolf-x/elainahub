@@ -607,7 +607,7 @@ impl Scan {
     }
 }
 
-/// 转换后的正文里写的强度。O(正文)。
+/// 改过的正文里写的强度，转换插件没报时用。O(正文)。
 pub fn effort(body: &[u8]) -> Option<Box<str>> {
     let mut scan = Scan::new(true);
     // 只有 `model` 写坏了才会出错，这里不看它。
