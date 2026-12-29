@@ -13,7 +13,8 @@ export const accountName = (one: { id: number; label?: string; email?: string; k
 /** 中英文字长不同，列宽各给各的。 */
 export const wide = (zh: number, en: number) => (locale().startsWith("zh") ? zh : en);
 /** 几个名字连成一串。 */
-export const list = (names: string[]) => new Intl.ListFormat(locale(), { type: "unit" }).format(names);
+// 中文的 unit 样式不加分隔，会连成“3 个渠道3 个账号”。
+export const list = (names: string[]) => (locale().startsWith("zh") ? names.join("、") : new Intl.ListFormat(locale(), { type: "unit" }).format(names));
 export const count = (n: number) => group(Math.round(n), 0);
 
 /** 金额：越小留的位数越多，最多四位。 */

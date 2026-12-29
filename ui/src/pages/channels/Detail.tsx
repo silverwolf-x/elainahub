@@ -4,7 +4,7 @@ import { type Channel, firstOf, paceOf, rateOf } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, Switch, TextField, tip, type Tone } from "../../ui";
+import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone } from "../../ui";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
 import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
@@ -57,9 +57,6 @@ function Facts(props: { channel: Channel }) {
       <View class={`min-h-12 flex-row items-center px-4 ${narrow() ? "" : "min-w-0 flex-1"}`}><PrintLine print={printOf(props.channel)} run={keyOf(props.channel.id)} hidden={props.channel.hidden} /></View>
       <View class={`min-h-12 flex-row flex-wrap content-center items-center gap-2 px-4 ${narrow() ? "border-t border-line" : "border-l border-line"}`}>
         <Protocols compact ws={props.channel.websocket} list={protocolsOf(props.channel)} />
-        <If when={protocolsOf(props.channel).includes("responses")}>
-          <View tooltip={tip(t(props.channel.websocket ? "channels.ws_on" : "channels.ws_off"))}><Switch text="WS" label="WebSocket" on={props.channel.websocket} onChange={(on) => void save([{ channel: props.channel.id, name: "websocket", value: on }], t(on ? "channels.ws_enabled" : "channels.ws_disabled"))} /></View>
-        </If>
         <If when={found().latency_ms}>{(ms) => <Mini icon="duration" text={t("channels.latency", { time: T.duration(ms()) })} tip={t("channels.latency_full", { time: T.duration(ms()) })} />}</If>
         <If when={found().checked_at_ms > 0}><Mini icon="time" text={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} tip={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} /></If>
         <If when={redetectable(props.channel)}>
