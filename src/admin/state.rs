@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{hidden, upstreams};
+use super::{hidden, sites, upstreams};
 use crate::accounts::key_tail;
 use crate::channels::discover;
 use crate::config::{Channel, Role};
@@ -17,7 +17,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
     ChannelView {
         id: channel.id,
         name: channel.name.clone(),
-        enabled: channel.enabled,
+        enabled: channel.own_enabled,
         strategy: channel.strategy,
         sticky: channel.sticky,
         websocket: channel.websocket,
@@ -162,6 +162,7 @@ pub(super) fn state(app: &App) -> Value {
         "data_dir": app.data_dir.display().to_string(),
         "presets": discover::presets().iter().map(preset).collect::<Vec<_>>(),
         "channels": channels,
+        "sites": sites::items(app, config),
         "clients": clients(app),
         "models": config.models,
         "names": names,

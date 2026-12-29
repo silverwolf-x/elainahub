@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::Value as Json;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
-use super::read::{Problem, is_reference, read, to_json};
+use super::read::{Problem, decimal, is_reference, read, to_json};
 use super::{Cache, Config};
 use crate::said::Said;
 use crate::secrets::Secrets;
@@ -123,13 +123,7 @@ impl Draft {
         let added = self.doc.get("upstream").and_then(Item::as_array_of_tables);
         let added = added.into_iter().flat_map(ArrayOfTables::iter).filter_map(|t| t.get("name").and_then(Item::as_str));
         let taken: BTreeSet<&str> = self.now.channels.iter().map(|c| c.name.as_str()).chain(added).collect();
-        let mut free = name.to_owned();
-        let mut n = 1;
-        while taken.contains(free.as_str()) {
-            n += 1;
-            free = format!("{name} {n}");
-        }
-        free
+        free(name, |name| taken.contains(name))
     }
 
     /// 和这次改动一起保存一个密钥。配置里用 `secret:名字` 引用它。
@@ -143,7 +137,7 @@ impl Draft {
         set(self.doc.as_table_mut(), Level::Root, path, value)
     }
 
-    /// `upstream.1.name`；`upstream` 本身写编号列表是给渠道排先后，`upstream.1` 写 `null` 是删掉这个渠道；名字里有点号时写成 `/model/gpt-4.1/targets`，其中 `~1` 是斜杠，`~0` 是波浪号。
+    /// `upstream.1.name`；`upstream` 本身写编号列表是给渠道排先后，`upstream.1` 写 `null` 是删掉这个渠道，`site.1` 写 `null` 是连同它的渠道一起删掉；名字里有点号时写成 `/model/gpt-4.1/targets`，其中 `~1` 是斜杠，`~0` 是波浪号。
     pub(crate) fn set_path(&mut self, path: &str, value: &Json) -> Result<(), EditError> {
         let parts = split(path);
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -151,9 +145,20 @@ impl Draft {
             return Err(EditError::Invalid(Said::new("config.path_fixed").with("path", path)));
         }
         match (parts.as_slice(), value) {
-            (["upstream"], Json::Array(ids)) => self.order(ids),
+            (["upstream"], Json::Array(ids)) => {
+                let ids: Vec<u32> = ids.iter().filter_map(|id| id.as_u64()?.try_into().ok()).collect();
+                self.order(&ids)
+            }
             (["upstream", id], Json::Null) => {
                 self.unused(id)?;
+                self.set(&parts, value)
+            }
+            (["site", id], Json::Null) => {
+                let site = id.parse().ok().and_then(|id: u32| self.now.sites.iter().find(|site| site.id == id));
+                let mine: BTreeSet<u32> = site.into_iter().flat_map(|site| site.groups.values().copied()).collect();
+                mine.iter().try_for_each(|id| self.unused(&id.to_string()))?;
+                let all = entries(self.doc.as_table_mut(), "upstream")?;
+                all.retain(|table| number(table).is_none_or(|id| !mine.contains(&id)));
                 self.set(&parts, value)
             }
             _ => self.set(&parts, value),
@@ -172,28 +177,63 @@ impl Draft {
         Err(EditError::Invalid(say))
     }
 
-    /// 按这些编号重新排渠道，没写到的留在后面。渠道的先后就是选路的先后。时间 O(渠道数²)。
-    fn order(&mut self, ids: &[Json]) -> Result<(), EditError> {
+    /// 新分组（`fresh`，刚加在最末尾）挪到这个站点别的分组后面；站点按倍率排时，再把它的分组在自己占着的位置里从低到高放，
+    /// 一样的保持原来的先后，没有倍率的最后。别的渠道一个都不动。时间 O(渠道数 × 新分组数 + 渠道数 log 渠道数)。
+    pub(crate) fn arrange(&mut self, site: u32, fresh: &[u32]) -> Result<(), EditError> {
+        let sites = entries(self.doc.as_table_mut(), "site")?;
+        let Some(row) = sites.iter().find(|row| number(row) == Some(site)) else { return Ok(()) };
+        let ratios = row.get("ratios").and_then(Item::as_table_like);
+        let ratio = |name: &str| ratios.and_then(|all| decimal(all.get(name)?)).unwrap_or(f64::INFINITY);
+        let groups = row.get("groups").and_then(Item::as_table_like).into_iter().flat_map(|all| all.iter());
+        let mine: BTreeMap<u32, f64> = groups.filter_map(|(name, id)| Some((id_of(id)?, ratio(name)))).collect();
+        let manual = row.get("order").and_then(Item::as_str) == Some("manual");
+
+        let now: Vec<u32> = entries(self.doc.as_table_mut(), "upstream")?.iter().filter_map(number).collect();
+        let mut next = now.clone();
+        if !fresh.is_empty()
+            && let Some(last) = now.iter().rposition(|id| mine.contains_key(id) && !fresh.contains(id))
+        {
+            next.retain(|id| !fresh.contains(id));
+            drop(next.splice(last + 1..last + 1, fresh.iter().copied()));
+        }
+        if !manual {
+            let mut ranked: Vec<u32> = next.iter().copied().filter(|id| mine.contains_key(id)).collect();
+            ranked.sort_by(|a, b| mine[a].total_cmp(&mine[b]));
+            let places = next.iter_mut().filter(|id| mine.contains_key(&**id));
+            places.zip(ranked).for_each(|(place, id)| *place = id);
+        }
+        if next == now { Ok(()) } else { self.order(&next) }
+    }
+
+    /// 按这些编号重新排渠道，没写到的留在后面。渠道的先后就是选路的先后。时间 O(渠道数 log 渠道数)。
+    fn order(&mut self, ids: &[u32]) -> Result<(), EditError> {
+        let at: BTreeMap<u32, usize> = ids.iter().copied().zip(0..).collect();
         let all = entries(self.doc.as_table_mut(), "upstream")?;
         let mut tables: Vec<Table> = std::mem::take(all).into_iter().collect();
-        tables.sort_by_key(|table| {
-            let id = table.get("id").map(to_json);
-            ids.iter().position(|one| id.as_ref() == Some(one)).unwrap_or(ids.len())
-        });
+        tables.sort_by_key(|table| number(table).and_then(|id| at.get(&id).copied()).unwrap_or(ids.len()));
         tables.iter_mut().for_each(unplace);
         *all = tables.into_iter().collect();
         Ok(())
     }
 
     /// 把删掉的渠道（有 `owner` 时是那个渠道的账号）按一份备份原样放回原来的位置，已经在的不动。
+    /// 它们在站点里的分组、倍率和密钥一起接回去；站点也删了的，连站点放回。`site` 是要放回的站点，没有分组的也能放回。
     /// 备份里不全时什么都不改，回 `false`。`dropped` 是删渠道时丢掉的探测结果。时间 O(备份字节数)。
     pub(crate) fn put_back(
         &mut self,
         (owner, ids): (Option<u32>, &BTreeSet<u32>),
+        site: Option<u32>,
         backup: &str,
         dropped: &Cache,
     ) -> Result<bool, EditError> {
         let mut old = parse(backup)?;
+        let sites: Vec<Table> = entries(old.as_table_mut(), "site")?.iter().cloned().collect();
+        if let Some(site) = site
+            && !sites.iter().any(|row| number(row) == Some(site))
+            && !self.now.sites.iter().any(|row| row.id == site)
+        {
+            return Ok(false);
+        }
         let Some(old) = siblings(&mut old, owner)? else { return Ok(false) };
         let Some(all) = siblings(&mut self.doc, owner)? else { return Ok(false) };
         let here: BTreeSet<u32> = all.iter().filter_map(number).collect();
@@ -224,7 +264,52 @@ impl Draft {
             let found = ids.iter().filter(|id| !here.contains(id)).filter_map(|id| Some((*id, dropped.get(id)?.clone())));
             self.cache.extend(found);
         }
+        let all = entries(self.doc.as_table_mut(), "site")?;
+        for mut old in sites {
+            let id = number(&old);
+            if let Some(at) = all.iter().position(|now| number(now) == id) {
+                if let Some(now) = all.get_mut(at) {
+                    relink(now, &old);
+                }
+                continue;
+            }
+            let groups = old.get("groups").and_then(Item::as_table_like);
+            let owns = groups.is_some_and(|all| all.iter().any(|(_, id)| id_of(id).is_some_and(|id| ids.contains(&id))));
+            if owner.is_none() && (owns || (id.is_some() && id == site)) {
+                unplace(&mut old);
+                all.push(old);
+            }
+        }
         Ok(true)
+    }
+
+    /// 站点只记还在的：渠道删了就去掉它的分组和倍率，账号删了就去掉它的密钥。粘贴来的站点没有登录，分组去光了也去掉。
+    /// 时间 O((渠道数 + 账号数) log 账号数)。
+    fn tidy_sites(&mut self) -> Result<(), EditError> {
+        if !self.doc.contains_key("site") {
+            return Ok(());
+        }
+        let (mut channels, mut accounts) = (BTreeSet::new(), BTreeSet::new());
+        for upstream in rows(self.doc.as_table_mut(), "upstream") {
+            channels.extend(upstream.get("id").and_then(id_of));
+            accounts.extend(rows(upstream, "account").iter().filter_map(|account| id_of(account.get("id")?)));
+        }
+        let mut spent = BTreeSet::new();
+        for site in rows(self.doc.as_table_mut(), "site") {
+            keep_only(site, "groups", |_, id| id_of(id).is_some_and(|id| channels.contains(&id)));
+            keep_only(site, "keys", |_, id| id_of(id).is_some_and(|id| accounts.contains(&id)));
+            let groups = site.get("groups").and_then(Item::as_table_like).into_iter().flat_map(|all| all.iter());
+            let groups: BTreeSet<String> = groups.map(|(name, _)| name.to_owned()).collect();
+            keep_only(site, "ratios", |name, _| groups.contains(name));
+            if groups.is_empty() && site.get("secret").and_then(Item::as_str).is_none_or(str::is_empty) {
+                spent.extend(site.get("id").and_then(id_of));
+            }
+        }
+        if !spent.is_empty() {
+            let all = entries(self.doc.as_table_mut(), "site")?;
+            all.retain(|site| number(site).is_none_or(|id| !spent.contains(&id)));
+        }
+        Ok(())
     }
 
     /// 渠道地址改了，原来在旧地址（同协议、主机、端口）上的手写接口跟着搬到新地址，路径不变：
@@ -267,7 +352,8 @@ impl Draft {
         Ok(())
     }
 
-    pub(super) fn finish(self, secrets: &Secrets) -> Result<Prepared, EditError> {
+    pub(super) fn finish(mut self, secrets: &Secrets) -> Result<Prepared, EditError> {
+        self.tidy_sites()?;
         let text = weave(&self.text, &self.doc.to_string());
         let cache = self.cache.clone();
         let next = prepare(&text, self.cache, self.secrets, secrets)?;
@@ -290,9 +376,51 @@ fn parse(text: &str) -> Result<DocumentMut, EditError> {
     doc.map_err(|e| EditError::Invalid(Said::new("config.toml").with("detail", e.message())))
 }
 
-/// 渠道和账号的编号。
+fn id_of(item: &Item) -> Option<u32> {
+    item.as_integer()?.try_into().ok()
+}
+
+/// 渠道、账号和站点的编号。
 fn number(table: &Table) -> Option<u32> {
-    table.get("id")?.as_integer()?.try_into().ok()
+    id_of(table.get("id")?)
+}
+
+/// 没人用的名字：重名就在后面加 2、3……
+pub(crate) fn free(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut free = name.to_owned();
+    let mut n = 1;
+    while taken(&free) {
+        n += 1;
+        free = format!("{name} {n}");
+    }
+    free
+}
+
+/// 只留下 `stays` 的键。
+fn keep_only(table: &mut dyn TableLike, key: &str, stays: impl Fn(&str, &Item) -> bool) {
+    let Some(table) = table.get_mut(key).and_then(Item::as_table_like_mut) else { return };
+    let gone = table.iter().filter(|(name, item)| !stays(name, item));
+    let gone: Vec<String> = gone.map(|(name, _)| name.to_owned()).collect();
+    for name in gone {
+        table.remove(&name);
+    }
+}
+
+/// 把站点以前记着、现在没有的都接回去。其中渠道和账号不在的，由 [`Draft::tidy_sites`] 去掉。
+fn relink(now: &mut Table, old: &Table) {
+    for key in ["groups", "ratios", "keys"] {
+        let Some(from) = old.get(key) else { continue };
+        if !now.contains_key(key) {
+            now.insert(key, from.clone());
+            continue;
+        }
+        let Some(to) = now.get_mut(key).and_then(Item::as_table_like_mut) else { continue };
+        for (name, item) in from.as_table_like().into_iter().flat_map(|all| all.iter()) {
+            if !to.contains_key(name) {
+                to.insert(name, item.clone());
+            }
+        }
+    }
 }
 
 /// 全部渠道，或者 `owner` 这个渠道的全部账号；没有这个渠道是 `None`。

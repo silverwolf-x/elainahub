@@ -12,7 +12,7 @@ use toml_edit::{Document, Item, Key, TableLike, Value};
 use super::UpdateChannel;
 use super::{
     Cache, Channel, ClientConfig, Config, DEFAULT_LISTEN, FeatureConfig, ModelConfig, ModelTarget, NameConfig, Role,
-    SiteConfig,
+    SiteConfig, host,
 };
 use crate::accounts::import::refuse_admin_key;
 use crate::channels::discover;
@@ -170,6 +170,11 @@ fn distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// 小数，写成整数也行。
+pub(super) fn decimal(item: &Item) -> Option<f64> {
+    item.as_float().or_else(|| item.as_integer().map(|n| n as f64)).filter(|n| n.is_finite())
 }
 
 pub(super) fn to_json(item: &Item) -> Json {
@@ -370,10 +375,12 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         0 => None,
         seconds => Some(seconds),
     };
+    let own_enabled = node.flag("enabled")?.unwrap_or(true);
     Ok(Channel {
         id,
         name: node.required("name")?,
-        enabled: node.flag("enabled")?.unwrap_or(true),
+        enabled: own_enabled,
+        own_enabled,
         preset,
         strategy: own_strategy.unwrap_or(usual.strategy),
         sticky: own_sticky.unwrap_or(usual.sticky),
@@ -424,21 +431,38 @@ fn model(node: &Node<'_>, channels: &[Channel]) -> Result<ModelConfig, Problem> 
 }
 
 fn site(node: &Node<'_>) -> Result<SiteConfig, Problem> {
-    node.known(&["id", "kind", "base_url", "user", "user_id", "secret", "groups", "keys"]);
+    node.known(&[
+        "id", "name", "enabled", "order", "kind", "base_url", "user", "user_id", "secret", "groups", "ratios", "keys",
+    ]);
     let ids = |field: &str| -> Result<BTreeMap<String, u32>, Problem> {
         let Some(child) = node.child(field)? else { return Ok(BTreeMap::new()) };
         child.table.iter().map(|(name, _)| child.number(name, 0, 1..=u32::MAX).map(|id| (name.to_owned(), id))).collect()
     };
+    let mut ratios = BTreeMap::new();
+    if let Some(child) = node.child("ratios")? {
+        for (name, _) in child.table.iter() {
+            ratios.extend(child.get(name, Said::new("config.need_decimal"), decimal)?.map(|ratio| (name.to_owned(), ratio)));
+        }
+    }
+    let base_url = node.required("base_url")?;
+    let name = node.text("name")?;
+    let secret = node.text("secret")?;
+    let kind = node.choice("kind", &["new_api", "sub2api"])?;
+    if kind.is_none() && !secret.is_empty() {
+        return Err(node.wrong("kind", Said::new("config.missing").with("key", "kind")));
+    }
     Ok(SiteConfig {
         id: node.id()?,
-        kind: node
-            .choice("kind", &["new_api", "sub2api"])?
-            .ok_or_else(|| node.wrong("kind", Said::new("config.missing").with("key", "kind")))?,
-        base_url: node.required("base_url")?,
+        name: if name.trim().is_empty() { host(&base_url).to_owned() } else { name },
+        enabled: node.flag("enabled")?.unwrap_or(true),
+        order: node.choice("order", &["ratio", "manual"])?.unwrap_or_default(),
+        kind,
+        base_url,
         user: node.text("user")?,
         user_id: node.table.get("user_id").map(|_| node.number("user_id", 0u32, 0..=u32::MAX)).transpose()?.map(u64::from),
-        secret: node.text("secret")?,
+        secret,
         groups: ids("groups")?,
+        ratios,
         keys: ids("keys")?,
     })
 }
@@ -549,9 +573,12 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
     for node in root.rows("site")? {
         config.sites.push(site(&node)?);
     }
+    let off = config.sites.iter().filter(|site| !site.enabled).flat_map(|site| site.groups.values().copied());
+    let off: BTreeSet<u32> = off.collect();
     let mut accounts = BTreeSet::new();
     for node in root.rows("upstream")? {
-        let channel = upstream(&node, &config, cache, secret)?;
+        let mut channel = upstream(&node, &config, cache, secret)?;
+        channel.enabled &= !off.contains(&channel.id);
         if config.channel(channel.id).is_some() {
             return Err(node.wrong("id", Said::new("config.channel_twice").with("id", channel.id)));
         }

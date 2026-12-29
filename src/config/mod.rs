@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub(crate) use crate::forward::upstream::private_url;
-pub(crate) use edit::{Draft, EditError, Prepared, split};
+pub(crate) use edit::{Draft, EditError, Prepared, free, split};
 pub(crate) use file::{Backup, ConfigFile};
 pub(crate) use read::{check_listen, is_reference};
 
@@ -72,21 +72,52 @@ pub enum SiteKind {
     Sub2api,
 }
 
-/// 一个导入过的 new-api 或 sub2api 站点。
+/// 站点里分组的先后怎么来。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteOrder {
+    /// 倍率低的先用。
+    #[default]
+    Ratio,
+    /// 用户自己排。
+    Manual,
+}
+
+/// 一个导入过的站点，页面上是一个渠道，它的每个分组是一个 `[[upstream]]`。
 #[derive(Clone, Debug)]
 pub struct SiteConfig {
     pub id: u32,
-    pub kind: SiteKind,
+    /// 没写时是 `base_url` 的主机名。
+    pub name: String,
+    /// 关着时里面的分组都不参与选路，分组自己的开关不变。
+    pub enabled: bool,
+    pub order: SiteOrder,
+    /// 粘贴密钥来的没有登录，不知道是哪一种。
+    pub kind: Option<SiteKind>,
     pub base_url: String,
     /// 账号或邮箱。空着时 `secret` 是访问令牌。
     pub user: String,
     pub user_id: Option<u64>,
-    /// `secret:名字`，密码或访问令牌。
+    /// `secret:名字`，密码或访问令牌。粘贴密钥来的是空的。
     pub secret: String,
     /// 分组名对渠道编号。
     pub groups: BTreeMap<String, u32>,
+    /// 分组名对倍率，上次导入或同步时读到的。读不到的没有。
+    pub ratios: BTreeMap<String, f64>,
     /// 站点上的密钥编号对账号编号，同步时按它认。
     pub keys: BTreeMap<String, u32>,
+}
+
+impl SiteConfig {
+    /// 存着登录，能同步。
+    pub(crate) fn logged(&self) -> bool {
+        !self.secret.is_empty()
+    }
+}
+
+/// 地址里的主机。带端口，同一台机器上的两个站点才分得开。
+pub(crate) fn host(base: &str) -> &str {
+    base.split('/').nth(2).unwrap_or(base)
 }
 
 /// 一个渠道，配置文件里叫 `upstream`。
@@ -94,7 +125,10 @@ pub struct SiteConfig {
 pub struct Channel {
     pub id: u32,
     pub name: String,
+    /// 能不能参与选路：自己开着，所在的站点也开着。
     pub enabled: bool,
+    /// 渠道自己的开关。
+    pub own_enabled: bool,
     /// 预设名，见 `channels/`。空串表示没有用预设。
     pub preset: String,
     pub strategy: Strategy,
@@ -217,7 +251,7 @@ pub struct Config {
     pub sticky: bool,
     pub close_to_tray: bool,
     pub clients: Vec<ClientConfig>,
-    /// 整站导入过的站点。
+    /// 导入过的站点。
     pub sites: Vec<SiteConfig>,
     /// 照文件里的先后，前面的先用。
     pub channels: Vec<Channel>,
