@@ -67,8 +67,9 @@ export function Select(props: {
       trigger={
         <View class={`min-w-0 flex-row items-center justify-between ${SIZE.field} border disabled:opacity-50 ${marked() ? "border-brand bg-brand-soft" : "border-input bg-card hover:border-edge"} ${WASH} ${RING}`}>
           <If when={now()?.icon}>{(name) => <Icon name={name()} size="sm" tone="muted" />}</If>
-          <Text class={`truncate min-w-0 flex-1 text-sm ${now() ? "text-foreground" : "text-muted-foreground"}`}>{now()?.text ?? props.placeholder ?? props.label}</Text>
-          <Icon name="down" size="xs" tone="muted" />
+          <Text class={`truncate min-w-0 shrink grow text-sm ${props.filter ? "max-w-40" : ""} ${now() ? "text-foreground" : "text-muted-foreground"}`}>{now()?.text ?? props.placeholder ?? props.label}</Text>
+          {/* 能清掉时右边让给叉，叉不盖字，按钮也不变宽。 */}
+          <If when={props.clearable && now()} else={<Icon name="down" size="xs" tone="muted" />}><View class="w-4.5 shrink-0" /></If>
         </View>
       }
     />

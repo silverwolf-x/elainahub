@@ -69,7 +69,6 @@ most_left = "Most quota left"
 least_busy = "Least concurrency"
 test = "Test"
 add = "Add"
-more = "More"
 other = "Other"
 
 [time]
@@ -543,6 +542,8 @@ transport = "Transport"
 retried = "Retry %{n}"
 all_time = "View all time"
 cache_column = "Cache"
+filters = "Filters"
+code = "Status code"
 
 [channels]
 site_tile = "Import from site"

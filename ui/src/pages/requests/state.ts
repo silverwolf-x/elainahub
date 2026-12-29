@@ -16,7 +16,9 @@ export const session = () => query().session;
 export const active = () => KINDS.filter((kind) => query()[kind]);
 /** 改条件、排序或时间范围，都从第 1 页看起。 */
 export const change = (patch: Record<string, string>, history: "push" | "replace" = "push") => setQuery({ ...query(), page: "", upto: "", ...patch }, history);
-export const toggle = (kind: Kind, value: string) => change({ [kind]: query()[kind] === value ? "" : value });
+/** 结果和状态码是“状态”这一个下拉里的两组，选一个就换掉另一个。 */
+export const pick = (kind: Kind, value: string) => change({ ...(kind === "result" ? { status: "" } : kind === "status" ? { result: "" } : {}), [kind]: value });
+export const toggle = (kind: Kind, value: string) => pick(kind, query()[kind] === value ? "" : value);
 let before: Record<string, string> = {};
 /** 清掉筛选时留下的：时间范围、排序、要不要看检测和测试。 */
 const kept = () => { const { range = "", since = "", until = "", own = "", sort = "", asc = "" } = query(); return { range, since, until, own, sort, asc }; };

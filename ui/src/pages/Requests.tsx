@@ -4,19 +4,19 @@ import { firstOf, getState, getValues, listen, online, rateOf } from "../api";
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
-import { Bar, Button, Client, ColumnPicker, complain, createLayout, DataTable, Empty, FilterChip, FilterTag, Icon, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, transportPill } from "../ui";
+import { Bar, Button, Client, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, Icon, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, statColumns, type StatItem, Stats, Switch, Tap, transportPill } from "../ui";
 import { Cached, card, columns, protocolName, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
-import { active, all, at, auto, busy, change, clear, custom, filtered, type Kind, leaveSession, mark, merged, newest, open, opened, own, phase, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, session, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
+import { active, all, at, auto, busy, change, clear, custom, filtered, type Kind, KINDS, leaveSession, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, session, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
 /** 看一场对话时才有第几轮，那一列默认打开。 */
 const table = computed(() => (session() ? columns.map((one) => (one.key === "session" ? Object.create(one, { hidden: { value: false } }) : one)) : columns));
 const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); } };
-/** 选项多的用下拉框，选项少的收进“更多”里。 */
-const PICKS = ["model", "channel", "account"] as const;
-const MORE = ["result", "status", "transport", "protocol", "effort", "class", "unpriced", "client", "key"] as const;
+/** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。没有按钮的条件筛上后显示成标签。 */
+const PICKS = ["channel", "model", "account", "result", "protocol", "transport", "effort", "key", "client"] as const;
+const TAGS = ["class", "unpriced"] as const;
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", get text() { return t("requests.unset"); } }],
   protocol: (["chat", "responses", "messages", "gemini"] as const).map((value) => ({ value, text: protocolName(value) })),
@@ -52,7 +52,6 @@ const options = (kind: Kind): Option[] => {
   return now && !list.some((one) => one.value === now) ? [...list, { value: now, text: gone(kind, now) }] : list;
 };
 const nameOf = (kind: Kind) => options(kind).find((one) => one.value === query()[kind])?.text ?? query()[kind];
-const pick = (kind: Kind, value: string | null) => change({ [kind]: value ?? "" });
 
 /** 顶栏右边：断线提示、新请求、时间范围。 */
 export function RequestsHead() {
@@ -104,44 +103,54 @@ function Talk() {
     </View>
   );
 }
-/** 正在用的条件，一个一个标签。没有就不占地方。 */
-function Tags() {
-  return (
-    <If when={active().length || query().q}>
-      <View class="flex-row flex-wrap items-center gap-1.5">
-        <If when={query().q}>{(q) => <FilterTag name={t("common.search")} value={q()} onRemove={() => change({ q: "" })} />}</If>
-        <Each of={active()} key={(kind) => kind}>{(kind) => <FilterTag name={NAMES[kind()]} value={nameOf(kind())} onRemove={() => pick(kind(), null)} />}</Each>
-        <Button size="sm" variant="ghost" text={t("common.clear_filters")} onPress={clear} />
-      </View>
-    </If>
-  );
+/** 一个按钮。结果和状态码合成“状态”，值前面带上是哪一组。 */
+function Pick(props: { kind: (typeof PICKS)[number]; class?: string }) {
+  const state = () => props.kind === "result";
+  const label = () => (state() ? t("requests.status") : NAMES[props.kind]);
+  const list = () => (state()
+    ? (["result", "status"] as const).flatMap((kind) => options(kind).map((one) => ({ value: `${kind}:${one.value}`, text: one.text, group: kind === "result" ? NAMES.result : t("requests.code") })))
+    : options(props.kind));
+  const value = () => {
+    if (!state()) return query()[props.kind] || null;
+    const { result, status } = query();
+    return result ? `result:${result}` : status ? `status:${status}` : null;
+  };
+  const choose = (next: string | null) => {
+    if (!state()) return pick(props.kind, next ?? "");
+    if (!next) return change({ result: "", status: "" });
+    const [kind, one] = next.split(":");
+    pick(kind as Kind, one);
+  };
+  return <Select class={props.class} filter clearable searchable={list().length > 8} label={label()} value={value()} options={list()} onChange={choose} />;
 }
-function More() {
-  return (
-    <Popup label={t("common.more")} text={t("common.more")} n={MORE.filter((kind) => query()[kind]).length}>
-      <View class="w-92 max-w-full gap-2.5">
-        <Each of={MORE.filter((kind) => options(kind).length)} key={(kind) => kind}>
-          {(kind) => (
-            <View class="flex-row items-start gap-3">
-              <View class="h-8 w-20 shrink-0 justify-center"><Label size="xs" tone="muted" text={NAMES[kind()]} /></View>
-              <If when={options(kind()).length > 8} else={
-                <View class="min-w-0 flex-1 flex-row flex-wrap gap-1.5"><Each of={options(kind())} key={(one) => one.value}>{(one) => <FilterChip text={one().text} on={query()[kind()] === one().value} onChange={() => toggle(kind(), one().value)} />}</Each></View>
-              }>
-                <View class="min-w-0 flex-1"><Select filter clearable searchable label={NAMES[kind()]} value={query()[kind()] || null} options={options(kind())} onChange={(value) => pick(kind(), value)} /></View>
-              </If>
-            </View>
-          )}
-        </Each>
-      </View>
-    </Popup>
-  );
-}
+/** 只有一个可选值的筛了也没区别，没在筛就不显示。 */
+const shown = () => PICKS.filter((kind) => kind === "result" || !!query()[kind] || options(kind).length > 1);
+/** 正在用的条件显示成可以去掉的标签。 */
+const Chosen = (props: { kinds: readonly Kind[] }) => (
+  <Each of={props.kinds.filter((kind) => query()[kind])} key={(kind) => kind}>{(kind) => <FilterTag name={NAMES[kind()]} value={nameOf(kind())} onRemove={() => pick(kind(), "")} />}</Each>
+);
+const Clear = () => <If when={active().length || query().q}><Button size="sm" variant="ghost" text={t("common.clear_filters")} onPress={clear} /></If>;
+/** 看一场对话时没有筛选栏，正在用的条件单独排一行。 */
+const Tags = () => (
+  <If when={active().length || query().q}>
+    <View class="flex-row flex-wrap items-center gap-1.5">
+      <If when={query().q}>{(q) => <FilterTag name={t("common.search")} value={q()} onRemove={() => change({ q: "" })} />}</If>
+      <Chosen kinds={KINDS} />
+      <Clear />
+    </View>
+  </If>
+);
 function Filters() {
   return (
     <View class="flex-row flex-wrap items-center gap-2">
-      <SearchField class={narrow() ? "min-w-0 flex-1" : "min-w-44 max-w-70 flex-1"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
-      <If when={!narrow()}><Each of={[...PICKS]} key={(kind) => kind}>{(kind) => <Select class="w-34" filter clearable searchable={options(kind()).length > 8} label={NAMES[kind()]} value={query()[kind()] || null} options={options(kind())} onChange={(value) => pick(kind(), value)} />}</Each></If>
-      <More />
+      <SearchField class={narrow() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
+      <If when={narrow()} else={<Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} />}</Each>}>
+        <Popup label={t("requests.filters")} text={t("requests.filters")} n={active().length}>
+          <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
+        </Popup>
+      </If>
+      <Chosen kinds={TAGS} />
+      <Clear />
       <If when={!narrow()}><View class="flex-1" /></If>
       <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />
       <If when={!narrow()}><ColumnPicker layout={layout} columns={table()} /></If>
@@ -185,8 +194,7 @@ export function Requests() {
       <If when={narrow()}><Range /></If>
       <If when={tight() ? stretch() : ""}>{(text) => <Label size="xs" tone="muted" text={text()} />}</If>
       <Stats columns={statColumns()} items={numbers()} />
-      <If when={session()} else={<Filters />}><Talk /></If>
-      <Tags />
+      <If when={session()} else={<Filters />}><Talk /><Tags /></If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={table()} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} ruled={(row) => !!session() && !!row.compact} empty={<Blank />} />
         <Foot />

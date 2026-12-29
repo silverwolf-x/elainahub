@@ -69,7 +69,6 @@ most_left = "剩余额度优先"
 least_busy = "最低并发优先"
 test = "测试"
 add = "添加"
-more = "更多"
 other = "其他"
 
 [time]
@@ -543,6 +542,8 @@ transport = "传输方式"
 retried = "重试 %{n}"
 all_time = "查看全部时间"
 cache_column = "缓存"
+filters = "筛选"
+code = "状态码"
 
 [channels]
 site_tile = "站点导入"
