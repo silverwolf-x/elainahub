@@ -659,8 +659,9 @@ impl Found {
         let all = &mut self.usage;
         // 输入那几类是同一个总数的分法，整组换；逐个取最大会把后来才分出的缓存记两遍。
         if u.context() >= all.context() {
-            (all.input, all.cache_read, all.cache_write, all.cache_write_1h) =
-                (u.input, u.cache_read, u.cache_write, u.cache_write_1h);
+            // Claude 结尾常常不带 5 分钟、1 小时的明细，开头报的 1 小时数要留着。
+            all.cache_write_1h = u.cache_write_1h.max(all.cache_write_1h.min(u.cache_write));
+            (all.input, all.cache_read, all.cache_write) = (u.input, u.cache_read, u.cache_write);
         }
         all.output = all.output.max(u.output);
         all.reasoning = all.reasoning.max(u.reasoning);

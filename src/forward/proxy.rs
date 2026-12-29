@@ -256,6 +256,7 @@ pub(crate) async fn forward(
         version: 0,
         waited: false,
         stripped: None,
+        padded_for: None,
         sealed: false,
         rewritten: false,
         collect: false,
@@ -458,8 +459,10 @@ struct Flow<'a> {
     renewed: bool,
     version: u32,
     waited: bool,
-    /// 剥掉加密推理后的正文。
+    /// 被拒后改过、用来重试的正文：剥掉了加密推理，或者补了空的 thinking 块。
     stripped: Option<Bytes>,
+    /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
+    padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
     sealed: bool,
     /// 这一次把旧写法的压缩请求改成了新写法。
@@ -1265,7 +1268,7 @@ impl Flow<'_> {
             return Step::Same(pick, "attempt.compact");
         }
         if decision.next == Next::StripOnce {
-            if !self.strip(decision.rule) {
+            if !self.strip(decision.rule, pick.account.id) {
                 decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
                 self.log.this().rule = decision.rule;
             }
@@ -1323,7 +1326,8 @@ impl Flow<'_> {
     }
 
     /// 按拒绝的原因改正文：R47 给历史回复补空的 thinking 块，其余剥掉加密推理和 thinking 块。返回 false 表示没有可改的。
-    fn strip(&mut self, rule: u8) -> bool {
+    fn strip(&mut self, rule: u8, account: u32) -> bool {
+        self.padded_for = (rule == 47).then_some(account);
         let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
         let stripped = if rule == 47 {
@@ -1336,12 +1340,15 @@ impl Flow<'_> {
         self.stripped.is_some()
     }
 
-    /// 完整的正文，剥过就是剥过的。
+    /// 这次尝试要用的改过的正文。
+    fn retry_body(&self) -> Option<Bytes> {
+        let elsewhere = self.padded_for.is_some_and(|id| self.log.account().is_none_or(|a| a.id != id));
+        self.stripped.clone().filter(|_| !elsewhere)
+    }
+
+    /// 完整的正文，改过就是改过的。
     fn latest(&self) -> Bytes {
-        match &self.stripped {
-            Some(body) => body.clone(),
-            None => self.upload.whole(),
-        }
+        self.retry_body().unwrap_or_else(|| self.upload.whole())
     }
 
     /// 发给上游的路径、正文，以及响应怎么变回来。
@@ -1411,9 +1418,9 @@ impl Flow<'_> {
         } else if let Some(forced) = forced {
             let whole = self.latest();
             let session = scan::session_header(&self.log.record().req.headers);
-            forced.apply(&whole, session).map(Bytes::from).or_else(|| self.stripped.clone())
+            forced.apply(&whole, session).map(Bytes::from).or_else(|| self.retry_body())
         } else {
-            self.stripped.clone()
+            self.retry_body()
         };
         let name = renamed.as_ref().map(|_| escaped(model));
         let body = match &edited {

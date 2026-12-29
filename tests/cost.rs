@@ -420,6 +420,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
                 "cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":200,
                 "ephemeral_1h_input_tokens":100},"output_tokens":1}}}"#,
                 r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":200,
+                "input_tokens":10,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,
                 "iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},
                 {"type":"message","input_tokens":10,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,
                 "output_tokens":200}]}}"#,
