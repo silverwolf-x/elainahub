@@ -4,13 +4,14 @@ import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
 import { type Account, adminToken, type Banner, call, configure, firstOf, followHello, getUsage, listen, listRequests, locked, online, restore, type Row, say, why } from "../api";
 import { paced } from "../pace";
-import { cacheOf, FAILURES, sumOf, type Sum } from "../pages/board/data";
+import { cacheOf, sumOf, type Sum } from "../pages/board/data";
 import { quotas } from "../pages/board/Quota";
 import { brandOf, Level, Money, pursesOf, SIGN, troubled, windowName, windowTone } from "../pages/channels/cells";
 import { channels, follow, phase } from "../pages/channels/state";
 import { followPlugins } from "../pages/plugins/data";
 import { brandOf as modelBrand, errorText, RESULT } from "../pages/requests/cells";
 import { flying, now } from "../pages/requests/state";
+import { FAILURES, requestsAt } from "../shell/routes";
 import { midnight } from "../span";
 import * as T from "../text";
 import { Brand, Button, complain, CopyButton, Icon, type IconName, Label, Mini, Tap, tip, Toaster, type Tone } from "../ui";
@@ -75,43 +76,43 @@ const Part = (props: { icon: IconName; title: string; tone?: Tone; rest: number;
   </View>
 );
 
-/** 今天的四个数。 */
+/** 今天的四个数，点了看今天的请求：费用和首字延迟从高到低。 */
 function Numbers(props: { sum: Sum }) {
-  const list = (): { key: string; icon: IconName; label: string; value: string; sign?: string; unit?: string; tone?: Tone }[] => {
+  const list = (): { key: string; icon: IconName; label: string; value: string; sign?: string; unit?: string; tone?: Tone; tip: string; sort?: string }[] => {
     const { sum } = props;
     const cache = cacheOf(sum);
     const first = firstOf(sum);
     return [
-      { key: "cost", icon: "cost", label: t("common.today"), sign: "$", value: T.cash(sum.cost) },
-      { key: "count", icon: "requests", label: t("nav.requests"), value: T.count(sum.requests) },
-      { key: "cache", icon: "cache", label: t("common.cache_rate"), ...(cache === null ? { value: "–" } : { value: (cache * 100).toFixed(1), unit: "%", tone: T.level.cache(cache) as Tone }) },
-      { key: "first", icon: "firstToken", label: t("common.ttft"), ...(first === null ? { value: "–" } : { value: (first / 1000).toFixed(1), unit: " s", tone: T.level.first(first) as Tone }) },
+      { key: "cost", icon: "cost", label: t("common.today"), sign: "$", value: T.cash(sum.cost), tip: t("common.see_costly"), sort: "cost" },
+      { key: "count", icon: "requests", label: t("nav.requests"), value: T.count(sum.requests), tip: t("common.see_today") },
+      { key: "cache", icon: "cache", label: t("common.cache_rate"), tip: t("common.see_today"), ...(cache === null ? { value: "–" } : { value: (cache * 100).toFixed(1), unit: "%", tone: T.level.cache(cache) as Tone }) },
+      { key: "first", icon: "firstToken", label: t("common.ttft"), tip: t("common.see_slow"), sort: "ttft", ...(first === null ? { value: "–" } : { value: (first / 1000).toFixed(1), unit: " s", tone: T.level.first(first) as Tone }) },
     ];
   };
   return (
     <View class="shrink-0 flex-row justify-between px-4 pb-2">
       <Each of={list()} key={(one) => one.key}>
         {(one) => (
-          <View class="gap-0.5">
+          <Base role="link" accessibilityLabel={`${one().label} ${one().value}`} tooltip={tip(one().tip)} onPress={() => open(requestsAt({ range: "today", sort: one().sort ?? "" }))} class={`gap-0.5 rounded-sm hover:opacity-70 ${WASH} focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring`}>
             <View class="h-4 flex-row items-center gap-1"><Icon name={one().icon} size="sm" tone="muted" /><Label size="xs" tone="muted" text={one().label} /></View>
             <Text class={`text-base font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}><If when={one().sign}><Text class="font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="font-normal text-muted-foreground">{one().unit}</Text></If></Text>
-          </View>
+          </Base>
         )}
       </Each>
     </View>
   );
 }
 
-/** 最近 24 小时，一根一小时，最右边是现在。 */
+/** 最近 24 小时，一根一小时，最右边是现在，点了看那一小时。24 根不占 Tab，同样的事点上面的数字也能做。 */
 function Hours(props: { list: Shown["hours"] }) {
   const top = () => Math.max(1e-9, ...props.list.map((one) => one.cost));
   return (
-    <View role="image" accessibilityLabel={t("panel.hours")} class="h-11 shrink-0 flex-row items-end gap-0.75 px-4">
+    <View role="group" accessibilityLabel={t("panel.hours")} class="h-11 shrink-0 flex-row items-end gap-0.75 px-4">
       <Each of={props.list} key={(one) => one.at}>
         {(one, i) => (
-          <View tooltip={tip(`${T.clock(one().at).slice(0, 5)}  ${T.money(one().cost)}\n${t("panel.requests_n", { n: T.count(one().requests) })}`)} class="h-full min-w-0 flex-1 justify-end">
+          <Base role="link" focusable={false} accessibilityLabel={`${T.clock(one().at).slice(0, 5)} ${T.money(one().cost)}`} onPress={() => open(requestsAt({ range: "", since: String(one().at), until: String(one().at + HOUR - 1) }))} tooltip={tip(`${T.clock(one().at).slice(0, 5)}  ${T.money(one().cost)}\n${t("panel.requests_n", { n: T.count(one().requests) })}`)} class={`h-full min-w-0 flex-1 justify-end hover:opacity-70 ${WASH}`}>
             <View class={`w-full rounded-t-sm ${one().cost ? "bg-series-1" : "bg-track"} ${i() === 23 ? "" : "opacity-45"}`} style={{ height: one().cost ? `${Math.max(5, (one().cost / top()) * 100)}%` : 2 }} />
-          </View>
+          </Base>
         )}
       </Each>
     </View>
@@ -186,7 +187,7 @@ function Running() {
   return (
     <Part icon={list().length ? "spin" : "ok"} title={list().length ? `${t("requests.running")} ${list().length}` : t("panel.idle")} rest={list().length - 2} page="requests">
       <Each of={list().slice(0, 2)} key={(one) => one.row.id}>
-        {(one) => <Line label={one().row.model} page="requests"><Brand name={modelBrand(one().row.model)} /><View class="min-w-0 shrink"><Label text={one().row.model} tip={one().row.model} /></View><View class="ml-auto min-w-10 shrink-1000 flex-row justify-end"><Label size="xs" tone="muted" text={one().row.channel} tip={one().row.channel} /></View><Text class="w-11 text-right text-xs tabular-nums text-foreground">{`${Math.max(0, Math.floor((now() - one().since) / 1000))} s`}</Text></Line>}
+        {(one) => <Line label={t("common.see_of", { name: one().row.model })} page={requestsAt({ model: one().row.model, channel: one().row.channel_id ? String(one().row.channel_id) : "" })}><Brand name={modelBrand(one().row.model)} /><View class="min-w-0 shrink"><Label text={one().row.model} tip={one().row.model} /></View><View class="ml-auto min-w-10 shrink-1000 flex-row justify-end"><Label size="xs" tone="muted" text={one().row.channel} tip={one().row.channel} /></View><Text class="w-11 text-right text-xs tabular-nums text-foreground">{`${Math.max(0, Math.floor((now() - one().since) / 1000))} s`}</Text></Line>}
       </Each>
     </Part>
   );
