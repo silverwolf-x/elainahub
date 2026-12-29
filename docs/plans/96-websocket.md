@@ -48,13 +48,13 @@ WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止�
 
 - 池键：账号 id、地址、代理、客户端密钥、下游会话（`sticky.rs:52` 用的 `facts.session`）、握手头的哈希。没有会话就用完即关。
 - 一键一连接；正忙时新开一条不入池的连接，不排队（【我们的决定】，AX 是等；排队会拉高首字时间）。
-- 寿命 50 分钟、空闲 5 分钟关，并入现有的 `Upstreams::sweep`。总数设上限（默认值动手时定并写进 PR）。
+- 寿命和空闲期限都是 50 分钟。`Upstreams::sweep` 清理过期连接，最多保留 256 条空闲连接。
 - 账号停用、换凭据、改代理时丢掉它的连接。
 
 ## 5 退回 HTTP
 
 - 握手失败（426/404/405/501/502/503、连不上、超时）：同一账号立即改走 HTTP，记退回原因，这个“账号 + 地址”30 秒内不再试 WebSocket。401/403/429 不退回，按判定表处理。
-- 一条消息都没收到就被关闭帧关掉（真中转实测：101 后立即 1013 `no available account`）：上游明说没做，和握手失败一样改走 HTTP 并冷却，`ws_error` 记“码 原因”。没有关闭帧就断的不算没做。等首条消息的期限就是首字超时。
+- 关闭帧只有在请求尚未发完，或首条消息前收到 1013（实测中转 101 后立即报 `no available account`）时才直接改走 HTTP 并冷却。其余关闭按结果未知处理，遵守 `replay_unknown` 和全请求一次的重放预算。
 - 复用的连接在发送前已关：换新连接发一次（现有 `SameOnce` / `Lost::Reused`，`proxy.rs:698`）。
 - 已经发出后断开：按“可能已送达”处理（`UnknownOnce`），不另写重放。流已提交给客户端就原样结束并记 aborted。
 
@@ -63,10 +63,10 @@ WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止�
 - 第一步每轮发全量 `input`，除第 1 节那三个字段外请求体不改。`prompt_cache_key`、同账号（粘性默认开）、同样的头不变，上游缓存命中就不变【猜】，验收时看 `cached_tokens`。
 - 客户端自己带了 `previous_response_id` 时，只有复用到产出它的那条连接才转发，否则报错让它发全量（AX:1112-1123【读】）。
 - 增量续接已实现，假上游实测通过、没用真账号跑过（`ws.rs` 的 `Create::message`，只对 Codex 账号），规则照 AxonHub 的 `websocket_retention.go`。它只省上传，不省 token【猜】。
-  - 只发增量要同时满足：复用的是同一条连接；上一轮正常完成；除 `input`、`client_metadata`、`stream_options`、`access_programs`、`request_country` 外的参数逐字节相同；历史开头逐字节等于上一轮的输入；接着是上一轮的输出（只放过 Codex 回放时省掉的元数据）；之后还有新项，且开头不是模型说的话。
+  - 只发增量要同时满足：下游有明确会话头；复用的是同一条连接；上一轮正常完成；除 `input`、`client_metadata`、`stream_options`、`access_programs`、`request_country` 外的参数逐字节相同；历史开头逐字节等于上一轮的输入；接着是上一轮的输出（只放过 Codex 回放时省掉的元数据）；之后还有新项，且开头不是模型说的话。
   - 带 `previous_response_id`、`conversation`、`prompt`、`context_management` 的请求不记也不裁。上游回 `previous_response_not_found` 时换连接发一次全量。
-  - 时间 O(请求体)：客户端每轮重发整段历史，要核对就得读一遍。AxonHub 解析后重新编码再做哈希，我们直接对原文做一遍。每条连接存 32 字节的输入指纹和上一轮输出（上限 1 MiB，超过就发全量；最多 256 条连接）；AxonHub 单轮上限 16 MiB。
-  - 上一轮的输出取 `response.output_item.done`，和 Codex `core/src/client.rs` 的做法一样。
+  - 时间 O(请求体)。单条临时消息上限 4 MiB，留存输出及回复 ID 每轮上限 1 MiB，空闲记录合计 32 MiB，超额只放弃记录。
+  - `response.output_item.done` 从编号 0 连续收齐，覆盖 `added` 的最大编号。`completed.output` 缺失或为空时以完成项为准，非空时再逐项核对。
 
 ## 7 依赖
 

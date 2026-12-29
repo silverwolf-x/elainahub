@@ -1,7 +1,7 @@
 //! 上游的响应怎么变成客户端的响应。读取函数把每个事件拆成几步交给 `Flow`，它排好次序再写出。
 //! 每个增量当场写出，不等签名，也不等用量。时间 O(事件长度)。
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use elaina_plugin::protocol;
 
@@ -20,6 +20,10 @@ pub trait Reader: Send {
     fn body(&mut self, data: &Node<'_>, flow: &mut Flow) -> Result<(), String>;
     /// 流正常结束，把还攥着的几个字交出来。
     fn done(&mut self, _flow: &mut Flow) {}
+    /// 没说停止原因就断开，但看得出已经说完了。
+    fn settled(&self) -> bool {
+        false
+    }
 }
 
 /// 回答引用的一个网址。位置按字符计，只有 OpenAI 系的上游给。
@@ -67,6 +71,7 @@ pub struct Searched {
 pub trait Writer: Send {
     fn start(&mut self, id: &str, model: &str, out: &mut String);
     fn text(&mut self, text: &str, out: &mut String);
+    fn text_boundary(&mut self, _out: &mut String) {}
     fn thinking(&mut self, text: &str, out: &mut String);
     /// 一张图，data URL 或网址。只有放得下它的客户端协议才会收到，见 `Flow::image`。
     fn image(&mut self, _url: &str, _out: &mut String) {}
@@ -131,7 +136,8 @@ struct Open {
 }
 
 enum Waiting {
-    Call { slot: u64, id: String, name: String, args: String, ended: bool },
+    Call { slot: u64, id: String, name: String, args: String, ended: bool, seal: String },
+    Boundary,
     Text(String),
     Image(String),
     Cite(Cite),
@@ -176,6 +182,10 @@ pub struct Flow {
     called: bool,
     open: Option<Open>,
     waiting: VecDeque<Waiting>,
+    // 绝对队号不随 pop_front 移动。只有并行调用才分配索引。
+    positions: HashMap<u64, usize>,
+    front: usize,
+    ids: Ids,
     cited: HashSet<(String, Option<(u64, u64)>)>,
     /// 正在写的推理块。封装 Claude 的签名时要原文，其余情况是空的。
     thought: Option<String>,
@@ -185,6 +195,7 @@ pub struct Flow {
 
 pub struct Setup {
     pub client: u8,
+    pub seed: u64,
     pub upstream: u8,
     pub vendor: String,
     pub model: String,
@@ -200,7 +211,7 @@ pub struct Setup {
 
 impl Flow {
     pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
-        let Setup { client, upstream, vendor, model, names, keep_seals, carry, losses, hide, unsearched } = setup;
+        let Setup { seed, client, upstream, vendor, model, names, keep_seals, carry, losses, hide, unsearched } = setup;
         Flow {
             client,
             upstream,
@@ -221,6 +232,9 @@ impl Flow {
             called: false,
             open: None,
             waiting: VecDeque::new(),
+            positions: HashMap::new(),
+            front: 0,
+            ids: Ids::new(seed),
             cited: HashSet::new(),
             thought: None,
             unsearched,
@@ -247,10 +261,6 @@ impl Flow {
         self.open.as_ref().is_some_and(|o| o.slot == slot && o.shape.started && !o.shape.whole())
     }
 
-    /// 有工具调用的参数写到一半。
-    pub fn cut_short(&self) -> bool {
-        self.open.as_ref().is_some_and(|o| o.shape.started && !o.shape.whole())
-    }
 
     /// 上游说过它为什么停。
     pub fn stopped(&self) -> bool {
@@ -266,6 +276,13 @@ impl Flow {
                 let found = Searched { id, input: "{}".to_owned(), sources: Vec::new(), failed: true };
                 self.writer.searched(&found, &mut self.out);
             }
+        }
+    }
+
+    pub fn text_boundary(&mut self) {
+        if !self.queued(|| Waiting::Boundary) {
+            self.cited.clear();
+            self.writer.text_boundary(&mut self.out);
         }
     }
 
@@ -303,14 +320,14 @@ impl Flow {
             self.losses.add("response.annotations");
             return;
         }
-        if !self.cited.insert((cite.url.clone(), cite.span)) {
-            return;
-        }
         self.send_cite(cite);
     }
 
     fn send_cite(&mut self, cite: Cite) {
         if self.queued(|| Waiting::Cite(cite.clone())) {
+            return;
+        }
+        if !self.cited.insert((cite.url.clone(), cite.span)) {
             return;
         }
         self.end_thought();
@@ -342,7 +359,7 @@ impl Flow {
         self.seal_from(None, value, redacted);
     }
 
-    /// `of` 是签名的出处和上游不是同一家时用的，例如 Chat 中转后面的 Gemini。
+    /// 内容块签名和思考签名分开标记，不能转移到后面的调用。
     pub fn seal_from(&mut self, of: Option<&'static str>, value: &str, redacted: bool) {
         if value.is_empty() || self.queued(|| Waiting::Seal(value.to_owned(), redacted, of)) {
             return;
@@ -352,18 +369,15 @@ impl Flow {
         }
         self.start("", "");
         let thought = self.thought.take();
-        // Chat 客户端照 Gemini 的 OpenAI 兼容写法，签名挂在工具调用的 `extra_content` 上（同 AxonHub）。
-        if self.client == protocol::CHAT
-            && !redacted
-            && of.unwrap_or(&self.vendor) == signature::vendor_of(protocol::GEMINI)
-        {
-            self.writer.sign(value);
-        }
         let text = thought.as_deref().unwrap_or_default();
-        let sealed = self
-            .keep_seals
-            .then(|| signature::for_client(self.client, self.upstream, of.unwrap_or(&self.vendor), text, value, redacted))
+        let source = of.map(|kind| format!("{kind}@{}", self.vendor));
+        let vendor = source.as_deref().unwrap_or(&self.vendor);
+        let sealed = self.keep_seals
+            .then(|| signature::for_client(self.client, self.upstream, vendor, text, value, redacted))
             .flatten();
+        if sealed.is_none() {
+            self.losses.add("response.thoughtSignature");
+        }
         if sealed.is_some() || thought.is_some() {
             self.writer.seal(sealed.as_deref(), &mut self.out);
         }
@@ -381,14 +395,42 @@ impl Flow {
 
     /// `slot` 由读取函数起，每个调用不同。
     pub fn call(&mut self, slot: u64, id: &str, name: &str) {
+        self.signed_call(slot, id, name, "");
+    }
+
+    /// 时间均摊 O(参数总长度 + 事件数)，空间 O(并行排队的内容)。单调用直接写出。
+    pub fn signed_call(&mut self, slot: u64, id: &str, name: &str, seal: &str) {
         while self.open.as_ref().is_some_and(|o| o.shape.whole()) {
             self.close();
             self.drain();
         }
         if self.open.is_some() {
             let (id, name) = (id.to_owned(), name.to_owned());
-            self.waiting.push_back(Waiting::Call { slot, id, name, args: String::new(), ended: false });
+            self.positions.insert(slot, self.front + self.waiting.len());
+            self.waiting.push_back(Waiting::Call {
+                slot, id, name, args: String::new(), ended: false, seal: seal.to_owned(),
+            });
             return;
+        }
+        let generated;
+        let id = if id.is_empty() && !seal.is_empty() && self.keep_seals {
+            generated = self.ids.next("call_sig_");
+            &generated
+        } else {
+            id
+        };
+        if !seal.is_empty() && self.keep_seals {
+            match self.client {
+                protocol::CHAT => self.writer.sign(seal),
+                protocol::MESSAGES | protocol::RESPONSES => {
+                    let vendor = if self.upstream == protocol::CHAT { "gemini" } else { &self.vendor };
+                    let tag = format!("{}call@{vendor}:{}:{id}{seal}", signature::TAG, id.len());
+                    self.start("", "");
+                    self.thought = None;
+                    self.writer.seal(Some(&tag), &mut self.out);
+                }
+                _ => self.losses.add("response.thoughtSignature"),
+            }
         }
         self.end_thought();
         self.called = true;
@@ -411,13 +453,11 @@ impl Flow {
             }
             return Ok(());
         }
-        for waiting in &mut self.waiting {
-            if let Waiting::Call { slot: other, args, .. } = waiting
-                && *other == slot
-            {
-                args.push_str(text);
-                return Ok(());
-            }
+        if let Some(&at) = self.positions.get(&slot)
+            && let Waiting::Call { args, .. } = &mut self.waiting[at - self.front]
+        {
+            args.push_str(text);
+            return Ok(());
         }
         // 写出去的块已经关上，再补只会让客户端执行错的命令。
         if text.trim().is_empty() { Ok(()) } else { Err(elaina_plugin::said!("late_arguments").to_string()) }
@@ -443,12 +483,10 @@ impl Flow {
             self.close();
             return self.drain();
         }
-        for waiting in &mut self.waiting {
-            if let Waiting::Call { slot: other, ended, .. } = waiting
-                && *other == slot
-            {
-                *ended = true;
-            }
+        if let Some(&at) = self.positions.get(&slot)
+            && let Waiting::Call { ended, .. } = &mut self.waiting[at - self.front]
+        {
+            *ended = true;
         }
     }
 
@@ -488,15 +526,18 @@ impl Flow {
         while self.open.is_none()
             && let Some(next) = self.waiting.pop_front()
         {
+            self.front += 1;
             match next {
+                Waiting::Boundary => self.text_boundary(),
                 Waiting::Text(text) => self.text(&text),
                 Waiting::Image(url) => self.image(&url),
                 Waiting::Cite(cite) => self.send_cite(cite),
                 Waiting::Search(found) => self.searched(found),
                 Waiting::Thinking(text) => self.thinking(&text),
                 Waiting::Seal(value, redacted, of) => self.seal_from(of, &value, redacted),
-                Waiting::Call { slot, id, name, args, ended } => {
-                    self.call(slot, &id, &name);
+                Waiting::Call { slot, id, name, args, ended, seal } => {
+                    self.positions.remove(&slot);
+                    self.signed_call(slot, &id, &name, &seal);
                     self.write_args(&args);
                     if ended || !self.waiting.is_empty() && self.open.as_ref().is_some_and(|o| o.shape.whole()) {
                         self.close();
@@ -516,6 +557,13 @@ impl Flow {
             return;
         }
         while self.open.is_some() || !self.waiting.is_empty() {
+            // 明确报长度上限时保留截断状态，客户端工具会把不完整的命令变成空命令。
+            // 没有停止原因时，每个排队调用在写出前都要检查，不能只看第一个。
+            if self.upstream == protocol::CHAT && self.stop.is_none()
+                && self.open.as_ref().is_some_and(|o| o.shape.started && !o.shape.whole())
+            {
+                return self.fail("The upstream disconnected before finishing");
+            }
             self.close();
             self.drain();
         }
@@ -578,11 +626,11 @@ impl Ids {
 
 /// 一次写完的响应里的一块。
 pub enum Piece {
-    Text(String),
+    Text(String, std::ops::Range<usize>),
     Image(String),
     Search(Searched),
     Thinking { text: String, seal: Option<String> },
-    Call { id: String, name: String, namespace: Option<String>, form: Form, args: String },
+    Call { id: String, name: String, namespace: Option<String>, form: Form, args: String, seal: Option<String> },
 }
 
 #[derive(Default)]
@@ -594,8 +642,6 @@ pub struct Answer {
     pub usage: Usage,
     pub tier: String,
     pub cites: Vec<Cite>,
-    /// 调用编号和它的 Gemini 思考签名。
-    pub signs: Vec<(String, String)>,
 }
 
 /// 非流式：先攒着，结束时一次写出。
@@ -604,12 +650,13 @@ pub struct Collector {
     write: fn(&Answer, &mut Ids, &mut String),
     ids: Ids,
     fresh: bool,
+    boundary: bool,
     sign: Option<String>,
 }
 
 impl Collector {
     pub fn new(ids: Ids, write: fn(&Answer, &mut Ids, &mut String)) -> Collector {
-        Collector { answer: Answer::default(), write, ids, fresh: true, sign: None }
+        Collector { answer: Answer::default(), write, ids, fresh: true, boundary: false, sign: None }
     }
 }
 
@@ -623,11 +670,17 @@ impl Writer for Collector {
         model.clone_into(&mut self.answer.model);
     }
 
+    fn text_boundary(&mut self, _out: &mut String) {
+        self.boundary = true;
+    }
+
     fn text(&mut self, text: &str, _out: &mut String) {
+        let at = self.answer.cites.len();
         match self.answer.pieces.last_mut() {
-            Some(Piece::Text(last)) => last.push_str(text),
-            _ => self.answer.pieces.push(Piece::Text(text.to_owned())),
+            Some(Piece::Text(last, _)) if !self.boundary => last.push_str(text),
+            _ => self.answer.pieces.push(Piece::Text(text.to_owned(), at..at)),
         }
+        self.boundary = false;
     }
 
     fn image(&mut self, url: &str, _out: &mut String) {
@@ -644,6 +697,9 @@ impl Writer for Collector {
 
     fn cite(&mut self, cite: &Cite, _out: &mut String) {
         self.answer.cites.push(cite.clone());
+        if let Some(Piece::Text(_, range)) = self.answer.pieces.last_mut() {
+            range.end = self.answer.cites.len();
+        }
     }
 
     fn thinking(&mut self, text: &str, _out: &mut String) {
@@ -665,11 +721,9 @@ impl Writer for Collector {
 
     fn call(&mut self, id: &str, name: &str, origin: Option<&Name>, _out: &mut String) {
         let id = self.ids.or_new(id, "call_");
-        if let Some(seal) = self.sign.take() {
-            self.answer.signs.push((id.clone(), seal));
-        }
         self.answer.pieces.push(Piece::Call {
             id,
+            seal: self.sign.take(),
             name: origin.map_or(name, |n| &n.name).to_owned(),
             namespace: origin.and_then(|n| n.namespace.clone()),
             form: origin.map_or(Form::Function, |n| n.form),

@@ -103,7 +103,7 @@ pub enum Op {
     Avoid(u64, Box<str>),
     RemoveHeader(HeaderName),
     SetHeader(HeaderName, HeaderValue),
-    Bytes(Bytes),
+    Bytes(Bytes, bool),
     Loss(Box<str>),
     Row(String, Vec<Cell>),
     Finding(Finding),
@@ -186,7 +186,7 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
             let value = value.map_err(|_| super::coded(Said::new("error.plugin.header_value").with("name", name.as_str())))?;
             Op::SetHeader(name, value)
         }
-        op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default())),
+        op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default()), n == 1),
         op::LOSS => Op::Loss(text(a, "path")?.into()),
         op::ROW => {
             let row = elaina_plugin::shell::values(b, n).ok_or_else(|| super::coded(Said::new("error.plugin.row_length")))?;

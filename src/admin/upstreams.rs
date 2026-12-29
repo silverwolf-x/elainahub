@@ -51,6 +51,7 @@ async fn probe(
     private: bool,
     base_url: &str,
     key: &str,
+    shared_wallet: bool,
     old: Option<&Discovery>,
     early: Option<&(dyn Fn(Step) + Send + Sync)>,
 ) -> Result<Discovery, Broken> {
@@ -58,7 +59,7 @@ async fn probe(
     let client = client.map_err(|why| Broken::fixed(Fault::Proxy(mask_proxy(proxy)), why))?;
     // 这把密钥可能还没有保存，全局的遮盖认不出它。
     let hide = |broken: Broken| Broken { why: payer.app.secrets.mask_said(broken.why, &[key.to_owned()]), ..broken };
-    discover(payer, &client, base_url, key, old, early).await.map_err(hide)
+    discover(payer, &client, base_url, key, shared_wallet, old, early).await.map_err(hide)
 }
 
 /// 按渠道自己的地址和代理探测，用这个账号的密钥。结果还没有保存。
@@ -73,7 +74,10 @@ pub(crate) async fn discover_channel(
     let proxy = proxy_for(&config, channel, "");
     // 原来探测到过什么：这次半途失败时不能冲掉它。手写的模型不算。
     let old = app.file().found(channel.id).filter(|f| f.from == channel.base_url).and_then(|f| f.discovery.clone());
-    let discovery = probe(&payer, proxy, channel.allow_private, &channel.base_url, key, old.as_ref(), early).await?;
+    let discovery = probe(
+        &payer, proxy, channel.allow_private, &channel.base_url, key, channel.wallet.is_some(), old.as_ref(), early,
+    )
+    .await?;
     Ok(Found {
         from: channel.base_url.clone(),
         discovery: Some(discovery),
@@ -116,7 +120,9 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
     };
     let (_, key) = found.filter(|(_, key)| !key.is_empty()).ok_or_else(|| Failure::bad(Said::new("error.key_missing")))?;
     let found =
-        probe(&payer, proxy, private || ask.allow_private, &base_url, &key, None, None).await.map_err(Failure::upstream)?;
+        probe(&payer, proxy, private || ask.allow_private, &base_url, &key, false, None, None)
+            .await
+            .map_err(Failure::upstream)?;
     Ok(json!(found))
 }
 

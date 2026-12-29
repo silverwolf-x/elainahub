@@ -6,6 +6,7 @@ mod phone;
 mod plugins;
 mod query;
 mod sites;
+pub(crate) use sites::{Wallet, check_balance};
 mod state;
 mod trial;
 mod upstreams;
