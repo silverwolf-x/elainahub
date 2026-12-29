@@ -120,7 +120,7 @@ export function Accounts(props: { channel: Channel }) {
   const columns: Column<Account>[] = [
     { key: "pick", get title() { return t("common.select_every"); }, width: 40, share: 0, whole: true, cell: (row) => <Pick account={row()} />,
       head: () => <Checkbox label={t("common.select_every")} on={every()} some={!every() && picked().size > 0} onChange={() => picked.set(every() ? new Set() : new Set(shown().map((one) => one.id)))} /> },
-    { key: "name", get title() { return t("common.name"); }, get width() { return T.wide(150, 140); }, share: 2, whole: true, sort: T.accountName, cell: (row) => <Name account={row()} channel={props.channel} /> },
+    { key: "name", get title() { return t("common.name"); }, get width() { return T.wide(132, 124); }, share: 2, whole: true, sort: T.accountName, cell: (row) => <Name account={row()} channel={props.channel} /> },
     { key: "kind", get title() { return t("channels.kind"); }, get width() { return T.wide(116, 122); }, whole: true, sort: (one) => T.KIND[one.kind] + one.plan, cell: (row) => <Kind account={row()} /> },
     { key: "load", get title() { return t("channels.concurrency_short"); }, get note() { return t("channels.concurrency_note"); }, width: 64, whole: true, asc: false, sort: (one) => one.inflight, cell: (row) => <Load account={row()} /> },
     { key: "state", get title() { return t("common.status"); }, get width() { return T.wide(108, 128); }, whole: true, asc: false, sort: (one) => STATES.findIndex((state) => state.value === kindOf(one)), cell: (row) => <State account={row()} /> },
