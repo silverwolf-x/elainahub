@@ -22,13 +22,13 @@ export const channels = computed(() => {
 export const byId = computed(() => new Map(channels().map((one) => [one.id, one])));
 export const accountById = computed(() => new Map(channels().flatMap((channel) => channel.accounts.map((account) => [account.id, { channel, account }]))));
 
-/** 上游不认这把 API 密钥的原因：已经停用，或最近一次查额度、检测时回了 401。查额度以后又成功过的不算。 */
+/** 上游不认这把 API 密钥的原因：已经停用，或最近一次查额度、检测时回了 401，或 400、403 写明密钥无效。查额度以后又成功过的不算。 */
 export function refusedKey(one: Account): Said | null {
   if (one.kind !== "api_key") return null;
   if (one.status.state === "needs_login" && one.status.cause === "refused") return one.status.reason;
   if (one.usage_error?.key === "login.key_invalid" && !(one.last_used_ms > one.usage_checked_ms && one.recent.at(-1))) return one.usage_error;
   const check = accountById().get(one.id)?.channel.check;
-  return check?.state === "failed" && check.account === one.id && check.reason?.key === "detect.key_invalid" ? check.reason : null;
+  return check?.state === "failed" && check.account === one.id && (check.reason?.key === "detect.key_invalid" || check.reason?.key === "login.key_invalid") ? check.reason : null;
 }
 
 // ---- 站点是页面上的一个渠道，它的分组在选路里各是一个渠道
