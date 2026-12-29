@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { openUrl, signal, View } from "nsh";
 import { cancelLogin, deviceLogin, Failure, finishLogin, loginStatus, type LoginStatus, type Said, say, startLogin, why } from "../../api";
-import { go } from "../../shell/routes";
+import { go, moved } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, copyText, Dialog, Field, Label, StateMark, TextField, toast, complain } from "../../ui";
 import { busy, discard, load, run } from "./state";
@@ -25,8 +25,9 @@ async function settle(status: LoginStatus) {
   if (status.state !== "done") return now.set({ ...mine, status: { ...status, ticket: mine.status.ticket } });
   now.set(null);
   await load();
-  toast({ get text() { return t("channels.signed_in"); }, tone: "green" });
   go("channels", String(mine.channel));
+  await moved();
+  toast({ get text() { return t("channels.signed_in"); }, tone: "green" });
 }
 async function watch(ticket: string) {
   while (now()?.status.ticket === ticket && now()!.status.state === "waiting") {

@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { cleanup, computed, signal, untracked, View, windowSize } from "nsh";
 import { importSite, getImporting, type Importing, lookSite, say, type Site, type SiteKey, type SiteSource, type Skipped, stopImport, type Synced, syncSite } from "../../api";
-import { go } from "../../shell/routes";
+import { go, moved } from "../../shell/routes";
 import * as T from "../../text";
 import { Amount, Bar, Brand, BrandLead, BrandRest, brandTitle, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, isBrand, Label, Mini, modelBrand, modelBrands, Pill, SearchField, Segmented, Tap, TextField, toast } from "../../ui";
 import { host, ratioText, siteKind } from "./cells";
@@ -97,8 +97,11 @@ const bring = () => run("siteImport", async () => {
       !site || !got.added ? t("channels.site_imported", { n: got.added }) : was === undefined ? t("channels.site_made", { name: site.name, n: groupCount(site.id) }) : t("channels.site_grew", { what: added(groupCount(site.id) - was, got.added) }),
       got.skipped.length ? t("channels.site_left", { n: got.skipped.length, why: reasons(got.skipped).map((one) => one[0]).join(" ") }) : "",
     ].filter(Boolean).join("\n");
+    if (site && got.added && here()) {
+      go("channels", String(site.id));
+      await moved();
+    }
     toast({ text: said, tone: got.added && !got.skipped.length ? "green" : "red" });
-    if (site && got.added && here()) go("channels", String(site.id));
   } finally {
     // 中途断开了，网关还在导：以它说的为准，选过的不再适用。
     try { await reload(); } finally { if (importing() || !here()) found.set(null); }

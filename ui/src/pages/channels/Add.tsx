@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { type JSX, Picker, signal, View, windowSize } from "nsh";
 import { addClientLogin, addKeys, type Channel, createChannel, discover, type Discovery, importAccounts, type ImportReport, type Preset, say, why } from "../../api";
-import { go } from "../../shell/routes";
+import { go, moved } from "../../shell/routes";
 import * as T from "../../text";
 import { Brand, Button, Card, Dialog, Field, Label, Page, PressArea, Protocols, Segmented, Select, StateMark, TextField, toast } from "../../ui";
 import { RING, WASH } from "../../ui/tokens";
@@ -13,12 +13,15 @@ import { busy, discard, load, place, presets, run } from "./state";
 
 const narrow = () => windowSize().width < 760;
 const report = signal<ImportReport | null>(null);
-/** 加完以后：都成了说一句，有没成的列出来。 */
-async function settle(channel: number, got: ImportReport) {
+/** 加完以后：先去那个渠道，再说结果。都成了说一句，有没成的列出来。made 是刚建好的渠道，一个账号没加上也去。 */
+async function settle(channel: number, got: ImportReport, made = false) {
   await load();
+  if (made || got.added.length || got.updated.length) {
+    go("channels", String(channel));
+    await moved();
+  }
   if (got.rejected.length || got.notes.length) report.set(got);
   else toast({ text: got.updated.length ? t("channels.added_updated", { added: got.added.length, updated: got.updated.length }) : t("channels.added_n", { n: got.added.length }), tone: "green" });
-  if (got.added.length || got.updated.length) go("channels", String(channel));
 }
 /** 换渠道种类就清空，免得把这家的密钥交给那家。 */
 const keys = signal("");
@@ -70,8 +73,7 @@ function Custom() {
     const at = withScheme(url());
     const made = await createChannel({ base_url: at, keys: keys(), discovery: look()?.found });
     keys.set(""); url.set(""); look.set(null);
-    await settle(made.id, made.accounts);
-    if (!made.accounts.added.length) go("channels", String(made.id));
+    await settle(made.id, made.accounts, true);
   });
   const ready = () => !!url().trim() && !!keys().trim();
   return (
