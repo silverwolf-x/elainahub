@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use elaina_plugin::protocol;
+use elaina_plugin::{Host, protocol};
 
 use crate::carry;
 use crate::custom_tools::{Decoder, Form};
@@ -84,7 +84,7 @@ pub trait Writer: Send {
     }
     fn text_boundary(&mut self, _out: &mut String) {}
     fn thinking(&mut self, text: &str, out: &mut String);
-    /// 一张图，data URL 或网址。只有放得下它的客户端协议才会收到，见 `Flow::image`。
+    /// 一张图，data URL 或网址；Messages 客户端收到的是要写成正文块的链接文字。见 `Flow::image`。
     fn image(&mut self, _url: &str, _out: &mut String) {}
     /// 下一个工具调用的 Gemini 思考签名。只有 Chat 客户端放得下。
     fn sign(&mut self, _seal: &str) {}
@@ -204,6 +204,7 @@ pub struct Flow {
     front: usize,
     ids: Ids,
     cited: HashSet<(String, Option<(u64, u64)>)>,
+    links: Option<Links>,
     /// 正在写的推理块。封装 Claude 的签名时要原文，其余情况是空的。
     thought: Option<String>,
 }
@@ -221,12 +222,45 @@ pub struct Setup {
     pub losses: Losses,
     /// Gemini 和 Messages 客户端说了不要看思考：上游照样给的也不写文字，签名照旧。
     pub hide: bool,
+    /// Claude 和 Codex 客户端拿图片链接。
+    pub links: Option<Links>,
+}
+
+/// 图存在主程序里，回给客户端链接。
+pub struct Links {
+    pub host: Host,
+    /// `http://<这次请求的 Host>`。
+    pub base: String,
+    /// 客户端在本机，链接前再给文件路径。
+    pub local: bool,
+}
+
+impl Links {
+    /// 存下图，返回要给客户端的几行。时间 O(图的长度)。
+    fn keep(&self, url: &str, seal: &str) -> String {
+        if data_url(url).is_none() {
+            return url.to_owned();
+        }
+        match self.host.keep(url, seal) {
+            Ok(path) => {
+                let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+                let link = format!("{}/images/{name}", self.base);
+                if self.local { format!("{path}\n{link}") } else { link }
+            }
+            Err(why) => {
+                self.host.note(2, &why);
+                elaina_plugin::said!("image_lost", detail = why).to_string()
+            }
+        }
+    }
 }
 
 impl Flow {
     pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
-        let Setup { seed, client, upstream, vendor, model, names, logprobs, keep_seals, carry, losses, hide } = setup;
+        let Setup { seed, client, upstream, vendor, model, names, logprobs, keep_seals, carry, losses, hide, links } =
+            setup;
         Flow {
+            links,
             client,
             upstream,
             vendor,
@@ -341,14 +375,15 @@ impl Flow {
     }
 
     /// 画出来的图走客户端协议自己的图片位置。不写进正文：下一轮会当文字发回来按 Token 计费。
+    /// `seal` 是图上带的 Gemini 签名，只有 Claude 客户端的图和它一起存。
     /// 时间和空间 O(图的长度)。
-    pub fn image(&mut self, url: &str) -> Result<(), String> {
+    pub fn image(&mut self, url: &str, seal: &str) -> Result<(), String> {
         let embedded = data_url(url);
         let fits = match self.client {
             protocol::CHAT => !self.complete_body || embedded.is_some() || url.starts_with("https://") || url.starts_with("http://"),
             protocol::RESPONSES | protocol::GEMINI => embedded.is_some(),
             crate::aisdk::CLIENT => true,
-            _ => false,
+            _ => self.links.is_some(),
         };
         if !fits || self.complete_body && embedded.is_some_and(|(mime, data)| !mime.starts_with("image/") || data.is_empty()) {
             if self.complete_body {
@@ -357,6 +392,26 @@ impl Flow {
             self.losses.add("response.images");
             return Ok(());
         }
+        // 链接文字：Messages 客户端只给它，Codex 跟在图后面。
+        let link = self.links.as_ref().map(|links| links.keep(url, if self.keep_seals { seal } else { "" }));
+        match link {
+            Some(link) if self.client == protocol::MESSAGES => self.send_image(&link),
+            link => {
+                self.send_image(url)?;
+                if let Some(link) = link {
+                    self.text(&link);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 这张图的签名是不是和图一起存，不另外交给客户端。
+    pub fn stores_seals(&self) -> bool {
+        self.client == protocol::MESSAGES && self.links.is_some()
+    }
+
+    fn send_image(&mut self, url: &str) -> Result<(), String> {
         if !self.queued(|| Waiting::Image(url.to_owned())) {
             self.write_image(url);
         }

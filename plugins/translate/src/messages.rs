@@ -983,6 +983,13 @@ impl Write for Client {
         });
     }
 
+    /// 链接单独一个正文块，见 `images`。
+    fn image(&mut self, link: &str, out: &mut String) {
+        self.close(out);
+        self.text(link, out);
+        self.close(out);
+    }
+
     fn text(&mut self, text: &str, out: &mut String) {
         if self.open != Some(Opened::Text) {
             self.open(Opened::Text, out, |o| {
@@ -1125,8 +1132,12 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                             });
                         }
                     }
-                    // `Flow::image` 不把图交给 Messages，记在丢失报告里。
-                    Piece::Image(_) | Piece::Search(_) | Piece::Refusal(_) => {}
+                    // 图已经变成链接文字，单独一块：下一轮靠整块认出它。
+                    Piece::Image(link) => {
+                        o.str("type", "text");
+                        o.str("text", link);
+                    }
+                    Piece::Search(_) | Piece::Refusal(_) => {}
                     Piece::Thinking { text, seal } => {
                         o.str("type", "thinking");
                         o.str("thinking", text);

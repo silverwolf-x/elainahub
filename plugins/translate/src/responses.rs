@@ -797,7 +797,7 @@ impl Upstream {
                     .ok_or_else(|| item.at(&["error", "message"]).and_then(Node::text)
                         .unwrap_or("Responses did not return a completed image").to_owned())?;
                 let mime = image_mime(data).ok_or("Responses returned an unknown image format")?;
-                flow.image(&format!("data:{mime};base64,{data}"))?;
+                flow.image(&format!("data:{mime};base64,{data}"), "")?;
             }
             "reasoning" => {
                 let thought = self.thoughts.entry(index).or_default();

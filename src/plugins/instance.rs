@@ -293,6 +293,28 @@ extern "C" fn channels(ctx: *const c_void, out: Out) {
     out.put(code, 0, text.as_str().into(), Str::NONE);
 }
 
+/// 插件目录的上一层就是数据目录。
+fn data_dir<'a>(ctx: *const c_void) -> Result<&'a std::path::Path, String> {
+    // SAFETY: `ctx` 是实例自己的 `Handle`，比实例活得久；返回值只在这次调用里用。
+    let handle = unsafe { &*ctx.cast::<Handle>() };
+    handle.core.dir.parent().ok_or_else(|| "no data directory".to_owned())
+}
+
+extern "C" fn keep_image(ctx: *const c_void, url: Str<'_>, seal: Str<'_>, out: Out) {
+    let (url, seal) = (url.text().unwrap_or_default(), seal.text().unwrap_or_default());
+    match data_dir(ctx).and_then(|dir| crate::images::keep(dir, url, seal)) {
+        Ok(path) => out.put(op::RESULT, 0, path.display().to_string().as_str().into(), Str::NONE),
+        Err(why) => out.put(op::ERROR, 0, why.as_str().into(), Str::NONE),
+    }
+}
+
+extern "C" fn load_image(ctx: *const c_void, name: Str<'_>, out: Out) {
+    match data_dir(ctx).and_then(|dir| crate::images::load(dir, name.text().unwrap_or_default())) {
+        Ok((url, seal)) => out.put(op::RESULT, 0, url.as_str().into(), seal.as_str().into()),
+        Err(why) => out.put(op::ERROR, 0, why.as_str().into(), Str::NONE),
+    }
+}
+
 #[derive(Default)]
 struct Trouble {
     last_error: String,
@@ -347,7 +369,7 @@ impl Instance {
     ) -> Result<Instance, String> {
         let handle = Box::new(Handle { core: core.clone(), id: manifest.id.clone() });
         let ctx = (&raw const *handle).cast();
-        let host = Host { ctx, log, query, channels };
+        let host = Host { ctx, log, query, channels, keep_image, load_image };
         let mut sink = Sink::new(allow::NONE);
         let this = (vtable.create)(&host, settings.to_string().as_str().into(), &sink.out());
         if this.is_null() {

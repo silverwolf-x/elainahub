@@ -14,6 +14,7 @@ mod chat;
 mod custom_tools;
 mod flow;
 mod gemini;
+mod images;
 mod ir;
 mod json;
 mod logprobs;
@@ -26,7 +27,7 @@ mod search;
 mod signature;
 mod token_details;
 
-use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
+use flow::{Collector, Flow, Ids, Links, Reader, Setup, Writer};
 use ir::{Choice, Effort, Field, Losses, Part, Reasoning, Request};
 use json::Node;
 
@@ -175,6 +176,7 @@ fn error(client: u8, message: &str, out: &mut String) {
 }
 
 struct Translate {
+    host: Host,
     settings: Live<Settings>,
 }
 
@@ -535,8 +537,8 @@ impl Plugin for Translate {
     const HOOKS: u32 = hook::CONVERT | hook::RECORD;
     type Convert = Convert;
 
-    fn create(_host: Host, settings: &str) -> Result<Self, String> {
-        Ok(Translate { settings: Live::new(Settings::parse(settings)?) })
+    fn create(host: Host, settings: &str) -> Result<Self, String> {
+        Ok(Translate { host, settings: Live::new(Settings::parse(settings)?) })
     }
 
     fn configure(&self, settings: &str) -> Result<(), String> {
@@ -582,6 +584,7 @@ impl Plugin for Translate {
                     carry: settings.reasoning_carry,
                     losses,
                     hide: false,
+                    links: None,
                 },
                 Box::new(aisdk::Client::new(Ids::new(seed))),
             );
@@ -653,6 +656,9 @@ impl Plugin for Translate {
         if request.logprobs.is_some() && (context.stream || !logprobs::supported(client, upstream)) {
             return Err(logprobs::UNSUPPORTED.to_owned());
         }
+        if client == protocol::MESSAGES {
+            images::restore(&mut request, &self.host, upstream)?;
+        }
         signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
         let safe_tail = fit_input(&mut request, &mut context, upstream)?;
@@ -711,6 +717,7 @@ impl Plugin for Translate {
                 carry: settings.reasoning_carry,
                 losses,
                 hide: request.hide_thoughts,
+                links: links(self.host, view),
             },
             // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
             match view.stream {
@@ -761,6 +768,18 @@ impl Plugin for Translate {
         }
         Ok(())
     }
+}
+
+/// Claude 和 Codex 客户端要链接：Messages 回复放不下图，Codex 不把 `image_generation_call` 存盘。
+fn links(host: Host, view: &ConvertView<'_>) -> Option<Links> {
+    let headers = &view.request.headers;
+    let wants = view.from == protocol::MESSAGES
+        || view.from == protocol::RESPONSES && headers.find("user-agent").is_some_and(|a| a.to_ascii_lowercase().contains("codex"));
+    let at = headers.find("host").filter(|_| wants)?;
+    // Host 不带端口时整个就是主机名；IPv6 在方括号里。
+    let name = at.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(at, |(name, _)| name);
+    let local = name.eq_ignore_ascii_case("localhost") || name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    Some(Links { host, base: format!("http://{at}"), local })
 }
 
 /// 编号的种子。两次请求不同就行，不用随机。

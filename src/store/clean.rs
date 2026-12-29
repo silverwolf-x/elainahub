@@ -212,6 +212,11 @@ impl Writer {
                 let go = paused.is_none();
                 lock(&self.shared.status).clean_paused = paused;
                 if go {
+                    // 图片删不掉只记一笔，别的照常清。
+                    if let Err(e) = crate::images::sweep(&self.shared.dir) {
+                        self.shared.write_errors.fetch_add(1, Relaxed);
+                        self.shared.note(Said::new("error.db.images").with("detail", e.to_string()));
+                    }
                     // 过期的冷却只在同一个账号再出事时才会被盖掉，删掉的账号就永远留着。
                     db.run("DELETE FROM health_state WHERE disabled = 0 AND until_ms <= ?1", &[Value::Int(now)])?;
                     Step::CostHistory

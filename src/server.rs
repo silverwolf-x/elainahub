@@ -13,6 +13,7 @@ use http_body_util::Full;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{
     ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
@@ -428,12 +429,36 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
     proxy::forward(engine, &snapshot, call, body).await
 }
 
+/// 回复里给出的图片链接。名字是内容的哈希，猜不到，所以不另要密钥。
+async fn image(app: &App, headers: &HeaderMap, name: &str) -> Response<Body> {
+    let config = app.config();
+    let refuse = |status, message: &str| error_reply(Protocol::Chat, status, message);
+    if !host_allowed(headers, &config.allowed_hosts) {
+        return refuse(StatusCode::FORBIDDEN, &Said::new(HOST_REFUSED).text(&config.language));
+    }
+    let Some(kind) = crate::images::mime_of(name) else { return refuse(StatusCode::NOT_FOUND, "no such image") };
+    let path = app.data_dir.join(crate::images::DIR).join(name);
+    match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
+        Ok(Ok(bytes)) => {
+            let mut response = reply(StatusCode::OK, kind, bytes.into());
+            response.headers_mut().insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            response
+        }
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => refuse(StatusCode::NOT_FOUND, "no such image"),
+        Ok(Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, loopback: bool, alive: mpsc::Sender<()>) -> Response<Body> {
     let path = request.uri().path();
     if path.starts_with("/api/") {
         return admin::handle(engine.app.clone(), request, loopback, site.digest.as_deref()).await;
     }
     if request.method() == Method::GET {
+        if let Some(name) = path.strip_prefix("/images/") {
+            return image(&engine.app, request.headers(), name).await;
+        }
         let config = engine.app.config();
         if let Some(page) = site.get(path, request.headers(), &config.language).await {
             if !host_allowed(request.headers(), &config.allowed_hosts) {
