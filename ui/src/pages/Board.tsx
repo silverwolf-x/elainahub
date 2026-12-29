@@ -95,7 +95,7 @@ export function Board() {
   return (
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("board.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={load} /></Empty>}>
       <If when={phase() === "ready"} else={<Empty icon="spin" title={t("board.loading")} />}>
-        <If when={days().some((one) => one.requests)} else={<Empty icon="board" title={t("board.empty")} text={t("board.empty_hint")} />}>
+        <If when={days().some((one) => one.requests)} else={<Empty icon="board" title={t("board.empty")} />}>
           <Page>
             <View class="gap-3">
               <If when={narrow()}><Segmented label={t("common.range")} value={range()} options={RANGES} onChange={range.set} /></If>

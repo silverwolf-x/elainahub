@@ -135,9 +135,9 @@ function Advanced() {
         <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={[60, 180, 300, 600, 900]} unit={seconds} />
       </Card>
       <Card title={t("settings.part_headers")} flush>
-        <Flag path="/headers/enabled" value={now().enabled} title={t("settings.headers_on")} note={t("settings.headers_on_note")} />
-        <Either path="/headers/unknown_response" value={now().unknown_response} title={t("settings.unknown_response")} note={t("settings.unknown_response_note")} options={words()} />
-        <Either path="/headers/unknown_request" value={now().unknown_request} title={t("settings.unknown_request")} note={t("settings.unknown_request_note")} options={words()} />
+        <Flag path="/headers/enabled" value={now().enabled} title={t("settings.headers_on")} />
+        <Either path="/headers/unknown_response" value={now().unknown_response} title={t("settings.unknown_response")} options={words()} />
+        <Either path="/headers/unknown_request" value={now().unknown_request} title={t("settings.unknown_request")} options={words()} />
         <Names path="/headers/record" value={now().record} title={t("settings.headers_record")} note={t("settings.headers_record_note")} />
       </Card>
     </>
