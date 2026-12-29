@@ -21,4 +21,12 @@
 
 ## 和现有网关比
 
-AxonHub、sub2api、new-api 按自己记下的请求算花费，查上游的只有余额接口；Anthropic 没有余额接口，也没见它们用 Admin 密钥查组织花费。这里和它们不同，是因为同一组织的额度还被别的程序用，只有官方账单是全的。
+在 `tmp/ref` 的源码里核对过：
+
+| | 做法 | 出处 |
+| --- | --- | --- |
+| sub2api | OAuth 账号查官方用量接口；响应头的 `7d_oi` 当 Fable 周限额 | `backend/internal/repository/claude_usage_service.go:16`、`backend/internal/service/account_usage_service.go:237`、`:320` |
+| AxonHub | 地址是官方时查 OAuth 用量接口，自定义地址发请求读响应头 | `internal/server/biz/provider_quota/claudecode_usage.go:46-61`、`internal/server/biz/provider_quota.go:318-323` |
+| new-api | 按渠道类型查余额，Anthropic 不在列表里，返回 `Not implemented yet` | `controller/channel-billing.go:647-678` |
+
+在这三个仓库里搜 `cost_report`、`usage_report/messages`、`sk-ant-admin` 没有命中：没有一家用 Admin 密钥查组织花费。限额部分和 sub2api、AxonHub 一致；花费部分是照 claude-terminal 加的，理由是同一组织的额度还被别的程序用，只有官方账单是全的。
