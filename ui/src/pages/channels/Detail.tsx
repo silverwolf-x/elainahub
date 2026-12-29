@@ -17,7 +17,7 @@ import { keyOf, runOf, test, testable, testing, VERDICT } from "./test";
 
 const narrow = () => windowSize().width < 760;
 /** 4.40s 拆成数字和小字的单位。 */
-export const split = (text: string) => { const [, value = text, unit = ""] = /^([\d.]+)(\D+)$/.exec(text) ?? []; return { value, unit }; };
+const split = (text: string) => { const [, value = text, unit = ""] = /^([\d.]+)(\D+)$/.exec(text) ?? []; return { value, unit }; };
 
 function numbers(channel: Channel): StatItem[] {
   const mine = { channel: String(channel.id), range: "today" };

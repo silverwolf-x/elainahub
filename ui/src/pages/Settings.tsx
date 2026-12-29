@@ -2,7 +2,7 @@ import { effect, openUrl, Scroll, signal, Text, untracked, View, windowSize } fr
 import { Button as Base } from "nsh/base";
 import { availableLocales, t } from "nsh/i18n";
 import { call, say, useLanguage } from "../api";
-import { go, route } from "../shell/routes";
+import { go } from "../shell/routes";
 import * as T from "../text";
 import { Button, Card, complain, Confirm, CopyButton, EditField, Empty, Icon, type IconName, Page, Segmented, Select } from "../ui";
 import { RING, WASH } from "../ui/tokens";
@@ -183,11 +183,12 @@ function Directory(props: { at: string; narrow: boolean }) {
   );
 }
 
-export function Settings() {
+/** part 是地址里写的那一节。 */
+export function Settings(props: { part?: string }) {
   const busyAsk = signal(false);
   effect(() => untracked(() => void load()));
   const confirm = async () => { busyAsk.set(true); await ask()?.run(); busyAsk.set(false); ask.set(null); };
-  const part = () => PARTS.find((one) => one.id === route().args[0]) ?? PARTS[0];
+  const part = () => PARTS.find((one) => one.id === props.part) ?? PARTS[0];
   const narrow = () => windowSize().width < 760;
   return (
     <If when={state()} else={<If when={problem()} else={<Empty icon="spin" title={t("settings.loading")} />}><Empty icon="warn" title={t("settings.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={load} /></Empty></If>}>

@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
 import { type Account, call, type Channel, configureServer, type Check, guard, Failure, getState, listRequests, pointer, type PluginList, type PluginTable, type Preset, type Site, type UsageRow, usageSince, type Verdict, why } from "../../api";
 import { paced } from "../../pace";
-import { route } from "../../shell/routes";
+import { read as readAddress, stack } from "../../shell/routes";
 import { midnight } from "../../span";
 import { list } from "../../text";
 import { complain, toast } from "../../ui";
@@ -62,10 +62,11 @@ export const problem = signal("");
 let revision = 0;
 
 /** 地址里的第几个渠道：#/channels/3、#/channels/new/openai、#/channels/3/add。 */
-export const place = computed(() => {
-  const [first = "", second = ""] = route().page === "channels" ? route().args : [];
+export function placeOf([first = "", second = ""]: string[]) {
   return first === "new" ? { at: "new" as const, preset: second } : first ? { at: second === "add" ? "add" as const : "one" as const, id: Number(first) } : { at: "list" as const };
-});
+}
+/** 渠道的几页里最上面那一页。 */
+export const place = computed(() => placeOf(stack.routes().map((spot) => readAddress(spot())).filter((one) => one.page === "channels").at(-1)?.args ?? []));
 export const find = (id: number | undefined) => (id === undefined ? undefined : byId().get(id));
 
 const same = (a: unknown, b: unknown): boolean => {
