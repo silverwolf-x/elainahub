@@ -10,8 +10,8 @@ use crate::{Context, models};
 
 /// 只认这两版 Claude 的搜索工具，别的版本按原厂专属工具处理。
 pub const CLAUDE: [&str; 2] = ["web_search_20250305", "web_search_20260209"];
-/// 我们造的搜索块的编号开头。
-pub const OURS: &str = "srvtoolu_el_";
+/// 我们造的搜索块的编号开头。带 `elaina:`：主程序看到它，同协议直通时才交给本插件清洗。
+pub const OURS: &str = "srvtoolu_elaina:";
 /// 上游搜不了时加在系统提示词最后。
 const NOTE: &str = "Web search is unavailable for this request. Do not claim or imply that you searched the web; \
                     if the answer needs a search, say that you could not search.";
