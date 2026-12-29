@@ -11,7 +11,7 @@
 | 事 | 别家 | 我们 |
 |---|---|---|
 | 翻页 | new-api、sub2api 用页码、每页条数和总数，后端用 offset。AxonHub 用游标，只有上一页下一页 | 照 new-api、sub2api |
-| 传输方式 | sub2api 写"WS / 流式 / 同步"三种徽章，AxonHub 写流式、非流式 | 写"WS / 流式 / 非流式"，三选一 |
+| 传输方式 | sub2api 写"WS / 流式 / 同步"三种徽章，AxonHub 写流式、非流式 | 写"WebSocket / 流式 / 非流式"，三选一，不简写 |
 | 上色 | AxonHub 给首字延迟、输出速率、缓存命中率各分五档；new-api 也按阈值给首字和耗时上色；状态、传输方式在两家以上有色 | 分档照 AxonHub |
 | 渠道里的模型 | 都是定高滚动加搜索；sub2api、new-api 在窄弹窗里排两列 | 我们是整页宽，两列还是太宽，改成按名字长短一个挨一个排 |
 | 点击 | sub2api、CCH 从别的页带条件跳到日志页。在表格里点单元格就筛，四家都没有 | 两样都做，单元格筛选是用户点名要的 |
@@ -61,8 +61,8 @@
 | 列 | 颜色 |
 |---|---|
 | 状态码 | 2xx 绿，4xx 黄，5xx 红；取消、空响应、不完整黄；进行中蓝 |
-| 传输方式 | WS 紫，流式蓝，非流式灰，都是药丸 |
-| 接口 | 四种接口各一色，不变；换了接口时写"→ Responses"，用那种接口的颜色 |
+| 传输方式 | WebSocket 紫，流式蓝，非流式灰，都是药丸 |
+| 接口 | 四种接口各一色，不变；换了接口时第二行再写一个药丸，用那种接口的颜色 |
 | 推理强度 | 单独一列，从冷到暖：minimal、low 青，medium 琥珀，high 橙，xhigh 玫红，max 品红，none 灰。浅色深色对比度都在 4.5 以上 |
 | 服务层级 | 写在模型名下面，照原文（priority、fast、ultrafast、flex），上游回报的为准；和请求的不一样写“请求的 → 实际的”；标准档和 flex 灰，其余黄 |
 | 费用 | 黑；未定价是黄药丸 |
@@ -79,12 +79,12 @@
 
 ### 5. WebSocket
 
-- 渠道列表和渠道详情写成"Responses"和"WS"两个药丸，不画箭头。渠道详情的开关写"WS"两个字。
-- 网关只在往上游发时用 WebSocket，客户端到网关这一段没有，所以请求页的 WS 指上游，悬停提示写明。
+- 渠道列表和渠道详情固定画 Chat、Responses、Messages、Gemini 四个药丸，Responses 开了 WebSocket 时颜色更深，不另加药丸。渠道设置的开关写"WebSocket"。
+- 网关只在往上游发时用 WebSocket，客户端到网关这一段没有，所以请求页的 WebSocket 指上游，悬停提示写明。
 
 ### 6. 文案
 
-- 固定用词：首字延迟、输出速率、缓存命中率、接口格式、推理强度、故障转移、冷却、流式、非流式、WS。英文：TTFT、Throughput、Cache hit rate、API format、Reasoning effort、Fallback、Cooldown、Stream、Non-stream、WS。Stream 用短写是因为英文界面 1200 宽放不下长的。
+- 固定用词：首字延迟、输出速率、缓存命中率、接口格式、推理强度、故障转移、冷却、流式、非流式、WebSocket。英文：TTFT、Throughput、Cache hit rate、API format、Reasoning effort、Fallback、Cooldown、Stream、Non-stream、WebSocket。Stream 用短写是因为英文界面 1200 宽放不下长的。
 - "首字超时"不改成"首字延迟超时"，太拗口。
 - 一眼能看懂的不加说明。说明只写会产生什么后果，例如会不会重复计费。
 - 中英文全部过一遍，含插件清单里的文案。

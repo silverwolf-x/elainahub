@@ -4,8 +4,8 @@ import { firstOf, getState, getValues, inputOf, listen, online, rateOf } from ".
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
-import { Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
-import { Cached, card, columns, protocolName, RESULT, short } from "./requests/cells";
+import { Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, Label, Mini, type Option, Pager, Popup, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
+import { Cached, card, columns, RESULT, short } from "./requests/cells";
 import { Detail } from "./requests/Detail";
 import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
 
@@ -17,7 +17,7 @@ const PICKS = ["channel", "model", "account", "result", "protocol", "transport",
 const TAGS = ["class", "unpriced", "session"] as const;
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", get text() { return t("requests.unset"); } }],
-  protocol: (["chat", "responses", "messages", "gemini"] as const).map((value) => ({ value, text: protocolName(value) })),
+  protocol: PROTOCOLS.map((value) => ({ value, text: protocolPill(value).text })),
   class: [{ value: "compaction", get text() { return t("requests.compaction"); } }],
   unpriced: [{ value: "1", get text() { return t("common.unpriced"); } }],
   transport: (["ws", "stream", "sync"] as const).map((value) => ({ value, get text() { return transportPill(value).text; } })),

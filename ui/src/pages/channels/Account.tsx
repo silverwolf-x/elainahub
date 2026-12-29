@@ -5,7 +5,7 @@ import { Jump } from "../../shell/Jump";
 import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { KIND } from "../../text";
-import { Button, Confirm, CopyButton, Drawer, Label, type MenuOption, Section, StateMark, TextField, toast } from "../../ui";
+import { Button, Confirm, CopyButton, Drawer, Label, type MenuOption, Pill, Section, StateMark, TextField, toast } from "../../ui";
 import { Left, PrintLine, ratioText, sharingSite, stateOf, Windows } from "./cells";
 import { Form } from "./Form";
 import { loginTo } from "./Login";
@@ -40,12 +40,12 @@ export const accountMenu = (channel: Channel, one: Account, extra: MenuOption[] 
 ];
 
 /** 一行：名字和值。给了 see 就能点，关上抽屉去看对应的请求。 */
-function Fact(props: { name: string; text: string; tone?: "red"; see?: { label: string; query: Record<string, string>; before: () => void } }) {
+function Fact(props: { name: string; text: string; tag?: string; tone?: "red"; see?: { label: string; query: Record<string, string>; before: () => void } }) {
   return (
     <If when={props.text}>
       <View class="min-h-6 flex-row items-start gap-3">
         <View class="w-20"><Label size="xs" tone="muted" text={props.name} /></View>
-        <If when={props.see} else={<Label wrap grow tone={props.tone} text={props.text} />}>{(see) => <Jump {...see()}><Label wrap tone={props.tone} text={props.text} tip={see().label} /></Jump>}</If>
+        <If when={props.see} else={<If when={props.tag} else={<Label wrap grow tone={props.tone} text={props.text} />}>{(tag) => <View class="min-w-0 flex-1 flex-row items-center gap-1.5"><Label text={props.text} /><Pill text={tag()} /></View>}</If>}>{(see) => <Jump {...see()}><Label wrap tone={props.tone} text={props.text} tip={see().label} /></Jump>}</If>
       </View>
     </If>
   );
@@ -73,7 +73,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               <View class="flex-row items-center gap-2"><StateMark icon={stateOf(one()).icon} tone={stateOf(one()).tone} text={stateOf(one()).text} /><Label grow tone="muted" wrap text={stateOf(one()).note} />
                 <If when={one().status.state === "needs_login" && signedIn(one())}><Button size="sm" icon="login" text={t("channels.sign_again")} onPress={() => { const mine = one(); close(); signAgain(props.channel, mine); }} /></If>
                 <If when={recoverable(one())}><Button size="sm" text={t("channels.retry_now")} busy={busy()[`reset${one().id}`]} onPress={() => void retry(one())} /></If></View>
-              <Fact name={t("channels.kind")} text={[KIND[one().kind], one().plan].filter(Boolean).join(" · ")} /><Fact name={t("channels.email")} text={one().email === T.accountName(one()) ? "" : one().email} />
+              <Fact name={t("channels.kind")} text={KIND[one().kind]} tag={one().plan} /><Fact name={t("channels.email")} text={one().email === T.accountName(one()) ? "" : one().email} />
               <Fact name={t("channels.multiplier")} text={groupOf().get(props.channel.id)?.ratio != null ? ratioText(groupOf().get(props.channel.id)!.ratio) : one().balance?.rate != null ? `×${one().balance!.rate}` : say(one().balance?.rate_why)} />
               <Fact name={t("channels.last_used")} text={one().last_used_ms > 0 ? T.ago(one().last_used_ms) : t("channels.never_used")} see={one().last_used_ms > 0 ? { label: t("channels.see_account_requests"), query: { account: String(one().id) }, before: close } : undefined} />
               <Fact name={t("channels.last_error")} tone="red" text={say(one().last_error)} see={{ label: t("board.see_failed"), query: { account: String(one().id), ...FAILURES }, before: close }} />

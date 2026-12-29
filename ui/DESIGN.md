@@ -8,27 +8,32 @@
 - 颜色只在 theme.json，浅色深色各一套。页面写 tone，不写颜色。
 - 每种控件只有一份尺寸，在 src/ui/tokens.ts 的 SIZE：按钮、小按钮、输入框（下拉、筛选框同一份）、卡片标题、药丸。
 - 字号：正文 14，小字 12，对话框标题 16，页标题 20，大数字 24，仪表盘的 Token 总量 36（很窄时 30）。字重只有 400 和 600。数字前后的符号和单位用小一号的灰字。
-- 名词写成字，不画成图标：WS、流式、非流式、重试、接口名都写出来。图标只配在字或数字旁边。没有问题就不画。
+- 名词写成字，不画成图标：WebSocket、流式、非流式、重试、接口名都写出来。图标只配在字或数字旁边。没有问题就不画。
 - 界面用词照 docs/plans/105 第 6 节的固定用词，中英文都是。说明只写后果，一眼能懂的不加说明。
 - 名字和数字能点的都通向请求页并筛好，统一用 routes.ts 的 toRequests。
 - 页面只从 src/ui 拿控件，文字用 src/text.ts，接口用 src/api.ts，跳转用 src/shell/routes.ts。
 
 ## 药丸
 
-1. 类别（接口、推理强度、传输方式、服务层级、标签）用药丸；状态用 StateMark（图标加彩色字）；数量用图标加数字。
+1. 分类用药丸：它是哪一种，不会自己变，例如接口、推理强度、传输方式、服务层级、套餐、标签。状态用 StateMark（图标加彩色字）：现在怎么样，会变，例如可用、冷却、已停用。数量用图标加数字。同一个意思在哪一页都是同一种画法。
+   “未定价”顶替的是金额那个位置，算标签，用黄药丸。
 2. 只有一个尺寸：高 18，左右各 7，字 12、字重 400，圆角 9，浅底。没有描边，没有深底白字。页面不许另写。
-3. 按内容定宽。靠左的列里药丸向外挂出 7，字和表头、同列各行对齐：第一行在列上写 pills，由 DataTable 做。
-4. 接口药丸用提出方的主题色，看颜色就知道是谁家的协议：Messages 用 anthropic，Chat Completions 和 Responses 用 openai，Gemini 用 google。WS 只属于 Responses，也用 openai。流式、非流式不归哪一家，都用灰。服务层级等要注意的用黄药丸，其余灰。写字不画图标。
+3. 除了渠道的接口，都按内容定宽。靠左时向外挂出 7，字和表头、同列各行对齐：表格第一行在列上写 pills，别处用 Pills。靠右时用 SIZE.pillHangEnd。
+   抽屉里一排放不下用 Pills wrap 换行，它占满一整行。
+4. 接口药丸用提出方的主题色，看颜色就知道是谁家的协议：Messages 用 anthropic，Chat 和 Responses 用 openai，Gemini 用 google。请求页的传输方式写 WebSocket、流式、非流式，不写 WS；WebSocket 只属于 Responses，也用 openai。流式、非流式不归哪一家，都用灰。服务层级等要注意的用黄药丸，其余灰。写字不画图标。
    推理强度是一个量的高低，不是类别，所以只用一个紫色由浅到深；none 和认不出的用灰。
-   所有药丸色按 OKLCH 取同一明度和彩度、只换色相，字和底的对比度不低于 5.2。颜色键：anthropic、openai、google、notice、effort-*。
-5. 渠道的 Responses 走 WebSocket 时，旁边另放一个 WS 药丸。
+   所有药丸色按 OKLCH 取同一明度和彩度、只换色相，字和底的对比度不低于 5.2。颜色键：anthropic、openai、openai-strong、google、notice、effort-*。灰药丸的底是 secondary，要和行悬停的 accent、按下的 muted 分得开，只在 theme.json 改。
+5. 接口名只有一种写法，写在 protocolPill：各处都写全名 Chat、Responses、Messages、Gemini，不简写。Chat 的悬停提示写 Chat Completions。
+   渠道有哪几种接口只用 Protocols 画：渠道列表的每种行和卡片、渠道详情、站点分组、添加时的检测结果都是它。固定四个位置，先后不变，每个位置按自己的名字定宽，每行都一样，上下行对齐。四个总在，不截断、不收成 +N、不盖别的列，地方不够是别的让位。能用的亮自己的颜色；不支持、关掉、没测出来的是灰的，位置照样占着。
+   渠道里没有单独的 WebSocket 药丸。Responses 开了 WebSocket，就把它换成同色相更深的 openai-strong。
+   悬停写名字、能不能用、WebSocket 已开启和原因，灰的也写；读屏念的是同一句，不只靠颜色。站点那一行有一个分组能用就亮，悬停写几个分组能用。
 6. 药丸带 testID="pill"。
 
 ## 控件
 
-Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、ProtocolPill、Protocols、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Area、Spark、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
+Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、Pills、Protocols、FacePill、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Area、Spark、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
-- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），表头和行用同一份宽度。条会撑满的列照常分一份。
+- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），多分一份，放不下时也只有它缩；渠道列表先给它留 170，额度窗口按剩下的宽放零到三列，一列不放也不够就改画卡片。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
 - 数字列给 amount，小数点和单位自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表外面给高度：表头 36 加行数乘行高；窄屏是卡片，按卡片高算。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
 - Stats 的一格给 press 和 hint，整格就是按钮；格里的小角标点了只算点它自己。不另写“查看”。
@@ -64,7 +69,8 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 | 提示 | 淡入 100 毫秒 |
 | 底部消息 | 200 毫秒，上移 8 |
 | 进行中 | 图标转，减少动效时不转 |
-| 条和柱变长变短 | 240 毫秒 ease-in-out（GROW），减少动效时直接到位 |
+| 横条变长变短 | 满宽的条平移，240 毫秒 ease-in-out（GROW），减少动效时直接到位 |
+| 柱和分段条变长变短 | 直接到位，NSH 的宽高没有过渡 |
 | 翻页 | 旧的行留着，取到了直接换并回到最上面，底栏转圈 |
 
 ## 仪表盘
@@ -78,9 +84,9 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - 颜色只表示快慢好坏和状态，不许拿来当装饰。缓存命中率、输出速率、首字延迟固定分五档：红、黄、默认、蓝、绿。界限只写在 src/text.ts 的 level，不许减成“只标差的”。正好在界限上算好的那一档；没有数据、输出速率超过 500 的不上色。表格、合计、抽屉、窄屏卡片用同一份，表头悬停写出界限（text.bands）。
 - 状态码 2xx 绿、4xx 黄、5xx 红；取消、空响应、不完整黄；进行中蓝。上游模型名和请求的不一样时黄。费用、Token、总耗时、名字都是黑或灰。推理强度由浅到深，只写在 effortPill。
 - 格子点了就按它筛，再点取消，会话也一样（没有单独的会话视图，条件显示成“会话：短码”标签）；数字点了开抽屉。进行中的也能开，先显示已知的，结束后自动换成完整明细。抽屉里的模型、渠道、账号、客户端、接口、推理强度、传输方式、会话点了关抽屉并筛选。
-- 每列第二行：时间是状态和“重试 n”，渠道是账号，模型是服务层级（照原文写，标准的不写）和上游模型名，推理强度是实际发送的，接口是换成的“→ 接口”，耗时是输出速率，首字延迟是传输方式。
+- 每列第二行：时间是状态和“重试 n”，渠道是账号，模型是服务层级（照原文写，标准的不写）和上游模型名，推理强度是实际发送的，接口是换成的那种（这两样和第一行一样是药丸，不画箭头，一样就不写），耗时是输出速率，首字延迟是传输方式。
 - Token 是真正的一列，表头只写“Token”，按总输入排序。一格两行、三个等宽格位，数字靠右：左两格是输入组，右一格是输出组。第一行是正常字号的总输入、缓存命中率（按五档上色，不带图标）、总输出；第二行是小字的缓存读取、缓存写入、推理，各在所属数字下面。除命中率外每个数前面一个小图标，悬停写全名。缓存属于输入，推理属于输出，不许混。没有的那格空着，整行没有用量只写一个“–”。
-- 成功了但没有首字、客户端又没要流式的，首字延迟写“非流式”，悬停说明原因；详情里再补上游那次的首字。
+- 成功了但没有首字、客户端又没要流式的，首字延迟写“–”，悬停说明原因，下面的传输方式写着“非流式”；详情里再补上游那次的首字。
 - 筛选平铺在一排，不收进“更多”；选了就在按钮上显示值，末尾“清除筛选”。只有窄屏收进一个“筛选”按钮。没有按钮的条件（未定价、上下文压缩、会话）筛上后显示成标签。
 - 翻页用 Pager，页码和钉住的编号写在地址里。只有第 1 页实时进新请求；翻到后面时列表和合计都只算钉住的那批，顶栏写有几条新的，点了回第 1 页。第 1 页上鼠标在表格里、键盘焦点在表格里或抽屉开着时不插新行（和暂停同一套停住），已有的行照常更新，顶栏写有几条新的，点它或移开就补上。改条件、排序、每页条数都回第 1 页。
 - 时间范围最后一段是“自定义”（RangePicker）。地址里的 until 不含，界面写成算在内的最后一分钟（text.stretch）；看板的一天、托盘的一小时也这样写。
