@@ -59,11 +59,11 @@
 - **限时。** 每次派的活和后台任务限时 5 分钟，做不完就分段交，超时先查原因，不直接关掉。
 - **少开流程。** 一次改动只许一个任务。只有换了依赖或编译环境，合进 main 后才多跑一次存缓存。正式版和安装包打标签时才编，用户同意测速时可手动编一份测试版主程序（`ci.yml` 的 `test_build`）。不加新的工作流、矩阵和临时运行，要加先问用户。
 - **先想后做。** 动手前先用 PUA skill 想透：读现有代码和以前运行的日志，找出理论上最短的路，再写代码。能从日志和代码里看出来的，不另跑测试。
-- **等待。** 等待的命令要自己会结束，并且有上限。等 PR 评审、合并、关闭或编译完成，用 `gh event listen`，不写循环反复查：`gh event listen --resource <PR 网址> --event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1 --timeout 30m`。
+- **等待。** 等待的命令要自己会结束，并且有上限，**一律放后台跑，禁止占用前台**：等编译、等评审、等 subagent、长时间的测试都一样。启动后去干别的，或者结束这一轮，跑完会有通知，不在前台干等，也不反复查进度。等 PR 评审、合并、关闭或编译完成，用 `gh event listen`，不写循环反复查：`gh event listen --resource <PR 网址> --event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1 --timeout 30m`。
   - 等编译换成 `com.github.pull_request.check_suite.status.changed.v1`。
   - 收到第一个事件就退出，还要等就再跑一次；超时的退出码是 8。
   - 事件里没有详情，收到后再去读 PR。启动之前的变化收不到，所以跑起来以后先读一次 PR 现状。
-- **PR 正文。** 只写给人看的内容，不许混进命令输出和工具提示。读正文用 `gh api repos/{owner}/{repo}/pulls/<号> --jq .body`，不用 `gh pr view`：它会在开头加一段 `hint: …`，改完写回去就进了正文。写完再读一遍确认。
+- **PR 正文。** 只写给人看的内容，不许混进命令输出和工具提示。`gh` 会往错误输出写一段 `hint: …`，读正文只取标准输出：`gh pr view <号> --json body --jq .body 2>/dev/null`，不然改完写回去就进了正文。写完再读一遍确认。
 - **界面只用 NSH。** 网页和托盘面板共用 `ui/` 一份 TSX，不再手写 HTML，网关不编译 NSH。
   - 动 `ui/` 之前先读官方 skills：`.claude/skills/nsh` 和 `.claude/skills/nsh-design-guides`，结构、控件、动效、收尾清单都照它做。更新用 `npx skills update`。
   - 改完先过 `nsh check`；`nsh build`、`nsh test` 和打包由 PR 跑，下载产物再看截图。只改界面的 PR 不编 Rust。
