@@ -57,11 +57,11 @@ export const SIZE = {
 export const share = (width: number, grow = 1, shrink = 0) => ({ flexBasis: width, flexGrow: grow, flexShrink: shrink, minWidth: 0 });
 const pen = new OffscreenCanvas(1, 1).getContext("2d");
 const widths = new Map<string, number>();
-/** 量一段字多宽，量过的记住。留 2 的余地。 */
+/** 量一段字多宽，量过的记住。留 2 的余地。先用 Segoe UI，和页面一样：中文 Windows 的 system-ui 是微软雅黑，英文会量宽一成。 */
 export function widthOf(text: string, size: 12 | 14) {
   const key = `${size} ${text}`;
   let width = widths.get(key);
-  if (width === undefined) { pen.font = `${size}px system-ui`; widths.set(key, width = Math.ceil(pen.measureText(text).width) + 2); }
+  if (width === undefined) { pen.font = `${size}px "Segoe UI", system-ui`; widths.set(key, width = Math.ceil(pen.measureText(text).width) + 2); }
   return width;
 }
 /** 粗估一段字多宽，列宽有余地的地方用：中日韩 14，其他 7.5。偏宽。 */
