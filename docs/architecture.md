@@ -329,7 +329,7 @@ API 密钥；Codex 和 Claude 账号登录（`src/accounts/oauth.rs`，自动刷
 
 ## 16. 配置
 
-TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/read.rs`，默认值在 `src/config/mod.rs`，不认识的键报错并给行号。顶层节：`server`、`window`、`storage`、`update`、`headers`、`client`、`site`、`upstream`、`model`、`name`、`feature`。密钥只写引用 `secret:名字`。手改文件会被发现并载入。规则见 [plans/16](plans/16-config-storage.md)。
+TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/read.rs`，默认值在 `src/config/mod.rs`，不认识的键不生效，其余照常，横幅里列出行号和键名；值写错则整份不生效，沿用上一份。接口不能写进新的不认识的键。顶层节：`server`、`window`、`storage`、`update`、`headers`、`client`、`site`、`upstream`、`model`、`name`、`feature`。密钥只写引用 `secret:名字`。手改文件会被发现并载入。规则见 [plans/16](plans/16-config-storage.md)。
 
 ## 17. 存储
 

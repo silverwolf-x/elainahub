@@ -84,6 +84,7 @@ client_key_unsaved = "客户端密钥保存失败，重启后密钥将变化：%
 config_unsaved = "配置保存失败，当前仅保存在内存中，退出后将丢失：%{detail}"
 config_new = "未找到 config.toml，已新建。原有配置仍在备份中，可恢复。"
 config_missing = "config.toml 文件缺失。当前配置继续生效，下次在界面中修改时将重新写入。"
+config_unknown = "配置里有不认识的项，这些项没有生效，其余照常：%{items}"
 config_backup = "config.toml 存在错误，未生效，当前使用最近的备份。%{detail}"
 config_default = "config.toml 存在错误，未生效，当前使用默认配置。%{detail}"
 config_previous = "config.toml 存在错误，未生效，当前使用修改前的配置。%{detail}"
