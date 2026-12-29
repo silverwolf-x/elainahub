@@ -1,6 +1,6 @@
 //! 账号的运行状态：凭据、冷却、在途、额度。改配置不清空，换凭据才重来。
 //! 请求路径 O(1)：能不能用只读几个原子量，有冷却时才加锁。规则见 docs/plans/03-accounts.md。
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
