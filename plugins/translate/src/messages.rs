@@ -64,7 +64,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
                 if billing(&text) {
                     context.losses.add("system[].x-anthropic-billing-header");
                 } else if !text.is_empty() {
-                    request.system.push(Block { text, cache });
+                    request.system.push(Block { seal: None, text, cache });
                 }
             }
         }
@@ -77,7 +77,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         };
         let role = match message.text("role").as_deref() {
             Some("assistant") => Role::Assistant,
-            Some("user" | "system") => Role::User,
+            Some("user") => Role::User,
+            Some("system") => Role::System,
+            Some("developer") => Role::Developer,
             _ => {
                 context.losses.add("messages[].role");
                 Role::User
@@ -86,7 +88,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         let parts = match message.take("content").map(|n| n.kind) {
             Some(Kind::Text(text)) if !text.is_empty() => vec![Part::Text(Block::new(text))],
             Some(Kind::List(blocks)) => {
-                blocks.into_iter().filter_map(|b| part(b, "messages[].content[]", context)).collect()
+                parts_of(blocks, "messages[].content[]", context)?
             }
             Some(Kind::Text(_)) => Vec::new(),
             _ => {
@@ -140,6 +142,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         Some("disabled" | "between_tools") => Some(Reasoning { effort: Some(Effort::None), budget: None }),
         Some("enabled") => {
             let budget = thinking.and_then(|mut t| t.take("budget_tokens")).and_then(|n| n.as_u64());
+            // 开了思考却既没预算也没强度的按中档。
+            let effort = effort.or(budget.is_none().then_some(Effort::Medium));
             Some(Reasoning { effort, budget })
         }
         Some(_) => Some(Reasoning { effort: effort.or(Some(Effort::High)), budget: None }),
@@ -181,9 +185,23 @@ fn read_tool<'a>(tool: Node<'a>, context: &mut Context<'_>) -> Result<Option<Too
     Ok(Some(tool))
 }
 
-fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) -> Option<Part<'a>> {
+fn parts_of<'a>(blocks: Vec<Node<'a>>, prefix: &'static str, context: &mut Context<'_>) -> Result<Vec<Part<'a>>, String> {
+    let mut parts = Vec::new();
+    for block in blocks {
+        if let Some(part) = part(block, prefix, context)? {
+            parts.push(part);
+        }
+    }
+    Ok(parts)
+}
+
+fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) -> Result<Option<Part<'a>>, String> {
+    use crate::ir::unsupported;
     let inner = prefix.len() > "messages[].content[]".len();
-    let mut fields = block.into_fields()?;
+    let Some(mut fields) = block.into_fields() else {
+        context.losses.add(prefix);
+        return Ok(None);
+    };
     let kind = fields.text("type").unwrap_or_default();
     let path =
         if inner { "messages[].content[].content[].cache_control" } else { "messages[].content[].cache_control" };
@@ -192,32 +210,35 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
         "text" => {
             let text = fields.text("text").unwrap_or_default();
             if text.is_empty() {
-                return None;
+                return Ok(None);
             }
-            Part::Text(Block { text, cache })
+            Part::Text(Block { seal: None, text, cache })
         }
         // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。
         "compaction" => match fields.text("content").filter(|text| !text.is_empty()) {
-            Some(text) => Part::Text(Block { text, cache }),
+            Some(text) => Part::Text(Block { seal: None, text, cache }),
             None => {
                 context.losses.add(&format!("{prefix}.compaction"));
-                return None;
+                return Ok(None);
             }
         },
         "image" | "document" => {
             let name = fields.text("title");
-            let mut source = fields.fields("source")?;
+            let mut source = fields.fields("source").ok_or_else(unsupported)?;
             let from = source.text("type").unwrap_or_default();
             let source = match &*from {
-                "base64" => Source::Data { mime: source.text("media_type")?, data: source.text("data")? },
-                "url" => Source::Url(source.text("url")?),
-                "text" => return Some(Part::Text(Block { text: source.text("data")?, cache })),
-                _ => {
-                    context.losses.add(&format!("{prefix}.source.{from}"));
-                    return None;
+                "base64" => Source::Data {
+                    mime: source.text("media_type").ok_or_else(unsupported)?,
+                    data: source.text("data").ok_or_else(unsupported)?,
+                },
+                "url" => Source::Url(source.text("url").ok_or_else(unsupported)?, None),
+                "text" => {
+                    let text = source.text("data").ok_or_else(unsupported)?;
+                    return Ok(Some(Part::Text(Block { seal: None, text, cache })));
                 }
+                _ => return Ok(Some(Part::Missing(if kind == "image" { "image" } else { "file" }))),
             };
-            Part::Media(Media { image: kind == "image", source, name, detail: None, cache })
+            Part::Media(Media { seal: None, image: kind == "image", source, name, detail: None, cache })
         }
         "thinking" => {
             let text = fields.text("thinking").unwrap_or_default();
@@ -234,6 +255,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
         "tool_use" => {
             fields.skip(&["caller"]);
             Part::Call(Call {
+                seal: None,
                 id: fields.text("id").unwrap_or_default(),
                 name: fields.text("name").unwrap_or_default(),
                 args: fields.take("input").map_or("{}", |n| n.raw).into(),
@@ -245,7 +267,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             let content = match fields.take("content").map(|n| n.kind) {
                 Some(Kind::Text(text)) => vec![Part::Text(Block::new(text))],
                 Some(Kind::List(blocks)) => {
-                    blocks.into_iter().filter_map(|b| part(b, "messages[].content[].content[]", context)).collect()
+                    parts_of(blocks, "messages[].content[].content[]", context)?
                 }
                 _ => Vec::new(),
             };
@@ -259,11 +281,11 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
         }
         kind => {
             context.losses.add(&format!("{prefix}.{kind}"));
-            return None;
+            return Ok(None);
         }
     };
     context.losses.rest(&format!("{prefix}."), fields);
-    Some(part)
+    Ok(Some(part))
 }
 
 fn write_mark(o: &mut Object<'_>, cache: Option<Mark<'_>>) {
@@ -283,10 +305,21 @@ fn write_text(list: &mut List<'_>, block: &Block<'_>) {
 }
 
 /// base64 解成 UTF-8 文字，不是的给 `None`。时间和空间 O(长度)。
-fn decoded(data: &str) -> Option<String> {
+pub(crate) fn decoded(data: &str) -> Option<String> {
     let mut out = Vec::with_capacity(data.len() / 4 * 3);
     let (mut bits, mut have) = (0u32, 0u32);
-    for byte in data.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
+    let mut padding = 0;
+    for byte in data.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if byte == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return None;
+            }
+            continue;
+        }
+        if padding != 0 {
+            return None;
+        }
         let value = match byte {
             b'A'..=b'Z' => byte - b'A',
             b'a'..=b'z' => byte - b'a' + 26,
@@ -302,26 +335,20 @@ fn decoded(data: &str) -> Option<String> {
             out.push((bits >> have) as u8);
         }
     }
+    if have == 6 || bits & ((1 << have) - 1) != 0 || padding != 0 && padding * 2 != have {
+        return None;
+    }
     String::from_utf8(out).ok()
 }
 
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
+        Part::Missing(_) => unreachable!("fit_media"),
         Part::Text(block) => write_text(list, block),
-        // Claude 的 base64 文件只收 PDF：文字类文件按文字写，别的记为丢失。
-        Part::Media(Media { image: false, source: Source::Data { mime, data }, cache, .. })
-            if mime.as_ref() != "application/pdf" =>
-        {
-            let textual = mime.starts_with("text/") || matches!(mime.as_ref(), "application/json" | "application/xml");
-            match textual.then(|| decoded(data)).flatten() {
-                Some(text) => write_text(list, &Block { text: text.into(), cache: *cache }),
-                None => context.losses.add("messages[].content[].document"),
-            }
-        }
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
             o.object("source", |o| match &media.source {
-                Source::Url(url) => {
+                Source::Url(url, _) => {
                     o.str("type", "url");
                     o.str("url", url);
                 }
@@ -400,9 +427,7 @@ const FAST_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-m
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let version = models::claude(context.model);
-    // 价表说了就听价表的，没说按版本号。
-    let said = |bit| context.about.wire & bit != 0;
-    let adaptive = said(about::ADAPTIVE) || !said(about::NOT_ADAPTIVE) && version.is_some_and(|v| v >= (4, 6));
+    let adaptive = context.adaptive();
     let modern = version.is_some_and(|v| v >= (4, 7));
     // 客户端没给上限：渠道写了的优先，再是价表里这个模型的，最后是插件设置。
     let most = match context.about.output {
@@ -462,7 +487,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.list("system", |l| request.system.iter().for_each(|b| write_text(l, b)));
         }
         // DeepSeek 开着思考时，历史助手消息要有 thinking 块；客户端没带回来的补空块。
-        let pad = context.model.to_ascii_lowercase().contains("deepseek")
+        let pad = context.model_lower.contains("deepseek")
             && !request.reasoning.is_some_and(|r| r.off());
         o.list("messages", |l| {
             for message in &request.messages {
@@ -476,7 +501,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
                 if blocks != "[]" {
                     l.object(|o| {
-                        o.str("role", if message.role == Role::User { "user" } else { "assistant" });
+                        o.str("role", message.role.name());
                         o.raw("content", &blocks);
                     });
                 }
@@ -495,7 +520,15 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 effort = reasoning.effort();
             }
             Some(reasoning) => {
-                let mut budget = reasoning.budget().max(1024);
+                // Claude 的档位比 Gemini 的宽，照 AxonHub。
+                let mut budget = reasoning
+                    .budget
+                    .unwrap_or(match reasoning.effort {
+                        Some(Effort::None | Effort::Minimal | Effort::Low) => 5000,
+                        Some(Effort::Medium) | None => 15_000,
+                        Some(Effort::High | Effort::Xhigh | Effort::Max) => 30_000,
+                    })
+                    .max(1024);
                 // 要给回答留出位置，加起来又不能超过这些型号的输出上限。
                 if request.max_tokens.is_none() || max_tokens <= budget {
                     let cap = match context.about.output {
@@ -703,6 +736,7 @@ impl Upstream {
             }
             "redacted_thinking" => flow.seal(block.str("data").unwrap_or_default(), true),
             "text" => {
+                flow.text_boundary();
                 flow.text(block.str("text").unwrap_or_default());
                 for citation in block.list("citations") {
                     cite(citation, flow);
@@ -951,7 +985,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         o.list("content", |l| {
             for piece in &answer.pieces {
                 l.object(|o| match piece {
-                    Piece::Text(text) => {
+                    Piece::Text(text, _) => {
                         o.str("type", "text");
                         o.str("text", text);
                     }

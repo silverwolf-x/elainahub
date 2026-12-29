@@ -10,6 +10,37 @@ use crate::json::{Fields, Kind, Node, escape};
 
 pub type Text<'a> = Cow<'a, str>;
 
+pub fn unsupported() -> String {
+    elaina_plugin::said!("unsupported_media").to_string()
+}
+
+/// Chat 和 Responses 都用字符串或块数组。文件编号只在原厂有意义，不能当成空内容。
+pub fn content_parts<'a>(
+    content: Option<Node<'a>>,
+    mut read: impl FnMut(Node<'a>) -> Option<Part<'a>>,
+) -> Vec<Part<'a>> {
+    let mut parts = Vec::new();
+    match content.map(|n| n.kind) {
+        Some(Kind::Text(text)) if !text.is_empty() => parts.push(Part::Text(Block::new(text))),
+        Some(Kind::List(items)) => {
+            for item in items {
+                let missing = match item.str("type") {
+                    Some("file" | "input_file") => Some("file"),
+                    Some("input_image" | "output_image" | "image_url") => Some("image"),
+                    Some("input_audio") => Some("audio"),
+                    Some("video_url") => Some("video"),
+                    _ => None,
+                };
+                if let Some(part) = read(item).or_else(|| missing.map(Part::Missing)) {
+                    parts.push(part);
+                }
+            }
+        }
+        _ => {}
+    }
+    parts
+}
+
 #[derive(Default)]
 pub struct Request<'a> {
     pub system: Vec<Block<'a>>,
@@ -44,13 +75,14 @@ pub struct Request<'a> {
 /// 一段文字，和它后面的缓存断点。
 #[derive(Clone)]
 pub struct Block<'a> {
+    pub seal: Option<Seal<'a>>,
     pub text: Text<'a>,
     pub cache: Option<Mark<'a>>,
 }
 
 impl<'a> Block<'a> {
     pub fn new(text: impl Into<Text<'a>>) -> Self {
-        Block { text: text.into(), cache: None }
+        Block { seal: None, text: text.into(), cache: None }
     }
 }
 
@@ -66,6 +98,19 @@ pub struct Mark<'a> {
 pub enum Role {
     User,
     Assistant,
+    System,
+    Developer,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::System => "system",
+            Self::Developer => "developer",
+        }
+    }
 }
 
 pub struct Message<'a> {
@@ -76,6 +121,8 @@ pub struct Message<'a> {
 pub enum Part<'a> {
     Text(Block<'a>),
     Media(Media<'a>),
+    /// 原厂的文件编号等无法跨协议读取的附件，留到知道所在轮次时再处理。
+    Missing(&'static str),
     Thinking(Thinking<'a>),
     Call(Call<'a>),
     Result(ToolResult<'a>),
@@ -83,6 +130,7 @@ pub enum Part<'a> {
 
 /// 图片或文件。
 pub struct Media<'a> {
+    pub seal: Option<Seal<'a>>,
     pub image: bool,
     pub source: Source<'a>,
     pub name: Option<Text<'a>>,
@@ -92,14 +140,21 @@ pub struct Media<'a> {
 }
 
 impl Media<'_> {
-    /// 音频或视频。内联的看类型，网址看扩展名。
+    /// 声明的 MIME 优先，缺省时才看扩展名。
     pub fn kind_av(&self) -> Option<&'static str> {
         match &self.source {
-            Source::Data { mime, .. } if mime.starts_with("audio/") => Some("audio"),
-            Source::Data { mime, .. } if mime.starts_with("video/") => Some("video"),
-            Source::Url(url) if !self.image => {
+            Source::Data { mime, .. } | Source::Url(_, Some(mime)) => match mime.split('/').next()? {
+                "audio" => Some("audio"),
+                "video" => Some("video"),
+                _ => None,
+            },
+            Source::Url(url, None) if !self.image => {
                 let path = url.split(['?', '#']).next()?;
-                [".mp4", ".mov", ".webm"].iter().any(|e| path.ends_with(e)).then_some("video")
+                match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+                    "mp4" | "mov" | "webm" => Some("video"),
+                    "mp3" | "wav" | "ogg" | "flac" | "m4a" => Some("audio"),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -108,7 +163,7 @@ impl Media<'_> {
 
 pub enum Source<'a> {
     Data { mime: Text<'a>, data: Text<'a> },
-    Url(Text<'a>),
+    Url(Text<'a>, Option<Text<'a>>),
 }
 
 pub struct Thinking<'a> {
@@ -117,6 +172,7 @@ pub struct Thinking<'a> {
 }
 
 /// 厂商对推理的签名，只有它自己认。
+#[derive(Clone)]
 pub struct Seal<'a> {
     pub vendor: Text<'a>,
     pub value: Text<'a>,
@@ -125,6 +181,7 @@ pub struct Seal<'a> {
 }
 
 pub struct Call<'a> {
+    pub seal: Option<Seal<'a>>,
     pub id: Text<'a>,
     pub name: Text<'a>,
     /// JSON 原文。自定义工具是原始输入。
@@ -226,26 +283,27 @@ impl Reasoning {
         self.effort == Some(Effort::None) || self.budget == Some(0)
     }
 
-    /// 只给了预算时折算成强度。档位照 pansy。
+    /// 只给了预算时折算成强度。档位照 AxonHub。
     pub fn effort(&self) -> Option<Effort> {
         self.effort.or_else(|| {
             self.budget.map(|b| match b {
                 0 => Effort::None,
-                1..4096 => Effort::Low,
-                4096..16384 => Effort::Medium,
-                _ => Effort::High,
+                ..=5000 => Effort::Low,
+                ..=15000 => Effort::Medium,
+                ..=30000 => Effort::High,
+                _ => Effort::Xhigh,
             })
         })
     }
 
-    /// 只给了强度时折算成预算。
+    /// 只给了强度时折算成预算。Gemini 的档位，照 AxonHub。
     pub fn budget(&self) -> u64 {
         self.budget.unwrap_or(match self.effort {
             Some(Effort::None) => 0,
             Some(Effort::Minimal) => 1024,
-            Some(Effort::Low) => 4096,
-            Some(Effort::Medium) | None => 10_240,
-            Some(Effort::High) => 31_999,
+            Some(Effort::Low) => 1024,
+            Some(Effort::Medium) | None => 8192,
+            Some(Effort::High) => 24_576,
             Some(Effort::Xhigh | Effort::Max) => 63_999,
         })
     }
@@ -407,11 +465,13 @@ impl Usage {
     }
 }
 
-/// 接在同角色的上一条后面，或另起一条。
+/// 保留用户上传的轮次边界，工具结果仍和该轮的正文放在一起。
 pub fn push<'a>(messages: &mut Vec<Message<'a>>, role: Role, parts: Vec<Part<'a>>) {
     match messages.last_mut() {
         _ if parts.is_empty() => {}
-        Some(last) if last.role == role => last.parts.extend(parts),
+        Some(last) if last.role == role && (role != Role::User
+            || matches!(parts.first(), Some(Part::Result(_)))
+            || matches!(last.parts.last(), Some(Part::Result(_)))) => last.parts.extend(parts),
         _ => messages.push(Message { role, parts }),
     }
 }
@@ -437,7 +497,7 @@ pub fn source_of<'a>(url: Text<'a>) -> Source<'a> {
         let (meta, _) = url.strip_prefix("data:")?.split_once(',')?;
         Some((meta.strip_suffix(";base64")?.len(), meta.len()))
     };
-    let Some((mime, meta)) = split(&url) else { return Source::Url(url) };
+    let Some((mime, meta)) = split(&url) else { return Source::Url(url, None) };
     let (mime, data) = ("data:".len().."data:".len() + mime, "data:".len() + meta + 1);
     match url {
         Cow::Borrowed(url) => Source::Data { mime: url[mime].into(), data: url[data..].into() },
@@ -449,7 +509,7 @@ pub fn source_of<'a>(url: Text<'a>) -> Source<'a> {
 pub fn write_url(out: &mut String, source: &Source<'_>) {
     out.push('"');
     match source {
-        Source::Url(url) => escape(out, url),
+        Source::Url(url, _) => escape(out, url),
         Source::Data { mime, data } => {
             out.push_str("data:");
             escape(out, mime);
