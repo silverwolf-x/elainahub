@@ -719,7 +719,16 @@ impl Flow<'_> {
         let key = (session != 0).then(|| {
             let mut hasher = DefaultHasher::new();
             (url, proxy, &*req.client, session).hash(&mut hasher);
-            for name in ["authorization", "chatgpt-account-id", "openai-beta", "user-agent", "session_id"] {
+            let names = [
+                "authorization",
+                "chatgpt-account-id",
+                "openai-organization",
+                "openai-project",
+                "openai-beta",
+                "user-agent",
+                "session_id",
+            ];
+            for name in names {
                 parts.headers.get(name).hash(&mut hasher);
             }
             (account, hasher.finish())
