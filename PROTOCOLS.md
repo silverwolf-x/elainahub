@@ -84,7 +84,7 @@
 |---|---|---|---|
 | 事件顺序 | 按客户端格式重新发事件，内容块一个接一个，不交错 | 已实测（假上游） | flow.rs Flow；#144 |
 | 保活 | 转换中的流 30 秒没字时发一次。Claude 发 ping，Responses 发 keepalive 事件，其余发注释行 | 已实测（假上游） | #148，src/forward/relay.rs Relay::wait |
-| 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。自发给上游起 600 秒仍无正文，以流内错误结束。首字和空闲超时仍有效 | 已实测（假上游） | #156，src/forward/proxy.rs hold、relay.rs Relay::wait。四协议假上游每 5 秒发注释，约 60 秒收到首次保活，约 600 秒收到错误 |
+| 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。无排队总期限，首字和空闲超时按各自阶段生效。账号排队已提交时不再另计 60 秒 | 部分实测 | #156、#163，forward/proxy.rs hold、relay.rs Relay::wait |
 | 长时间无数据 | 超过渠道的流超时（默认 180 秒）就断开并报错 | 只读过代码 | src/forward/relay.rs |
 | 中途断流 | 用客户端格式的错误事件收尾，不补假的结束 | 已实测（假上游） | 压测 911717f：直通和转换各 20 次都收到错误事件；flow.rs Flow::fail |
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
@@ -106,7 +106,7 @@
 | DeepSeek 要求回传思考 | 补空块重试一次 | 已实测（假上游） | #148，src/routing/rules.rs |
 | 限流和额度用完 | 换账号或换渠道，并让出问题的账号冷却 | 只读过代码 | src/routing/rules.rs |
 | 上游回 429 | 换成客户端格式原样带回 | 已实测（假上游） | 压测 911717f（直通和转换各 20 次） |
-| 处理中的请求体超过 128 MiB | 回 429，请客户端稍后重试 | 已实测（假上游） | 压测 911717f |
+| 处理中的请求体合计额度不足 | 默认不限，设限时等额度，单个正文超过总额度回 413，等额度时还不知道是否流式，不能保活 | 只读过代码 | #163，forward/upload.rs |
 | 上游没回内容 | 开了空回复重试时换号；被审核拦下的不重发 | 已实测（假上游） | #145 |
 | 请求发出后断开 | 默认将错误交给客户端，客户端仍可能重试。开启 replay_unknown 后网关最多再发一次，可能重复扣费 | 源码核对 | config/read.rs、forward/proxy.rs |
 | 上游非 2xx 的报错 | 换成客户端格式，认几种嵌套写法 | 已实测（假上游） | #144，src/routing/rules.rs message |
@@ -255,10 +255,11 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 |---|---|---|---|
 | 接收连接 | 与 sub2api 交给 HTTP 服务监听不同，Windows 传 -4096，其他系统传 4096，给突发握手留队列。客户端中止就接下一个，其他接受错误提示后等 50 ms，避免空转。拒收正文后最多同时续读 64 条，每条限 2 秒、64 MiB，让客户端读到错误 | 部分实测 | #116、#162，lib.rs bind、server.rs serve、forward/upload.rs drain。未注入句柄不足。对照 sub2api backend/internal/server/http.go:121 |
 | 线程和插件 | 用 Tokio 可用并行度，允许 TOKIO_WORKER_THREADS 指定；超过 256 KiB 的同步正文处理用 block_in_place，让其他任务继续运行。与 new-api 分任务读写流不同，不给每条流再建处理队列。插件钩子不统一加锁，SDK 要求 Plugin 可跨线程共享，每份转换状态只由独占引用修改 | 只读过代码 | #162，lib.rs Gateway::start、forward/proxy.rs apart、plugins/instance.rs call、plugins/mod.rs Conversion::event、sdk/src/lib.rs Plugin。未用优化版定线程数，手写 ABI 的 DLL 须遵守同一契约。对照 new-api relay/helper/stream_scanner.go:298 |
-| 正文内存 | 重放正文单请求 64 MiB，超出回 413；合计 128 MiB，超出回 429。已知长度先占额度，未知长度按块占，释放时归还。与 new-api 的磁盘缓存不同，正文留在内存，拼接和转换的临时副本不在此额度内 | 部分实测 | #145、#162，forward/upload.rs receive、whole、Share::drop。413 见 #162，429 见第 5 节。对照 new-api common/body_storage.go:185 |
-| 账号和渠道名额 | 账号有余量才原子占位，取消、失败和完成都归还，观察到满位后首次归还才广播；渠道 Gate 管冷却。粘性账号满就试其他候选，必要时先登记再复查，最多等 5 秒，不像 sub2api 单独长等粘性账号。分钟窗口首次对齐自然分钟，随后按单调时间推进，竞争失败重新采样，防止旧请求重置新计数 | 部分实测 | #161，accounts/mod.rs InFlight::take、drop、Account::full、rpm_window，routing/route.rs Route::choose、pick。全池共享通知，仍会唤醒其他账号的等待者。对照 sub2api backend/internal/service/gateway_scheduling.go:441 |
+| 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
+| 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，纯冷却最多等 60 秒。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
+| 账号排队保活 | 仅流式 HTTP 等账号累计满 60 秒提交 200 和 SSE 头，立即保活，随后每 30 秒一次。保留原排位，交付内容前仍可换账号。之后不能带回上游请求编号、限额等响应头，失败发流内错误。非流式、压缩、WebSocket 和等待正文额度时不保活 | 只读过代码 | #163，forward/proxy.rs Flow::queued、server.rs Body::Waiting、forward/relay.rs ping |
 | 连上游 | 按代理和访问权限分池，按目标去重预热；HTTP/1 每主机空闲位从 16 增至 64，覆盖 50 并发，跟随 AxonHub 在 90 秒回收。按物理连接识别复用，结束后限量读尾部，减少新建 TCP 和临时端口耗尽 | 部分实测 | #157，lib.rs warm、forward/upstream.rs pooled、pick、reused。5503 次请求的业务 TCP 从 129 条降至 50 条；第 7 节两版日志中上游 10048 从 433 次降至 0 次，未单独验证各措施的贡献。对照 AxonHub llm/httpclient/client.go:76 |
-| 重试和冷却 | 默认最多尝试 4 次，可设 1 至 10 次。按规则读取 Retry-After 并冷却出错目标，健康候选可立即接手，避免统一等待。结果未知时的重放见第 5 节，上游排队保活见第 4 节 | 只读过代码 | #156、#157，forward/proxy.rs run、hold、routing/rules.rs retry_after。对照 sub2api backend/internal/service/gateway_forward.go:87 的指数退避 |
+| 重试和冷却 | 默认试完候选，可设尝试次数。按规则读取 Retry-After 并冷却出错目标，健康候选可立即接手，避免统一等待。结果未知时的重放见第 5 节，上游排队保活见第 4 节 | 只读过代码 | #156、#157，forward/proxy.rs run、hold、routing/rules.rs retry_after。对照 sub2api backend/internal/service/gateway_forward.go:87 的指数退避 |
 | 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |
 | 日志和费用落盘 | 队列限 4096 条、32 MiB，SQLite 写线程每批最多 256 条，正常写完非满批后等 10 ms。为避免转发等待磁盘，超字节预算先去正文再去头，明细放不下就折入小时汇总。与 sub2api 默认满队列后同步执行不同 | 只读过代码 | #46，store/mod.rs Queue::push、fold、store/writer.rs run、flush、leave。退出时仍未写入的明细和汇总可能丢失，未保存条数不能还原内容。对照 sub2api backend/internal/service/usage_record_worker_pool.go:178 |
 | 停机和更新 | 和 new-api 一样分阶段退出，先停接收，给连接 3 秒收尾，再给运行时 1 秒，最后给存储 2 秒处理余项。更新每 200 ms 查看在途请求，最多等 300 秒，避免一直装不上 | 只读过代码 | #135、#162，lib.rs Gateway::shutdown、server.rs serve、store/mod.rs close、update.rs replace。对照 new-api main.go:272 |
@@ -268,7 +269,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 做法 | 原因 |
 |---|---|
 | Redis 名额和租约 | 单进程可用原子计数和守卫归还，无需跨实例协调 |
-| 粘性排队 120 秒并发保活 | 本机优先换可用账号，提前发 SSE 会提交 HTTP 状态 |
+| 单独给粘性账号排队 120 秒 | 优先换可用账号，所有账号共用等位设置，流式排队保活见并发章 |
 | 专用工作线程池 | 已有 Tokio 调度和独立写线程，额外线程会增加常驻内存 |
 | 每个账号单独建池 | 同一代理和访问策略下可共享空闲连接，避免重复保留 |
 | 上游 HTTP/2 | 现有 HTTP/1 复用已减少新连接，尚未验证代理协商、回退和多路流取消 |
@@ -278,7 +279,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 项目 | 状态 | 原因或边界 |
 |---|---|---|
 | 慢请求头期限 | 没做 | 本机收益有限，直接启用计时器可能误关空闲长连接 |
-| 等待人数上限、并行建连限制、重试抖动、额外正文预算 | 没做 | 没有证据表明这些是瓶颈。现有等待期限和重放额度仍有效 |
+| 等待人数上限、并行建连限制、重试抖动、额外正文预算 | 没做 | 没有证据表明这些是瓶颈。等待期限和正文额度按需设置 |
 | 更新交接窗口 | 没做 | 在途数归零到安装接手之间仍可能进来新请求，另行处理 |
 | 异常退出丢明细 | 只读过代码 | 未测强杀或磁盘持续不可写时的损失量，不保证零丢失 |
 | 联网搜索次数计费 | 没做 | #153 的限制见第 9 节，不能用 Token 费用推算搜索次数 |

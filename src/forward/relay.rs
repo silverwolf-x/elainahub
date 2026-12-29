@@ -43,7 +43,7 @@ const DRAIN_BYTES: usize = 64 * 1024;
 /// 全进程最多续读一池 HTTP/1 连接，满时直接关闭，不排队。
 static DRAINS: Semaphore = Semaphore::const_new(64);
 /// 转换流里客户端这么久没收到东西，就补一个保活。
-const KEEPALIVE: Duration = Duration::from_secs(30);
+pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
 /// 一次写最多合并这么多。hyper 的写缓冲最多排 16 段。
 const BATCH: usize = 16;
 const BATCH_BYTES: usize = 64 * 1024;
@@ -75,6 +75,8 @@ pub(crate) struct Log {
     live: Option<Live>,
     /// 已经有字节交给客户端。
     committed: bool,
+    /// 已发送网关排队响应头，但上游内容仍未交付，允许换候选。
+    pub(crate) early: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -86,7 +88,7 @@ impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
         let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
-        Log { app, record, flight, upload: None, start, live: None, committed: false, guesses: 0 }
+        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, guesses: 0 }
     }
 
     pub(crate) fn record(&mut self) -> &mut RequestRecord {
@@ -548,7 +550,7 @@ impl Answer {
 }
 
 /// 该协议原生的流内错误事件。绝不补假的结束。
-fn cut_event(protocol: Protocol, message: &str) -> Bytes {
+pub(crate) fn cut_event(protocol: Protocol, message: &str) -> Bytes {
     let text = match protocol {
         Protocol::Messages => format!(
             "event: error\ndata: {}\n\n",
@@ -570,6 +572,15 @@ fn cut_event(protocol: Protocol, message: &str) -> Bytes {
     text.into()
 }
 
+pub(crate) fn ping(protocol: Protocol, client: u8, opened: bool) -> Bytes {
+    Bytes::from_static(match protocol {
+        Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+        // Codex 只认事件。其他 Responses 客户端在 response.created 之前只能收注释。
+        Protocol::Responses if opened || client == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
+        _ => b": keepalive\n\n",
+    })
+}
+
 /// 提交之后的响应正文。
 pub(crate) struct Relay {
     log: Log,
@@ -589,6 +600,7 @@ pub(crate) struct Relay {
     broken: Option<io::Error>,
     /// 客户端已经拿到过正文，Responses 的流里也就有了 `response.created`。
     opened: bool,
+    shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl Relay {
@@ -609,6 +621,7 @@ impl Relay {
             timer: None,
             broken: None,
             opened: false,
+            shutdown: None,
         };
         relay.watch();
         if relay.answer.queued {
@@ -618,7 +631,19 @@ impl Relay {
         relay
     }
 
+    pub(crate) fn stop_on(&mut self, mut stopped: tokio::sync::watch::Receiver<bool>) {
+        self.shutdown = Some(Box::pin(async move {
+            let _closed = stopped.changed().await;
+        }));
+    }
+
     pub(crate) fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.answer.source.is_some()
+            && self.shutdown.as_mut().is_some_and(|stop| stop.as_mut().poll(cx).is_ready())
+        {
+            self.shutdown = None;
+            self.interrupt(Said::new("attempt.shutting_down"), Lost::Local);
+        }
         loop {
             if self.answer.source.is_some() && self.linger.is_some_and(|until| Instant::now() >= until) {
                 self.finish();
@@ -766,14 +791,7 @@ impl Relay {
             return;
         }
         let req = &self.log.record().req;
-        let ping: &[u8] = match req.protocol {
-            Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
-            // Codex 按事件算空闲时间，注释行不算；它忽略不认识的 type，`response.created` 之前也一样。OpenAI SDK
-            // 的流助手要求第一个事件是 `response.created`，别的客户端在那之前发注释。
-            Protocol::Responses if self.opened || req.agent == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
-            _ => b": keepalive\n\n",
-        };
-        self.answer.ready.push_back(Bytes::from_static(ping));
+        self.answer.ready.push_back(ping(req.protocol, req.agent, self.opened));
     }
 
     /// 这个路径的流说完时一定有结束标记。图片、语音这类子资源各有各的结尾，不替它们下结论。
@@ -836,7 +854,11 @@ impl Relay {
         self.settle(outcome::INCOMPLETE, decision.rule, None);
     }
 
-    fn cut(&mut self, mut reason: Said) {
+    fn cut(&mut self, reason: Said) {
+        self.interrupt(reason, Lost::Committed);
+    }
+
+    fn interrupt(&mut self, mut reason: Said, lost: Lost) {
         self.answer.source = None;
         // 收到一半的事件不给客户端，否则它会和后面的错误事件拼成一条坏数据。
         self.answer.tail.clear();
@@ -851,7 +873,7 @@ impl Relay {
             status: 0,
             headers: &HeaderMap::new(),
             body: &[],
-            lost: Some(Lost::Committed),
+            lost: Some(lost),
             op: 0,
             kind: self.log.kind(),
             now_ms: crate::now_ms(),

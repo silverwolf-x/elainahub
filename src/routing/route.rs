@@ -92,6 +92,21 @@ pub struct Pick {
     pub guard: InFlight,
 }
 
+/// 仅在等名额时消耗提交倒计时。跨 HTTP 提交保留票据，不重新排队。
+#[derive(Default)]
+pub(crate) struct Queue {
+    ticket: Option<Ticket>,
+    pub commit_after: Option<Duration>,
+    recovery: Option<Instant>,
+}
+
+impl Queue {
+    pub fn finish(&mut self) {
+        self.ticket = None;
+        self.recovery = None;
+    }
+}
+
 pub struct Route {
     /// 客户端说的协议。
     from: Protocol,
@@ -284,10 +299,10 @@ impl Route {
         plugins: &Plugins,
         skipped: &mut Vec<(u32, Said)>,
         left: Option<Duration>,
-    ) -> Result<Pick, i64> {
-        let mut ticket = None::<Ticket>;
+        queue: &mut Queue,
+    ) -> Option<Result<Pick, i64>> {
+        let Queue { ticket, commit_after, recovery } = queue;
         let end = left.map(|d| Instant::now() + d);
-        let mut recovery = None;
         loop {
             let now = now_ms();
             let ask = Ask {
@@ -297,8 +312,8 @@ impl Route {
             let mut scratch = SCRATCH.take();
             let result = self.choose(&ask, skipped, &mut scratch, |seen| plugins.pick(req, seen));
             SCRATCH.set(scratch);
-            let Err(until) = result else { return result };
-            if until == 0 { return Err(0) }
+            let Err(until) = result else { return Some(result) };
+            if until == 0 { return Some(Err(0)) }
             let mut wanted = HashMap::new();
             let mut minute = None;
             let mut cool = None;
@@ -334,14 +349,24 @@ impl Route {
                 let cutoff = *recovery.get_or_insert_with(|| now + RECOVERY);
                 now + *d <= cutoff && end.is_none_or(|at| now + *d <= at)
             });
-            if !queued && soon.is_none() { return Err(cool.unwrap_or(until)) }
-            let timer = minute.map(delay).into_iter().chain(soon).min();
+            if !queued && soon.is_none() { return Some(Err(cool.unwrap_or(until))) }
+            let start = Instant::now();
+            let commit = commit_after.filter(|d| queued && end.is_none_or(|at| start + *d < at));
+            let timer = minute.map(delay).into_iter().chain(soon).chain(commit).min();
             match timer {
                 Some(d) => tokio::select! {
                     () = t.wake.notified() => {}
                     () = tokio::time::sleep(d) => {}
                 },
                 None => t.wake.notified().await,
+            }
+            if let Some(left) = commit {
+                let remaining = left.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    *commit_after = None;
+                    return None;
+                }
+                *commit_after = Some(remaining);
             }
         }
     }

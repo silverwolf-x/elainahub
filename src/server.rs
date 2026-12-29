@@ -29,7 +29,7 @@ use crate::accounts::client_login::Login;
 use crate::admin::webui::Site;
 use crate::config::Role;
 use crate::forward::proxy::{Call, Engine};
-use crate::forward::relay::Relay;
+use crate::forward::relay::{KEEPALIVE, Relay};
 use crate::said::Said;
 use crate::store::next_id;
 use crate::types::{Protocol, ReqFacts, RequestState};
@@ -39,13 +39,25 @@ use crate::{accounts::client_login, admin, forward::proxy, store::redact};
 const ANTHROPIC_BETA: &str = "anthropic-beta";
 const HOST_REFUSED: &str = "error.host_refused";
 
+/// 只有排队提前提交的流持有未完成的转发。丢弃正文会一起取消它。
+pub(crate) struct Waiting {
+    task: Pin<Box<dyn Future<Output = Body> + Send>>,
+    ping: Bytes,
+    next: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
 pub(crate) enum Body {
+    Waiting(Box<Waiting>),
     Full(Full<Bytes>),
     Proxied(Box<Relay>),
     Live(admin::live::Feed),
 }
 
 impl Body {
+    pub(crate) fn waiting(ping: Bytes, task: impl Future<Output = Body> + Send + 'static) -> Self {
+        Self::Waiting(Box::new(Waiting { task: Box::pin(task), ping, next: None }))
+    }
+
     pub(crate) fn empty() -> Body {
         Body::Full(Full::default())
     }
@@ -56,7 +68,23 @@ impl HttpBody for Body {
     type Error = io::Error;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
-        match self.get_mut() {
+        let body = self.get_mut();
+        match body {
+            Body::Waiting(wait) => {
+                if let Some(next) = &mut wait.next {
+                    if let Poll::Ready(ready) = wait.task.as_mut().poll(cx) {
+                        *body = ready;
+                        return Pin::new(body).poll_frame(cx);
+                    }
+                    if next.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    next.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE);
+                } else {
+                    wait.next = Some(Box::pin(tokio::time::sleep(KEEPALIVE)));
+                }
+                Poll::Ready(Some(Ok(Frame::data(wait.ping.clone()))))
+            }
             Body::Full(full) => Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {}))),
             Body::Proxied(relay) => relay.poll_frame(cx),
             Body::Live(feed) => feed.poll(cx).map(|chunk| chunk.map(|bytes| Ok(Frame::data(bytes)))),
@@ -67,7 +95,7 @@ impl HttpBody for Body {
         match self {
             Body::Full(full) => full.is_end_stream(),
             Body::Proxied(relay) => relay.is_end_stream(),
-            Body::Live(_) => false,
+            Body::Waiting(_) | Body::Live(_) => false,
         }
     }
 
@@ -75,7 +103,7 @@ impl HttpBody for Body {
         match self {
             Body::Full(full) => full.size_hint(),
             Body::Proxied(relay) => relay.size_hint(),
-            Body::Live(_) => SizeHint::default(),
+            Body::Waiting(_) | Body::Live(_) => SizeHint::default(),
         }
     }
 }
