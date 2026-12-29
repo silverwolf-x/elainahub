@@ -7,7 +7,7 @@ import * as T from "../../text";
 import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone } from "../../ui";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
-import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
+import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, sharingSite, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
 import { FacesDialog } from "./Faces";
 import { redetect, redetectable } from "./List";
 import { Setup } from "./Setup";
@@ -41,7 +41,7 @@ function numbers(channel: Channel): StatItem[] {
       const tone = windowTone(one.used);
       return [{ key: label, label: windowName(label), icon: "quota", value: (one.used / 10).toFixed(0), unit: "%", tone, tip: one.tip, note: <><View class="flex-1"><Level value={one.used / 1000} tone={tone} /></View><If when={one.reset > Date.now()}><Mini icon="refresh" text={T.brief(one.reset - Date.now())} tip={t("channels.resets", { when: T.until(one.reset) })} /></If></> }];
     }),
-    ...pursesOf(channel.accounts).slice(0, 2).map((one): StatItem => {
+    ...pursesOf(sharingSite(channel.id) === undefined ? channel.accounts : []).slice(0, 2).map((one): StatItem => {
       const checked = Math.max(0, ...channel.accounts.map((account) => account.balance?.checked_ms ?? 0));
       return { key: one.currency, label: t("common.balance"), icon: "balance", sign: SIGN[one.currency] ?? `${one.currency} `, value: T.cash(one.left), tone: one.low ? "yellow" : undefined, note: checked ? <Mini icon="time" text={T.brief(Date.now() - checked)} tip={t("channels.checked_at", { ago: T.ago(checked) })} /> : undefined };
     }),

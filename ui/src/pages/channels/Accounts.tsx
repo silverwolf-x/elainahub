@@ -6,7 +6,7 @@ import * as T from "../../text";
 import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, Pill, SearchField, Select, Switch, toast } from "../../ui";
 import { accountMenu, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
-import { kindOf, Left, PrintIcon, Recent, State, Today, Windows } from "./cells";
+import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
 import { busy, load, prints, removeAccounts, run, save, today } from "./state";
 import { counted } from "./submit";
 import { keyOf, test, testAll, testing } from "./test";
@@ -67,11 +67,11 @@ const Load = (props: { account: Account }) => {
     </View>
   );
 };
-/** 登录的账号写各个窗口，用密钥的写余额。 */
-const Usage = (props: { account: Account; most?: number }) => (
+/** 登录的账号写各个窗口，用密钥的写余额；站点共用的余额不在账号上写。 */
+const Usage = (props: { channel: Channel; account: Account; most?: number }) => (
   <If when={props.account.windows.length} else={
     <View class="items-start">
-      <View class="h-5 justify-center"><Left accounts={[props.account]} /></View>
+      <If when={sharingSite(props.channel.id) === undefined}><View class="h-5 justify-center"><Left accounts={[props.account]} /></View></If>
       <If when={props.account.balance?.rate != null && props.account.balance!.rate !== 1}><View class="h-5 justify-center"><Mini icon="ratio" text={`×${props.account.balance!.rate}`} tip={t("channels.multiplier")} /></View></If>
     </View>
   }><Windows account={props.account} most={props.most} /></If>
@@ -123,7 +123,7 @@ export function Accounts(props: { channel: Channel }) {
     { key: "load", get title() { return t("channels.concurrency_short"); }, get note() { return t("channels.concurrency_note"); }, width: 64, whole: true, asc: false, sort: (one) => one.inflight, cell: (row) => <Load account={row()} /> },
     { key: "state", get title() { return t("common.status"); }, get width() { return T.wide(108, 128); }, whole: true, asc: false, sort: (one) => STATES.findIndex((state) => state.value === kindOf(one)), cell: (row) => <State account={row()} /> },
     { key: "on", get title() { return t("common.enable"); }, width: 50, share: 0, whole: true, cell: (row) => <Enable channel={props.channel} account={row()} /> },
-    { key: "usage", get title() { return t("common.quota"); }, get note() { return t("channels.quota_note"); }, get width() { return T.wide(146, 136); }, whole: true, asc: false, sort: (one) => Math.max(0, ...one.windows.map((window) => window.used_permille)) || null, cell: (row) => <Usage account={row()} /> },
+    { key: "usage", get title() { return t("common.quota"); }, get note() { return t("channels.quota_note"); }, get width() { return T.wide(146, 136); }, whole: true, asc: false, sort: (one) => Math.max(0, ...one.windows.map((window) => window.used_permille)) || null, cell: (row) => <Usage channel={props.channel} account={row()} /> },
     { key: "priority", get title() { return t("common.priority"); }, get note() { return t("channels.priority_help"); }, width: 84, share: 0, whole: true, sort: (one) => one.priority,
       cell: (row) => (
         <View class="-ml-1.5 flex-row items-center">
@@ -139,12 +139,12 @@ export function Accounts(props: { channel: Channel }) {
     { key: "act", get title() { return t("channels.actions"); }, get width() { return T.wide(126, 118); }, share: 0, whole: true, align: "end", cell: (row) => <Actions channel={props.channel} account={row()} /> },
   ];
   /** 一个账号都没有额度和余额时没有额度列，列设置里也不列。 */
-  const usable = () => (list().some((one) => one.windows.length || (one.balance && !one.balance.error)) ? columns : columns.filter((one) => one.key !== "usage"));
+  const usable = () => (list().some((one) => one.windows.length || (one.balance && !one.balance.error && (sharingSite(props.channel.id) === undefined || (one.balance.rate ?? 1) !== 1))) ? columns : columns.filter((one) => one.key !== "usage"));
   const card = (row: () => Account) => (
     <View class="h-34 gap-1.5">
       <View class="h-10 flex-row items-center gap-3"><Pick account={row()} /><View class="min-w-0 flex-1"><Name account={row()} channel={props.channel} /></View><Actions channel={props.channel} account={row()} /><Enable channel={props.channel} account={row()} /></View>
       <View class="h-10 flex-row gap-4 pl-7"><View class="min-w-0 flex-1"><State account={row()} /></View><Load account={row()} /><Today usd={spent(row())?.cost_usd} n={spent(row())?.requests} query={{ account: String(row().id) }} /></View>
-      <View class="pl-7"><Usage account={row()} most={2} /></View>
+      <View class="pl-7"><Usage channel={props.channel} account={row()} most={2} /></View>
     </View>
   );
   /** 有第三个窗口时行要高一点。 */

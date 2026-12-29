@@ -45,14 +45,14 @@ function numbers(site: Site): StatItem[] {
   const errors = sum((row) => row.errors), unpriced = sum((row) => row.unpriced);
   const none = { value: "–", tone: "faint" as const };
   const good = list.filter(works).length;
-  const purse = pursesOf(sharedBalance(list))[0];
+  const shared = sharedBalance(site.id), purse = pursesOf(shared ?? [])[0];
   return [
     { key: "count", label: t("channels.requests_today"), icon: "requests", value: T.count(sum((row) => row.requests)), note: <If when={errors}><Mini icon="bad" tone="red" text={T.count(errors)} tip={t("common.failed_n", { n: errors })} /></If> },
     { key: "cost", label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(rows.some((row) => row.cost_usd !== null) ? { sign: "$", value: T.cash(sum((row) => row.cost_usd ?? 0)) } : none), note: <If when={unpriced}><Mini icon="warn" tone="yellow" text={T.count(unpriced)} tip={t("common.unpriced_n", { n: unpriced })} /></If> },
     { key: "rate", label: t("common.cache_rate"), icon: "cache", ...(rate === null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: undefined },
     { key: "first", label: t("common.ttft"), icon: "firstToken", ...(first === null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: undefined },
     { key: "ok", label: t("channels.usable_groups"), icon: "channels", value: String(good), unit: `/${list.length}`, tone: good || !list.length ? undefined : "red", note: list.length ? <View class="flex-1"><Level value={good / list.length} tone="default" /></View> : undefined },
-    { key: "balance", label: t("common.balance"), icon: "balance", ...(purse ? { sign: SIGN[purse.currency] ?? `${purse.currency} `, value: T.cash(purse.left), tone: purse.low ? "yellow" as const : undefined } : none), note: <Label size="xs" tone="muted" text={t("channels.shared")} tip={t("channels.shared")} /> },
+    ...(shared ? [{ key: "balance", label: t("common.balance"), icon: "balance", ...(purse ? { sign: SIGN[purse.currency] ?? `${purse.currency} `, value: T.cash(purse.left), tone: purse.low ? "yellow" as const : undefined } : none), note: <Label size="xs" tone="muted" text={t("channels.shared")} tip={t("channels.shared")} /> }] : []),
   ];
 }
 

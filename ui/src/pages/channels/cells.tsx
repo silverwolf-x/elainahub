@@ -1,11 +1,11 @@
 import { t } from "nsh/i18n";
-import { Canvas, Text, token, View } from "nsh";
+import { Canvas, computed, Text, token, View } from "nsh";
 import { FAILURES } from "../../shell/routes";
 import { Jump } from "../../shell/Jump";
 import { type Account, type Balance, type Channel, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
 import { brandTitle, Dots, Icon, type IconName, isBrand, Label, Mini, modelBrands, tip, type Tone } from "../../ui";
-import { type Print, prints } from "./state";
+import { groupOf, groupsIn, type Print, prints, sites } from "./state";
 import { runOf, testing, VERDICT } from "./test";
 
 export const STRATEGY = [
@@ -40,8 +40,18 @@ export function ratioRange(list: (number | null)[]) {
   const low = Math.min(...known), high = Math.max(...known);
   return low === high ? ratioText(low) : `${ratioText(low)}–${times(high)}`;
 }
-/** 站点的余额是所有分组共用的，只取最近查到的那一个账号。 */
-export const sharedBalance = (list: Channel[]) => list.flatMap((one) => one.accounts).filter((one) => one.balance).sort((a, b) => b.balance!.checked_ms - a.balance!.checked_ms).slice(0, 1);
+/** 站点的余额是所有分组共用的，只取最近查到的那一个账号。粘贴密钥来的站点，各把查到的不一样就不算共用，没有这一项。O(账号数·log)。 */
+const shared = computed(() => new Map(sites().flatMap((site): [number, Account[]][] => {
+  const known = groupsIn(site.id).flatMap((one) => one.accounts).filter((one) => one.balance).sort((a, b) => b.balance!.checked_ms - a.balance!.checked_ms);
+  const good = known.filter((one) => !one.balance!.error);
+  if (!site.can_sync && new Set(good.map(({ balance }) => `${balance!.unlimited} ${balance!.currency} ${balance!.left}`)).size > 1) return [];
+  return [[site.id, (good.length ? good : known).slice(0, 1)]];
+})));
+export const sharedBalance = (site: number) => shared().get(site);
+/** 这个渠道是站点的分组、余额已经在站点上写了的，给出站点编号。 */
+export const sharingSite = (channel: number) => { const id = groupOf().get(channel)?.site.id; return id !== undefined && shared().has(id) ? id : undefined; };
+/** 按哪些账号算这个渠道的余额：共用的看站点那一个。 */
+const balanceOf = (channel: Channel) => { const site = sharingSite(channel.id); return site === undefined ? channel.accounts : shared().get(site)!; };
 
 export interface Look { text: string; tone: Tone; icon: IconName; note: string }
 /** 账号现在怎么样，第一个对得上的算。 */
@@ -90,7 +100,8 @@ export function marksOf(channel: Channel): Mark[] {
   if (login.length) add("login", "login", "red", counted(login, t("channels.mark_expired")), `${t("channels.mark_expired")}\n${names(login)}`, true);
   if (banned.length) add("banned", "bad", "red", counted(banned, t("channels.st_restricted")), `${t("channels.st_restricted")}\n${names(banned)}`, true);
   if (cooling.length) add("cooling", "time", "yellow", t("channels.cooling_for", { time: T.brief(Math.min(...cooling.map((one) => (one.status as { until_ms: number }).until_ms)) - Date.now()) }), `${t("channels.st_cooling")}\n${names(cooling)}`);
-  if (pursesOf(channel.accounts).some((one) => one.low)) add("low", "balance", "yellow", t("channels.mark_low"), t("channels.mark_low"), pursesOf(channel.accounts).every((one) => one.left <= 0));
+  const purses = pursesOf(balanceOf(channel));
+  if (purses.some((one) => one.low)) add("low", "balance", "yellow", t("channels.mark_low"), t("channels.mark_low"), purses.every((one) => one.left <= 0));
   const print = printOf(channel);
   if (print?.verdict === "mismatch") add("print", "fingerprint", "red", t("channels.mark_mismatch"), VERDICT.mismatch.text(print.model, print.first), true);
   const rate = channel.accounts.find((one) => one.balance?.rate != null)?.balance?.rate;
@@ -99,8 +110,17 @@ export function marksOf(channel: Channel): Mark[] {
   if (extra) add("hidden", "hidden", "yellow", `${t("channels.hidden_prompt")} +${T.count(extra)}`, t("channels.hidden_found", { n: T.count(extra) }));
   return out;
 }
-/** 要人处理的渠道和最要紧的那条原因。 */
-export const troubled = (list: Channel[]) => list.flatMap((channel) => { const mark = channel.enabled && marksOf(channel).find((one) => one.bad); return mark ? [{ id: channel.id, channel, mark }] : []; });
+/** 要人处理的渠道和最要紧的那条原因。共用的余额快用完，一个站点只提一次。 */
+export function troubled(list: Channel[]) {
+  const told = new Set<number>();
+  return list.flatMap((channel) => {
+    const site = sharingSite(channel.id);
+    const mark = channel.enabled && marksOf(channel).find((one) => one.bad && !(one.key === "low" && site !== undefined && told.has(site)));
+    if (!mark) return [];
+    if (mark.key === "low" && site !== undefined) told.add(site);
+    return [{ id: channel.id, channel, mark }];
+  });
+}
 /** 隐藏提示词最多的那次测量多计了多少 token，没有就是 0。 */
 export const extraOf = (channel: Channel) => Math.max(0, ...channel.hidden.filter((one) => one.verdict === "signal").map((one) => one.tokens ?? 0));
 
@@ -243,7 +263,7 @@ export function gaugeOf(accounts: Account[], label: string) {
   return { used, reset: most.reset, tip: list.length > 1 ? t("channels.gauge_many", { n: list.length, used: T.percent(used / 1000), name: T.accountName(most.one), most: T.percent(most.used / 1000), reset }) : `${label} · ${reset}` };
 }
 /** 快用完：最紧的窗口用了八成，或者余额低。 */
-export const lowOf = (channel: Channel) => pursesOf(channel.accounts).some((one) => one.low) || windowsOf(channel.accounts).some((label) => (gaugeOf(channel.accounts, label)?.used ?? 0) >= 800);
+export const lowOf = (channel: Channel) => pursesOf(balanceOf(channel)).some((one) => one.low) || windowsOf(channel.accounts).some((label) => (gaugeOf(channel.accounts, label)?.used ?? 0) >= 800);
 
 /** 额度：数字和下面一条细条。row 是把重置时间也写出来。 */
 export function Gauge(props: { accounts: Account[]; label: string; reset?: boolean }) {

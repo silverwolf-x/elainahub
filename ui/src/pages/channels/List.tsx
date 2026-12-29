@@ -7,7 +7,7 @@ import * as T from "../../text";
 import { Brand, BrandLead, BrandRest, Button, Checkbox, createDrop, Dialog, DropLine, Empty, Field, FloatBar, Grip, Icon, IconButton, type IconName, Label, Mini, type MenuOption, MoreMenu, PressArea, Protocols, protocolsWidth, SearchField, Select, share, StateMark, Switch, Tap, TextField, textWidth, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
-import { brandsOf, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, siteBrand, siteKind, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
+import { brandsOf, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, protocolsOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, stateText, Today, usable, windowName, windowsOf } from "./cells";
 import { enter, partial } from "./look";
 import { gather, order, place, placeAt, placing, scattered, toSiteTop } from "./order";
 import { sync } from "./Site";
@@ -305,8 +305,8 @@ function ChannelRow(props: { id: number }) {
   const group = computed(() => groupOf().get(props.id), { equals: (a, b) => a?.site === b?.site && a?.name === b?.name });
   const name = () => nameOf(one());
   const off = () => !one().enabled || group()?.site.enabled === false;
-  /** 站点的余额只在它分组最多的那一段写。 */
-  const purse = () => { const now = group(); return now ? (parts().get(`c${props.id}`)?.main ? sharedBalance(groupsIn(now.site.id)) : []) : one().accounts; };
+  /** 站点共用的余额只在它分组最多的那一段写。 */
+  const purse = () => { const now = group(), mine = now && sharedBalance(now.site.id); return mine ? (parts().get(`c${props.id}`)?.main ? mine : []) : one().accounts; };
   const brands = computed(() => brandsOf(one()));
   const title = () => <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><BrandRest names={brands()} /><PrintIcon print={printOf(one())} bad={false} run={keyOf(props.id)} /></View>;
   const note = () => <If when={group()} else={<Notes channel={one()} />}>{(group) => <View class="h-4 flex-row items-center"><Label size="xs" tone="muted" text={group().site.name} /></View>}</If>;
@@ -322,7 +322,7 @@ function ChannelRow(props: { id: number }) {
           <Cells class={`h-13 ${FOCUS} ${paint(picked().has(props.id))}`} lead={<>{pickBox(one)}{grip()}</>} n={String(at())} dim={off()}
             name={<><BrandLead names={brands()} /><View class="min-w-0 flex-1 gap-0.5">{title()}{note()}</View></>}
             api={<Protocols compact={span().short} ws={one().websocket} list={protocolsOf(one())} />}
-            count={count()} accounts={one().accounts} money={<Left accounts={purse()} />} today={spentOn(props.id)}
+            count={count()} accounts={one().accounts} money={<If when={!group() || purse().length}><Left accounts={purse()} /></If>} today={spentOn(props.id)}
             recent={<Recent list={recentOf(one())} query={{ channel: String(props.id) }} />} tools={<Tools channel={one()} />} />
         }>
           <View class={`gap-2 border-b border-line py-3 pl-3 pr-3 ${FOCUS} ${paint(picked().has(props.id))}`}>
@@ -382,7 +382,7 @@ function SiteRow(props: { row: string }) {
   const faces = () => <Protocols compact={cards() || compact(part().list)} ws={part().list.some((one) => one.websocket)} list={facesOf(part().list)} />;
   const lead = () => <Brand name={siteBrand(site().kind)} />;
   const title = () => <><View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View><View class="h-4 flex-row items-center"><Label size="xs" tone="muted" text={under(part())} tip={under(part())} /></View></>;
-  const purse = () => (part().main ? sharedBalance(part().list) : []);
+  const purse = () => (part().main ? (sharedBalance(site().id) ?? []) : []);
   const used = computed(() => part().list.reduce((sum, one) => { const usage = usageOf(one.id); return { usd: usage?.cost_usd == null ? sum.usd : (sum.usd ?? 0) + usage.cost_usd, n: sum.n + (usage?.requests ?? 0) }; }, { usd: null as number | null, n: 0 }));
   const tools = () => (
     <View class="flex-row items-center justify-end gap-1" style={{ width: TOOLS }}>
@@ -397,7 +397,7 @@ function SiteRow(props: { row: string }) {
         <If when={cards()} else={
           <Cells class={`h-13 ${FOCUS} ${paint(every())}`} lead={<>{box()}{grip()}</>} n={range(part())} dim={!site().enabled}
             name={<>{lead()}<View class="min-w-0 flex-1 gap-0.5">{title()}</View></>} api={faces()} count={<Groups part={part()} />} accounts={part().list.flatMap((one) => one.accounts)}
-            money={<Left accounts={purse()} />} today={<Today usd={used().usd} n={used().n} />} recent={<Recent list={recentIn(new Set(part().list.map((one) => one.id)))} />} tools={tools()} />
+            money={<If when={purse().length}><Left accounts={purse()} /></If>} today={<Today usd={used().usd} n={used().n} />} recent={<Recent list={recentIn(new Set(part().list.map((one) => one.id)))} />} tools={tools()} />
         }>
           <View class={`gap-2 border-b border-line py-3 pl-3 pr-3 ${FOCUS} ${paint(every())}`}>
             <View class="flex-row items-center gap-2">{box()}{grip()}{lead()}<View class={`min-w-0 flex-1 gap-0.5 ${site().enabled ? "" : DIM}`}>{title()}</View>{tools()}</View>
@@ -423,7 +423,7 @@ function GroupRow(props: { id: number }) {
       {(grip) => (
         <If when={cards()} else={
           <Cells class={`h-11 ${FOCUS} ${paint(picked().has(props.id), "bg-background")}`} lead={<>{pickBox(one)}{grip()}</>} n={at()} dim={off()} name={<View class="min-w-0 flex-1 flex-row items-center gap-2 pl-4">{title()}</View>}
-            api={<GroupState channel={one()} />} count={<Label text={ratio()} tip={t("channels.multiplier")} />} accounts={one().accounts} money={<View />} today={spentOn(props.id)}
+            api={<GroupState channel={one()} />} count={<Label text={ratio()} tip={t("channels.multiplier")} />} accounts={one().accounts} money={<If when={sharingSite(props.id) === undefined}><Left accounts={one().accounts} /></If>} today={spentOn(props.id)}
             recent={<Recent list={recentOf(one())} query={{ channel: String(props.id) }} />} tools={<Tools channel={one()} />} />
         }>
           <View class={`gap-1 border-b border-line py-2 pl-3 pr-3 ${FOCUS} ${paint(picked().has(props.id), "bg-background")}`}>
