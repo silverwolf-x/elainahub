@@ -241,7 +241,7 @@ tests/          公开接口测试
 | 等短冷却 | 至多 5 s | `route.rs` 的 `WAIT` |
 | 空闲连接 | 300 s，每主机 16 个 | HTTP/1.1 |
 
-上游 WebSocket（`ws.rs`）：握手 15 s，发送 60 s，连接最长 50 分钟，空闲也留到 50 分钟（AxonHub 的默认值；续接只认原来那条连接），请求超过 1 MiB 按 1 MiB 分片、片间回 pong，失败后 30 秒内改走 HTTP。
+上游 WebSocket（`ws.rs`）：握手 15 s，发送 60 s，连接最长 50 分钟，空闲也留到 50 分钟（AxonHub 的默认值；续接只认原来那条连接），请求超过 1 MiB 按 1 MiB 分片、片间回 pong，失败后 30 秒内改走 HTTP。Codex 账号同一条连接的下一轮只发新增的 `input` 和 `previous_response_id`，对不上发全量，见 `docs/plans/96-websocket.md`。
 
 ## 11. 渠道、账号与客户端密钥
 
