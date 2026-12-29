@@ -143,7 +143,7 @@ pub(super) fn state(app: &App) -> Value {
     };
     let channels: Vec<ChannelView> = config.channels.iter().map(|c| channel(app, c)).collect();
     let mut state = json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": env!("ELAINA_VERSION"),
         "revision": config.revision,
         "language": config.language,
         "listen": config.listen,

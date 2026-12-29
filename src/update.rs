@@ -23,7 +23,7 @@ const RELEASES: &str = "https://api.github.com/repos/silverwolf-x/elainahub/rele
 /// 只有版本号的公开列表，GitHub 两条路都不通时用。
 const TAGS: &str = "https://data.jsdelivr.com/v1/packages/gh/silverwolf-x/elainahub";
 const PAGE: &str = "https://github.com/silverwolf-x/elainahub/releases/tag/v";
-const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const CURRENT: &str = env!("ELAINA_VERSION");
 const SETUP: &str = "elainahub-setup-x64.exe";
 /// 交给重开后的程序的环境变量，见 `handed`。
 const HANDED: &str = "ELAINAHUB_PAGE_TICKET";

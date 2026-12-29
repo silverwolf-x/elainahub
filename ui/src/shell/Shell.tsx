@@ -95,7 +95,7 @@ export function Shell() {
               </View>
               <Links />
               <View class="flex-1" />
-              <View class="flex-row items-center border-t border-border pl-2 pt-2"><Text class="flex-1 text-xs tabular-nums text-muted-foreground">{version() && `v${version()}`}</Text><Theme /></View>
+              <View class="flex-row items-center border-t border-border pl-2 pt-2"><Text class="flex-1 text-xs tabular-nums text-muted-foreground">{version() && `v${version().split("+")[0]}`}</Text><Theme /></View>
             </View>
           </If>
           <View class="min-h-0 min-w-0 flex-1">

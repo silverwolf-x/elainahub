@@ -45,6 +45,8 @@ jobs:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
       # 编译警告判为失败。不用 RUSTFLAGS，它会盖掉 .cargo/config.toml。
       CARGO_BUILD_WARNINGS: deny
+      # PR 分支的提交，别的事件里为空。版本号带的是它，见 check.sh 的 version。
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       # 一个文件要匹配某条正向规则、又不匹配任何 ! 规则才算数。改名的文件新旧路径都算。
       # 只在 PR 上有输出。别的事件里 != 'false' 成立，== 'true' 不成立，下面的条件靠这个区分。
@@ -62,9 +64,12 @@ jobs:
         run: |
           echo "::error::这个 PR 只改了文档。把它并进相关的功能 PR，不单独合并。"
           exit 1
+      # 版本号要数标签之后的提交：取全部提交和标签，旧的目录树和文件不取。
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+          filter: tree:0
       - &toolchain
         if: steps.changes.outputs.rust != 'false'
         uses: dtolnay/rust-toolchain@stable

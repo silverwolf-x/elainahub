@@ -17,6 +17,18 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 - `build` 按 PR 改到的文件分流：只改 `ui/` 和文档时不恢复 Rust 缓存、不跑 cargo；改了 `ui/`、`ci.yml` 或 `ui.sh` 才打包界面（`ui.sh`：`nsh check`、`build`、`test`、`package` 打网页和托盘面板，打包时 `CARGO=none`）。NSH 用官方的 `native-shell/setup-nsh` 装最新正式版。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
 
+## 版本号
+
+只在 `check.sh` 的 `version` 里算，经环境变量 `ELAINA_VERSION` 交给 `build.rs`，显示在设置页、侧栏和 exe 属性的“产品版本”。
+
+| 构建 | 版本号 |
+|---|---|
+| 标签 `v0.2.1` | `0.2.1+g3e50ed5` |
+| PR、手动优化版 | `0.2.2-dev.28+ga50bc54`：标签之后第 28 个提交。PR 用分支的提交号 |
+| 本机随手编 | `0.2.1-dev` |
+
+`-dev` 前面是下一个版本：`Cargo.toml` 和最近的标签相同就补丁号加一，已经改得更新就直接用。写成 `0.2.1-dev.N` 会比 `0.2.1` 旧，自动更新会把开发版换成更老的正式版。`+` 后面不参与比较。发给上游和插件源的版本仍是 `Cargo.toml` 里的，不带提交号。
+
 ## 本机测试
 
 ```sh
