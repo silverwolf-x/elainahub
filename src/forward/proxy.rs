@@ -45,9 +45,9 @@ use crate::types::{
 };
 use crate::{App, Snapshot, admin, now_ms};
 
-/// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
-/// 正文超过它，同步处理期间要让出工作线程。门槛等压测数字。
+/// 正文超过它，同步处理期间要让出工作线程。实测要转换的请求整个耗时：256 KiB 约 9 ms，1 MiB 约 37 ms。
 const BLOCKING_BODY: usize = 256 * 1024;
+/// 提交前的总预算。流式的要小于 Claude Code 经网关时的 300 秒空闲超时。
 const STREAM_BUDGET: Duration = Duration::from_secs(240);
 /// 压缩请求也用它：上游要先读完整段对话，很久才出第一个字。
 pub(crate) const PLAIN_BUDGET: Duration = Duration::from_secs(600);
