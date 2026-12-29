@@ -2,16 +2,16 @@ import { t } from "nsh/i18n";
 import { effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Detail as Full, getRequest, inputOf, rateOf, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, IconButton, Label, Pill, protocolPill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
+import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, Label, Pill, protocolPill, ProtocolPill, SearchField, Section, Segments, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
-import { brandOf, converted, errorText, RESULT, short, speedOf, Status, tagsOf, transportOf, used } from "./cells";
+import { brandOf, converted, errorText, RESULT, short, speedOf, Status, tierOf, transportOf, used } from "./cells";
 import { all, change, type Kind, open, opened, openSession, type Part, rows, session } from "./state";
 
 const COMPACTED = { get prompt() { return t("requests.by_client"); }, get remote() { return t("requests.by_vendor"); }, get inline() { return t("requests.by_vendor_inline"); } };
 const LINES = { get input() { return t("common.input"); }, get cache_read() { return t("common.cache_read"); }, get cache_write() { return t("requests.cache_write_5m"); }, get cache_write_1h() { return t("requests.cache_write_1h"); }, get output() { return t("common.output"); } };
 
 /** 这次尝试的金额不能照单全收时说明原因。 */
-const STATE: Partial<Record<Full["bill"][number]["state"], string>> = { get partial() { return t("requests.bill_partial"); }, get unknown() { return t("requests.bill_unknown"); }, get unpriced() { return t("common.unpriced"); } };
+const STATE: Partial<Record<Full["bill"][number]["state"], string>> = { get partial() { return t("requests.bill_partial"); }, get unknown() { return t("requests.bill_unknown"); }, get unpriced() { return t("common.unpriced"); }, get off() { return t("requests.bill_off"); } };
 /** 两边合成一份，名字不分大小写；改过的在前，一样的在后。 */
 function compare(before: [string, string][], after: [string, string][]): Change[] {
   // 按小写对齐，显示用第一次出现的写法。
@@ -70,12 +70,12 @@ export function Detail() {
         <Section title={t("requests.summary_title")} ref={(view) => (places.top = view)}>
           <View class="flex-row items-center gap-2"><Brand name={brandOf(row().model)} /><View class="min-w-0 flex-1 flex-row"><See kind="model" value={row().model} name={row().model}><Label text={row().model} size="base" strong wrap /></See></View><Status row={row()} /></View>
           <View class="flex-row flex-wrap items-center gap-1.5"><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).text}><ProtocolPill protocol={row().protocol} /></See><If when={converted(row())}><Label text={t("requests.upstream_uses")} size="xs" tone="muted" /><ProtocolPill protocol={row().upstream_protocol!} /></If>
-            <If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If><If when={!row().flying}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If><Each of={tagsOf(row())} key={(one) => one.text}>{(one) => <Pill text={one().text} tip={one().tip} />}</Each></View>
+            <If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={!row().flying}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If></View>
           <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1"><Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} /><Where one={row()} size="xs" /><If when={row().client}><See kind="client" value={row().client} name={row().client}><Client name={row().client} /></See></If>
             <If when={row().session} else={<Label size="xs" tone="muted" text={t("requests.no_session")} />}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); if (session() !== id()) openSession(id()); }} />}</If></View>
           <If when={row().error}><StateMark icon="bad" tone="red" text={t("requests.why_failed")} /><Label text={errorText(row().error)} wrap /><If when={errorText(row().error) !== say(row().error)}><Label size="xs" tone="muted" text={t("requests.original", { text: say(row().error) })} wrap /></If></If>
-          <Stats columns={windowSize().width < 760 ? 2 : 4} items={[{ key: "dur", get label() { return t("requests.total"); }, icon: "duration", value: T.duration(row().duration_ms) }, { key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", tip: T.bands("first"), value: row().ttft_ms == null ? "–" : T.duration(row().ttft_ms!), tone: row().ttft_ms == null ? "faint" : T.level.first(row().ttft_ms) },
-            { key: "speed", get label() { return t("requests.speed"); }, icon: "speed", tip: T.bands("speed"), value: speedOf(row()) == null ? "–" : T.speed(speedOf(row())!), tone: speedOf(row()) == null ? "faint" : T.level.speed(speedOf(row())) }, { key: "cost", get label() { return t("common.cost"); }, icon: "cost", value: row().cost_usd == null ? "–" : T.money(row().cost_usd!) }]} />
+          <Stats columns={windowSize().width < 760 ? 2 : 4} items={[{ key: "first", get label() { return t("common.ttft"); }, icon: "firstToken", tip: T.bands("first"), value: row().ttft_ms == null ? "–" : T.duration(row().ttft_ms!), tone: row().ttft_ms == null ? "faint" : T.level.first(row().ttft_ms) },
+            { key: "dur", get label() { return t("requests.total"); }, icon: "duration", value: T.duration(row().duration_ms) }, { key: "speed", get label() { return t("requests.speed"); }, icon: "speed", tip: T.bands("speed"), value: speedOf(row()) == null ? "–" : T.speed(speedOf(row())!), tone: speedOf(row()) == null ? "faint" : T.level.speed(speedOf(row())) }, { key: "cost", get label() { return t("common.cost"); }, icon: "cost", value: row().cost_usd == null ? "–" : T.money(row().cost_usd!) }]} />
         </Section>
       )}</If>
       <If when={row()?.compact}>
@@ -99,7 +99,7 @@ export function Detail() {
               return (
               <View class="border-b border-line"><View class="h-8 flex-row items-center gap-2"><Label text={String(one().seq)} size="xs" tone="muted" />
                 <View class="w-14"><StateMark icon={look().icon} tone={look().tone} text={one().status ? String(one().status) : t("requests.no_reply")} /></View>
-                <View class="min-w-0 flex-1 flex-row"><Where one={one()} /></View><Pill text={say(one().why)} tip={t("requests.why_picked")} /><Amount kind="time" digits={1} value={one().duration_ms} /></View>
+                <View class="min-w-0 flex-1 flex-row"><Where one={one()} /></View><View class="shrink-0"><Pill text={say(one().why)} tip={t("requests.why_picked")} /></View><Amount kind="time" digits={1} value={one().duration_ms} /></View>
                 <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If></View>
               );
             }}</Each>
@@ -115,11 +115,11 @@ export function Detail() {
                   <If when={!bill().lines.length && bill().usd != null}><View class="h-8 flex-row items-center border-b border-line"><Label grow text={t("common.cost")} /><Amount kind="money" digits={4} value={bill().usd} /></View></If>
                   <If when={STATE[bill().state]}><Label size="xs" tone="yellow" wrap text={STATE[bill().state]!} /></If>
                   <If when={bill().source}><Label size="xs" tone="muted" wrap text={t("requests.price_source", { source: bill().source === "manual" ? t("requests.price_manual") : t("requests.price_table", { date: bill().source }) })} /></If>
-                  <If when={bill().note.length}><Label size="xs" tone="muted" wrap text={bill().note.map(say).join(" · ")} /></If></View>
+                  <If when={bill().note.length}><Label size="xs" tone={bill().note.some((one) => one.key === "bill.no_tier") ? "yellow" : "muted"} wrap text={bill().note.map(say).join(" · ")} /></If></View>
               )}</Each>
               <If when={full().usage.reasoning}><Label size="xs" tone="muted" text={t("requests.of_reasoning", { n: T.count(full().usage.reasoning) })} /></If>
               <If when={rateOf(full().usage) != null}><View class="h-6 flex-row items-center"><Label grow text={t("requests.rate_of", { n: T.count(inputOf(full().usage)) })} /><Label strong tone={T.level.cache(rateOf(full().usage))} text={T.percent(rateOf(full().usage) ?? 0, 1)} /></View></If>
-              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<Pill text={t("common.unpriced")} tone="yellow" />}><Amount kind="money" digits={4} strong value={full().cost_usd} /></If></View>
+              <View class="h-8 flex-row items-center"><Label grow strong text={t("requests.sum")} /><If when={full().cost_usd != null} else={<View class="shrink-0"><Pill text={t("common.unpriced")} tone="yellow" /></View>}><Amount kind="money" digits={4} strong value={full().cost_usd} /></If></View>
             </If>
           </Section>
         </>

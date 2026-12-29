@@ -90,8 +90,8 @@ export type Transport = "ws" | "stream" | "sync";
 /** 传输方式的药丸，三选一。WS 只指网关到上游这一段。 */
 export const transportPill = (kind: Transport): PillSpec => (kind === "ws" ? { text: "WS", tone: "purple", tip: t("ui.over_ws") } : kind === "stream" ? { text: t("ui.stream"), tone: "blue" } : { text: t("ui.sync") });
 
-const EFFORT: Record<string, PillTone> = { medium: "effortMid", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
-/** 推理强度的药丸：由浅到深，字重都一样。表格的 pills 直接用它。 */
+const EFFORT: Record<string, PillTone> = { minimal: "effortLow", low: "effortLow", medium: "effortMid", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" };
+/** 推理强度的药丸：越高越暖，青、琥珀、橙、玫红、品红；none 和认不出的是灰。表格的 pills 直接用它。 */
 export const effortPill = (effort: string): PillSpec => ({ text: effort, tone: EFFORT[effort], tip: t("ui.effort") });
 
 const CLIENTS: Record<string, BrandName> = {

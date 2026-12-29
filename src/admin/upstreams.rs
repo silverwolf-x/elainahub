@@ -234,6 +234,9 @@ fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     let mut report = ImportReport::default();
     let id = app.update(None, |draft| {
         let id = draft.new_id();
+        if let Some(name) = fields.get("name").and_then(Value::as_str).map(|name| draft.free_name(name)) {
+            fields.insert("name".into(), name.into());
+        }
         draft.set(&["upstream", &id.to_string()], &Value::Object(fields))?;
         accounts::paste(app, draft, (id, family), &keys, &mut report)?;
         if discovery.is_some() {

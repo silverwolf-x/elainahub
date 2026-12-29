@@ -13,7 +13,7 @@ use crate::forward::scan::class_name;
 use crate::now_ms;
 use crate::routing::rules::describe;
 use crate::said::Said;
-use crate::store::cost::{self, Cost, NANO};
+use crate::store::cost::{self, Cost, CostState, NANO};
 use crate::store::redact::HeaderList;
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
@@ -409,9 +409,11 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
         "SELECT count(*), sum({FAILED}), sum(in_uncached), sum(in_cache_read),
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), sum(ttft_ms), count(ttft_ms),
          sum(duration_ms), min(id) >> 10, max(id) >> 10, total(cost_nano), count(*) - count(cost_nano),
-         count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END)
+         count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
+         count(CASE WHEN cost_state = {PARTIAL} THEN 1 END)
          FROM request r WHERE {}",
-        filter.sql
+        filter.sql,
+        PARTIAL = CostState::Partial as i64
     );
     let row = |r: &Stmt<'_>| {
         let (count, unknown): (u64, u64) = (small(r, 0), small(r, 14));
@@ -427,6 +429,7 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
             last_ms: (!r.is_null(12)).then(|| r.int(12)),
             cost_usd: known.then(|| cost::real(r, 13) / NANO),
             cost_unknown: priced.then_some(unknown),
+            cost_partial: priced.then(|| small(r, 17)),
             compactions: small(r, 15),
             compaction_cost_usd: known.then(|| cost::real(r, 16) / NANO),
             account_changes: None,

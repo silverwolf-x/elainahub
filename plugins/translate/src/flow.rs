@@ -33,6 +33,8 @@ pub trait Writer: Send {
     fn call_end(&mut self, out: &mut String);
     fn finish(&mut self, stop: Stop, usage: &Usage, out: &mut String);
     fn error(&mut self, message: &str, out: &mut String);
+    /// 上游回报的服务层级。Chat、Responses 客户端原样带回（sub2api、agentgateway 都这么做），别的不写。
+    fn tier(&mut self, _tier: &str) {}
 }
 
 /// 工具参数的 JSON 有没有写完整。
@@ -145,6 +147,12 @@ impl Flow {
     /// 收到不是流的整个正文，改成攒好再一次写出。
     pub fn whole(&mut self, writer: Box<dyn Writer>) {
         self.writer = writer;
+    }
+
+    pub fn tier(&mut self, tier: Option<&str>) {
+        if let Some(tier) = tier {
+            self.writer.tier(tier);
+        }
     }
 
     pub fn finished(&self) -> bool {
@@ -394,6 +402,7 @@ pub struct Answer {
     pub pieces: Vec<Piece>,
     pub stop: Stop,
     pub usage: Usage,
+    pub tier: String,
 }
 
 /// 非流式：先攒着，结束时一次写出。
@@ -411,6 +420,10 @@ impl Collector {
 }
 
 impl Writer for Collector {
+    fn tier(&mut self, tier: &str) {
+        tier.clone_into(&mut self.answer.tier);
+    }
+
     fn start(&mut self, id: &str, model: &str, _out: &mut String) {
         id.clone_into(&mut self.answer.id);
         model.clone_into(&mut self.answer.model);

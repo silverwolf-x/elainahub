@@ -19,7 +19,7 @@ function Channel(props: { member: Member }) {
   const busy = signal(false);
   const result = signal<{ icon: IconName; tone: Tone; text: string } | null>(null);
   const channel = () => data()?.channels.find((one) => one.id === props.member.channel_id);
-  const name = () => channel()?.name ?? t("models.channel_n", { id: props.member.channel_id });
+  const name = () => channel()?.name ?? t("common.deleted_channel");
   const see = () => t("common.see_of", { name: `${name()} · ${props.member.model}` });
   const test = async () => {
     busy.set(true);

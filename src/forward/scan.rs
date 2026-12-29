@@ -195,7 +195,8 @@ impl Slot {
             (Slot::Root, key) if key.eq_ignore_ascii_case(b"model") => Slot::Model,
             (Slot::Root, b"stream") => Slot::Stream,
             (Slot::Root, b"reasoning_effort") => Slot::Effort,
-            (Slot::Root, b"service_tier") => Slot::Tier,
+            // Anthropic 的快速模式写在 `speed` 里。
+            (Slot::Root, b"service_tier" | b"speed") => Slot::Tier,
             (Slot::Root, b"top_p") => Slot::TopP,
             (Slot::Root, b"prompt_cache_key") => Slot::CacheKey,
             (Slot::Root, b"metadata") => Slot::Metadata,
@@ -517,7 +518,8 @@ impl Scan {
                 self.model = Some((name, self.start..end));
             }
             Slot::Effort => self.effort = self.decoded().map(String::into_boxed_str),
-            Slot::Tier => self.tier = self.decoded().map(String::into_boxed_str),
+            // 两个都写时，要了快速的算数。
+            Slot::Tier if self.tier.as_deref() != Some("fast") => self.tier = self.decoded().map(String::into_boxed_str),
             Slot::Role => self.role = self.decoded().unwrap_or_default().into_boxed_str(),
             Slot::CacheKey => self.cache_key.clone_from(&self.text),
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),

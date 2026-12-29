@@ -48,7 +48,10 @@ impl Mark {
     fn covers(&self, key: Key<'_>) -> bool {
         self.login == key.login
             && (self.model.is_empty() || *self.model == *key.model)
-            && (self.op == ANY_OP || self.op == key.op)
+            && (self.op == ANY_OP
+                || self.op == key.op
+                // 快速和标准各算各的限流（R22），别的冷却两边都挡。
+                || (self.block.rule != 22 && self.op == key.op & !super::FAST))
     }
 }
 

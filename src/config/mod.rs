@@ -214,7 +214,6 @@ pub struct Config {
     pub strategy: Strategy,
     pub sticky: bool,
     pub close_to_tray: bool,
-    pub next_id: u32,
     pub clients: Vec<ClientConfig>,
     /// 整站导入过的站点。
     pub sites: Vec<SiteConfig>,
@@ -247,7 +246,6 @@ impl Default for Config {
             strategy: Strategy::default(),
             sticky: true,
             close_to_tray: false,
-            next_id: 1,
             clients: Vec::new(),
             sites: Vec::new(),
             channels: Vec::new(),

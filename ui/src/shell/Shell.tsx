@@ -8,10 +8,11 @@ import { RequestsHead } from "../pages/Requests";
 import { BoardHead } from "../pages/Board";
 import { ModelsHead } from "../pages/Models";
 import { ChannelsHead, ChannelsTitle } from "../pages/Channels";
-import { Button, Card, Field, Icon, IconButton, Page, TextField, toast, Toaster } from "../ui";
+import { Icon, IconButton, Page, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { accountsDown, Banners } from "./Banners";
 import { go, login, PAGES, route, takeLogin } from "./routes";
+import { SignIn, spent } from "./SignIn";
 
 const ready = signal(false);
 const fail = (error: unknown) => toast({ text: t("shell.not_saved", { why: why(error) }), tone: "red" });
@@ -36,7 +37,9 @@ async function enter() {
   try {
     await (given.kind === "o" ? redeem(given.value) : signIn(given.value));
   } catch (error) {
-    toast({ text: why(error), tone: "red" });
+    // 票用过或过期时还没登录，落到登录页说明。
+    if (given.kind === "o") spent.set(true);
+    if (given.kind !== "o" || adminToken()) toast({ text: why(error), tone: "red" });
   }
 }
 
@@ -72,35 +75,6 @@ function Links() {
         );
       }}
     </Each>
-  );
-}
-
-function SignIn() {
-  const text = signal("");
-  const busy = signal(false);
-  const wrong = signal("");
-  const submit = async () => {
-    const token = text().trim().replace(/^.*#t=/, "");
-    if (!token || busy()) return;
-    busy.set(true);
-    wrong.set("");
-    try {
-      await signIn(token);
-    } catch (error) {
-      wrong.set(why(error));
-    }
-    busy.set(false);
-  };
-  return (
-    <View class="flex-1 items-center justify-center bg-background p-4">
-      <Card title="elainahub" class="w-96 max-w-full">
-        <Text class="text-sm text-muted-foreground">{t("shell.intro")}</Text>
-        <Field label={t("shell.token")} error={wrong() || (locked() ? t("shell.wrong_token") : null)}>
-          <TextField secret label={t("shell.token")} placeholder={t("shell.token_hint")} value={text()} onChange={(value) => text.set(value)} onSubmit={submit} />
-        </Field>
-        <Button text={t("shell.sign_in")} variant="primary" busy={busy()} disabled={!text().trim()} onPress={submit} />
-      </Card>
-    </View>
   );
 }
 

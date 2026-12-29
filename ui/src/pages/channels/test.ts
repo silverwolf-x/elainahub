@@ -36,13 +36,17 @@ export async function test(channel: Channel, account?: Account, model = "") {
 export async function testAll(list: { channel: Channel; account?: Account }[]) {
   const waiting = list.filter(({ channel, account }) => (account ? account.kind !== "client_login" : testable(channel)) && !testing(keyOf(channel.id, account?.id)));
   const bad: string[] = [];
+  let first = "";
   const work = async () => {
-    for (let next = waiting.shift(); next; next = waiting.shift()) if ((await one(next.channel, next.account, "", false)).error) bad.push(next.account ? T.accountName(next.account) : next.channel.name);
+    for (let next = waiting.shift(); next; next = waiting.shift()) {
+      const { error } = await one(next.channel, next.account, "", false);
+      if (error) { first ||= error; bad.push(next.account ? T.accountName(next.account) : next.channel.name); }
+    }
   };
   const n = waiting.length;
   await Promise.all([work(), work(), work(), work()]);
   await loadPrints();
-  toast(bad.length ? { text: t("channels.tests_failed", { names: T.list(bad) }), tone: "red" } : t("channels.tests_done", { n }));
+  toast(bad.length ? { text: t("channels.tests_failed", { names: T.list(bad), why: first }), tone: "red" } : t("channels.tests_done", { n }));
 }
 
 /** 结论怎么画、怎么说。 */

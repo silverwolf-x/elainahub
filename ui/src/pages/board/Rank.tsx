@@ -18,7 +18,10 @@ function title(row: Group) {
   if (dim() === "protocol") return protocolName(row.id as Protocol);
   const found = dim() === "account" ? accountById().get(Number(row.id)) : undefined;
   if (found) return `${T.accountName(found.account)} · ${found.channel.name}`;
-  return row.name || (dim() === "account" ? T.accountName({ id: Number(row.id) }) : row.id) || t("board.unnamed");
+  if (row.name) return row.name;
+  if (dim() === "account" && Number(row.id)) return t("common.deleted_account");
+  if (dim() === "channel" && Number(row.id)) return byId().get(Number(row.id))?.name ?? t("common.deleted_channel");
+  return row.id || t("board.unnamed");
 }
 const mark = (row: Group) => {
   if (dim() === "model") return brandOf(row.id);
@@ -50,7 +53,7 @@ function Share(props: { row: Group }) {
 const Change = (props: { value: number | null }) => <Text class={`text-right text-sm tabular-nums ${props.value === null ? "text-faint" : "text-muted-foreground"}`}>{props.value === null ? "–" : `${props.value >= 0 ? "▲" : "▼"}${(Math.abs(props.value) * 100).toFixed(1)}%`}</Text>;
 
 const columns: Column<Group>[] = [
-  { key: "name", get title() { return t("common.name"); }, width: 200, name: true, sort: title, cell: (row) => <Name row={row()} /> },
+  { key: "name", get title() { return t("common.name"); }, width: 200, share: 2, sort: title, cell: (row) => <Name row={row()} /> },
   { key: "share", get title() { return t("board.share"); }, width: 180, sort: share, cell: (row) => <Share row={row()} /> },
   { key: "cost", get title() { return t("common.cost"); }, icon: "cost", width: 112, sort: (row) => row.cost, amount: { kind: "money", value: (row) => row.cost, strong: true } },
   { key: "change", get title() { return t("board.change"); }, get note() { return t("board.change_note"); }, width: 88, align: "end", sort: change, cell: (row) => <Change value={change(row())} /> },

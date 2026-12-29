@@ -149,6 +149,8 @@ pub(crate) struct App {
     panel: OnceLock<PanelDo>,
     /// 打开管理页和托盘面板用的一次性口令，和发出的时间。
     tickets: Mutex<Vec<(String, Instant)>>,
+    /// 登录页上次让这台电脑打开浏览器的时间。
+    opened: Mutex<Option<Instant>>,
     /// 实际监听的地址。端口被占时和配置里的不同。
     pub(crate) addr: SocketAddr,
 }
@@ -166,6 +168,16 @@ impl App {
         let mut all = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|(_, made)| made.elapsed() < TICKET_LIFE);
         all
+    }
+
+    /// 登录页每 3 秒最多打开一次浏览器。能开就记下时间。
+    pub(crate) fn may_open(&self) -> bool {
+        let mut last = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = last.is_none_or(|at| at.elapsed() >= Duration::from_secs(3));
+        if ready {
+            *last = Some(Instant::now());
+        }
+        ready
     }
 
     /// 口令对就换成管理口令，同一个只能换一次。比摘要，不泄漏比较到第几个字符。
@@ -327,7 +339,8 @@ impl App {
             let (_, users) = targets.entry(key).or_insert_with(new);
             // 还没检测出接口的渠道由检测的横幅说，不重复。
             if !channel.discovery.endpoints.is_empty() {
-                users.insert(channel.id, channel.name.clone());
+                let at = snapshot.config.channels.iter().position(|c| c.id == channel.id).unwrap_or(usize::MAX);
+                users.insert(channel.id, (at, channel.name.clone()));
             }
         }
         let mut dials = JoinSet::new();
@@ -347,10 +360,10 @@ impl App {
             while let Some(done) = dials.join_next().await {
                 // 出错退出的由 `report_panic` 报出来。
                 let Ok(Some((proxy, why, users))) = done else { continue };
-                for (id, name) in users {
+                for (id, (at, name)) in users {
                     let cause = proxy.clone().map_or(Fault::Unreachable, Fault::Proxy);
                     let why = Said::new("upstream.unreachable").with("why", why.clone());
-                    troubles.insert(id, Trouble { name, level: "info", cause, why, usable: true, again: true });
+                    troubles.insert(id, Trouble { at, name, level: "info", cause, why, usable: true, again: true });
                 }
             }
             // 后来又预热过一轮，这一轮的结果就过时了。
@@ -526,6 +539,7 @@ impl Gateway {
             admin_token: config::random_hex(32)?,
             panel: OnceLock::new(),
             tickets: Mutex::default(),
+            opened: Mutex::default(),
             addr,
         });
         let (stop, stopped) = watch::channel(false);

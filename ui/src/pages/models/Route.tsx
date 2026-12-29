@@ -4,7 +4,7 @@ import type { Target } from "../../api";
 import { Button, createDrop, Dialog, DropLine, Field, Grip, IconButton, Label, move, Select, TextField } from "../../ui";
 import { custom, data, reroute } from "./state";
 
-export const channelName = (id: number) => data()?.channels.find((one) => one.id === id)?.name ?? t("models.channel_n", { id });
+export const channelName = (id: number) => data()?.channels.find((one) => one.id === id)?.name ?? t("common.deleted_channel");
 
 /** 能当目标的渠道和模型。value 是“渠道编号 模型名”，模型名空着是同名。时间 O(模型数)。 */
 const choices = computed(() => {

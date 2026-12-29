@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::edit::prepare;
 use super::read::Problem;
@@ -124,6 +124,7 @@ impl ConfigFile {
         self.cache = next.cache;
         self.now = Arc::new(next.config);
         self.stamp = self.stamp_now();
+        self.tell_ignored(&next.ignored);
         self.notices.raise(
             "error",
             "config_unsaved",
@@ -188,6 +189,7 @@ impl ConfigFile {
         self.text = next.text;
         self.now = Arc::new(next.config);
         self.stamp = self.stamp_now();
+        self.tell_ignored(&next.ignored);
         self.mark_broken(why, from);
         Ok(())
     }
@@ -251,10 +253,20 @@ impl ConfigFile {
         self.now = Arc::new(Config { revision: self.now.revision + 1, ..next.config.clone() });
         self.stamp = self.stamp_now();
         self.broken = None;
+        self.tell_ignored(&next.ignored);
         for code in ["config", "config_missing", "config_unsaved"] {
             self.notices.clear(code);
         }
         Ok(())
+    }
+
+    /// 现在用的这份配置里哪些键没有生效；改对或删掉后横幅消失。
+    fn tell_ignored(&self, ignored: &[Problem]) {
+        if ignored.is_empty() {
+            return self.notices.clear("config_unknown");
+        }
+        let items: Vec<Value> = ignored.iter().map(|one| one.clone().located().into()).collect();
+        self.notices.raise("warn", "config_unknown", Said::new("notice.config_unknown").with("items", items));
     }
 
     pub(crate) fn stamp_now(&self) -> Option<(SystemTime, u64)> {
@@ -347,8 +359,7 @@ impl ConfigFile {
             let copied = fs::copy(self.path(), self.dir.join("config.bad.toml"));
             copied.map_err(|e| EditError::Disk(Said::new("config.keep_bad_failed").with("detail", e.to_string())))?;
         }
-        let mut draft = Draft::new(text, &self.cache, self.now.clone())?;
-        draft.set(&["next_id"], &self.now.next_id.into())?;
+        let draft = Draft::new(text, &self.cache, self.now.clone())?;
         draft.finish(&self.secrets)
     }
 

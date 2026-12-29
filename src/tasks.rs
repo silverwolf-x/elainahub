@@ -231,8 +231,10 @@ fn publish(app: &App, config: &Config, jobs: &BTreeMap<u32, Job>, now: Instant) 
         let (cause, reason) = job.broken.as_ref().map(|b| (b.cause.clone(), b.why.clone())).unzip();
         let retry_ms = if state == "failed" { job.retry_ms } else { 0 };
         checks.insert(id, Check { state, account: job.account, cause, reason, retry_ms });
-        if let (Some(broken), Some(channel)) = (&job.broken, config.channel(id)) {
+        let found = config.channels.iter().enumerate().find(|(_, c)| c.id == id);
+        if let (Some(broken), Some((at, channel))) = (&job.broken, found) {
             let trouble = Trouble {
+                at,
                 name: channel.name.clone(),
                 level: "warn",
                 cause: broken.cause.clone(),

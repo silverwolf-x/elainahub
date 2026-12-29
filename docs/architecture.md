@@ -329,7 +329,7 @@ API 密钥；Codex 和 Claude 账号登录（`src/accounts/oauth.rs`，自动刷
 
 ## 16. 配置
 
-TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/read.rs`，默认值在 `src/config/mod.rs`，不认识的键报错并给行号。顶层节：`server`、`window`、`storage`、`update`、`headers`、`client`、`site`、`upstream`、`model`、`name`、`feature`。密钥只写引用 `secret:名字`。手改文件会被发现并载入。规则见 [plans/16](plans/16-config-storage.md)。
+TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/read.rs`，默认值在 `src/config/mod.rs`，不认识的键不生效，其余照常，横幅里列出行号和键名；值写错则整份不生效，沿用上一份。接口不能写进新的不认识的键。顶层节：`server`、`window`、`storage`、`update`、`headers`、`client`、`site`、`upstream`、`model`、`name`、`feature`。密钥只写引用 `secret:名字`。手改文件会被发现并载入。规则见 [plans/16](plans/16-config-storage.md)。
 
 ## 17. 存储
 
@@ -341,9 +341,9 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 
 ## 19. 管理接口与界面
 
-接口前缀 `/api/`，请求头 `x-elaina-admin` 带管理令牌（每次启动随机生成）。路由全部列在 `src/admin/mod.rs` 的 `dispatch`：状态和配置、站点、渠道和账号、登录、客户端密钥、更新、请求、用量、对比、事实和结论、存储、价格、插件；另有 `/api/live` 实时推送。请求和用量接口的字段见 [plans/91](plans/91-backend-backlog.md)，请求的翻页（`offset`、`upto`）和筛选见 [plans/105](plans/105-request-filters-and-paging.md)。
+接口前缀 `/api/`，请求头 `x-elaina-admin` 带管理令牌（每次启动随机生成）。只有换票和登录页用的 `/api/session`、`/api/session/open` 不要令牌（见 [plans/107](plans/107-sign-in-page.md)）。路由全部列在 `src/admin/mod.rs` 的 `dispatch`：状态和配置、站点、渠道和账号、登录、客户端密钥、更新、请求、用量、对比、事实和结论、存储、价格、插件；另有 `/api/live` 实时推送。请求和用量接口的字段见 [plans/91](plans/91-backend-backlog.md)，请求的翻页（`offset`、`upto`）和筛选见 [plans/105](plans/105-request-filters-and-paging.md)。
 
-界面是 `ui/` 的 NSH TSX，六页：仪表盘、请求、渠道、模型、插件、设置。托盘打开网页时带一次性访问令牌（60 秒内有效）。见 [plans/93](plans/93-one-ui.md)，托盘面板见 [plans/104](plans/104-tray-panel.md)。
+界面是 `ui/` 的 NSH TSX，六页：仪表盘、请求、渠道、模型、插件、设置。托盘打开网页时带一次性访问令牌（60 秒内有效）；登录页在本机能让托盘程序这样打开。见 [plans/93](plans/93-one-ui.md)，托盘面板见 [plans/104](plans/104-tray-panel.md)。
 
 ## 20. 安全
 
