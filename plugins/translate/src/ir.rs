@@ -264,7 +264,6 @@ pub enum Field {
     Tier,
     User,
     Format,
-    Strict,
     Thinking,
     Failed,
     Orphan,
@@ -292,9 +291,6 @@ impl Field {
             Field::User => ["user", "prompt_cache_key", "metadata.user_id", "user"],
             Field::Format => {
                 ["response_format", "text.format", "output_config.format", "generationConfig.responseJsonSchema"]
-            }
-            Field::Strict => {
-                ["tools[].function.strict", "tools[].strict", "tools[].strict", "tools[].functionDeclarations[].strict"]
             }
             Field::Thinking => [
                 "messages[].reasoning_content",
