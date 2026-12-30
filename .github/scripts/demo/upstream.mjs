@@ -71,7 +71,12 @@ function rich(req,res,path,body,token){
     const error={type:'rate_limit_error',message:'Demo per-account limit'};
     return json(res,429,{...(protocol==='messages'&&{type:'error'}),error},{'retry-after':'120'}),true;
   }
-  if(scenario==="regional-retry" && path.includes("/responses/v1/") && token.startsWith("demo-retry-primary")) return json(res,503,{error:{message:"Regional endpoint temporarily unavailable"}}),true;
+  const regionalRetry=scenario==='regional-retry';
+  if(regionalRetry && path.includes('/responses/v1/') && token.startsWith('demo-retry-primary')){
+    const timer=setTimeout(()=>json(res,503,{error:{message:'Regional endpoint temporarily unavailable'}}),300);
+    res.once('close',()=>clearTimeout(timer));
+    return true;
+  }
   const status=Number(/^http-(\d+)$/.exec(scenario)?.[1]??0);
   if(status){json(res,status,{error:{type:'api_error',code:'demo_upstream_'+status,message:'Demo incident at the regional inference endpoint'}});return true;}
   const replyText='The settlement report reconciles 48 invoices across three regions.';
@@ -101,7 +106,13 @@ function rich(req,res,path,body,token){
     json(res,200,{modelVersion:model,candidates:[{content:{role:'model',parts:[{text:replyText}]},finishReason:'STOP',index:0}],
       usageMetadata:{promptTokenCount:1850,candidatesTokenCount:420,totalTokenCount:2270,cachedContentTokenCount:1250}});return true;
   }
-  if(!j.stream){json(res,200,answer);return true;}
+  if(!j.stream){
+    if(regionalRetry){
+      const timer=setTimeout(()=>json(res,200,answer),1500);
+      res.once('close',()=>clearTimeout(timer));
+    }else json(res,200,answer);
+    return true;
+  }
   res.writeHead(200,{'content-type':'text/event-stream'});
   const ev=(type,o)=>res.write('event: '+type+'\ndata: '+JSON.stringify({type,...o})+'\n\n');
   ev('response.created',{response:{...answer,status:'in_progress',output:[],usage:null}});
@@ -121,7 +132,7 @@ function rich(req,res,path,body,token){
     if(scenario!=='empty')ev('response.output_item.done',{output_index:0,item});
     if(!['incomplete','partial-usage'].includes(scenario))ev('response.completed',{response:answer});
     res.end();
-  },scenario==='slow'?5400:text.includes('[demo-live]')?1200:180));
+  },scenario==='slow'?5400:regionalRetry?1500:text.includes('[demo-live]')?1200:180));
   res.once('close',()=>timers.forEach(clearTimeout));
   return true;
 }

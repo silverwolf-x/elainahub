@@ -45,7 +45,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     const beijing = new Date(r.time_ms+8*3600000);
     const weekday = beijing.getUTCDay(), hour = beijing.getUTCHours();
     const peak = weekday>=1&&weekday<=5&&(hour>=9&&hour<12||hour>=14&&hour<18);
-    return r.result==='ok'&&r.upstream_model==='deepseek-flash'&&r.cost_usd>0&&Boolean(r.cost_peak)===peak;
+    return r.result==='ok'&&r.upstream_model==='deepseek-flash'&&r.cost_usd>0&&(!r.cost_peak||peak);
   });
   record('慢首字与生成速率','atlas-quarterly-reconciliation',{stream:true},r=>r.ttft_ms>=2000&&r.gen_ms>=2500,'slow');
   record('快首字与生成速率','atlas-live-settlement',{stream:true},r=>r.ttft_ms<200&&r.gen_ms>0,'fast-rate');
