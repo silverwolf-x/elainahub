@@ -34,6 +34,8 @@ function richRoute(req, res, path, token, body) {
   const site=/^\/(trellis|redwood|juniper|meridian)(\/.*)$/.exec(path);
   if(!site) return false;
   const [,name,route]=site;
+  if(name==='juniper'&&route.startsWith('/revoked/'))
+    return json(res,401,{error:{code:'invalid_api_key',message:'Invalid API key'}}),true;
   const list=name==='trellis'?groups:groups.slice(0,2);
   const ok=data=>json(res,200,{success:true,data});
   if(route==='/api/status') return ok({quota_per_unit:500000}),true;
@@ -49,7 +51,7 @@ function richRoute(req, res, path, token, body) {
     if(group==='summit-batch') return json(res,503,{success:false,message:'Model catalog temporarily unavailable'}),true;
     return ok(['trellis-dialogue-70b','trellis-embed-multilingual-v3']),true;
   }
-  if(route==='/v1/models') return json(res,200,{object:'list',data:[{id:'juniper-document-32b'},{id:'trellis-dialogue-70b'}]}),true;
+  if(route==='/v1/models') return json(res,200,{object:'list',data:(name==='juniper'?['gpt-5.4']:['juniper-document-32b','trellis-dialogue-70b']).map(id=>({id}))}),true;
   return false;
 }
 function rich(req,res,path,body,token){

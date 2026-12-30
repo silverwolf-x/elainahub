@@ -91,7 +91,16 @@ export async function seedAccounts({ F, admin, set, fail, request }) {
       }
     }
     const result=await optional('Juniper AI · Key Import',()=>api('sites/import',{base_url:F+'/juniper',keys:'demo-juniper-archive,Archive service'}));
-    if(result?.id) await set({['site.'+result.id+'.name']:'Juniper AI · Key Import'});
+    if(result?.id) {
+      await set({['site.'+result.id+'.name']:'Juniper AI · Key Import'});
+      const site = (await api('sites')).items.find(s=>s.id===result.id);
+      const [group] = Object.values(site?.groups ?? {});
+      if (site?.enabled && group !== undefined) {
+        // 换地址后，后台检测会重新探测这个分组并发布 check。
+        await set({['upstream.'+group+'.proxy']:'direct',
+          ['upstream.'+group+'.base_url']:F+'/juniper/revoked'});
+      }
+    }
   })();
   await Promise.all([quotaWork,guardWork,trialWork,siteWork]);
   const fingerprints = await optional('模型指纹',async()=>{
@@ -130,7 +139,11 @@ export async function seedAccounts({ F, admin, set, fail, request }) {
     ['站点分组导入', sites.items.some(s => s.name === 'Trellis AI · Shared Research' && Object.keys(s.groups ?? {}).length === 24)],
     ['过期站点', sites.items.some(s => s.name === 'Redwood AI · Expired Session' && Boolean(s.why))],
     ['站点密钥导入', sites.items.some(s => s.name === 'Juniper AI · Key Import')],
-    // 失败分组仍需构造，现有重检返回 502 后未读到失败状态。
+    ['站点分组检测失败', sites.items.some(s => s.name === 'Juniper AI · Key Import' && s.enabled &&
+      Object.values(s.groups ?? {}).some(id => {
+        const channel = channelById(id);
+        return channel?.enabled && channel.check?.state === 'failed' && channel.check.reason?.key === 'detect.key_invalid';
+      }))],
     ['额度用得偏快', pace?.status?.state==='ready' && window?.reset_at_ms>Date.now() &&
       window.used_permille-even>=100 && window.used_permille>=1.25*even],
     ['模型指纹', Boolean(fingerprints?.rows?.length)],
