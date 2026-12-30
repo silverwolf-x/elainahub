@@ -325,25 +325,39 @@ impl Guard {
             self.host.note(1, &elaina_plugin::said!("check_timeout", id = id).to_string());
             self.finish(&mut book, id, now, out);
         }
-        let due = |(id, a): (&u32, &Account)| (a.next_ms != 0 && a.next_ms <= now).then_some(*id);
+        let due = |(id, a): (&u32, &Account)| {
+            ((a.next_ms != 0 && a.next_ms <= now) || (a.next_ms == 0 && a.state == State::Suspect)).then_some(*id)
+        };
         let due: Vec<u32> = book.accounts.iter().filter_map(due).filter(|id| !book.runs.contains_key(id)).collect();
         if due.is_empty() || !settings.auto {
             return Ok(());
         }
         let all = self.channels()?;
+        let current: BTreeMap<_, _> = list(&all)
+            .iter()
+            .flat_map(|channel| list(&channel["accounts"]).iter().filter_map(move |account| {
+                let id = u32::try_from(account["id"].as_u64()?).ok()?;
+                Some((id, (channel, account)))
+            }))
+            .collect();
+        let mut avoided_changed = false;
         for id in due {
-            let found = locate(&all, id);
-            // 自动检测只用 Codex 登录的账号：别的渠道是按量付费的，要用户自己按。
-            let other = found.is_some_and(|(_, a)| a["kind"] != "codex").then(|| elaina_plugin::said!("not_codex").to_string());
+            let found = current.get(&id).copied();
             let account = book.accounts.entry(id).or_default();
-            if let Some(why) = refuse(found).or(other) {
+            if account.next_ms == 0 && found.is_some() {
+                continue;
+            }
+            // 自动检测只用 Codex 登录的账号：别的渠道是按量付费的，要用户自己按。
+            let other = found.is_some_and(|(_, a)| a["kind"] != "codex");
+            if let Some(why) = refuse(found).or_else(|| other.then(|| elaina_plugin::said!("not_codex").to_string())) {
                 self.host.note(0, &elaina_plugin::said!("account_why", id = id, why = serde_json::from_str::<Json>(&why).unwrap_or_else(|_| why.clone().into())).to_string());
-                if found.is_some() && (account.streak > 0 || account.state == State::Degraded) {
-                    // 用户自己测出来的结论留着，只是不再自动测。
+                if found.is_some() && (account.streak > 0 || account.state == State::Degraded || (other && account.state == State::Suspect)) {
+                    // 保留主动检测结论及非 Codex 账号的可疑状态，取消自动检测。
                     account.next_ms = 0;
                 } else {
                     let before = account.state;
                     account.step(&Event::Release, now, &settings.pace);
+                    avoided_changed |= before == State::Degraded;
                     if account.state != before {
                         let text = elaina_plugin::said!("state_changed", id = id, before = before.name(), after = account.state.name()).to_string();
                         self.host.note(0, &text);
@@ -358,7 +372,9 @@ impl Guard {
                 self.host.note(0, &elaina_plugin::said!("account_why", id = id, why = serde_json::from_str::<Json>(&why).unwrap_or_else(|_| why.clone().into())).to_string());
             }
         }
-        self.publish(&book);
+        if avoided_changed {
+            self.publish(&book);
+        }
         Ok(())
     }
 
@@ -486,6 +502,7 @@ impl Plugin for Guard {
             account.channel = t.channel;
             for (kind, detail) in &found {
                 account.note(kind, detail, now);
+                out.row("signal", &[now.into(), view.request.id.into(), t.seq.into(), (*kind).into(), detail.as_str().into()]);
             }
             account.step(&Event::Signal, now, &self.settings.get().pace);
             save(t.account, account, now, out);
