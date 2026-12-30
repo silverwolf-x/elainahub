@@ -1527,9 +1527,10 @@ impl Flow {
         {
             let whole = self.latest();
             if !same || memmem::find(&whole, b"elaina:").is_some() {
-                let stream = self.log.record().req.stream;
+                let kind = self.log.kind();
                 let req = &self.log.record().req;
-                let web_search = if same { None } else { channel.web_search(target, prefix, model, self.log.kind()) };
+                let stream = req.stream;
+                let web_search = if same { None } else { channel.web_search(target, prefix, model, kind) };
                 let quirks = quirks(channel, !self.uncached, forced.is_some(), web_search);
                 let about = self.snapshot.routes.index.about(model);
                 let opening =

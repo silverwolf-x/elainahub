@@ -651,8 +651,9 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
         json!({"type": "web_search_call", "status": "incomplete", "action": {"type": "search", "query": "稍后查询", "sources": []}}),
     ]));
     same!(events.iter().filter(|event| event["type"] == "response.web_search_call.completed").count(), 1);
+    let action_type = json!("search");
     same!(events.iter().filter(|event| event["type"] == "response.output_item.added")
-        .map(|event| &event["item"]["action"]["type"]).collect::<Vec<_>>(), [&json!("search"); 3]);
+        .map(|event| &event["item"]["action"]["type"]).collect::<Vec<_>>(), [&action_type; 3]);
     same!(complete.losses, [
         "response.web_search_tool_result.content[].url",
         "response.web_search_tool_result.content.error_code.max_uses_exceeded",
