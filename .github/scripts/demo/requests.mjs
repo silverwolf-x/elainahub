@@ -23,7 +23,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     const bodies = {responses:{model,input:prompt,stream},chat:{model,messages:message,stream},
       messages:{model,messages:message,max_tokens:1024,stream},gemini:{contents:[{role:'user',parts:[{text:prompt}]}]}};
     const res = await request(G+paths[protocol],{method:'POST',signal:signal??AbortSignal.timeout(8500),
-      headers:{authorization:'Bearer '+clientKey,'content-type':'application/json',
+      headers:{authorization:'Bearer '+clientKey,'content-type':'application/json','session-id':'demo-session-0001',
+        'x-client-request-id':'demo-client-request-0001','x-session-affinity':'demo-affinity-01',
         ...(kind?{'x-claude-code-request-class':kind}:{})},
       body:JSON.stringify({...bodies[protocol],...extra})});
     await res.arrayBuffer();

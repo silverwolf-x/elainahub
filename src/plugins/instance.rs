@@ -15,7 +15,6 @@ use serde::{Deserialize, Deserializer};
 
 use super::manifest::{Manifest, OnError};
 use super::table::{self, Cell};
-use super::view::is_credential;
 use super::{Core, Reply};
 use crate::now_ms;
 use crate::said::Said;
@@ -69,7 +68,7 @@ fn extra_headers<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<(HeaderName, 
     let given = BTreeMap::<String, String>::deserialize(from)?;
     let one = |(name, value): (String, String)| {
         let name = settable(name.as_bytes()).map_err(|_| format!("header not allowed: {name}"))?;
-        if is_credential(name.as_str()) || name.as_str().starts_with("proxy-") {
+        if is_secret(name.as_str()) || name.as_str().starts_with("proxy-") {
             return Err(format!("header not allowed: {name}"));
         }
         let value = HeaderValue::from_str(&value).map_err(|_| format!("bad header value: {name}"))?;
