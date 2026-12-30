@@ -76,6 +76,33 @@ impl Api {
     }
 }
 
+/// 上游在工具名内部断开 HTTP 分块，第二块不能独立当 JSON 解析。
+struct Split(Option<Bytes>, Option<Bytes>);
+
+impl hyper::body::Body for Split {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>)
+        -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>>
+    {
+        let chunk = self.0.take().or_else(|| self.1.take());
+        std::task::Poll::Ready(chunk.map(|bytes| Ok(hyper::body::Frame::data(bytes))))
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        if self.1.is_some() {
+            return hyper::body::SizeHint::default();
+        }
+        hyper::body::SizeHint::with_exact(self.0.as_ref().map_or(0, |bytes| bytes.len() as u64))
+    }
+}
+
+const CROSS: &str = r#"{"id":"m","type":"message","role":"assistant","model":"claude-sonnet-5-6","content":[
+    {"type":"tool_use","id":"t1","name":"proxy_mcp__cal__add","input":{"name":"proxy_apply_patch"}},
+    {"type":"tool_use","id":"t2","name":"proxy_apply_patch","input":{"input":"patch text"}}],
+    "stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":2}}"#;
+
 async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
@@ -88,17 +115,20 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                     let body = body.collect().await.expect("body").to_bytes();
                     let path = parts.uri.path().to_owned();
                     if parts.method != Method::POST || path != "/claude/v1/messages" {
-                        let mut response = Response::new(Full::new(Bytes::from_static(b"{}")));
+                        let mut response = Response::new(Split(Some(Bytes::from_static(b"{}")), None));
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                         return Ok::<_, Infallible>(response);
                     }
                     let text = String::from_utf8_lossy(&body).into_owned();
                     let streaming = text.contains("\"stream\":true");
-                    let mut response = Response::new(Full::new(Bytes::from_static(if streaming {
-                        STREAM.as_bytes()
+                    let mut response = Response::new(if streaming {
+                        let mut tail = Bytes::from_static(STREAM.as_bytes());
+                        let first = tail.split_to(STREAM.find("proxy_Read").unwrap() + 3);
+                        Split(Some(first), Some(tail))
                     } else {
-                        BODY.as_bytes()
-                    })));
+                        let reply = if text.contains("proxy_apply_patch") { CROSS } else { BODY };
+                        Split(Some(Bytes::from_static(reply.as_bytes())), None)
+                    });
                     response.headers_mut().insert(
                         "content-type",
                         if streaming { "text/event-stream" } else { "application/json" }
@@ -192,7 +222,7 @@ fn claude_adaptation() {
     // 1. 非官方客户端：补头、合并 beta、身份句、按账号 user_id、工具名前缀、?beta=true、响应还原。
     let (status, reply) = api.send(
         "POST",
-        &messages,
+        &format!("{messages}?beta=false&beta=&beta=true"),
         &[
             ("authorization", &auth),
             ("user-agent", "third-party/1.0"),
@@ -270,6 +300,28 @@ fn claude_adaptation() {
     assert_eq!(sent["tool_choice"]["name"], names[0]["name"]);
     assert_eq!(sent["messages"][0]["content"][0]["name"], names[0]["name"]);
     assert_eq!(sent["messages"][0]["content"][0]["input"]["name"], "Read");
+
+    // 在转换器还原 namespace、识别 custom 之前去掉本轮别名，不能改参数。
+    let tools = json!({"model":"claude-sonnet-5-6","input":"use both", "tools":[
+        {"type":"namespace","name":"mcp__cal","tools":[{"type":"function","name":"add","parameters":{"type":"object"}}]},
+        {"type":"custom","name":"apply_patch","format":{"type":"text"}}
+    ]});
+    let (status, reply) = api.send("POST", &format!("{base}/v1/responses"), &[
+        ("authorization", &auth), ("anthropic-version", "test-version"),
+        ("anthropic-beta", "my-beta"), ("x-stainless-lang", "rust"),
+    ], tools.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let sent = last(&seen);
+    assert_eq!(header_of(&sent, "anthropic-version"), Some("test-version"));
+    assert_eq!(header_of(&sent, "x-stainless-lang"), Some("rust"));
+    assert!(header_of(&sent, "anthropic-beta").unwrap().contains("my-beta"));
+    let answer: Value = serde_json::from_slice(&reply).unwrap();
+    let output = &answer["output"];
+    assert_eq!(output[0]["namespace"], "mcp__cal", "{answer}");
+    assert_eq!(output[0]["name"], "add");
+    assert_eq!(serde_json::from_str::<Value>(output[0]["arguments"].as_str().unwrap()).unwrap()["name"], "proxy_apply_patch");
+    assert_eq!(output[1]["type"], "custom_tool_call");
+    assert_eq!(output[1]["input"], "patch text");
 
     // 换一个账号：同样的会话编号，得到的 user_id 不同（按账号隔离）。
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(false));
@@ -480,6 +532,13 @@ fn codex_adaptation() {
     assert_eq!(body["client_metadata"]["originator"], "codex_cli_rs");
     assert!(!on.body.contains("/secret/workspace"), "{}", on.body);
     assert!(!on.body.contains("client-turn"), "{}", on.body);
+
+    let mut matching = ask.clone();
+    matching["client_metadata"]["originator"] = json!("codex_cli_rs");
+    let (status, _) = api.send("POST", &responses, &headers, matching.to_string());
+    assert_eq!(status, 200);
+    let kept: Value = serde_json::from_str(&last(&seen).body).unwrap();
+    assert_eq!(kept["client_metadata"]["originator"], "codex_cli_rs");
 
     // 同一账号同一会话稳定，逐请求编号不同。
     let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
