@@ -1214,7 +1214,10 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         same!(turn.flags & NO_REPLAY, 0);
     }
     enabled.about.can = 1 << 10;
-    same!(enabled.open(target, "m", false, &mixed.to_string())?.sent["tools"][1]["type"], json!("web_search_20250305"));
+    {
+        let turn = enabled.open(target, "m", false, &mixed.to_string())?;
+        same!(turn.sent["tools"][1]["type"], json!("web_search_20250305"));
+    }
     enabled.about.can = 0;
     enabled.quirks = support;
     let turn = enabled.open(target, "m", false, &mixed.to_string())?;
