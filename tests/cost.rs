@@ -595,6 +595,8 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(items.iter().filter(|r| r.cost_state == CostState::Unpriced).count(), 1);
     assert_eq!((nano(items[0].cost_usd.expect("moved")), nano(items[1].cost_usd.expect("tiny"))), (5_340_000, 5));
     assert!(notes.contains("\"bill.long_context\"") && notes.contains("\"bill.late\""), "{notes}");
+    assert_eq!(items.iter().find(|r| r.id == id).expect("long").cost_over, Some(over));
+    assert!(items.iter().filter(|r| r.id != id).all(|r| r.cost_over.is_none()));
     // 两个写法归到同一个名字，并成一行。
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {
@@ -799,6 +801,19 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
             assert_eq!(bill[1]["state"], "ok");
             assert_eq!(bill[1]["usd"], json!(0.0));
         }
+    }
+
+    // 基准时间是周五 08:00 UTC，10:00 起为空闲时段。
+    for (hour, peak, key) in [(0, Some(true), "bill.peak"), (2, None, "bill.off_peak")] {
+        let r = record(1000 + hour * HOUR as u64, "deepseek-flash", samples[0].0, &plugins);
+        let id = r.req.id;
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let rows = list(&page);
+        let row = rows.iter().find(|r| r.id == id).expect("timed rate");
+        assert_eq!((row.cost_peak, row.cost_over), (peak, None));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        assert_eq!(bill[0]["note"][0]["key"], key);
     }
 
     store.close();

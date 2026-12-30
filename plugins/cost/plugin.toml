@@ -1,5 +1,5 @@
 id = "cost"
-version = "0.1.0"
+version = "0.1.1"
 order = 90
 group = "record"
 icon = "cost"

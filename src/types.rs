@@ -185,6 +185,10 @@ pub struct RequestView {
     pub cost_usd: Option<f64>,
     pub cost_state: CostState,
     pub cost_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_peak: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_over: Option<u64>,
 }
 
 /// 查花费的设置。密钥本身不给，只说有没有。

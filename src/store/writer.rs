@@ -437,6 +437,8 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         cost_usd: cost.usd(),
         cost_state: cost.state,
         cost_pending: cost.pending,
+        cost_peak: None,
+        cost_over: None,
     }
 }
 
@@ -1228,7 +1230,7 @@ impl Writer {
             }
             let Some(p) = self.current.take() else { continue };
             match result {
-                Ok(errors) => self.written(db, &p, errors),
+                Ok(errors) => self.written(db, std::slice::from_ref(&p), errors),
                 Err(e) if e.is_environment() => {
                     self.batch.push_front(p);
                     return Err(e);
@@ -1254,11 +1256,9 @@ impl Writer {
         let (extra, cache, keep) = (&self.extra, &mut self.cache, self.headers.enabled);
         match db.transaction(|tx| save(tx, records, extra, cache, keep)) {
             Ok(errors) => {
-                self.shared.report_plugins(errors);
+                let written = self.batch.drain(..n).collect::<Vec<_>>();
                 self.extra = Extra::default();
-                for p in self.batch.drain(..n).collect::<Vec<_>>() {
-                    self.written(db, &p, Vec::new());
-                }
+                self.written(db, &written, errors);
                 Ok(())
             }
             Err(e) => {
@@ -1269,15 +1269,21 @@ impl Writer {
     }
 
     /// 提交之后才叫它：花费和请求在同一个事务里写，这时已经查得到。
-    fn written(&self, db: &Db, p: &Parsed, errors: Vec<PluginError>) {
+    fn written(&self, db: &Db, records: &[Box<Parsed>], errors: Vec<PluginError>) {
         self.shared.report_plugins(errors);
-        if self.shared.live.receiver_count() > 0 {
-            let cost = cost::of(db, p.id).unwrap_or_else(|e| {
-                self.shared.note(Said::new("error.db.cost").with("detail", e.to_string()));
-                None
-            });
+        if self.shared.live.receiver_count() == 0 {
+            return;
+        }
+        let ids = records.iter().map(|p| p.id as i64).collect::<Vec<_>>();
+        let page = super::query::by_ids(db, &ids).unwrap_or_else(|e| {
+            self.shared.note(Said::new("error.db.cost").with("detail", e.to_string()));
+            records.iter().map(|p| summary(p, Cost::default())).collect()
+        });
+        for row in page {
             // 发送失败只会是最后一个订阅者刚走。
-            let _ = self.shared.live.send(Some(Arc::new(summary(p, cost.unwrap_or_default()))));
+            if self.shared.live.send(Some(Arc::new(row))).is_err() {
+                break;
+            }
         }
     }
 

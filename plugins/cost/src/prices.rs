@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use elaina_plugin::clock;
+use elaina_plugin::{Tokens, clock};
 use serde_json::Value as Json;
 
 use crate::names::key;
@@ -137,6 +137,7 @@ pub struct Price {
     pub rates: Rates,
     pub source: Arc<str>,
     pub note: String,
+    pub over: Option<u64>,
 }
 
 /// Unix 毫秒 → `2026-12-28`。
@@ -152,13 +153,16 @@ pub(crate) fn today() -> String {
 }
 
 /// 时间 O(档数)。
-pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Terms) -> Option<Price> {
+pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Terms, tokens: &Tokens) -> Option<Price> {
     let model = key(model);
     if let Some(rates) = manual.find(channel, &model) {
         let note = if terms.late { format!("late own {}", today()) } else { String::new() };
-        return Some(Price { rates, source: "manual".into(), note });
+        return Some(Price { rates, source: "manual".into(), note, over: None });
     }
-    let row = pick(listed(table, &model)?, terms)?;
+    let rows = listed(table, &model)?;
+    let row = pick(rows, terms)?;
+    let amount = |r: &Row| crate::nano(crate::charge(tokens, &r.rates).0).0;
+    let cheaper = |other: &Row| amount(other) < amount(row);
     let mut note = Vec::new();
     if row.tier != Tier::Standard {
         // 写上游报的叫法：`fast` 借用 `priority` 价时仍写 `fast`。
@@ -166,14 +170,26 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
     } else if terms.tier != Tier::Standard {
         note.push(format!("no {} price", terms.tier.name()));
     }
+    let mut over = None;
     if row.over > 0 {
-        note.push(format!("> {}k", row.over / 1000));
+        note.push(if row.over.is_multiple_of(1000) {
+            format!("> {}k", row.over / 1000)
+        } else {
+            format!("> {}", row.over)
+        });
+        if pick(rows, Terms { context: 0, ..terms }).is_some_and(cheaper) {
+            over = Some(row.over);
+        }
     }
     if !row.week.is_empty() {
         note.push("off-peak".to_owned());
+    } else if rows.iter().any(|r| {
+        !r.week.is_empty() && r.from_ms == row.from_ms && r.tier == row.tier && r.over == row.over && cheaper(r)
+    }) {
+        note.push("peak".to_owned());
     }
     if terms.late {
         note.push(format!("late {}", table.updated));
     }
-    Some(Price { rates: row.rates, source: table.updated.clone(), note: note.join(", ") })
+    Some(Price { rates: row.rates, source: table.updated.clone(), note: note.join(", "), over })
 }
