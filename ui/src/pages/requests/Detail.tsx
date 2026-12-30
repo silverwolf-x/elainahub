@@ -83,14 +83,6 @@ function headerGroups(full: Full, selected: string | null): HeaderBlock[] {
     if (attempt.stream_headers.length) {
       blocks.push(group("stream", t(attempt.upstream_ws ? "requests.headers_ws_event" : "requests.headers_stream_event"), attempt.stream_headers));
     }
-    const efforts: Pair[] = [];
-    if (full.effort) efforts.push([t("requests.effort_inbound"), full.effort]);
-    if (attempt.effort_sent) {
-      const confirmed = attempt.upstream_ws;
-      efforts.push([t(confirmed ? "requests.effort_outbound" : "requests.effort_prepared"), attempt.effort_sent]);
-    }
-    if (attempt.effort_reported) efforts.push([t("requests.effort_reported"), attempt.effort_reported]);
-    if (efforts.length) blocks.push(group("effort", t("requests.effort"), efforts));
   }
   const early = full.early_headers === true ? "requests.headers_early"
     : full.early_headers === false ? "requests.headers_regular" : "requests.headers_early_unknown";
@@ -234,6 +226,14 @@ export function Detail() {
                 <If when={one().started_ms}>{(ms) => <Label size="xs" tone="muted" text={t("common.pair", { name: t("requests.attempt_started"), value: `${T.date(ms())} ${T.clock(ms())}` })} />}</If>
                 <Label size="xs" tone="muted" wrap text={one().usage_state === "missing" ? t("requests.no_usage") : t("requests.attempt_usage", { input: T.count(inputOf(one().usage)), output: T.count(one().usage.output) })} />
                 <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If>
+                <If when={full().effort || one().effort_sent || one().effort_reported}>
+                  <View class="flex-row flex-wrap items-center gap-x-2">
+                    <Label size="xs" strong text={t("requests.effort")} />
+                    <If when={full().effort}>{(value) => <Label size="xs" tone="muted" wrap text={t("common.pair", { name: t("requests.effort_inbound"), value: value() })} />}</If>
+                    <If when={one().effort_sent}>{(value) => <Label size="xs" tone="muted" wrap text={t("common.pair", { name: t(one().upstream_ws ? "requests.effort_outbound" : "requests.effort_prepared"), value: value() })} />}</If>
+                    <If when={one().effort_reported}>{(value) => <Label size="xs" tone="muted" wrap text={t("common.pair", { name: t("requests.effort_reported"), value: value() })} />}</If>
+                  </View>
+                </If>
                 <If when={one().ttft_ms != null}><Label size="xs" tone="muted" text={t("requests.upstream_ttft", { time: T.duration(one().ttft_ms!) })} /></If>
                 <Label size="xs" tone="muted" wrap text={attemptTimes(one())} />
                 <If when={one().timing?.unknown_event}><Label size="xs" tone="muted" wrap text={t("requests.timing_unknown_event", { name: one().timing!.unknown_event! })} /></If>
