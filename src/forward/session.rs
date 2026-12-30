@@ -48,6 +48,7 @@ struct Ready {
 }
 
 struct Start<'a> {
+    operation: u8,
     model: Option<&'a str>,
     stream: bool,
     body_bytes: u64,
@@ -63,7 +64,7 @@ async fn prepare(
     call: Call<'_>,
     start: Start<'_>,
 ) -> Result<Ready, Response<Body>> {
-    let Start { model, stream, body_bytes, bound, reference, version, query_model } = start;
+    let Start { operation, model, stream, body_bytes, bound, reference, version, query_model } = start;
     let app = &engine.app;
     let plugins = &snapshot.plugins;
     let mut log = Log::new(
@@ -73,7 +74,7 @@ async fn prepare(
                 id: call.id,
                 client: call.client.id.clone(),
                 protocol: call.protocol,
-                operation: operation::GENERATE,
+                operation,
                 agent: call.agent,
                 class: class::UNKNOWN,
                 stream,
@@ -384,6 +385,7 @@ pub(crate) async fn realtime(
     };
     let scope = crate::sha256(&call.client.key);
     let start = Start {
+        operation: operation::GENERATE,
         model: Some(&model), stream: true, body_bytes: 0, bound: None, reference: None, version: None, query_model: Some(range),
     };
     let Ready { mut log, client, mut request, owner } = match prepare(engine, snapshot, call, start).await {
@@ -499,14 +501,20 @@ pub(crate) async fn realtime(
             tokio::pin!(outgoing, incoming);
             let close = Duration::from_secs(2);
             let (code, other) = tokio::select! {
-                code = &mut outgoing => (code?, timeout(close, incoming).await),
-                code = &mut incoming => (code?, timeout(close, outgoing).await),
+                code = &mut outgoing => {
+                    let Some(code) = code? else { return Ok(outcome::CANCELED) };
+                    (code, timeout(close, incoming).await)
+                }
+                code = &mut incoming => {
+                    let Some(code) = code? else { return Ok(outcome::CANCELED) };
+                    (code, timeout(close, outgoing).await)
+                }
             };
             let other = other.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "websocket close handshake timed out"))??;
-            if let Some(code) = [code, other].into_iter().find(|code| !matches!(code, 1000 | 1001 | 1005)) {
+            if let Some(code) = [Some(code), other].into_iter().flatten().find(|code| !matches!(code, 1000 | 1001 | 1005)) {
                 return Err(io::Error::other(format!("websocket closed with code {code}")));
             }
-            Ok(outcome::OK)
+            Ok(if other.is_some() { outcome::OK } else { outcome::CANCELED })
         };
         let terminal = tokio::select! {
             biased;

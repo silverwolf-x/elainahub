@@ -6,7 +6,7 @@ use elaina_plugin::operation;
 use serde::{Deserialize, Serialize};
 
 use super::writer::lost_record;
-use super::cost::Cell;
+use super::cost::{Cell, MULTIPLE_TRIES, rollback_why};
 use super::query::{usage, usage_state};
 use super::{HOUR_MS, Hour, HourKey, Store, cost, request_hour};
 use crate::plugins::{PRICES, PluginError, Plugins};
@@ -78,6 +78,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
             cell,
         });
     }
+    let multiple = p.multiple_for_cost();
     p.billable_tries().try_for_each(|(_, t)| {
         add(&Owed {
             time_ms: p.time_ms,
@@ -96,7 +97,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
             context: t.context,
             lost: 0,
             classified: true,
-            multiple: p.tries.len() > 1,
+            multiple,
             cell: cell.clone(),
         })
     })
@@ -160,13 +161,14 @@ fn attempt(owed: &Owed) -> ParsedTry {
 
 fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<Option<Vec<PluginError>>, DbError> {
     let Some(before) = cost::of(tx, request as u64)? else { return Ok(None) };
-    let sql = "SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
+    let sql = format!("SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
         i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms,
-        coalesce((SELECT attempts FROM request_info WHERE id = r.id), 0) > 1, r.operation, r.outcome
+        {MULTIPLE_TRIES}, r.operation, r.outcome
         FROM attempt_cost_input i JOIN attempt a USING (request_id, seq) JOIN request r ON r.id = i.request_id
-        WHERE i.request_id = ?1 ORDER BY i.seq";
-    let rows = tx.rows(sql, &[Value::Int(request)], |r| {
+        WHERE i.request_id = ?2 AND a.why <> ?1 ORDER BY i.seq");
+    let rollback = rollback_why();
+    let rows = tx.rows(&sql, &[Value::Text(&rollback), Value::Int(request)], |r| {
         let text = |column| (!r.is_null(column)).then(|| r.text(column));
         Owed {
             time_ms: r.int(22),

@@ -236,6 +236,8 @@ pub mod operation {
     pub const MODELS: u8 = 3;
     pub const ALPHA_SEARCH: u8 = 4;
     pub const MODERATION: u8 = 5;
+    /// 查询、取消、删除或下载已经创建的任务。
+    pub const TASK_QUERY: u8 = 6;
 
     pub const fn token_priced(op: u8) -> bool {
         matches!(op, GENERATE | COMPACT)

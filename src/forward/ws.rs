@@ -612,32 +612,49 @@ impl Decoder {
     }
 }
 
+fn disconnected(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected)
+}
+
+/// 返回关闭帧的状态码。客户端直接断开时返回 `None`。
 pub(super) async fn relay_messages(
     mut from: impl AsyncRead + Unpin,
     mut to: impl AsyncWrite + Unpin,
     from_client: bool,
     mut edit: impl FnMut(u8, &[u8]) -> io::Result<Option<Bytes>>,
-) -> io::Result<u16> {
+) -> io::Result<Option<u16>> {
     let mut decoder = Decoder { masked: from_client, ..Decoder::default() };
     let mut buffer = [0; READ];
     let mut out = BytesMut::new();
     loop {
-        let read = from.read(&mut buffer).await?;
-        if read == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "websocket: connection lost without a close frame"));
-        }
+        let read = match from.read(&mut buffer).await {
+            Ok(0) if from_client => return Ok(None),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "websocket: connection lost without a close frame")),
+            Ok(read) => read,
+            Err(error) if from_client && disconnected(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let decoded = decoder.decode(&buffer[..read], &mut |opcode, raw| {
             let edited = edit(opcode, raw)?;
             pack(&mut out, true, opcode, edited.as_deref().unwrap_or(raw), from_client)
         });
         if !out.is_empty() {
-            to.write_all(&out).await?;
-            to.flush().await?;
+            let written = async {
+                to.write_all(&out).await?;
+                to.flush().await
+            }.await;
+            if let Err(error) = written {
+                if !from_client && decoded.is_ok() && disconnected(&error) {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
             out.clear();
         }
         decoded?;
         if let Some((code, _)) = decoder.close {
-            return Ok(code);
+            return Ok(Some(code));
         }
     }
 }

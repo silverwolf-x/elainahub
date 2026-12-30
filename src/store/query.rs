@@ -4,7 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use elaina_plugin::{class, outcome};
+use elaina_plugin::{class, operation, outcome};
 use serde::Serialize;
 
 use super::writer::{header_key, id_at, state_code};
@@ -32,7 +32,7 @@ const ONE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mi
         SELECT n.in_uncached + n.in_cache_read + n.in_cache_write
             - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
-            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws, r.cost_nano, c.state, c.pending
+            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws, r.cost_nano, c.state, c.pending, r.operation
     FROM request r JOIN request_info i ON i.id = r.id LEFT JOIN request_cost c ON c.request_id = r.id WHERE r.id = ?1";
 
 /// 占用的一类。`bytes` 的算法见 docs/plans/91-backend-backlog.md。
@@ -201,6 +201,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         id: small(row, 0),
         time_ms: row.int(0) >> 10,
         protocol: protocol(row, 1).unwrap_or(Protocol::Chat),
+        task_query: row.int(44) == i64::from(operation::TASK_QUERY),
         channel: row.text(2),
         model,
         reported_model: row.text(4),

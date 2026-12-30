@@ -1,7 +1,7 @@
 //! 只读查询和检测接口。
 use std::collections::BTreeSet;
 
-use elaina_plugin::outcome;
+use elaina_plugin::{operation, outcome};
 use hyper::StatusCode;
 use serde_json::{Map, Value, json};
 
@@ -289,14 +289,14 @@ pub(super) fn facts(app: &App, query: Option<&str>) -> Outcome {
     let names: Vec<String> = FACT_NAMES.split(", ").map(str::to_owned).collect();
     // operation 和 class 的编号见 sdk。
     let sql = "SELECT a.rowid, a.rowid, r.id >> 10, a.request_id, a.seq, a.channel_id, a.account_id, a.status, a.transport,
-        CASE WHEN r.operation = 1 THEN 'count_tokens' WHEN r.operation = 3 THEN 'models' ELSE CASE r.class
+        CASE r.operation WHEN 1 THEN 'count_tokens' WHEN 3 THEN 'models' WHEN ?3 THEN 'task_query' ELSE CASE r.class
             WHEN 1 THEN 'main' WHEN 2 THEN 'subagent' WHEN 3 THEN 'workflow' WHEN 4 THEN 'compaction'
             WHEN 5 THEN 'auxiliary' END END,
         r.model, a.model_sent, a.model_hdr, a.model_first, a.model_last, a.effort_sent, a.effort_reported, a.tier_sent,
         a.tier_reported, a.top_p_sent, a.top_p_reported, a.reasoning_tokens, a.cache_read, a.finish, a.fallback, a.safety,
         a.system_fingerprint, a.upstream_request_id, a.ttft_ms, a.duration_ms, a.body_bytes, a.partial, r.session, a.prefix
         FROM attempt a JOIN request r ON r.id = a.request_id WHERE a.rowid > ?1 ORDER BY a.rowid LIMIT ?2";
-    let items = app.store.read(|db| rows(db, sql, &[Cell::Int(after), Cell::Int(limit)], &names))?;
+    let items = app.store.read(|db| rows(db, sql, &[Cell::Int(after), Cell::Int(limit), Cell::Int(operation::TASK_QUERY.into())], &names))?;
     let next = items.last().map_or(json!(after), |last| last["cursor"].clone());
     Ok(json!({ "items": items, "next": next }))
 }

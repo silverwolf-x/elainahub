@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use elaina_plugin::outcome;
+use elaina_plugin::{operation, outcome};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body as _, Incoming};
 use hyper::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
@@ -31,6 +31,7 @@ const JSON_LIMIT: usize = 32 * 1024 * 1024;
 const JSON_WAIT: Duration = Duration::from_secs(120);
 const PREAMBLE_LIMIT: usize = 1024 * 1024;
 const DEFAULT_VIDEO_MODEL: &str = "sora-2";
+pub(crate) const ROLLBACK_WHY: &str = "attempt.session_rollback";
 
 pub(crate) struct Target<'a> {
     pub(crate) path: &'a str,
@@ -404,6 +405,7 @@ pub(crate) async fn forward(
         None
     };
     let start = Start {
+        operation: if creating { operation::GENERATE } else { operation::TASK_QUERY },
         model,
         stream: create.stream.unwrap_or(false),
         body_bytes: payload.size(),
@@ -634,7 +636,7 @@ async fn cancel(
         body_bytes: 0,
         head_send: HeaderSend::NotSent,
         res_headers: Default::default(),
-        why: "attempt.session_rollback",
+        why: ROLLBACK_WHY,
         ..previous
     }, now_ms());
     let response = send(log, client, request, stop, Duration::from_secs(15), false)

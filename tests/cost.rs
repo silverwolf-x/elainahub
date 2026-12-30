@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use elaina_plugin::{outcome, uncertain};
+use elaina_plugin::{operation, outcome, uncertain};
 use elainahub::Gateway;
 use elainahub::config::FeatureConfig;
 use elainahub::forward::tap::Tap;
@@ -752,6 +752,36 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
         assert_eq!(bill[0]["state"], json!(state));
         assert_eq!(bill[0]["usd"], usd);
+    }
+
+    for (n, op, status, result, rollback, state) in [
+        (26, operation::TASK_QUERY, 200, outcome::OK, false, CostState::Ok),
+        (27, operation::GENERATE, 200, outcome::ERROR, true, CostState::Unknown),
+        (28, operation::GENERATE, 101, outcome::CANCELED, false, CostState::Unknown),
+    ] {
+        let mut r = record(n, "by-hand", &[], &plugins);
+        r.req.operation = op;
+        r.outcome = result;
+        r.status = if rollback { 502 } else { status };
+        r.tries[0].status = status;
+        r.tries[0].ttft_ms = None;
+        if rollback {
+            let created = r.tries[0].clone();
+            r.tries.push(Try { seq: 2, why: "attempt.session_rollback", ..created });
+        }
+        let id = r.req.id;
+        let nano = (state == CostState::Ok).then_some(0);
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, id)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, nano));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        assert_eq!(bill.len(), 1 + usize::from(rollback));
+        assert_eq!(bill[0]["state"], json!(state));
+        if rollback {
+            assert_eq!(bill[1]["state"], "ok");
+            assert_eq!(bill[1]["usd"], json!(0.0));
+        }
     }
 
     store.close();
