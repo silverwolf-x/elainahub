@@ -2332,13 +2332,15 @@ impl Flow {
             && forced.is_none()
             && op == operation::GENERATE
             && carries_reasoning(channel, model);
+        // 曾经跨协议的对话可能在路由调整后只剩同协议目标，不能把本地标记发给它。
+        let tagged = same && matches!(target, Protocol::Messages | Protocol::Responses) && self.upload.scan.tagged_seal;
         // 其他同协议转换只在需清理本地签名标记时调用。
         if let Some(converter) = converter
             && self.generates
-            && (!same || chat_request || carry_request || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
+            && (!same || chat_request || carry_request || tagged || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            if !same || chat_request || carry_request || memmem::find(&whole, b"elaina:").is_some() {
+            if !same || chat_request || carry_request || tagged || memmem::find(&whole, b"elaina:").is_some() {
                 let projected = self.project_client_metadata(&whole)?;
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();

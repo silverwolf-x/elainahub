@@ -358,7 +358,7 @@ fn message(item: &Node<'_>, vendor: &str, history: crate::carry::Policy, bare_to
                     Cleaned::Changed(new)
                 }
                 // 没有签名的推理原厂也不收。
-                "thinking" if block.str("signature").is_none() => Cleaned::Dropped,
+                "thinking" if block.str("signature").is_none_or(str::is_empty) => Cleaned::Dropped,
                 "thinking" => unsealed(block, "signature", vendor),
                 "tool_use" => {
                     tools = true;

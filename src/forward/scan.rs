@@ -194,6 +194,7 @@ enum Slot {
     Message,
     /// Responses 的 `input` 里每一项的类型。
     ItemType,
+    Seal,
     Text,
 }
 
@@ -224,6 +225,7 @@ impl Slot {
             (Slot::System, b"text" | b"content" | b"parts") => Slot::System,
             (Slot::Message, b"role") => Slot::Role,
             (Slot::Message, b"type") => Slot::ItemType,
+            (Slot::Message, b"encrypted_content") | (Slot::Text, b"signature") => Slot::Seal,
             (Slot::Message | Slot::Text, b"file_id") => Slot::File,
             (Slot::Tool, b"container") => Slot::Container,
             (Slot::Container, b"file_ids") => Slot::Files,
@@ -291,6 +293,7 @@ pub struct Scan {
     reference_protocol: Option<Protocol>,
     references: Vec<Reference>,
     codex_metadata: bool,
+    pub(super) tagged_seal: bool,
     billing_candidate: bool,
     messages_user: bool,
     effort: Option<Box<str>>,
@@ -598,6 +601,10 @@ impl Scan {
             Slot::CacheKey => self.cache_key.clone_from(&self.text),
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
             Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
+            Slot::Seal => {
+                self.tagged_seal |= self.text.starts_with(b"elaina:")
+                    || self.text.first() == Some(&b'\\') && self.decoded().is_some_and(|v| v.starts_with("elaina:"));
+            }
             Slot::System => {
                 self.billing_candidate |= self.text.len() == CAP || super::privacy::might_have_billing(&self.text);
                 self.told |= compacting(&self.text);
