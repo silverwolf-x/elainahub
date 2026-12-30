@@ -347,7 +347,9 @@ fn responses(kind: &[u8], data: &[u8], hold: bool, long: bool) -> Look {
         b"response.in_progress" | b"response.queued" | b"codex.rate_limits" | b"keepalive" => QUIET,
         b"response.completed" => Look { content: hold && (long || output_filled(data)), ..done },
         b"response.incomplete" => Look { content: hold && moderated(Protocol::Responses, data), ..done },
-        b"response.failed" | b"response.cancelled" => Look { failed: true, keep: Keep::Yes, ..QUIET },
+        b"response.failed" | b"response.cancelled" | b"response.canceled" => {
+            Look { failed: true, keep: Keep::Yes, ..QUIET }
+        }
         b"error" => Look { failed: true, ..QUIET },
         // 走 WebSocket 时有的上游报错不写类型。
         b"" if is_error(data) => Look { failed: true, ..QUIET },
@@ -490,6 +492,7 @@ impl Watch {
             Protocol::Chat => chat(event.data, hold, first),
             Protocol::Gemini => gemini(event.data, hold, first),
         };
+        let look = if self.invalid_terminal { Look { failed: true, keep: Keep::Yes, ..QUIET } } else { look };
         self.content |= look.content;
         self.finished |= look.finished;
         self.ended |= look.ended;

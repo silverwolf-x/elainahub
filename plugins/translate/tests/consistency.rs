@@ -583,8 +583,8 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(output[2]["arguments"], json!("{\"n\":1}"));
 
     let added = json!({"type": "response.output_item.added", "output_index": 0,
-        "item": {"type": "function_call", "name": "run", "call_id": "c"}});
-    let delta = json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+        "item": {"type": "function_call", "name": "run", "call_id": "c", "id": "fc_1"}});
+    let delta = json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1",
         "delta": "{\"字\":"});
     let done = |arguments: &str| json!({"type": "response.function_call_arguments.done", "output_index": 0,
         "arguments": arguments});
@@ -601,6 +601,14 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
         turn.sse(&delta)?;
         holds!(turn.sse(&done(wrong)).is_err(), "参数快照应拒绝错配：{wrong}");
     }
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[
+        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "前"}),
+        json!({"type": "response.completed", "response": {"output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "前后"}, {"type": "output_text", "text": "末"}
+        ]}]}}),
+    ])?;
+    same!(texts(&seen, "content_block_delta", "/delta/text"), "前后末");
     Ok(())
 }
 

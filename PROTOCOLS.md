@@ -64,7 +64,7 @@
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 文字 | 四向互转；上游把思考写在正文 think 标签里时拆出来 | 已实测（真实上游） | DeepSeek，251a238（think 标签拆分没测） |
-| 思考和签名 | Claude、GPT 的签名打标记带给客户端。上游交错发多项思考时分开配对 | 已实测（假上游） | #144，responses.rs thought（真实的交错流没见过） |
+| 思考和签名 | Claude、GPT 的签名打标记带给客户端。Responses 为交错到达的每项思考保存独立的摘要和签名 | 部分实测 | #144 验证原有顺序。本次按输出项收尾的行为为源码核对。responses.rs thought、sealed_off |
 | Gemini 签名 | 思考、正文、图片、调用的签名分开。Chat 用 extra_content，Messages 和 Responses 用带来源及调用编号的标记。Chat 目标预设为 gemini 或型号名含 gemini 时回放调用签名，未标厂商不回放 reasoning_details | 部分实测 | #154，flow.rs signed_call、signature.rs bind。假上游核对同名调用、分段正文和无厂商 gemini-3-pro 的 Chat 回放。目标没有承载字段时有损 |
 | 工具调用 | 名字或参数晚到时扣住再发；参数只在结束事件里时也能取到 | 已实测（真实上游） | DeepSeek，251a238（带工具两轮）；名字和参数晚到另经假上游，#144 |
 | Responses 流式工具参数 | 按调用保存已收到的增量，结束快照逐字节核对前缀，只补缺少的尾部。错配、未完成的调用和参数累计超过 1 MiB 时终止转换 | 源码核对 | responses.rs Upstream，沿用 [new-api 的前缀校验](https://github.com/QuantumNous/new-api/blob/06d1b71/relaykit/relayconvert/internal/oai_responses/to_claude_messages_stream_resp.go) 并将错配显式报错。#183 |
@@ -72,7 +72,7 @@
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
 | 图片给 Claude 客户端 | 只记丢失 | 没做 | 另有人在做 |
 | 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。混合路由下带 elaina: 标记的历史才进入清洗，未知厂商保留原生 Claude 搜索密文 | 部分实测 | #154 559b7eb 验证同网址跨块独立标题，#153 7d5cbd4 验证四种客户端单块引用。直通策略变更见 PR。flow.rs、signature.rs |
-| Responses 流式正文去重 | 增量缺编号时沿用 added 的位置，content_part.done 只补引用，output_item.done 不重发已有正文。已有增量或输出项时，末帧只补引用和搜索来源 | 已实测（假上游） | #153，b89f83f，responses.rs Upstream::event。测过标准流、缺编号、仅末帧引用；已有推理项且正文仅在末帧出现时仍返回空正文 |
+| Responses 流式正文去重 | 按输出项与正文块编号核对结束快照，只补尾部。完整正文只随末帧到达时照常输出。缺编号时沿用最近的 added 位置 | 部分实测 | #153 验证原有去重。末帧补正文为源码核对。responses.rs Upstream::event |
 | Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 已实测（假上游） | #154，559b7eb 只测停止原因和用量同到后仍收到迟到正文。其余只读代码。lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
 | Responses 客户端收到空回复 | 非流式给一条空消息 | 只读过代码 | #154，responses.rs answer |
 | 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |

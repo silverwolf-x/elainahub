@@ -513,6 +513,11 @@ impl Account {
         self.cooling.check(self.key(job, Scope::AccountModel), now_ms).map(Unfit::Cooling)
     }
 
+    pub(crate) fn accepts_reference(&self, now_ms: i64) -> bool {
+        let expires = self.expires_ms.load(Relaxed);
+        self.active.load(Relaxed) && !self.stopped.load(Relaxed) && (expires == 0 || expires > now_ms)
+    }
+
     pub(crate) fn inflight(&self) -> u32 {
         self.inflight.load(Relaxed) as u32
     }

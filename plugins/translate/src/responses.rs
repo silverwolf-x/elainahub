@@ -1,7 +1,7 @@
 //! OpenAI Responses，Codex 用的协议。
 //! 移植自 pansy `proto/responses.rs`（MIT，提交 2c32011）。自定义工具的输入改成边到边写，
 //! 补了 MCP 工具分组、工具返回的图片、结构化输出和丢失报告。
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 
 use elaina_plugin::protocol;
 
@@ -578,37 +578,62 @@ const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 #[derive(Default)]
 struct Arguments {
     text: String,
+    item_id: Option<String>,
+    call_id: String,
+    name: String,
     opened: bool,
     final_value: bool,
     closed: bool,
 }
 
+#[derive(Default)]
+struct Thought {
+    parts: u32,
+    queued: bool,
+    done: bool,
+    saw_delta: bool,
+    held: String,
+    initial_seal: Option<String>,
+    final_seal: Option<String>,
+}
+
 /// 读 Responses 上游的响应。
 #[derive(Default)]
 pub struct Upstream {
-    /// 已经有增量的输出项。没有增量的，在它结束时一次补上。
-    seen: HashSet<u64>,
-    /// 上游发过输出项事件。
-    listed: bool,
-    /// 有的上游只在推理项开头给密文。
-    sealed: Option<String>,
     arguments: HashMap<u64, Arguments>,
+    tool_slots: HashMap<String, u64>,
     argument_bytes: usize,
-    /// 当前推理项里有几段摘要。
-    parts: u32,
-    /// 正在往外写的推理项。
-    active: Option<u64>,
-    /// 和它交错到达的别的推理项：编号、攒下的文字、已经结束时它的密文。
-    held: Vec<(u64, String, Option<String>)>,
+    thoughts: HashMap<u64, Thought>,
+    thought_order: VecDeque<u64>,
     /// 上游做过的联网搜索。
     searches: search::Found,
-    /// 中转可能漏写或错写增量编号，不能只靠编号判断正文是否已发。
-    streaming_text: bool,
+    text: HashMap<(u64, u64), String>,
     added: (u64, u64),
     current_text: Option<(u64, u64)>,
 }
 
 impl Upstream {
+    fn call_slot(&mut self, index: Option<u64>, item_id: Option<&str>) -> Result<u64, String> {
+        let item_id = item_id.filter(|id| !id.is_empty());
+        let known = item_id.and_then(|id| self.tool_slots.get(id)).copied();
+        let index = index.or(known).unwrap_or(self.added.0);
+        if known.is_some_and(|slot| slot != index) {
+            return Err("The Responses tool item changed its output index".into());
+        }
+        if let Some(id) = item_id {
+            let call = self.arguments.entry(index).or_default();
+            match call.item_id.as_deref() {
+                Some(old) if old != id => return Err("The Responses output index refers to two tool items".into()),
+                None => {
+                    call.item_id = Some(id.to_owned());
+                    self.tool_slots.insert(id.to_owned(), index);
+                }
+                _ => {}
+            }
+        }
+        Ok(index)
+    }
+
     fn arguments(&mut self, index: u64, text: &str, snapshot: bool, flow: &mut Flow) -> Result<(), String> {
         let call = self.arguments.entry(index).or_default();
         let suffix = if snapshot {
@@ -634,8 +659,16 @@ impl Upstream {
 
     fn open_call(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         let call = self.arguments.entry(index).or_default();
-        if !call.opened && let Some(name) = item.str("name").filter(|name| !name.is_empty()) {
-            flow.call(index, item.str("call_id").unwrap_or_default(), name);
+        for (field, slot) in [("call_id", &mut call.call_id), ("name", &mut call.name)] {
+            if let Some(value) = item.str(field).filter(|value| !value.is_empty()) {
+                if !slot.is_empty() && slot.as_str() != value {
+                    return Err(format!("The Responses tool call changed its {field}"));
+                }
+                value.clone_into(slot);
+            }
+        }
+        if !call.opened && !call.name.is_empty() && !call.call_id.is_empty() {
+            flow.call(index, &call.call_id, &call.name);
             flow.args(index, &call.text)?;
             call.opened = true;
         }
@@ -649,10 +682,28 @@ impl Upstream {
         }
         let call = self.arguments.get_mut(&index).ok_or("Missing Responses tool call")?;
         if !call.opened {
-            return Err("The Responses tool call has no name".into());
+            return Err("The Responses tool call is missing its name or call ID".into());
         }
         if !std::mem::replace(&mut call.closed, true) {
             flow.call_end(index);
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, key: (u64, u64), text: &str, snapshot: bool, flow: &mut Flow) -> Result<(), String> {
+        let sent = self.text.entry(key).or_default();
+        let suffix = if snapshot {
+            text.strip_prefix(&sent[..]).ok_or("The final Responses text differs from the deltas")?
+        } else {
+            text
+        };
+        if !suffix.is_empty() {
+            if self.current_text != Some(key) {
+                self.current_text = Some(key);
+                flow.text_boundary();
+            }
+            flow.text(suffix);
+            sent.push_str(suffix);
         }
         Ok(())
     }
@@ -669,32 +720,30 @@ impl Upstream {
 
     /// 一个完整的输出项。
     fn item(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        let streamed = self.seen.contains(&index);
         match item.str("type").unwrap_or_default() {
             "message" => {
-                let emitted = std::mem::take(&mut self.streaming_text) || streamed;
                 for (at, part) in (0..).zip(item.list("content")) {
-                    if !emitted {
-                        self.current_text = Some((index, at));
-                        flow.text_boundary();
-                        flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                    if let Some(text) = part.str("text").or(part.str("refusal")) {
+                        self.text((index, at), text, true, flow)?;
                     }
                     self.annotations((index, at), part, flow);
                 }
             }
             "web_search_call" => self.searches.item(item, flow),
             "reasoning" => {
-                if !streamed {
+                let thought = self.thoughts.entry(index).or_default();
+                if thought.done || thought.final_seal.is_some() {
+                    return Ok(());
+                }
+                if !thought.saw_delta {
                     for (at, part) in item.list("summary").iter().chain(item.list("content")).enumerate() {
                         if at > 0 {
-                            flow.thinking("\n\n");
+                            self.thought(index, "\n\n", flow)?;
                         }
-                        flow.thinking(part.str("text").unwrap_or_default());
+                        self.thought(index, part.str("text").unwrap_or_default(), flow)?;
                     }
                 }
-                let opened = self.sealed.take().unwrap_or_default();
-                let seal = item.str("encrypted_content").filter(|s| !s.is_empty()).unwrap_or(&opened);
-                self.sealed_off(index, seal, flow);
+                self.sealed_off(index, item.str("encrypted_content").filter(|s| !s.is_empty()), flow);
             }
             "function_call" => self.close_call(index, item, flow)?,
             kind => flow.losses.add(&format!("response.output[].{kind}")),
@@ -702,45 +751,52 @@ impl Upstream {
         Ok(())
     }
 
-    /// 推理按项分开，签名配给自己那项（同 AxonHub）。时间 O(事件长度 + 交错的项数)，空间是交错那几项的文字。
-    fn thought(&mut self, index: u64, text: &str, flow: &mut Flow) {
-        if *self.active.get_or_insert(index) == index {
-            return flow.thinking(text);
+    fn thought(&mut self, index: u64, text: &str, flow: &mut Flow) -> Result<(), String> {
+        let thought = self.thoughts.entry(index).or_default();
+        if thought.done || thought.final_seal.is_some() {
+            return Err("A Responses reasoning item received text after it finished".into());
         }
-        match self.held.iter_mut().find(|h| h.0 == index) {
-            Some(held) => held.1.push_str(text),
-            None => self.held.push((index, text.to_owned(), None)),
+        if !std::mem::replace(&mut thought.queued, true) {
+            self.thought_order.push_back(index);
         }
+        if self.thought_order.front() == Some(&index) {
+            flow.thinking(text);
+        } else {
+            thought.held.push_str(text);
+        }
+        Ok(())
     }
 
-    /// 一项推理结束。不是正在写的那项就先记下密文，轮到它再封。
-    fn sealed_off(&mut self, index: u64, seal: &str, flow: &mut Flow) {
-        if self.active.is_some_and(|a| a != index) {
-            match self.held.iter_mut().find(|h| h.0 == index) {
-                Some(held) => held.2 = Some(seal.to_owned()),
-                None => self.held.push((index, String::new(), Some(seal.to_owned()))),
-            }
-            return;
+    fn sealed_off(&mut self, index: u64, seal: Option<&str>, flow: &mut Flow) {
+        let thought = self.thoughts.entry(index).or_default();
+        if !std::mem::replace(&mut thought.queued, true) {
+            self.thought_order.push_back(index);
         }
-        flow.seal(seal, false);
-        self.active = None;
-        while self.active.is_none() && !self.held.is_empty() {
-            let (next, text, seal) = self.held.remove(0);
-            flow.thinking(&text);
-            match seal {
-                Some(seal) => flow.seal(&seal, false),
-                None => self.active = Some(next),
+        thought.final_seal = Some(seal.map(str::to_owned).or_else(|| thought.initial_seal.take()).unwrap_or_default());
+        while let Some(index) = self.thought_order.front() {
+            let thought = self.thoughts.get_mut(index).expect("the queue only contains known reasoning items");
+            if !thought.held.is_empty() {
+                flow.thinking(&std::mem::take(&mut thought.held));
             }
+            let Some(seal) = thought.final_seal.take() else { break };
+            flow.seal(&seal, false);
+            thought.done = true;
+            self.thought_order.pop_front();
         }
     }
 
     fn open(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         match item.str("type") {
-            Some("function_call") => self.open_call(index, item, flow)?,
+            Some("function_call") => {
+                self.call_slot(Some(index), item.str("id"))?;
+                self.open_call(index, item, flow)?;
+                if let Some(args) = item.str("arguments") {
+                    self.arguments(index, args, false, flow)?;
+                }
+            }
             Some("web_search_call") => self.searches.item(item, flow),
             Some("reasoning") => {
-                self.parts = 0;
-                self.sealed = item.str("encrypted_content").map(str::to_owned);
+                self.thoughts.entry(index).or_default().initial_seal = item.str("encrypted_content").map(str::to_owned);
             }
             _ => {}
         }
@@ -758,7 +814,8 @@ fn cite(annotation: &Node<'_>, flow: &mut Flow) {
 
 impl Reader for Upstream {
     fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        let index = data.get("output_index").and_then(Node::as_u64).unwrap_or(self.added.0);
+        let given_index = data.get("output_index").and_then(Node::as_u64);
+        let index = given_index.unwrap_or(self.added.0);
         let delta = data.str("delta").unwrap_or_default();
         // 走 WebSocket 时有的上游报错不写类型。
         let untyped = if name.is_empty() && data.get("error").is_some() { "error" } else { name };
@@ -769,7 +826,6 @@ impl Reader for Upstream {
                 flow.start(of("id"), of("model"));
             }
             "response.output_item.added" => {
-                self.listed = true;
                 self.added = (index, 0);
                 if let Some(item) = data.get("item") {
                     self.open(index, item, flow)?;
@@ -786,18 +842,20 @@ impl Reader for Upstream {
                     self.annotations((index, data.number("content_index")), part, flow);
                 }
             }
-            "response.output_text.delta" | "response.refusal.delta" => {
+            kind @ ("response.output_text.delta" | "response.refusal.delta" | "response.output_text.done" | "response.refusal.done") => {
                 let key = (
                     data.get("output_index").and_then(Node::as_u64).unwrap_or(self.added.0),
                     data.get("content_index").and_then(Node::as_u64).unwrap_or(self.added.1),
                 );
-                self.streaming_text = true;
-                self.seen.insert(key.0);
-                if self.current_text != Some(key) {
-                    self.current_text = Some(key);
-                    flow.text_boundary();
+                match kind {
+                    "response.output_text.done" => {
+                        if let Some(text) = data.str("text") { self.text(key, text, true, flow)?; }
+                    }
+                    "response.refusal.done" => {
+                        if let Some(text) = data.str("refusal") { self.text(key, text, true, flow)?; }
+                    }
+                    _ => self.text(key, delta, false, flow)?,
                 }
-                flow.text(delta);
             }
             "response.output_text.annotation.added" => {
                 if let Some(annotation) = data.get("annotation") {
@@ -806,30 +864,35 @@ impl Reader for Upstream {
                 }
             }
             "response.reasoning_summary_part.added" => {
-                if self.parts > 0 {
-                    flow.thinking("\n\n");
+                let thought = self.thoughts.entry(index).or_default();
+                thought.parts += 1;
+                if thought.parts > 1 {
+                    self.thought(index, "\n\n", flow)?;
                 }
-                self.parts += 1;
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.seen.insert(index);
-                self.thought(index, delta, flow);
+                self.thought(index, delta, flow)?;
+                self.thoughts.entry(index).or_default().saw_delta = true;
             }
             // 上游没发增量、也可能不发 `output_item.done`：参数只在这里。
             "response.function_call_arguments.done" => {
+                let index = self.call_slot(given_index, data.str("item_id"))?;
+                self.open_call(index, data, flow)?;
                 let args = data.str("arguments").ok_or("Missing final Responses tool arguments")?;
                 self.arguments(index, args, true, flow)?;
             }
             "response.function_call_arguments.delta" => {
+                let index = self.call_slot(given_index, data.str("item_id"))?;
                 self.arguments(index, delta, false, flow)?;
             }
             "response.output_item.done" => {
-                self.listed = true;
                 if let Some(item) = data.get("item") {
+                    let index = if item.str("type") == Some("function_call") {
+                        self.call_slot(given_index, item.str("id"))?
+                    } else {
+                        index
+                    };
                     self.item(index, item, flow)?;
-                    if item.str("type") == Some("message") {
-                        self.seen.insert(index);
-                    }
                 }
             }
             "response.completed" | "response.incomplete" => {
@@ -842,21 +905,11 @@ impl Reader for Upstream {
                     flow.fail(why);
                     return Ok(());
                 }
-                let whole = !self.listed && self.seen.is_empty();
                 for (index, item) in (0..).zip(response.list("output")) {
-                    if whole || item.str("type") == Some("function_call") {
-                        self.item(index, item, flow)?;
-                    } else {
-                        match item.str("type") {
-                            Some("web_search_call") => self.searches.item(item, flow),
-                            Some("message") => {
-                                for (at, part) in (0..).zip(item.list("content")) {
-                                    self.annotations((index, at), part, flow);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    self.item(index, item, flow)?;
+                }
+                if !self.thought_order.is_empty() {
+                    return Err("The Responses stream ended with unfinished reasoning items".into());
                 }
                 let stop = stop_of(response);
                 if data.str("type").unwrap_or(untyped) == "response.incomplete" && stop == Stop::End {
@@ -874,7 +927,7 @@ impl Reader for Upstream {
                 flow.stop(stop);
                 flow.finish();
             }
-            "response.failed" | "response.cancelled" => {
+            "response.failed" | "response.cancelled" | "response.canceled" => {
                 // 失败的请求上游照样收钱，用量要记。
                 if let Some(usage) = data.at(&["response", "usage"]) {
                     flow.usage.merge(usage_of(usage));
@@ -892,8 +945,6 @@ impl Reader for Upstream {
             // 下面这些只是同一内容的另一种报告。
             "response.queued"
             | "response.in_progress"
-            | "response.output_text.done"
-            | "response.refusal.done"
             | "response.reasoning_text.done"
             | "response.reasoning_summary_text.done"
             | "response.reasoning_summary_part.done"

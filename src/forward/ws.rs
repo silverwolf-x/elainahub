@@ -537,12 +537,16 @@ impl Decoder {
         match self.header[0] & 0x0f {
             PING => frame(replies, PONG, &self.control)?,
             CLOSE => {
+                if self.control.len() == 1 {
+                    return Err(io::Error::other("websocket: incomplete close code"));
+                }
                 // 没带码记成 1005。
                 let (code, why) = match self.control.split_first_chunk() {
                     Some((code, why)) => (u16::from_be_bytes(*code), why),
                     None => (1005, &[][..]),
                 };
-                self.close = Some((code, format!("{code} {}", String::from_utf8_lossy(why)).trim_end().to_owned()));
+                let why = std::str::from_utf8(why).map_err(io::Error::other)?;
+                self.close = Some((code, format!("{code} {why}").trim_end().to_owned()));
                 frame(replies, CLOSE, &self.control)?;
             }
             PONG => {}
@@ -621,19 +625,25 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
     }
 
     /// 复用前看一眼：对端关了，或空闲时来了数据消息，返回 true。ping 的回应排进待发。
-    fn poll_stale(&mut self, cx: &mut Context<'_>) -> bool {
+    fn poll_stale(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         let mut space = [0; 256];
         let mut events = BytesMut::new();
         loop {
             let mut read = ReadBuf::new(&mut space);
             match Pin::new(&mut self.io).poll_read(cx, &mut read) {
-                Poll::Pending => return self.decoder.close.is_some() || self.decoder.open || self.decoder.have != 0,
-                Poll::Ready(Err(_)) => return true,
+                Poll::Pending => {
+                    let data_header = self.decoder.have != 0 && self.decoder.header[0] & 0x0f < CLOSE;
+                    return Ok(self.decoder.close.is_some() || self.decoder.open || data_header);
+                }
+                Poll::Ready(Err(error)) => return Err(error),
                 Poll::Ready(Ok(())) => {}
             }
-            let bad = read.filled().is_empty() || self.decoder.feed(read.filled(), &mut events, &mut self.out).is_err();
-            if bad || self.decoder.close.is_some() || !events.is_empty() {
-                return true;
+            if read.filled().is_empty() {
+                return Ok(true);
+            }
+            self.decoder.feed(read.filled(), &mut events, &mut self.out)?;
+            if self.decoder.close.is_some() || !events.is_empty() {
+                return Ok(true);
             }
         }
     }
@@ -770,8 +780,11 @@ impl<T> Pool<T> {
         Conn { io, id: self.ids.fetch_add(1, Relaxed) + 1, born: Instant::now(), last: None }
     }
 
-    pub(crate) fn take(&self, key: Key) -> Option<Conn<T>> {
+    pub(crate) fn take(&self, key: Key, needed: Option<u64>) -> Option<Conn<T>> {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if needed.is_some_and(|id| idle.0.get(&key).is_none_or(|(conn, _)| conn.id != id)) {
+            return None;
+        }
         let (conn, since) = idle.0.remove(&key)?;
         if let Some(last) = &conn.last {
             idle.1 -= last.0.bytes;
@@ -910,8 +923,15 @@ impl Live {
     /// 返回错误时请求可能已经写出去一部分或全部，不能重发。
     pub(crate) async fn send(&mut self, reused: bool) -> io::Result<bool> {
         let Some(turn) = &mut self.turn else { return Ok(true) };
-        if reused && std::future::poll_fn(|cx| Poll::Ready(turn.poll_stale(cx))).await {
-            return Ok(false);
+        if reused {
+            match std::future::poll_fn(|cx| Poll::Ready(turn.poll_stale(cx))).await {
+                Ok(true) => return Ok(false),
+                Ok(false) => {}
+                Err(error) => {
+                    log::debug!("WebSocket 在写入前失效：{error}");
+                    return Ok(false);
+                }
+            }
         }
         turn.send().await
     }
@@ -931,10 +951,15 @@ impl Live {
     }
 
     pub(crate) fn over(&mut self, good: bool) {
-        if self.over.replace(good).is_some() || !good {
+        if self.over.is_some() {
             return;
         }
-        if let (Some(key), Some(mut turn)) = (self.key, self.turn.take()) {
+        self.over = Some(good);
+        let turn = self.turn.take();
+        if !good {
+            return;
+        }
+        if let (Some(key), Some(mut turn)) = (self.key, turn) {
             let record = turn.decoder.record.take();
             let last = record.zip(self.sent.take()).and_then(|(record, sent)| {
                 let id = record.done?;

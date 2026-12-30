@@ -110,6 +110,9 @@ impl References {
                 }
                 bound.owner.socket = bound.owner.socket.or(owner.socket);
                 bound.until = bound.until.min(*until);
+                if *kind == Kind::Response {
+                    bound.kind = *kind;
+                }
             } else {
                 bound = Some(Bound { owner: owner.clone(), kind: *kind, until: *until });
             }
@@ -166,7 +169,7 @@ impl Publish {
         if !response.is_object() {
             return Err(Said::new("attempt.bad_reference_reply"));
         }
-        if !response["error"].is_null() || response["status"].as_str().is_some_and(|status| status != "completed") {
+        if !response["error"].is_null() || matches!(response["status"].as_str(), Some("failed" | "cancelled" | "canceled")) {
             return Ok(());
         }
         let mut ids = BTreeSet::new();

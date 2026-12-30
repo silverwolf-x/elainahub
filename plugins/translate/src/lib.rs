@@ -203,6 +203,9 @@ impl Turn {
                     b"[DONE]" => {}
                     data => match json::parse(data) {
                         Ok(node) => self.reader.event(name, &node, flow)?,
+                        Err(error) if matches!(self.upstream, protocol::RESPONSES | protocol::MESSAGES) => {
+                            return Err(error);
+                        }
                         Err(_) => flow.losses.add("event:(not JSON)"),
                     },
                 }

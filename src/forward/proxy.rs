@@ -219,6 +219,9 @@ pub(crate) async fn forward(
         };
         ids.insert(0, (Kind::Response, id.as_ref().into()));
     }
+    if ids.len() > references::MAX_IDS {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("attempt.bad_reference"));
+    }
     let scope = (!ids.is_empty() || req.path == "/responses").then(|| crate::sha256(&client.key));
     let bound = if let Some(scope) = scope.filter(|_| !ids.is_empty()) {
         match engine.references.resolve(scope, &ids) {
@@ -663,6 +666,11 @@ impl Flow {
         self.auto_cache = false;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
+        if let Some(bound) = &self.bound
+            && (Instant::now() >= bound.until || !account.accepts_reference(now_ms()))
+        {
+            return Step::MissingReference(bound.kind);
+        }
         let target = pick.protocol;
         let started_ms = now_ms();
         let first = *self.first.get_or_insert(account.id);
@@ -756,10 +764,20 @@ impl Flow {
                 auth.apply(target, &mut headers);
             }
             Err(e) => {
+                if let Some(bound) = &self.bound {
+                    self.log.end(outcome::ERROR, 31);
+                    return Step::MissingReference(bound.kind);
+                }
                 // 号池自己记着这个账号为什么取不到凭据，这里只换人。
                 self.lost = Some((StatusCode::BAD_GATEWAY, e.into()));
                 return self.end(outcome::ERROR, 31).err().unwrap_or(Step::Next);
             }
+        }
+        if let Some(bound) = &self.bound
+            && (Instant::now() >= bound.until || !account.accepts_reference(now_ms()))
+        {
+            self.log.end(outcome::ERROR, 1);
+            return Step::MissingReference(bound.kind);
         }
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
@@ -782,6 +800,7 @@ impl Flow {
         let socket = channel.websocket
             && target == Protocol::Responses
             && !self.rewritten
+            && self.bound.as_ref().is_none_or(|bound| bound.kind != Kind::Response || bound.owner.socket.is_some())
             && self.log.record().req.operation == operation::GENERATE
             && self.log.compacts().is_none()
             && (self.streaming() || self.collect);
@@ -885,11 +904,8 @@ impl Flow {
         if required.is_some_and(|bound| Some(bound.key) != key) {
             return Ok(Sent::NoContinuation);
         }
-        let mut idle = key.and_then(|key| pool.take(key));
-        if let Some(bound) = required && idle.as_ref().is_none_or(|conn| conn.id != bound.id) {
-            if let Some((conn, key)) = idle.take().zip(key) {
-                pool.put(key, conn);
-            }
+        let mut idle = key.and_then(|key| pool.take(key, required.map(|bound| bound.id)));
+        if required.is_some() && idle.is_none() {
             return Ok(Sent::NoContinuation);
         }
         // 上游说找不到要续的回复时，只用全量再发一次。
