@@ -67,8 +67,13 @@ export const back = () => stack.pop();
 /** 地址栏跟着最上面那页走。退回来以后也要写：直接打开的渠道，下面那页在历史里还没有自己的地址。 */
 export const follow = () => { if (hash(UrlScheme.url()) !== top()()) UrlScheme.setUrl(top()()); };
 /** 每个地址滚到过哪。侧栏切换和浏览器前进后退接着看，换条件、排序或新开渠道从头看。 */
-const offsets = new Map<string, number>();
-export const offsetOf = (spot: Spot) => ({ from: () => offsets.get(spot()) ?? 0, save: (y: number) => void offsets.set(spot(), y) });
+const offsets = new Map<string, Signal<number>>();
+function savedOffset(address: string) {
+  let offset = offsets.get(address);
+  if (!offset) offsets.set(address, offset = signal(0));
+  return offset;
+}
+export const offsetOf = (spot: Spot) => ({ from: () => savedOffset(spot())(), save: (y: number) => savedOffset(spot()).set(y) });
 /** 从头打开一个地址。 */
 function open(address: string) {
   const [root, ...more] = pile(address);
@@ -80,13 +85,13 @@ function open(address: string) {
 }
 /** 叠一页上去。页和地址一起变：有人一看到新页就换走时，后写的才是他的地址。 */
 const put = (address: string) => batch(() => {
-  offsets.delete(address);
+  offsets.get(address)?.set(0);
   stack.push(signal(address));
   UrlScheme.setUrl(address, { history: "push" });
 });
 /** 最上面那页换个地址。叠在别的页上面时不另留历史，浏览器后退才和返回按钮一样，一步回到下面那页。 */
 function turn(address: string, history: "push" | "replace" = "push") {
-  offsets.delete(address);
+  offsets.get(address)?.set(0);
   top().set(address);
   UrlScheme.setUrl(address, { history: stack.routes().length > 1 ? "replace" : history });
 }
@@ -112,7 +117,7 @@ export const go = (page: PageId, ...args: string[]) => clean(() => {
     return follow();
   }
   if (page !== "channels" || !args[0]) {
-    if (args.length) offsets.delete(address);
+    if (args.length) offsets.get(address)?.set(0);
     stack.popToRoot();
     now[0].set(address);
     UrlScheme.setUrl(address, { history: "push" });
@@ -120,7 +125,7 @@ export const go = (page: PageId, ...args: string[]) => clean(() => {
   else if (adding(top()) && args[0] !== "new") {
     // 加完了，添加的页不留在下面。
     batch(() => {
-      offsets.delete(address);
+      offsets.get(address)?.set(0);
       stack.setRoutes([...now.filter((spot) => !adding(spot)), signal(address)]);
       UrlScheme.setUrl(address);
     });

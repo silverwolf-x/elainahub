@@ -136,16 +136,18 @@ export const rows = computed(() => { const top = mark(); return top === null ? m
 /** 翻到后面时，钉住以后又来了几条。key 是哪组条件下数的。 */
 const fresh = signal({ key: "", n: 0 });
 export const waiting = () => (at() > 1 ? (fresh().key === filtered() ? fresh().n : 0) : merged().length - rows().length);
-/** 表格该滚到哪，每次换一个新的。 */
-export const jump = signal({ y: 0 });
-/** 放开停住的行，回到最上面，或者上次滚到的地方。暂停了自动刷新的，换成新的以后接着停。 */
-function release(y = 0) {
+/** 每按一次“看新请求”，表格回到最上面。 */
+export const topRevision = signal(0);
+/** 放开停住的行。暂停了自动刷新的，换成新的以后接着停。 */
+function release() {
   mark.set(null);
   if ((!auto() || inside()) && newest() && at() === 1) mark.set(merged()[0]?.id ?? null);
-  jump.set({ y });
 }
 /** 看新来的：在后面就回第 1 页，在第 1 页就放开停住的行。 */
-export const showNew = () => (at() > 1 ? change({}) : release());
+export function showNew() {
+  if (at() > 1) return change({});
+  batch(() => { release(); topRevision.update((n) => n + 1); });
+}
 
 /** 第 1 页取回来时最新的编号，离开第 1 页就钉在这。不按时间排时，它不一定在这一页里。 */
 let edge = 0;
@@ -176,8 +178,8 @@ function clamp() {
 let turn = 0;
 let loadedPage = "";
 let refreshAfterReload = false;
-/** 条件或页变了：重新取这一页。旧的行留着，取到了再换，然后滚到 y。 */
-export async function reload(y = 0) {
+/** 条件或页变了：重新取这一页。旧的行留着，取到了再换。 */
+export async function reload() {
   const mine = ++turn;
   const page = JSON.stringify([query(), size()]);
   if (phase() === "failed") phase.set("loading");
@@ -193,8 +195,7 @@ export async function reload(y = 0) {
     const keep = loadedPage === page && mark() !== null;
     loadedPage = page;
     batch(() => { showPage(items, keep, started); phase.set("ready"); problem.set(""); });
-    if (!keep) release(y);
-    else if (y > 0) jump.set({ y });
+    if (!keep) release();
     clamp();
   } catch (error) {
     if (mine !== turn) return;
@@ -277,8 +278,8 @@ export function refresh() {
   list.later();
   count.later();
 }
-export function refreshCosts(y: number) {
-  void reload(y);
+export function refreshCosts() {
+  void reload();
   count.later();
 }
 
