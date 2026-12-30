@@ -260,7 +260,7 @@ fn span(hours: &str) -> Option<(u64, u64)> {
     Some((minute(from)?, minute(to)?)).filter(|(from, to)| *from < 1440 && *to <= 1440)
 }
 
-/// 低谷时段换成一周里的第几分钟，周一零点（UTC）是 0。有一段读不懂就都不要。
+/// 空闲时段换成一周里的第几分钟，周一零点（UTC）是 0。有一段读不懂就都不要。
 fn week(off: &Json) -> Option<Json> {
     let one = std::slice::from_ref(off);
     let mut all = Vec::new();

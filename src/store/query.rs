@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
-use crate::forward::scan::class_name;
+use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::routing::rules::describe;
 use crate::said::Said;
@@ -23,8 +23,8 @@ use crate::types::{
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
-/// 一条请求在列表里的样子，按编号取。压缩后多大，看同一个会话里下一条正常的主对话。
-const ONE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mismatch, r.status, i.attempts, r.stream,
+/// 按页中编号取请求。压缩后多大，看同一个会话里下一条正常的主对话。
+const PAGE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mismatch, r.status, i.attempts, r.stream,
     r.outcome, i.gw_us, r.ttft_ms, r.duration_ms, i.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
     r.in_cache_write_1h, r.out_tokens, r.out_reasoning, i.plugin, r.origin, r.key, r.client, r.channel_id,
     r.account_id, i.account, r.sent, i.sent_protocol, i.transport, r.effort, i.effort_sent, i.tier, i.tier_used,
@@ -34,9 +34,9 @@ const ONE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mi
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
             AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws,
     r.cost_nano, c.state, c.pending, t.gen_ms, t.gen_tokens, t.gen_reason, r.operation
-    FROM request r JOIN request_info i ON i.id = r.id
+    FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value CROSS JOIN request_info i ON i.id = r.id
     LEFT JOIN request_cost c ON c.request_id = r.id
-    LEFT JOIN attempt_timing t ON t.request_id = r.id AND t.seq = i.attempts WHERE r.id = ?1";
+    LEFT JOIN attempt_timing t ON t.request_id = r.id AND t.seq = i.attempts ORDER BY j.key";
 const LAST_TIMING: &str = "LEFT JOIN attempt_timing t ON t.request_id = r.id
     AND t.seq = (SELECT attempts FROM request_info WHERE id = r.id)";
 
@@ -246,6 +246,8 @@ fn view(row: &Stmt<'_>) -> RequestView {
         cost_usd: cost.usd(),
         cost_state: cost.state,
         cost_pending: cost.pending,
+        cost_peak: None,
+        cost_over: None,
         upstream_ws: row.int(40) != 0,
     }
 }
@@ -447,15 +449,16 @@ fn search(db: &Db, q: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
     let source = if q.cost_state.is_some() { "request_cost c JOIN request r ON r.id = c.request_id" } else { "request r" };
     let sql = format!("SELECT r.id FROM {source} WHERE {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
     let ids = db.rows(&sql, &filter.values(), |r| r.int(0))?;
-    let mut one = db.prepare(ONE)?;
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        one.bind(1, Value::Int(id))?;
-        if one.step()? {
-            out.push(view(&one));
-        }
-        one.reset();
+    by_ids(db, &ids)
+}
+
+pub(super) fn by_ids(db: &Db, ids: &[i64]) -> Result<Vec<RequestView>, DbError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
+    let ids = serde_json::json!(ids).to_string();
+    let mut out = db.rows(PAGE, &[Value::Text(&ids)], view)?;
+    cost::marks(db, &mut out)?;
     Ok(out)
 }
 
@@ -511,7 +514,7 @@ fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
 
 fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let key = i64::try_from(id).unwrap_or(i64::MAX);
-    let mut views = db.rows(ONE, &[Value::Int(key)], view)?;
+    let mut views = by_ids(db, &[key])?;
     let Some(view) = views.pop() else { return Ok(None) };
     let mut all = headers(db, &mut Pairs::new(db, secrets)?, key)?;
     let sql = format!(
@@ -519,7 +522,8 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
          a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error,
          t.seq, t.sent_ms, t.first_byte_ms, t.first_content_ms, t.first_text_ms, t.last_output_ms,
-         t.upstream_end_ms, t.cleanup_ms, t.unknown_event, t.gen_reason, x.started_ms, x.error, a.effort_sent, a.effort_reported
+         t.upstream_end_ms, t.cleanup_ms, t.unknown_event, t.gen_reason, x.started_ms, x.error, a.effort_sent, a.effort_reported,
+         a.model_last, a.tier_sent, a.tier_reported, a.top_p_sent, a.top_p_reported
          FROM attempt a
          LEFT JOIN attempt_timing t ON t.request_id = a.request_id AND t.seq = a.seq
          LEFT JOIN attempt_result x ON x.request_id = a.request_id AND x.seq = a.seq
@@ -542,11 +546,15 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
             ..AttemptTiming::default()
         });
         let ttft_ms = timing.as_ref().and_then(|t| t.first_content_ms?.checked_sub(t.sent_ms?));
+        let model_sent = r.text(3);
+        let model_last = maybe_text(r, 38);
+        let model_matches_sent = !model_sent.is_empty()
+            && model_last.as_deref().is_some_and(|model| same_model(&model_sent, model));
         TryView {
             seq,
             channel: r.text(1),
             account: r.text(2),
-            model_sent: r.text(3),
+            model_sent,
             official: (!r.is_null(19)).then(|| r.text(19)),
             status: small(r, 4),
             started_ms: (!r.is_null(34)).then(|| r.int(34)),
@@ -576,6 +584,12 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
             ws_error: maybe_text(r, 23),
             effort_sent: maybe_text(r, 36),
             effort_reported: maybe_text(r, 37),
+            model_last,
+            model_matches_sent,
+            tier_sent: maybe_text(r, 39),
+            tier_reported: maybe_text(r, 40),
+            top_p_sent: (!r.is_null(41)).then(|| cost::real(r, 41)),
+            top_p_reported: (!r.is_null(42)).then(|| cost::real(r, 42)),
         }
     })?;
     let client = all.remove(&0).unwrap_or_default();

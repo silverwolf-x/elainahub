@@ -9,9 +9,9 @@ export const vendorName = (id: string) => VENDORS[id] ?? (id || t("common.other"
 
 export const KEYS = [["in", "common.input"], ["read", "common.cache_read"], ["write", "common.cache_write"], ["out", "common.output"]] as const;
 
-/** 分时段的价比基本价低就是低谷价。 */
+/** 分时段的价比基本价低时，显示空闲时段。 */
 export const rateName = (rate: Rate, base?: Rate) =>
-  [rate.tier && rate.tier !== "standard" ? rate.tier : "", rate.over ? `>${Math.round(rate.over / 1000)}K` : "", rate.week ? t(base && rate.in < base.in ? "models.off_peak" : "models.peak") : "", rate.from ? t("models.since", { date: rate.from.slice(0, 10) }) : ""].filter(Boolean).join(" ") || t("models.standard");
+  [rate.tier && rate.tier !== "standard" ? rate.tier : "", rate.over ? `>${T.contextK(rate.over)}` : "", rate.week ? t(base && rate.in < base.in ? "models.off_peak" : "models.peak") : "", rate.from ? t("models.since", { date: rate.from.slice(0, 10) }) : ""].filter(Boolean).join(" ") || t("models.standard");
 
 const line = (rate: Rate) => KEYS.map(([key, name]) => `${t(name)} ${rate[key] === undefined ? "–" : `$${rate[key]}`}`).join(" · ");
 
@@ -20,9 +20,12 @@ export function marks(price: PriceEntry | undefined): PillSpec[] {
   if (!price) return [];
   const out: PillSpec[] = [];
   const long = price.more?.find((one) => one.over && (!one.tier || one.tier === "standard") && !one.week && !one.from);
-  if (long?.over) out.push({ text: `>${Math.round(long.over / 1000)}K`, tip: `${t("models.up_to", { n: T.tokens(long.over), prices: line(price) })}\n${t("models.over", { n: T.tokens(long.over), prices: line(long) })}` });
+  if (long?.over) out.push({ text: `>${T.contextK(long.over)}`, tip: `${t("models.up_to", { n: T.tokens(long.over), prices: line(price) })}\n${t("models.over", { n: T.tokens(long.over), prices: line(long) })}` });
   const week = price.more?.find((one) => one.week);
-  if (week) out.push({ text: t("models.peak"), tip: `${t("models.usual")} ${line(price)}\n${rateName(week, price)} ${line(week)}` });
+  if (week) {
+    const baseName = week.in === price.in ? t("models.usual") : t(week.in < price.in ? "models.peak" : "models.off_peak");
+    out.push({ text: t("models.time_pricing"), tip: `${baseName} ${line(price)}\n${rateName(week, price)} ${line(week)}` });
+  }
   if (price.kept) out.push({ text: t("models.old"), tip: t("models.old_tip", { date: price.kept }) });
   return out;
 }

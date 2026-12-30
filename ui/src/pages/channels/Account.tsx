@@ -115,7 +115,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               <If when={one().kind === "client_login"}><Label tone="muted" wrap text={t("channels.client_note")} /></If>
             </Section>
             <If when={one().kind !== "client_login"}><PrintLine print={prints().get(one().id)} run={keyOf(props.channel.id, one().id)} hidden={props.channel.hidden.filter((check) => check.account === one().id)} /></If>
-            <AccountGuard account={one().id} detail />
+            <AccountGuard account={one()} detail />
           </>
         )}</If>
       </Drawer>

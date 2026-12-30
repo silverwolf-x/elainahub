@@ -38,6 +38,15 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   record('别名改名','atlas-finance-assistant',{},r=>r.upstream_model==='gpt-5.4');
   record('缓存读与推理 token','atlas-audit-summary',{},r=>r.usage.cache_read>0&&r.usage.reasoning>0);
   record('缓存写 5 分钟和 1 小时','harbor-contract-review',{protocol:'messages'},r=>r.usage.cache_write>r.usage.cache_write_1h&&r.usage.cache_write_1h>0);
+  record('长上下文加价','atlas-long-context',{stream:true,upstreamModel:'gpt-5.4'},r=>
+    r.result==='ok'&&r.upstream_model==='gpt-5.4'&&r.usage.input+r.usage.cache_read===320000&&
+    r.cost_over===272000&&r.cost_usd>0,'long-context');
+  record('DeepSeek 分时计价','deepseek-flash',{stream:true,upstreamModel:'deepseek-flash'},r=>{
+    const beijing = new Date(r.time_ms+8*3600000);
+    const weekday = beijing.getUTCDay(), hour = beijing.getUTCHours();
+    const peak = weekday>=1&&weekday<=5&&(hour>=9&&hour<12||hour>=14&&hour<18);
+    return r.result==='ok'&&r.upstream_model==='deepseek-flash'&&r.cost_usd>0&&(!r.cost_peak||peak);
+  });
   record('慢首字与生成速率','atlas-quarterly-reconciliation',{stream:true},r=>r.ttft_ms>=2000&&r.gen_ms>=2500,'slow');
   record('快首字与生成速率','atlas-live-settlement',{stream:true},r=>r.ttft_ms<200&&r.gen_ms>0,'fast-rate');
   for(const [scenario,sent,used] of [['fast','fast','fast'],['downgrade','priority','default'],
@@ -114,8 +123,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     const aliases={};
     for(const check of checks){
       const target=check.options.target ?? check.options.protocol ?? 'responses';
-      if(target===protocol&&!check.special&&!isolated.has(check))aliases[check.model]=check.scenario.startsWith('guard-')?'gpt-6.3-astra':
-        check.scenario==='unlisted'?'atlas-legal-embedding-preview':models[i];
+      if(target===protocol&&!check.special&&!isolated.has(check))aliases[check.model]=check.options.upstreamModel??
+        (check.scenario.startsWith('guard-')?'gpt-6.3-astra':check.scenario==='unlisted'?'atlas-legal-embedding-preview':models[i]);
     }
     if(i===0) {
       for(const m of ['atlas-close-review','atlas-tax-review','atlas-payout-review','atlas-billing-disabled'])aliases[m]=models[i];
@@ -232,7 +241,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   }
 
   try {
-    const samples = protocols.map(p=>page.find(r=>r.result==='ok'&&r.upstream_protocol===p)).filter(Boolean);
+    const samples = protocols.map(p=>page.find(r=>r.result==='ok'&&r.upstream_protocol===p&&r.model!=='deepseek-flash')).filter(Boolean);
     if (!samples.length) throw new Error('缺少成功请求样本');
     writeHistory(join(data,'telemetry.db'), samples);
     const from = '&from_ms=' + (Date.now()-30*day);

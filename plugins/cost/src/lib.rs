@@ -92,6 +92,9 @@ fn fingerprint(model: &str, price: &Price) -> i64 {
     for rate in [Some(r.input), r.read, r.write, r.write_1h, Some(r.output)] {
         eat(&rate.unwrap_or(u64::MAX).to_le_bytes());
     }
+    if let Some(over) = price.over {
+        eat(&over.to_le_bytes());
+    }
     hash.cast_signed()
 }
 
@@ -162,7 +165,7 @@ impl Cost {
         let r = &price.rates;
         self.store_price(id, time_ms, model, &price.source, out, || json!({
             "in": dollars(r.input), "read": r.read.map(dollars), "write": r.write.map(dollars),
-            "write_1h": r.write_1h.map(dollars), "out": dollars(r.output), "note": price.note,
+            "write_1h": r.write_1h.map(dollars), "out": dollars(r.output), "note": price.note, "over": price.over,
         }))
     }
 
@@ -200,7 +203,7 @@ impl Cost {
                 let kind = "/alpha/search";
                 let note = if view.late() { format!("late own {}", today()) } else { String::new() };
                 let rates = Rates { input: rate, output: 0, read: None, write: None, write_1h: None };
-                let snap = Price { rates, source: "manual".into(), note };
+                let snap = Price { rates, source: "manual".into(), note, over: None };
                 let price = self.store_price(fingerprint(kind, &snap), view.time_ms, kind, &snap.source, out, || {
                     json!({ "per_call": rate as f64 / 1e9, "note": snap.note })
                 })?;
@@ -222,7 +225,7 @@ impl Cost {
         terms: Terms,
         out: &Out,
     ) -> Result<(), String> {
-        let price = if tokens.state == MISSING { None } else { find(prices.0, prices.1, channel, model, terms) };
+        let price = if tokens.state == MISSING { None } else { find(prices.0, prices.1, channel, model, terms, tokens) };
         let (cost, price, state) = match price {
             None if tokens.state == MISSING => (None, None, State::Unknown),
             None => (None, None, State::Unpriced),

@@ -11,7 +11,7 @@ use crate::table::{Model, Rates, Row, Table, Tier, Why, why};
 /// 差到十倍就可疑：官方调价没有这么大的，单位写错至少差十倍。
 const WILD: u64 = 10;
 
-/// 同一种档：长上下文价、低谷价、各档位。
+/// 同一种档：长上下文价、空闲时段价格、各档位。
 fn kind(row: &Row) -> (Tier, bool, bool) {
     (row.tier, row.over > 0, !row.week.is_empty())
 }

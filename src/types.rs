@@ -185,6 +185,10 @@ pub struct RequestView {
     pub cost_usd: Option<f64>,
     pub cost_state: CostState,
     pub cost_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_peak: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_over: Option<u64>,
 }
 
 /// 查花费的设置。密钥本身不给，只说有没有。
@@ -953,6 +957,12 @@ pub struct TryView {
     pub res_headers: Vec<(String, String)>,
     pub effort_sent: Option<String>,
     pub effort_reported: Option<String>,
+    pub model_last: Option<String>,
+    pub model_matches_sent: bool,
+    pub tier_sent: Option<String>,
+    pub tier_reported: Option<String>,
+    pub top_p_sent: Option<f64>,
+    pub top_p_reported: Option<f64>,
     /// 流内事件带来的头。
     pub stream_headers: Vec<(String, String)>,
     /// 发往上游的协议。和请求的不同就是经过了转换。旧记录没有。

@@ -22,7 +22,7 @@ impl Found {
         Found { state, detail: detail.into(), top_p: None, model: String::new() }
     }
 
-    /// 有降级特征、没有，或者说不准。
+    /// 有降智特征、没有，或者说不准。
     pub fn hit(&self) -> Option<bool> {
         match self.state {
             "rejected" | "absent" | "low" => Some(true),
@@ -32,7 +32,7 @@ impl Found {
     }
 }
 
-/// 上游回报的 `top_p` 是社区说的那个降级值。
+/// 上游回报的 `top_p` 是社区说的那个降智值。
 pub fn is_low(top_p: f64) -> bool {
     (top_p - TOP_P_LOW).abs() < 0.0005
 }

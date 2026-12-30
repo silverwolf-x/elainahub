@@ -1,5 +1,5 @@
 //! 花费。钱由 `cost` 插件算好，每次尝试一行，存在它自己的表里。写线程在同一个事务里把它加进请求那一行和小时汇总，
-//! 列表、合计、排序和看板只读那两处。只有账单的算式还读插件的表。
+//! 合计、排序和看板只读那两处。列表的计价标记和账单算式读插件的表。
 //! `unbilled` 记录尚未完成的计价。请求分类和小时统计随金额在同一个事务更新。
 use elaina_plugin::{operation, outcome};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
@@ -10,7 +10,7 @@ use crate::forward::session::jobs::ROLLBACK_WHY;
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{HeaderSend, UsageState};
+use crate::types::{HeaderSend, RequestView, UsageState};
 
 pub(super) const NANO: f64 = 1e9;
 /// `ft_cost` 的 `state`，含义见 `cost` 的清单。
@@ -396,6 +396,34 @@ pub(crate) fn price(db: &Db, model: &str) -> Result<Option<(Option<f64>, f64)>, 
     Ok(found.pop().flatten())
 }
 
+/// 按页中下标合并各次计费。固定先读页，再用时间和请求编号定位尝试。
+pub(super) fn marks(db: &Db, page: &mut [RequestView]) -> Result<(), DbError> {
+    if page.is_empty() || !made(db)? {
+        return Ok(());
+    }
+    let ids = page.iter().map(|r| r.id).collect::<Vec<_>>();
+    let ids = json!(ids).to_string();
+    let mut rows = db.cached(
+        "SELECT j.key, json_extract(p.rates, '$.note'), json_extract(p.rates, '$.over')
+         FROM json_each(?1) j CROSS JOIN ft_cost c CROSS JOIN ft_cost_price p
+         WHERE c.time_ms = (j.value >> 10) AND c.request_id = j.value
+           AND c.cost_nano > 0 AND p.id = c.price_id"
+    )?;
+    rows.bind(1, Value::Text(&ids))?;
+    while rows.step()? {
+        let item = &mut page[rows.int(0) as usize];
+        if let Value::Text(note) = rows.column(1)
+            && note.split(", ").any(|part| part == "peak")
+        {
+            item.cost_peak = Some(true);
+        }
+        if rows.int(2) > 0 {
+            item.cost_over = item.cost_over.max(Some(rows.int(2) as u64));
+        }
+    }
+    Ok(())
+}
+
 /// 插件存的价格说明编号换成页面能翻译的话。
 fn spell(note: &str) -> Vec<Said> {
     let one = |part: &str| {
@@ -406,6 +434,7 @@ fn spell(note: &str) -> Vec<Said> {
             return Said::new("bill.late").with("date", date);
         }
         match part {
+            "peak" => Said::new("bill.peak"),
             "off-peak" => Said::new("bill.off_peak"),
             _ if part.starts_with("> ") => Said::new("bill.long_context"),
             _ if part.starts_with("no ") => Said::new("bill.no_tier"),

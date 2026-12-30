@@ -175,6 +175,8 @@ export interface Row {
   flying?: boolean; bytes?: number; awaiting_record?: boolean;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string;
   cost_usd: number | null; cost_state: CostState; cost_pending: boolean;
+  /** 只有该计价因素让这次请求变贵时才提供：高峰时段、长上下文门槛。 */
+  cost_peak?: boolean; cost_over?: number | null;
   class?: RequestClass; compact?: Compact | null;
 }
 /** 输入的总数：没命中的、读缓存的、写缓存的。 */
@@ -207,6 +209,12 @@ export interface Try {
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
   effort_sent: string | null;
   effort_reported: string | null;
+  model_last: string | null;
+  model_matches_sent: boolean;
+  tier_sent: string | null;
+  tier_reported: string | null;
+  top_p_sent: number | null;
+  top_p_reported: number | null;
   header_trace?: {
     send: "not_sent" | "unknown" | "http" | "websocket" | "reused_websocket";
     ws_request: Pairs;

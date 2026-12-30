@@ -4,7 +4,7 @@ import { FAILURES } from "../../shell/routes";
 import { Jump } from "../../shell/Jump";
 import { type Account, type Balance, type Channel, type Endpoint, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
-import { brandTitle, Dots, type Face, Icon, type IconName, isBrand, Label, Mini, modelBrands, PROTOCOLS, tip, type Tone } from "../../ui";
+import { brandTitle, Dots, type Face, Icon, type IconName, isBrand, Label, Mini, modelBrands, Pill, PROTOCOLS, tip, type Tone } from "../../ui";
 import { channels, groupOf, groupsIn, guardStatuses, type Print, prints, refusedKey, sites } from "./state";
 import { GROW, TEXT } from "../../ui/tokens";
 import { runOf, testing, VERDICT } from "./test";
@@ -65,6 +65,7 @@ const shared = computed(() => new Map(sites().flatMap((site): [number, Holder[]]
   return [[site.id, (good.length ? good : known).slice(0, 1)]];
 })));
 export const sharedBalance = (site: number) => shared().get(site);
+export const sharedQuota = (site?: number) => site === undefined ? [] : sharedBalance(site) ?? [];
 /** 这个渠道是站点的分组、余额已经在站点上写了的，给出站点编号。 */
 export const sharingSite = (channel: number) => { const id = groupOf().get(channel)?.site.id; return id !== undefined && shared().has(id) ? id : undefined; };
 /** 按哪些账号算这个渠道的余额：共用的看站点那一个。 */
@@ -104,7 +105,24 @@ export function groupLook(channel: Channel, on = channel.enabled): Look {
   return one ? stateOf(one) : { get text() { return t(channel.accounts.length ? "channels.all_off" : "channels.no_account"); }, tone: "yellow", icon: "warn", note: "" };
 }
 /** 渠道名下面的小标记：先是坏的，再是要留意的。没有问题就是空的。 */
-export interface Mark { key: string; icon: IconName; tone: Tone; text: string; tip: string; bad?: boolean }
+type Mark = { key: string; text: string; tip: string } & (
+  { icon: IconName; tone: Tone; bad?: boolean } | { icon?: undefined; tone: "yellow"; bad?: false }
+);
+const guardStatus = (state: "degraded" | "suspect") => t(state === "degraded" ? "channels.guard_degraded" : "channels.guard_suspect");
+export function guardMark(accounts: Account[]): Mark | undefined {
+  const degraded: string[] = [], suspect: string[] = [];
+  const statuses = guardStatuses();
+  for (const one of accounts) {
+    const state = statuses.get(one.id)?.state;
+    if (state === "degraded") degraded.push(`${T.accountName(one)} · ${guardStatus(state)}`);
+    if (state === "suspect") suspect.push(`${T.accountName(one)} · ${guardStatus(state)}`);
+  }
+  const count = degraded.length + suspect.length;
+  if (!count) return;
+  const label = t("channels.guard_badge");
+  const text = accounts.length > 1 ? `${count} ${label}` : label;
+  return { key: "guard", tone: "yellow", text, tip: degraded.concat(suspect).join("\n") };
+}
 export function marksOf(channel: Channel): Mark[] {
   const out: Mark[] = [];
   const add = (key: string, icon: IconName, tone: Tone, text: string, tip: string, bad = false) => out.push({ key, icon, tone, text, tip, bad });
@@ -127,6 +145,8 @@ export function marksOf(channel: Channel): Mark[] {
   if (purses.some((one) => one.low)) add("low", "balance", "yellow", t("channels.mark_low"), t("channels.mark_low"), purses.every((one) => one.left <= 0));
   const print = printOf(channel);
   if (print?.verdict === "mismatch") add("print", "fingerprint", "red", t("channels.mark_mismatch"), VERDICT.mismatch.text(print.model, print.first), true);
+  const guard = guardMark(channel.accounts);
+  if (guard) out.splice(out.findIndex((mark) => mark.bad) + 1, 0, guard);
   const rate = channel.accounts.find((one) => one.balance?.rate != null)?.balance?.rate;
   if (rate != null && rate !== 1) add("rate", "ratio", "muted", `${t("channels.multiplier")} ×${rate}`, t("channels.multiplier"));
   const extra = extraOf(channel);
@@ -139,7 +159,7 @@ export function troubled(list: Channel[]) {
   return list.flatMap((channel) => {
     const site = sharingSite(channel.id);
     const mark = channel.enabled && marksOf(channel).find((one) => one.bad && !(one.key === "low" && site !== undefined && told.has(site)));
-    if (!mark) return [];
+    if (!mark || !mark.bad) return [];
     if (mark.key === "low" && site !== undefined) told.add(site);
     return [{ id: channel.id, channel, mark }];
   });
@@ -172,10 +192,10 @@ const SIGNAL = {
   safety: "channels.guard_safety",
 } as const;
 
-export function AccountGuard(props: { account: number; detail?: boolean }) {
-  const one = () => guardStatuses().get(props.account);
+export function AccountGuard(props: { account: Account; detail?: boolean }) {
+  const one = () => guardStatuses().get(props.account.id);
   const visible = () => one()?.state === "suspect" || one()?.state === "degraded";
-  const status = () => t(one()?.state === "degraded" ? "channels.guard_degraded" : "channels.guard_suspect");
+  const status = () => guardStatus(one()?.state === "degraded" ? "degraded" : "suspect");
   const tone = () => one()?.state === "degraded" ? "red" : "yellow";
   const timestamp = (at: number | null | undefined) => at ? [T.date(at), T.clock(at)].join(" ") : "";
   const signal = () => {
@@ -184,15 +204,14 @@ export function AccountGuard(props: { account: number; detail?: boolean }) {
     return t("channels.guard_signal", { signal: key && SIGNAL[key] ? t(SIGNAL[key]) : t("channels.guard_no_signal") }) + (time ? " · " + time : "");
   };
   const checked = () => t("channels.guard_checked", { time: timestamp(one()?.checked) || t("channels.never_checked") });
-  const hint = () => [status(), signal(), t("channels.guard_caution")].join("\n");
+  const hint = () => `${T.accountName(props.account)} · ${status()}`;
   return (
     <If when={visible()}>
-      <If when={props.detail} else={<Mini icon="warn" tone={tone()} tip={hint()} />}>
+      <If when={props.detail} else={<Pill text={t("channels.guard_badge")} tone="yellow" tip={hint()} />}>
         <View class="min-h-6 min-w-0 flex-row items-start gap-2">
-          <Mini icon="warn" tone={tone()} text={t("channels.guard")} tip={hint()} />
+          <Pill text={t("channels.guard_badge")} tone="yellow" tip={hint()} />
           <View class="min-w-0 flex-1 gap-0.5">
             <Label size="xs" tone={tone()} wrap text={[status(), signal(), checked()].join(" · ")} />
-            <Label size="xs" tone="muted" wrap text={t("channels.guard_caution")} />
           </View>
         </View>
       </If>
@@ -308,13 +327,15 @@ export function Recent(props: { list: boolean[]; query?: Record<string, string>;
   return <If when={props.query && last().length} else={look()}><Jump label={`${t(failed() ? "board.see_failed" : "common.see_requests")}\n${note()}`} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end">{look()}</Jump></If>;
 }
 /** 余额，几种钱就几行，最多两行。查不到的说原因。 */
-export function Left(props: { accounts: Holder[] }) {
+export function Left(props: { accounts: Holder[]; shared?: boolean; hasWindows?: boolean }) {
   const purses = () => pursesOf(props.accounts);
   const known = () => props.accounts.map((one) => one.balance).find((one): one is Balance => !!one);
   const note = () => (known()?.checked_ms ? t("channels.checked_at", { ago: T.ago(known()!.checked_ms) }) : undefined);
+  const hint = (detail?: string) => [detail, props.shared && t("channels.shared_balance")].filter(Boolean).join("\n") || undefined;
+  const unlimited = () => props.accounts.some((one) => one.balance?.unlimited);
   return (
-    <If when={purses().length} else={<Label tone="faint" text={props.accounts.some((one) => one.balance?.unlimited) ? t("channels.unlimited") : "–"} tip={say(known()?.error) || note()} />}>
-      <Each of={purses().slice(0, 2)} key={(one) => one.currency}>{(one) => <Money sign={SIGN[one().currency] ?? `${one().currency} `} value={one().left} tone={one().low ? "yellow" : undefined} tip={note()} />}</Each>
+    <If when={purses().length} else={<If when={!props.hasWindows || unlimited() || known()}><Label tone="faint" text={unlimited() ? t("channels.unlimited") : "–"} tip={hint(say(known()?.error) || note())} /></If>}>
+      <Each of={purses().slice(0, 2)} key={(one) => one.currency}>{(one) => <Money sign={SIGN[one().currency] ?? `${one().currency} `} value={one().left} tone={one().low ? "yellow" : undefined} tip={hint(note())} />}</Each>
     </If>
   );
 }
