@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -37,6 +39,16 @@ const COMPACTED: &str = "event: response.output_item.done\n\
 data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"sealed\"}}\n\n\
 event: response.completed\n\
 data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":5}}}\n\n";
+
+const CREATED: &str = "event: response.created\n\
+data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_waiting\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+const ANSWER: &str = "event: response.created\n\
+data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_answer\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n\
+event: response.output_text.delta\n\
+data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n\
+event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_answer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_answer\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n";
+const KEEPALIVE: &str = "data: {\"type\":\"keepalive\"}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
 const NOTE: &str = "plain-note";
@@ -127,6 +139,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
                     } else if path.ends_with("/responses/compact") {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                    } else if path == "/early-answer/v1/responses" {
+                        *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.ends_with("/responses") {
                         // 不会压缩的上游当成普通对话回答。
                         let plain = body.windows(7).any(|w| w == br#""plain""#);
@@ -261,6 +276,7 @@ fn failover_stream_usage_and_restart() {
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);
+    api.set(&gateway, "/server/retry_delay_ms", &json!(1));
     // 管理页按预设登录时发的就是这种请求，以前一律被配置层拒掉。建完就删，不影响下面的选路。
     // 接下连接就断开。连没人听的端口，Windows 要重试约两秒才报错。
     let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("dead");
@@ -583,6 +599,138 @@ fn failover_stream_usage_and_restart() {
     let (status, received) = api.send("POST", &messages.replace("messages", "responses"), &headers, late);
     assert_eq!(status, 200);
     assert!(received.starts_with(b"event: "), "{}", String::from_utf8_lossy(&received));
+
+    for (field, value) in [
+        ("stream_header_after", 1),
+        ("stream_keepalive", 1),
+        ("stream_preamble_idle", 3),
+        ("stream_progress_timeout", 4),
+        ("max_same_channel_retries", 0),
+    ] {
+        api.set(&gateway, &format!("/server/{field}"), &json!(value));
+    }
+    let waiting = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("waiting upstream");
+    let waiting_addr = waiting.local_addr().expect("waiting address");
+    let release = Arc::new(Notify::new());
+    let close = release.clone();
+    let created_sent = Arc::new(AtomicBool::new(false));
+    let sent_created = created_sent.clone();
+    let waiting = api.rt.spawn(async move {
+        let mut cases = ["early-cut", "early-stall"].into_iter().peekable();
+        while cases.peek().is_some() {
+            let (socket, _) = waiting.accept().await.expect("waiting request");
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.expect("request line");
+            let request = std::mem::take(&mut line);
+            let mut length = None;
+            loop {
+                line.clear();
+                let read = socket.read_line(&mut line).await.expect("request headers");
+                assert_ne!(read, 0, "upstream request headers closed");
+                if line == "\r\n" {
+                    break;
+                }
+                let (key, value) = line.split_once(':').expect("request header");
+                if key.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().expect("content length"));
+                }
+            }
+            if request.starts_with("HEAD ") {
+                socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await.expect("reply to warmup");
+                continue;
+            }
+            let name = cases.next().expect("response case");
+            assert_eq!(request, format!("POST /{name}/v1/responses HTTP/1.1\r\n"));
+            let mut body = vec![0; length.expect("content length")];
+            socket.read_exact(&mut body).await.expect("request body");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{CREATED}\r\n",
+                CREATED.len()
+            );
+            socket.get_mut().write_all(head.as_bytes()).await.expect("write created");
+            sent_created.store(true, Ordering::Release);
+            close.notified().await;
+            if name == "early-cut" {
+                // 省略终止块，模拟上游回 200 后意外断开。
+                socket.get_mut().shutdown().await.expect("disconnect");
+            }
+        }
+    });
+    let channels = [
+        ("early-cut", format!("http://{waiting_addr}/early-cut/v1"), "early-retry-model"),
+        ("early-answer", format!("{mock}/early-answer/v1"), "early-retry-model"),
+        ("early-stall", format!("http://{waiting_addr}/early-stall/v1"), "early-stall-model"),
+    ].map(|(name, prefix, model)| {
+        let mut one = channel(prefix);
+        one["name"] = json!(name);
+        one["key"] = json!(format!("sk-{name}-fixture"));
+        one["discovery"]["models"] = json!([model]);
+        one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+        api.admin(&gateway, "POST", "/api/upstreams", one)
+    });
+    for model in ["early-retry-model", "early-stall-model"] {
+        let request = Request::builder().method(Method::POST).uri(responses.as_str())
+            .header("authorization", bearer.as_str())
+            .header("content-type", "application/json")
+            .header("user-agent", "codex-test")
+            .body(Bytes::from(json!({"model": model, "stream": true, "input": "hi"}).to_string()).into())
+            .expect("responses request");
+        api.rt.block_on(async {
+            let response = tokio::time::timeout(Duration::from_secs(2), api.client.request(request))
+                .await.expect("early response headers").expect("responses");
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["content-type"], "text/event-stream");
+            assert!(created_sent.swap(false, Ordering::AcqRel), "upstream did not send response.created first");
+            let mut body = response.into_body();
+            let ping = tokio::time::timeout(Duration::from_secs(1), body.frame())
+                .await.expect("early keepalive").expect("keepalive frame").expect("read keepalive");
+            assert_eq!(ping.into_data().expect("keepalive data"), KEEPALIVE.as_bytes());
+            if model == "early-retry-model" {
+                release.notify_one();
+            }
+            let bytes = tokio::time::timeout(Duration::from_secs(4), body.collect())
+                .await.expect("stream terminates").expect("read stream").to_bytes();
+            if model == "early-retry-model" {
+                assert_eq!(bytes, ANSWER.as_bytes());
+            } else {
+                let stream = std::str::from_utf8(&bytes).expect("SSE");
+                assert!(stream.starts_with(KEEPALIVE), "{stream}");
+                assert!(stream.contains("event: response.failed\n"), "{stream}");
+                release.notify_one();
+            }
+        });
+    }
+    api.rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), waiting).await })
+        .expect("upstream connections closed").expect("waiting upstream task");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let detail = loop {
+        let items = api.admin(&gateway, "GET", "/api/requests?model=early-retry-model", json!(null));
+        let records = items["items"].as_array().expect("requests");
+        if let [row] = records.as_slice() {
+            assert_eq!(row["attempts"], 2);
+            break api.admin(&gateway, "GET", &format!("/api/requests/{}", row["id"]), json!(null));
+        }
+        assert!(records.is_empty() && Instant::now() < deadline, "{items}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let tries = detail["tries"].as_array().expect("attempts");
+    assert_eq!(tries.len(), 2);
+    assert_eq!(tries[0]["channel_id"], channels[0]["id"]);
+    assert_eq!(tries[0]["status"], 200);
+    let reason = tries[0]["error"]["key"].as_str();
+    assert!(matches!(reason, Some("attempt.stream_broken" | "attempt.reply_closed")), "{detail}");
+    assert_eq!(tries[1]["channel_id"], channels[1]["id"]);
+    assert_eq!(tries[0]["account_id"], channels[0]["accounts"]["added"][0]);
+    assert_eq!(tries[1]["account_id"], channels[1]["accounts"]["added"][0]);
+    assert_ne!(tries[0]["account_id"], tries[1]["account_id"]);
+    assert_eq!(tries[1]["usage"]["output"], 1);
+    let failed_bill = &detail["bill"][0];
+    assert_eq!(failed_bill["seq"], 1);
+    assert_eq!(failed_bill["state"], "unknown", "{detail}");
+    assert_eq!(failed_bill.get("usd"), Some(&Value::Null), "{detail}");
+
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");
