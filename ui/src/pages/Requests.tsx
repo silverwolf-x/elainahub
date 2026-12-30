@@ -1,25 +1,26 @@
 import { t } from "nsh/i18n";
 import { cleanup, computed, effect, type JSX, signal, untracked, View, windowSize } from "nsh";
-import { firstOf, getState, getValues, inputOf, listen, online, rateOf } from "../api";
+import { firstOf, getState, getValues, inputOf, listen, online, paceOf, rateOf } from "../api";
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
 import { Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, keepOffset, Label, Mini, type Option, Pager, Popup, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, Shown, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
 import { Cached, card, columns, RESULT, short } from "./requests/cells";
+import { CostBreakdown, COST_FILTERS, costName } from "./requests/Cost";
 import { Detail } from "./requests/Detail";
-import { active, all, at, auto, busy, change, clear, custom, filtered, inside, jump, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, totals, turnTo, waiting } from "./requests/state";
+import { active, all, at, auto, busy, change, clear, custom, filtered, inside, jump, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, refreshCosts, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, totals, turnTo, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
-const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); }, get session() { return t("requests.session"); } };
+const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get cost_state() { return t("common.cost"); }, get session() { return t("requests.session"); } };
 /** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。没有按钮的条件筛上后显示成标签。 */
-const PICKS = ["channel", "model", "account", "result", "protocol", "transport", "effort", "key", "client"] as const;
-const TAGS = ["class", "unpriced", "session"] as const;
+const PICKS = ["channel", "model", "account", "result", "protocol", "transport", "effort", "key", "client", "cost_state"] as const;
+const TAGS = ["class", "session"] as const;
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", get text() { return t("requests.unset"); } }],
   protocol: PROTOCOLS.map((value) => ({ value, text: protocolPill(value).text })),
   class: [{ value: "compaction", get text() { return t("requests.compaction"); } }],
-  unpriced: [{ value: "1", get text() { return t("common.unpriced"); } }],
+  cost_state: COST_FILTERS.map((value) => ({ value, get text() { return costName(value); } })),
   transport: (["ws", "stream", "sync"] as const).map((value) => ({ value, get text() { return transportPill(value).text; } })),
   status: ["200", "400", "401", "402", "403", "404", "408", "429", "500", "502", "503", "504", "529"].map((value) => ({ value, text: value })),
   result: [{ value: "ok", get text() { return t("requests.ok"); } }, { value: "error", get text() { return t("requests.not_ok"); } }, ...(["empty", "canceled", "incomplete"] as const).map((value) => ({ value, get text() { return RESULT[value].text; } }))],
@@ -77,6 +78,7 @@ function Tally() {
   const usage = () => totals()?.usage;
   const rate = () => { const one = usage(); return one ? rateOf(one) : null; };
   const first = () => { const now = totals(); return now && firstOf(now); };
+  const speed = () => { const now = totals(); return now && paceOf(now); };
   const tokens = (n: number | undefined) => (n === undefined ? null : T.tokens(n));
   const compactions = () => [t("requests.compactions", { n: totals()?.compactions ?? 0 }), totals()?.compaction_cost_usd == null ? "" : T.money(totals()!.compaction_cost_usd!)].join(" ").trim();
   return (
@@ -86,16 +88,16 @@ function Tally() {
         <If when={totals()?.failed}>{(n) => <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(n())} tip={t("common.failed_n", { n: n() })} /></Tap>}</If>
       </Figure>
       <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.list_price")}>
-        <If when={totals()?.cost_unknown}>{(n) => <Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Mini icon="warn" tone="yellow" text={T.count(n())} tip={t("common.unpriced_n", { n: n() })} /></Tap>}</If>
-        <If when={totals()?.cost_partial}>{(n) => <Mini icon="warn" tone="yellow" text={`≈${T.count(n())}`} tip={t("requests.partial_n", { n: n() })} />}</If>
         <If when={totals()?.compactions}>{(n) => <Tap label={`${compactions()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={compactions()} /></Tap>}</If>
       </Figure>
+      <CostBreakdown counts={totals()?.cost_counts ?? {}} onPick={(state) => toggle("cost_state", state)} />
       <Figure name={t("common.input")} value={tokens(usage() && inputOf(usage()!))}>
         <If when={usage()?.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={usage()?.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If>
       </Figure>
       <Figure name={t("common.output")} value={tokens(usage()?.output)}><If when={usage()?.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Figure>
       <Figure name={t("common.cache_rate")} value={rate() === null ? null : T.percent(rate()!, 1)} tone={T.level.cache(rate())} tip={T.bands("cache")} />
       <Figure name={t("common.ttft")} value={first() == null ? null : T.duration(first()!)} tone={T.level.first(first())} tip={T.bands("first")} />
+      <Figure name={t("requests.speed")} value={speed() == null ? null : T.speed(speed()!)} tip={t("requests.speed_window")} />
       <Figure name={t("requests.avg_time")} value={totals()?.count ? T.duration(totals()!.duration_sum_ms / totals()!.count) : null} />
     </View>
   );
@@ -182,7 +184,8 @@ export function Requests() {
   cleanup(listen((event) => {
     if (!front()) return;
     if (event === "open" && phase() === "failed") { void reload(); void sum(); }
-    else if (event === "open" || event === "request" || event === "costs" || event === "totals") refresh();
+    else if (event === "costs") refreshCosts(kept.contentOffset.y);
+    else if (event === "open" || event === "request" || event === "totals") refresh();
   }));
   return (
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("requests.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { void reload(); void sum(); }} /></Empty>}>

@@ -1,0 +1,4 @@
+# https://docs.cloud.google.com/gemini/platform/models/migrate/openai/examples
+id = "vertex"
+name = "Google Vertex AI"
+auth_header = "bearer"

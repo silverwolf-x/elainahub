@@ -2,8 +2,12 @@
 //! 先读成中间表示（`ir`），再按目标协议写出。每个协议一个读取函数、一个写出函数。
 //!
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
-use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
+use std::borrow::Cow;
 
+use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
+
+mod aisdk;
 mod cache_marks;
 mod carry;
 mod chat;
@@ -12,6 +16,7 @@ mod flow;
 mod gemini;
 mod ir;
 mod json;
+mod logprobs;
 mod messages;
 mod models;
 mod names;
@@ -19,21 +24,25 @@ mod pairs;
 mod responses;
 mod search;
 mod signature;
+mod token_details;
 
 use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
 use ir::{Choice, Effort, Field, Losses, Part, Reasoning, Request};
 use json::Node;
 
 struct Settings {
+    ai_sdk: bool,
     signature: bool,
     reasoning_carry: bool,
     custom_tools: bool,
     cache_marks: bool,
     auto_cache: bool,
     loss_report: bool,
+    strict: bool,
     /// 只有原厂能执行的工具：拒绝整个请求，还是去掉它继续。
     drop_hosted: bool,
     claude_search: bool,
+    paid_search: bool,
     max_tokens: u64,
 }
 
@@ -42,14 +51,17 @@ impl Settings {
         let all = json::parse(text.as_bytes())?;
         let on = |key: &str| all.get(key).and_then(Node::as_bool).unwrap_or(true);
         Ok(Settings {
+            ai_sdk: on("ai_sdk"),
             signature: on("signature"),
             reasoning_carry: on("reasoning_carry"),
             custom_tools: on("custom_tools"),
             cache_marks: on("cache_marks"),
             auto_cache: on("auto_cache"),
             loss_report: on("loss_report"),
+            strict: all.get("strict").and_then(Node::as_bool) == Some(true),
             drop_hosted: all.str("hosted_tools") == Some("drop"),
             claude_search: all.get("claude_search").and_then(Node::as_bool) == Some(true),
+            paid_search: all.get("paid_search").and_then(Node::as_bool) == Some(true),
             max_tokens: all.get("max_tokens").and_then(Node::as_u64).unwrap_or(32_000),
         })
     }
@@ -168,10 +180,13 @@ struct Translate {
 
 struct Turn {
     client: u8,
+    upstream: u8,
     seed: u64,
     reader: Box<dyn Reader>,
     flow: Flow,
     report: bool,
+    streamed: usize,
+    strict: bool,
 }
 
 enum Convert {
@@ -187,24 +202,58 @@ impl Turn {
             return Ok(());
         }
         match kind {
-            event::SSE => match data.trim_ascii() {
-                b"" => {}
-                b"[DONE]" => {
-                    self.reader.done(flow);
-                    flow.finish();
+            event::SSE if flow.expects_logprobs() => return Err(logprobs::UNSUPPORTED.to_owned()),
+            event::SSE => {
+                self.streamed = self.streamed.saturating_add(data.len()).saturating_add(name.len()).saturating_add(1);
+                if self.streamed > 32 * 1024 * 1024 {
+                    return Err("Protocol conversion exceeds 32 MiB of stream events".into());
                 }
-                data => match json::parse(data) {
-                    Ok(node) => self.reader.event(name, &node, flow)?,
-                    Err(_) => flow.losses.add("event:(not JSON)"),
-                },
-            },
+                let ai_sdk = self.client == aisdk::CLIENT;
+                if ai_sdk && name == "error" {
+                    let parsed = json::parse(data.trim_ascii());
+                    let message = match &parsed {
+                        Ok(node) => Cow::Borrowed(
+                            node.get("error").and_then(|error| chat::error_reason(node, error))
+                                .or_else(|| chat::error_reason(node, node))
+                                .unwrap_or_default(),
+                        ),
+                        Err(_) => String::from_utf8_lossy(data),
+                    };
+                    flow.fail(if message.trim().is_empty() { chat::NO_ERROR_REASON } else { &message });
+                    return Ok(());
+                }
+                match data.trim_ascii() {
+                    b"" => {}
+                    b"[DONE]" if ai_sdk && !flow.started() => {
+                        return Err("The upstream sent an end marker before a Chat Completions event".into());
+                    }
+                    b"[DONE]" if self.upstream == protocol::CHAT => {
+                        self.reader.done(flow);
+                        flow.finish();
+                    }
+                    b"[DONE]" => {}
+                    data => match json::parse(data) {
+                        Ok(node) => self.reader.event(name, &node, flow)?,
+                        Err(error) if ai_sdk || matches!(self.upstream, protocol::RESPONSES | protocol::MESSAGES) => {
+                            return Err(error);
+                        }
+                        Err(_) => flow.losses.add("event:(not JSON)"),
+                    },
+                }
+            }
+            event::BODY if self.client == aisdk::CLIENT => return Err("Expected a Chat Completions event stream".into()),
             event::BODY => {
                 flow.whole(collector(self.client, Ids::new(self.seed)));
                 self.reader.body(&json::parse(data)?, flow)?;
+                if self.strict {
+                    refuse_losses(&flow.losses)?;
+                }
             }
             event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("The upstream disconnected")),
             // Chat 和 Gemini 的流没有单独的结束事件，断开前说过为什么停就算说完。
-            event::END if flow.stopped() || self.reader.settled() => {
+            event::END if matches!(self.upstream, protocol::CHAT | protocol::GEMINI)
+                && (flow.stopped() || self.reader.settled()) =>
+            {
                 self.reader.done(flow);
                 flow.finish();
             }
@@ -321,6 +370,12 @@ fn fit_media(
             context.lose(Field::Thinking);
         }
         let kind = match part {
+            Part::Refusal(_) if role != Role::Assistant => {
+                return Err("Only assistant messages can contain a refusal".to_owned());
+            }
+            Part::Refusal(_) if !matches!(target, protocol::CHAT | protocol::RESPONSES) => {
+                return Err("The target protocol cannot represent refusals in conversation history".to_owned());
+            }
             Part::Result(result) => {
                 if fit_media(&mut result.parts, context, target, Role::User, false)? {
                     changed = true;
@@ -340,6 +395,7 @@ fn fit_media(
                 let allowed = role == Role::User || role == Role::Assistant && target == protocol::GEMINI;
                 let mut decoded = None;
                 let fits = allowed && !empty && (media.image || match (target, &media.source) {
+                    (protocol::CHAT, _) if av == Some("audio") => media.chat_audio_format().is_some(),
                     (protocol::CHAT, Source::Url(..)) => av == Some("video"),
                     (protocol::RESPONSES | protocol::MESSAGES, _) if av.is_some() => false,
                     (protocol::MESSAGES, Source::Data { mime, data }) if mime != "application/pdf" => {
@@ -393,9 +449,7 @@ fn fit_media(
 fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
     let search = request.search.as_ref();
     let gone = match &request.tool_choice {
-        Some(Choice::Tool(name)) => {
-            !request.tools.iter().any(|tool| tool.name == *name) && !search.is_some_and(|s| s.name == *name)
-        }
+        Some(Choice::Tool(name)) => !request.tools.iter().any(|tool| tool.name == *name),
         Some(Choice::Required) => request.tools.is_empty() && search.is_none(),
         _ => false,
     };
@@ -470,6 +524,13 @@ fn report(losses: &mut Losses, on: bool, out: &Out) {
     losses.told = losses.list.len();
 }
 
+fn refuse_losses(losses: &Losses) -> Result<(), String> {
+    if losses.list.is_empty() {
+        return Ok(());
+    }
+    Err(elaina_plugin::said!("strict_loss", fields = losses.list.join(", ")).to_string())
+}
+
 impl Plugin for Translate {
     const HOOKS: u32 = hook::CONVERT | hook::RECORD;
     type Convert = Convert;
@@ -498,7 +559,46 @@ impl Plugin for Translate {
     /// 时间和空间 O(正文字节数)：解析一次，写一次。
     fn convert_open(&self, view: &ConvertView<'_>, out: &Out) -> Result<Convert, String> {
         let settings = self.settings.get();
-        let body = json::parse(view.body.bytes().unwrap_or_default())?;
+        if view.request.path.text() == Some("/ai-sdk") {
+            if !settings.ai_sdk || view.to != protocol::CHAT {
+                return Err(elaina_plugin::said!("aisdk_disabled").to_string());
+            }
+            let model = view.model.text().unwrap_or_default();
+            let mut losses = Losses::default();
+            let body = aisdk::request(view.body.bytes().unwrap_or_default(), model, &mut losses)?;
+            out.bytes(&body);
+            report(&mut losses, settings.loss_report, out);
+            let seed = seed(view.request.id);
+            let flow = Flow::new(
+                Setup {
+                    seed,
+                    client: aisdk::CLIENT,
+                    upstream: protocol::CHAT,
+                    vendor: String::new(),
+                    model: model.to_owned(),
+                    names: names::Names::default(),
+                    logprobs: false,
+                    keep_seals: false,
+                    carry: settings.reasoning_carry,
+                    losses,
+                    hide: false,
+                },
+                Box::new(aisdk::Client::new(Ids::new(seed))),
+            );
+            let turn = Turn {
+                client: aisdk::CLIENT,
+                upstream: protocol::CHAT,
+                seed,
+                reader: reader(protocol::CHAT),
+                flow,
+                report: settings.loss_report,
+                streamed: 0,
+                strict: false,
+            };
+            return Ok(Convert::Turn(Box::new(turn)));
+        }
+        let input = view.body.bytes().unwrap_or_default();
+        let body = json::parse(input)?;
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
             .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;
         let (client, upstream) = (view.from, view.to);
@@ -519,11 +619,30 @@ impl Plugin for Translate {
             sent: None,
         };
         if client == upstream {
+            if client == protocol::CHAT {
+                let clean = chat::native_request(&body, &mut context);
+                out.bytes(clean.as_deref().map_or(input, str::as_bytes));
+                if let Some(word) = context.sent {
+                    out.effort(word);
+                }
+                return Ok(Convert::Same(client));
+            }
             let Context { model, vendor, mut losses, .. } = context;
             let clean = signature::scrub(body.raw, &body, client, model, &vendor, &mut losses);
             out.bytes(clean.as_bytes());
             report(&mut losses, settings.loss_report, out);
             return Ok(Convert::Same(client));
+        }
+        let audio = |list: &[Node<'_>]| list.iter().any(|mode| mode.text().is_some_and(|mode| mode.eq_ignore_ascii_case("audio")));
+        let audio_output = match client {
+            protocol::CHAT => body.get("audio").is_some() || audio(body.list("modalities")),
+            protocol::GEMINI => ["generationConfig", "generation_config"].iter().filter_map(|key| body.get(key)).any(|config| {
+                audio(config.list("responseModalities")) || audio(config.list("response_modalities"))
+            }),
+            _ => false,
+        };
+        if audio_output {
+            return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
         }
         let mut request = match client {
             protocol::RESPONSES => responses::read(body, &mut context),
@@ -531,14 +650,17 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
+        if request.logprobs.is_some() && (context.stream || !logprobs::supported(client, upstream)) {
+            return Err(logprobs::UNSUPPORTED.to_owned());
+        }
         signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
-        search::settle(&mut request, &mut context, upstream)?;
         let safe_tail = fit_input(&mut request, &mut context, upstream)?;
         if context.about.wire & about::NO_SAMPLING != 0 {
             drop_sampling(&mut request, &mut context);
         }
         let names = names::apply(&mut request, upstream)?;
+        search::settle(&mut request, &mut context, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);
         // 要在去掉断点之前看客户端标没标。`auto_cache` 怪癖是网关在上游拒绝这个字段后重试时加的。
@@ -564,7 +686,12 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::write(&request, &mut context, &mut text),
             _ => chat::write(&request, &mut context, &mut text),
         }
-        out.put(elaina_plugin::op::BYTES, u64::from(auto), text.as_str().into(), elaina_plugin::Str::NONE);
+        if settings.strict {
+            refuse_losses(&context.losses)?;
+        }
+        let cache = if auto { AUTO_CACHE } else { 0 };
+        let search = if request.search.is_some() { NO_REPLAY } else { 0 };
+        out.put(elaina_plugin::op::BYTES, cache | search, text.as_str().into(), elaina_plugin::Str::NONE);
         let Context { model, vendor, mut losses, sent, .. } = context;
         if let Some(word) = sent {
             out.effort(word);
@@ -579,6 +706,7 @@ impl Plugin for Translate {
                 vendor,
                 model: model.to_owned(),
                 names,
+                logprobs: request.logprobs.is_some(),
                 keep_seals: settings.signature,
                 carry: settings.reasoning_carry,
                 losses,
@@ -590,7 +718,16 @@ impl Plugin for Translate {
                 _ => writer(client, Ids::new(seed), request.usage_chunk),
             },
         );
-        let turn = Turn { client, seed, reader: reader(upstream), flow, report: settings.loss_report };
+        let turn = Turn {
+            client,
+            upstream,
+            seed,
+            reader: reader(upstream),
+            flow,
+            report: settings.loss_report,
+            streamed: 0,
+            strict: settings.strict,
+        };
         Ok(Convert::Turn(Box::new(turn)))
     }
 

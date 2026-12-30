@@ -1,0 +1,9 @@
+# https://www.modelscope.cn/docs/model-service/API-Inference/intro
+id = "modelscope"
+name = { zh = "魔搭 ModelScope", en = "ModelScope" }
+base_url = "https://api-inference.modelscope.cn"
+hosts = ["api-inference.modelscope.cn"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://api-inference.modelscope.cn/v1"

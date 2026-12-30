@@ -1,12 +1,12 @@
 //! OpenAI Responses，Codex 用的协议。
 //! 移植自 pansy `proto/responses.rs`（MIT，提交 2c32011）。自定义工具的输入改成边到边写，
 //! 补了 MCP 工具分组、工具返回的图片、结构化输出和丢失报告。
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url, now};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, SearchStatus, Writer as Write, data_url, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, joined, push, source_of, write_url,
@@ -14,7 +14,7 @@ use crate::ir::{
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::{Name, qualified};
 use crate::search::{self, Search};
-use crate::{Context, chat, custom_tools, messages, models, signature};
+use crate::{Context, chat, custom_tools, logprobs, messages, models, signature};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -23,13 +23,21 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             return Err(elaina_plugin::said!("stored_chat", key = key).to_string());
         }
     }
-    body.skip(&["model", "stream", "stream_options", "include", "store"]);
+    body.skip(&["model", "stream", "stream_options", "store"]);
+    let include_scores = match body.take("include").map(|field| field.kind) {
+        Some(Kind::List(fields)) => fields.iter().any(|field| field.text() == Some(logprobs::INCLUDE)),
+        None => false,
+        _ => return Err("Responses include must be an array".to_owned()),
+    };
+    let top = body.take("top_logprobs").as_ref().map(logprobs::count).transpose()?;
+    let tool_limit = body.take("max_tool_calls").as_ref().map(search::limit).transpose()?;
     let mut request = Request {
         max_tokens: body.take("max_output_tokens").and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
         top_p: body.take("top_p").map(|n| n.raw),
         parallel: body.take("parallel_tool_calls").and_then(|n| n.as_bool()),
         tier: body.text("service_tier"),
+        logprobs: top.or_else(|| include_scores.then_some(0)),
         ..Request::default()
     };
     request.cache_key = body.text("prompt_cache_key");
@@ -61,7 +69,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("text.", text);
     }
     // 历史里搜出来的工具接在后面，声明过的次序不变。
-    read_tools(body.list("tools"), &mut request, context)?;
+    read_tools(body.list("tools"), &mut request, context, "tools")?;
+    if let Some(limit) = tool_limit {
+        if let Some(search) = &mut request.search {
+            search.max_uses = Some(search.max_uses.map_or(limit, |per_tool| per_tool.min(limit)));
+        } else {
+            context.losses.add("max_tool_calls");
+        }
+    }
     match body.take("input").map(|n| n.kind) {
         Some(Kind::Text(text)) => push(&mut request.messages, Role::User, vec![Part::Text(Block::new(text))]),
         Some(Kind::List(items)) => {
@@ -74,20 +89,22 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     // 同一个工具会被搜出来好几次。
     let mut seen = HashSet::new();
     request.tools.retain(|tool| seen.insert((tool.namespace.clone(), tool.name.clone())));
-    request.tool_choice = body.take("tool_choice").and_then(|node| chat::allowed(node, &mut request));
+    request.tool_choice = body.take("tool_choice").map(|node| chat::allowed(node, &mut request)).transpose()?.flatten();
     context.losses.rest("", body);
     Ok(request)
 }
 
-fn read_tools<'a>(tools: Vec<Node<'a>>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
+fn read_tools<'a>(
+    tools: Vec<Node<'a>>, request: &mut Request<'a>, context: &mut Context<'_>, path: &str,
+) -> Result<(), String> {
     for mut tool in tools.into_iter().filter_map(Node::into_fields) {
         if tool.0.iter().any(|(k, v)| k == "type" && v.text() == Some("namespace")) {
             let space = tool.text("name").unwrap_or_default();
             for inner in tool.list("tools").into_iter().filter_map(Node::into_fields) {
-                read_tool(inner, Some(space.clone()), request, context)?;
+                read_tool(inner, Some(space.clone()), request, context, path)?;
             }
         } else {
-            read_tool(tool, None, request, context)?;
+            read_tool(tool, None, request, context, path)?;
         }
     }
     Ok(())
@@ -98,11 +115,18 @@ fn read_tool<'a>(
     namespace: Option<Text<'a>>,
     request: &mut Request<'a>,
     context: &mut Context<'_>,
+    path: &str,
 ) -> Result<(), String> {
     let kind = tool.text("type").unwrap_or_default();
-    // `web_search`、`web_search_preview` 和带日期的版本。
-    if kind.starts_with("web_search") {
-        return Search::read(request, kind, tool, &mut context.losses);
+    if kind == "web_search" || kind.starts_with("web_search_") {
+        if path != "tools" || namespace.is_some() {
+            context.losses.add(&format!("{path}[].{kind}"));
+            return Ok(());
+        }
+        if search::responses_kind(&kind) {
+            return Search::read(request, tool, &mut context.losses);
+        }
+        return Err(elaina_plugin::said!("search_version", kind = kind.as_ref()).to_string());
     }
     let form = Form::of_tool(&kind, &tool).filter(|f| *f == Form::Function || context.settings.custom_tools);
     let Some(form) = form else {
@@ -141,7 +165,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
     let (role, parts) = match &*kind {
         "message" => {
             let role = item.text("role").unwrap_or_default();
-            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context));
+            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context))?;
             match &*role {
                 "system" => (Role::System, parts),
                 "developer" => (Role::Developer, parts),
@@ -206,7 +230,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
                 // 每条命令的 stdout、stderr 和退出码。
                 Some(Node { raw, .. }) if kind == "shell_call_output" => vec![Part::Text(Block::new(raw))],
-                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context)),
+                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context))?,
                 None if kind == "apply_patch_call_output" => {
                     vec![Part::Text(Block::new(status.clone().unwrap_or("completed".into())))]
                 }
@@ -225,7 +249,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         // 搜到的工具从这一轮起可以用。
         "tool_search_output" => {
             let from = request.tools.len();
-            read_tools(item.list("tools"), request, context)?;
+            read_tools(item.list("tools"), request, context, "input[].tools")?;
             let names: Vec<Text<'a>> = request.tools[from..]
                 .iter()
                 .map(|tool| qualified(tool.namespace.as_deref(), tool.name.clone()))
@@ -238,7 +262,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         }
         // Codex 对有的模型把工具放在这里，不放在 tools 里。
         "additional_tools" => {
-            read_tools(item.list("tools"), request, context)?;
+            read_tools(item.list("tools"), request, context, "input[].tools")?;
             item.skip(&["role"]);
             (Role::User, Vec::new())
         }
@@ -260,7 +284,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         }
         "web_search_call" => {
             let action = item.take("action");
-            let text = search::call_history(action.as_ref());
+            let text = search::call_history(action.as_ref(), status.as_deref());
             (Role::Assistant, vec![Part::Text(Block::new(text))])
         }
         "compaction" | "compaction_summary" | "context_compaction" => {
@@ -286,7 +310,7 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     fields.skip(&["annotations", "logprobs"]);
     let part = match &*kind {
         "input_text" | "output_text" | "text" => Part::Text(Block::new(fields.text("text").filter(|t| !t.is_empty())?)),
-        "refusal" => Part::Text(Block::new(fields.text("refusal")?)),
+        "refusal" => Part::Refusal(Block::new(fields.text("refusal")?)),
         "input_image" | "output_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
             let source = source_of(fields.text("image_url")?);
             Part::Media(Media { seal: None, image: true, source, name: None, detail: fields.text("detail"), cache: None })
@@ -330,6 +354,10 @@ fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
             o.str("type", kind);
             o.str("text", &block.text);
         }),
+        Part::Refusal(block) => list.object(|o| {
+            o.str("type", "refusal");
+            o.str("refusal", &block.text);
+        }),
         Part::Media(media) => write_media(list, media),
         _ => {}
     }
@@ -338,12 +366,12 @@ fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
 fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
     let role = message.role.name();
     let kind = if message.role == Role::Assistant { "output_text" } else { "input_text" };
-    let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Media(_));
+    let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Refusal(_) | Part::Media(_));
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
         match &group[0] {
             Part::Missing(_) => unreachable!("fit_media"),
-            Part::Text(_) | Part::Media(_) => list.object(|o| {
+            Part::Text(_) | Part::Refusal(_) | Part::Media(_) => list.object(|o| {
                 o.str("type", "message");
                 o.str("role", role);
                 o.list("content", |l| group.iter().for_each(|p| write_content(l, p, kind)));
@@ -427,7 +455,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         });
         if !request.tools.is_empty() || request.search.is_some() {
             if let Some(limit) = request.search.as_ref().and_then(|s| s.max_uses) {
-                o.raw("max_tool_calls", limit);
+                o.put("max_tool_calls", limit);
             }
             o.list("tools", |l| {
                 for tool in &request.tools {
@@ -449,12 +477,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
             });
             match &request.tool_choice {
-                Some(Choice::Tool(name))
-                    if request.search.as_ref().is_some_and(|s| s.name == *name)
-                        && !request.tools.iter().any(|t| t.name == *name) =>
-                {
-                    o.object("tool_choice", |o| o.str("type", "web_search"));
-                }
+                Some(Choice::Search) => o.object("tool_choice", |o| o.str("type", "web_search")),
                 Some(Choice::Tool(name)) => o.object("tool_choice", |o| {
                     o.str("type", "function");
                     o.str("name", name);
@@ -507,13 +530,19 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         // 搜索结果的链接需要显式请求。
         let sources = request.search.is_some();
-        if sealed || sources {
+        if let Some(top) = request.logprobs {
+            o.put("top_logprobs", top);
+        }
+        if sealed || sources || request.logprobs.is_some() {
             o.list("include", |l| {
                 if sealed {
                     l.str("reasoning.encrypted_content");
                 }
                 if sources {
                     l.str("web_search_call.action.sources");
+                }
+                if request.logprobs.is_some() {
+                    l.str(logprobs::INCLUDE);
                 }
             });
         }
@@ -551,6 +580,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         cache_read: nested(["input_tokens_details", "cached_tokens"]),
         cache_write: nested(["input_tokens_details", "cache_write_tokens"]),
         reasoning: nested(["output_tokens_details", "reasoning_tokens"]),
+        ..Usage::default()
     }
 }
 
@@ -573,34 +603,141 @@ fn broken<'a>(response: &'a Node<'_>) -> Option<&'a str> {
     Some(response.at(&["error", "message"]).and_then(Node::text).unwrap_or(otherwise))
 }
 
+const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct Arguments {
+    text: String,
+    item_id: Option<String>,
+    call_id: String,
+    name: String,
+    opened: bool,
+    final_value: bool,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Thought {
+    parts: u32,
+    queued: bool,
+    done: bool,
+    saw_delta: bool,
+    held: String,
+    initial_seal: Option<String>,
+    final_seal: Option<String>,
+}
+
 /// 读 Responses 上游的响应。
 #[derive(Default)]
 pub struct Upstream {
-    /// 已经有增量的输出项。没有增量的，在它结束时一次补上。
-    seen: HashSet<u64>,
-    /// 上游发过输出项事件。
-    listed: bool,
-    /// 有的上游只在推理项开头给密文。
-    sealed: Option<String>,
-    /// 每个调用已经收到多少字节参数。
-    sent: Vec<(u64, usize)>,
-    /// 开头没给工具名、等结束事件补的输出项。
-    nameless: Vec<u64>,
-    /// 当前推理项里有几段摘要。
-    parts: u32,
-    /// 正在往外写的推理项。
-    active: Option<u64>,
-    /// 和它交错到达的别的推理项：编号、攒下的文字、已经结束时它的密文。
-    held: Vec<(u64, String, Option<String>)>,
+    arguments: HashMap<u64, Arguments>,
+    tool_slots: HashMap<String, u64>,
+    argument_bytes: usize,
+    thoughts: HashMap<u64, Thought>,
+    thought_order: VecDeque<u64>,
     /// 上游做过的联网搜索。
     searches: search::Found,
-    /// 中转可能漏写或错写增量编号，不能只靠编号判断正文是否已发。
-    streaming_text: bool,
+    text: HashMap<(u64, u64), String>,
     added: (u64, u64),
     current_text: Option<(u64, u64)>,
 }
 
 impl Upstream {
+    fn call_slot(&mut self, index: Option<u64>, item_id: Option<&str>) -> Result<u64, String> {
+        let item_id = item_id.filter(|id| !id.is_empty());
+        let known = item_id.and_then(|id| self.tool_slots.get(id)).copied();
+        let index = index.or(known).unwrap_or(self.added.0);
+        if known.is_some_and(|slot| slot != index) {
+            return Err("The Responses tool item changed its output index".into());
+        }
+        if let Some(id) = item_id {
+            let call = self.arguments.entry(index).or_default();
+            match call.item_id.as_deref() {
+                Some(old) if old != id => return Err("The Responses output index refers to two tool items".into()),
+                None => {
+                    call.item_id = Some(id.to_owned());
+                    self.tool_slots.insert(id.to_owned(), index);
+                }
+                _ => {}
+            }
+        }
+        Ok(index)
+    }
+
+    fn arguments(&mut self, index: u64, text: &str, snapshot: bool, flow: &mut Flow) -> Result<(), String> {
+        let call = self.arguments.entry(index).or_default();
+        let suffix = if snapshot {
+            text.strip_prefix(&call.text[..])
+                .ok_or("The final Responses tool arguments differ from the deltas")?
+        } else {
+            text
+        };
+        if !suffix.is_empty() && (call.closed || call.final_value) {
+            return Err("The Responses tool arguments changed after their final value".into());
+        }
+        self.argument_bytes += suffix.len();
+        if self.argument_bytes > MAX_ARGUMENT_BYTES {
+            return Err("Responses tool arguments exceed 1 MiB per response".into());
+        }
+        if call.opened {
+            flow.args(index, suffix)?;
+        }
+        call.text.push_str(suffix);
+        call.final_value |= snapshot;
+        Ok(())
+    }
+
+    fn open_call(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        let call = self.arguments.entry(index).or_default();
+        for (field, slot) in [("call_id", &mut call.call_id), ("name", &mut call.name)] {
+            if let Some(value) = item.str(field).filter(|value| !value.is_empty()) {
+                if !slot.is_empty() && slot.as_str() != value {
+                    return Err(format!("The Responses tool call changed its {field}"));
+                }
+                value.clone_into(slot);
+            }
+        }
+        if !call.opened && !call.name.is_empty() && !call.call_id.is_empty() {
+            flow.call(index, &call.call_id, &call.name);
+            flow.args(index, &call.text)?;
+            call.opened = true;
+        }
+        Ok(())
+    }
+
+    fn close_call(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        self.open_call(index, item, flow)?;
+        if let Some(args) = item.str("arguments") {
+            self.arguments(index, args, true, flow)?;
+        }
+        let call = self.arguments.get_mut(&index).ok_or("Missing Responses tool call")?;
+        if !call.opened {
+            return Err("The Responses tool call is missing its name or call ID".into());
+        }
+        if !std::mem::replace(&mut call.closed, true) {
+            flow.call_end(index);
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, key: (u64, u64), text: &str, snapshot: bool, flow: &mut Flow) -> Result<(), String> {
+        let sent = self.text.entry(key).or_default();
+        let suffix = if snapshot {
+            text.strip_prefix(&sent[..]).ok_or("The final Responses text differs from the deltas")?
+        } else {
+            text
+        };
+        if !suffix.is_empty() {
+            if self.current_text != Some(key) {
+                self.current_text = Some(key);
+                flow.text_boundary();
+            }
+            flow.text(suffix);
+            sent.push_str(suffix);
+        }
+        Ok(())
+    }
+
     // 快照仅能给仍在写的正文块补引用。平均时间和空间 O(引用总长)。
     fn annotations(&mut self, key: (u64, u64), part: &Node<'_>, flow: &mut Flow) {
         for annotation in part.list("annotations") {
@@ -613,99 +750,120 @@ impl Upstream {
 
     /// 一个完整的输出项。
     fn item(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        let streamed = self.seen.contains(&index);
         match item.str("type").unwrap_or_default() {
             "message" => {
-                let emitted = std::mem::take(&mut self.streaming_text) || streamed;
                 for (at, part) in (0..).zip(item.list("content")) {
-                    if !emitted {
-                        self.current_text = Some((index, at));
+                    let key = (index, at);
+                    let text = part.str("text").or(part.str("refusal"));
+                    if flow.is_complete_body() {
+                        if part.str("type") == Some("refusal") {
+                            self.current_text = None;
+                            flow.refusal(part.get("refusal").and_then(Node::text).ok_or("Responses refusal part has no refusal string")?);
+                            continue;
+                        }
+                        let text = text.unwrap_or_default();
+                        flow.logprobs(part.get("logprobs"), !text.is_empty())?;
+                        self.current_text = Some(key);
                         flow.text_boundary();
-                        flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                        flow.text(text);
+                    } else if let Some(text) = text {
+                        self.text(key, text, true, flow)?;
                     }
-                    self.annotations((index, at), part, flow);
+                    self.annotations(key, part, flow);
                 }
             }
             "web_search_call" => self.searches.item(item, flow),
+            "image_generation_call" if flow.is_complete_body() => {
+                let data = item.str("result").filter(|_| matches!(item.str("status"), None | Some("completed")))
+                    .ok_or_else(|| item.at(&["error", "message"]).and_then(Node::text)
+                        .unwrap_or("Responses did not return a completed image").to_owned())?;
+                let mime = image_mime(data).ok_or("Responses returned an unknown image format")?;
+                flow.image(&format!("data:{mime};base64,{data}"))?;
+            }
             "reasoning" => {
-                if !streamed {
+                let thought = self.thoughts.entry(index).or_default();
+                if thought.done || thought.final_seal.is_some() {
+                    return Ok(());
+                }
+                if !thought.saw_delta {
                     for (at, part) in item.list("summary").iter().chain(item.list("content")).enumerate() {
                         if at > 0 {
-                            flow.thinking("\n\n");
+                            self.thought(index, "\n\n", flow)?;
                         }
-                        flow.thinking(part.str("text").unwrap_or_default());
+                        self.thought(index, part.str("text").unwrap_or_default(), flow)?;
                     }
                 }
-                let opened = self.sealed.take().unwrap_or_default();
-                let seal = item.str("encrypted_content").filter(|s| !s.is_empty()).unwrap_or(&opened);
-                self.sealed_off(index, seal, flow);
+                self.sealed_off(index, item.str("encrypted_content").filter(|s| !s.is_empty()), flow);
             }
-            "function_call" => {
-                let args = item.str("arguments").unwrap_or_default();
-                if let Some(at) = self.nameless.iter().position(|held| *held == index) {
-                    self.nameless.remove(at);
-                    let id = item.str("call_id").unwrap_or_default();
-                    flow.call(index, id, item.str("name").unwrap_or_default());
-                    flow.args(index, args)?;
-                } else if !streamed {
-                    flow.args(index, args)?;
-                } else if flow.partial(index) {
-                    // 增量漏了后半截的，用完整值补上。
-                    let sent = self.sent.iter().rfind(|(i, _)| *i == index).map_or(0, |(_, n)| *n);
-                    flow.args(index, args.get(sent..).unwrap_or_default())?;
-                }
-                flow.call_end(index);
-            }
+            "function_call" => self.close_call(index, item, flow)?,
             kind => flow.losses.add(&format!("response.output[].{kind}")),
         }
         Ok(())
     }
 
-    /// 推理按项分开，签名配给自己那项（同 AxonHub）。时间 O(事件长度 + 交错的项数)，空间是交错那几项的文字。
-    fn thought(&mut self, index: u64, text: &str, flow: &mut Flow) {
-        if *self.active.get_or_insert(index) == index {
-            return flow.thinking(text);
+    fn thought(&mut self, index: u64, text: &str, flow: &mut Flow) -> Result<(), String> {
+        let thought = self.thoughts.entry(index).or_default();
+        if thought.done || thought.final_seal.is_some() {
+            return Err("A Responses reasoning item received text after it finished".into());
         }
-        match self.held.iter_mut().find(|h| h.0 == index) {
-            Some(held) => held.1.push_str(text),
-            None => self.held.push((index, text.to_owned(), None)),
+        if !std::mem::replace(&mut thought.queued, true) {
+            self.thought_order.push_back(index);
+        }
+        if self.thought_order.front() == Some(&index) {
+            flow.thinking(text);
+        } else {
+            thought.held.push_str(text);
+        }
+        Ok(())
+    }
+
+    fn sealed_off(&mut self, index: u64, seal: Option<&str>, flow: &mut Flow) {
+        let thought = self.thoughts.entry(index).or_default();
+        if !std::mem::replace(&mut thought.queued, true) {
+            self.thought_order.push_back(index);
+        }
+        thought.final_seal = Some(seal.map(str::to_owned).or_else(|| thought.initial_seal.take()).unwrap_or_default());
+        while let Some(index) = self.thought_order.front() {
+            let thought = self.thoughts.get_mut(index).expect("the queue only contains known reasoning items");
+            if !thought.held.is_empty() {
+                flow.thinking(&std::mem::take(&mut thought.held));
+            }
+            let Some(seal) = thought.final_seal.take() else { break };
+            flow.seal(&seal, false);
+            thought.done = true;
+            self.thought_order.pop_front();
         }
     }
 
-    /// 一项推理结束。不是正在写的那项就先记下密文，轮到它再封。
-    fn sealed_off(&mut self, index: u64, seal: &str, flow: &mut Flow) {
-        if self.active.is_some_and(|a| a != index) {
-            match self.held.iter_mut().find(|h| h.0 == index) {
-                Some(held) => held.2 = Some(seal.to_owned()),
-                None => self.held.push((index, String::new(), Some(seal.to_owned()))),
-            }
-            return;
-        }
-        flow.seal(seal, false);
-        self.active = None;
-        while self.active.is_none() && !self.held.is_empty() {
-            let (next, text, seal) = self.held.remove(0);
-            flow.thinking(&text);
-            match seal {
-                Some(seal) => flow.seal(&seal, false),
-                None => self.active = Some(next),
-            }
-        }
-    }
-
-    fn open(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) {
+    fn open(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         match item.str("type") {
-            Some("function_call") if item.str("name").is_none() => self.nameless.push(index),
             Some("function_call") => {
-                flow.call(index, item.str("call_id").unwrap_or_default(), item.str("name").unwrap_or_default());
+                self.call_slot(Some(index), item.str("id"))?;
+                self.open_call(index, item, flow)?;
+                if let Some(args) = item.str("arguments") {
+                    self.arguments(index, args, false, flow)?;
+                }
             }
             Some("web_search_call") => self.searches.item(item, flow),
             Some("reasoning") => {
-                self.parts = 0;
-                self.sealed = item.str("encrypted_content").map(str::to_owned);
+                self.thoughts.entry(index).or_default().initial_seal = item.str("encrypted_content").map(str::to_owned);
             }
             _ => {}
         }
+        Ok(())
+    }
+}
+
+fn image_mime(base64: &str) -> Option<&'static str> {
+    let bytes = messages::decoded_bytes(base64.get(..16)?)?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|tag| tag == b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
     }
 }
 
@@ -718,13 +876,9 @@ fn cite(annotation: &Node<'_>, flow: &mut Flow) {
 }
 
 impl Reader for Upstream {
-    // 只发 `[DONE]` 不发结束事件的上游。
-    fn done(&mut self, flow: &mut Flow) {
-        self.searches.flush(flow);
-    }
-
     fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        let index = data.number("output_index");
+        let given_index = data.get("output_index").and_then(Node::as_u64);
+        let index = given_index.unwrap_or(self.added.0);
         let delta = data.str("delta").unwrap_or_default();
         // 走 WebSocket 时有的上游报错不写类型。
         let untyped = if name.is_empty() && data.get("error").is_some() { "error" } else { name };
@@ -735,10 +889,9 @@ impl Reader for Upstream {
                 flow.start(of("id"), of("model"));
             }
             "response.output_item.added" => {
-                self.listed = true;
                 self.added = (index, 0);
                 if let Some(item) = data.get("item") {
-                    self.open(index, item, flow);
+                    self.open(index, item, flow)?;
                 }
             }
             "response.content_part.added" => {
@@ -752,18 +905,20 @@ impl Reader for Upstream {
                     self.annotations((index, data.number("content_index")), part, flow);
                 }
             }
-            "response.output_text.delta" | "response.refusal.delta" => {
+            kind @ ("response.output_text.delta" | "response.refusal.delta" | "response.output_text.done" | "response.refusal.done") => {
                 let key = (
                     data.get("output_index").and_then(Node::as_u64).unwrap_or(self.added.0),
                     data.get("content_index").and_then(Node::as_u64).unwrap_or(self.added.1),
                 );
-                self.streaming_text = true;
-                self.seen.insert(key.0);
-                if self.current_text != Some(key) {
-                    self.current_text = Some(key);
-                    flow.text_boundary();
+                match kind {
+                    "response.output_text.done" => {
+                        if let Some(text) = data.str("text") { self.text(key, text, true, flow)?; }
+                    }
+                    "response.refusal.done" => {
+                        if let Some(text) = data.str("refusal") { self.text(key, text, true, flow)?; }
+                    }
+                    _ => self.text(key, delta, false, flow)?,
                 }
-                flow.text(delta);
             }
             "response.output_text.annotation.added" => {
                 if let Some(annotation) = data.get("annotation") {
@@ -772,81 +927,70 @@ impl Reader for Upstream {
                 }
             }
             "response.reasoning_summary_part.added" => {
-                if self.parts > 0 {
-                    flow.thinking("\n\n");
+                let thought = self.thoughts.entry(index).or_default();
+                thought.parts += 1;
+                if thought.parts > 1 {
+                    self.thought(index, "\n\n", flow)?;
                 }
-                self.parts += 1;
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.seen.insert(index);
-                self.thought(index, delta, flow);
+                self.thought(index, delta, flow)?;
+                self.thoughts.entry(index).or_default().saw_delta = true;
             }
             // 上游没发增量、也可能不发 `output_item.done`：参数只在这里。
             "response.function_call_arguments.done" => {
-                if !self.nameless.contains(&index) {
-                    let sent = self.sent.iter().rfind(|(i, _)| *i == index).map(|(_, n)| *n);
-                    if sent.is_none() || flow.partial(index) {
-                        let args = data.str("arguments").unwrap_or_default();
-                        let rest = args.get(sent.unwrap_or(0)..).unwrap_or_default();
-                        self.seen.insert(index);
-                        self.sent.push((index, args.len()));
-                        flow.args(index, rest)?;
-                    }
-                }
+                let index = self.call_slot(given_index, data.str("item_id"))?;
+                self.open_call(index, data, flow)?;
+                let args = data.str("arguments").ok_or("Missing final Responses tool arguments")?;
+                self.arguments(index, args, true, flow)?;
             }
             "response.function_call_arguments.delta" => {
-                // 名字没到的调用还没开，结束事件里有完整参数。
-                if !self.nameless.contains(&index) {
-                    self.seen.insert(index);
-                    match self.sent.iter_mut().rfind(|(i, _)| *i == index) {
-                        Some((_, n)) => *n += delta.len(),
-                        None => self.sent.push((index, delta.len())),
-                    }
-                    flow.args(index, delta)?;
-                }
+                let index = self.call_slot(given_index, data.str("item_id"))?;
+                self.arguments(index, delta, false, flow)?;
             }
             "response.output_item.done" => {
-                self.listed = true;
                 if let Some(item) = data.get("item") {
+                    let index = if item.str("type") == Some("function_call") {
+                        self.call_slot(given_index, item.str("id"))?
+                    } else {
+                        index
+                    };
                     self.item(index, item, flow)?;
-                    if item.str("type") == Some("message") {
-                        self.seen.insert(index);
-                    }
                 }
             }
             "response.completed" | "response.incomplete" => {
-                if let Some(response) = data.get("response") {
-                    if let Some(usage) = response.get("usage") {
-                        flow.usage.merge(usage_of(usage));
-                    }
-                    if let Some(why) = broken(response) {
-                        flow.code_from(response);
-                        flow.fail(why);
-                        return Ok(());
-                    }
-                    let whole = !self.listed && self.seen.is_empty();
-                    for (index, item) in (0..).zip(response.list("output")) {
-                        if whole {
-                            self.open(index, item, flow);
-                            self.item(index, item, flow)?;
-                        } else {
-                            match item.str("type") {
-                                Some("web_search_call") => self.searches.item(item, flow),
-                                Some("message") => {
-                                    for (at, part) in (0..).zip(item.list("content")) {
-                                        self.annotations((index, at), part, flow);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    self.searches.flush(flow);
-                    flow.stop(stop_of(response));
+                let response = data.get("response").ok_or("Missing final Responses response")?;
+                if let Some(usage) = response.get("usage") {
+                    flow.usage.merge(usage_of(usage));
                 }
+                if let Some(why) = broken(response) {
+                    flow.code_from(response);
+                    flow.fail(why);
+                    return Ok(());
+                }
+                for (index, item) in (0..).zip(response.list("output")) {
+                    self.item(index, item, flow)?;
+                }
+                if !self.thought_order.is_empty() {
+                    return Err("The Responses stream ended with unfinished reasoning items".into());
+                }
+                let stop = stop_of(response);
+                if data.str("type").unwrap_or(untyped) == "response.incomplete" && stop == Stop::End {
+                    return Err("The upstream left the response incomplete without a recognized reason".into());
+                }
+                for call in self.arguments.values() {
+                    if !call.opened || !call.closed && !call.final_value {
+                        return Err("The Responses stream ended with an unfinished tool call".into());
+                    }
+                    if !call.text.is_empty() && stop == Stop::End && json::parse(call.text.as_bytes()).is_err() {
+                        return Err("The Responses tool arguments are not complete JSON".into());
+                    }
+                }
+                self.searches.flush(flow);
+                flow.stop(stop);
                 flow.finish();
             }
-            "response.failed" | "response.cancelled" => {
+            "response.failed" | "response.cancelled" | "response.canceled" => {
                 // 失败的请求上游照样收钱，用量要记。
                 if let Some(usage) = data.at(&["response", "usage"]) {
                     flow.usage.merge(usage_of(usage));
@@ -864,8 +1008,6 @@ impl Reader for Upstream {
             // 下面这些只是同一内容的另一种报告。
             "response.queued"
             | "response.in_progress"
-            | "response.output_text.done"
-            | "response.refusal.done"
             | "response.reasoning_text.done"
             | "response.reasoning_summary_text.done"
             | "response.reasoning_summary_part.done"
@@ -892,7 +1034,6 @@ impl Reader for Upstream {
         }
         flow.start(data.str("id").unwrap_or_default(), data.str("model").unwrap_or_default());
         for (index, item) in (0..).zip(data.list("output")) {
-            self.open(index, item, flow);
             self.item(index, item, flow)?;
         }
         self.searches.flush(flow);
@@ -907,8 +1048,9 @@ impl Reader for Upstream {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
-    WebSearch { failed: bool },
+    WebSearch(SearchStatus),
     Message,
+    Refusal,
     Reasoning,
     /// 画出来的图，`text` 是转义过的 base64。
     Image,
@@ -932,8 +1074,8 @@ struct Item {
 impl Item {
     fn new(shape: Shape, ids: &mut Ids) -> Item {
         let prefix = match shape {
-            Shape::WebSearch { .. } => "ws_elaina:",
-            Shape::Message => "msg_",
+            Shape::WebSearch(_) => "ws_elaina:",
+            Shape::Message | Shape::Refusal => "msg_",
             Shape::Reasoning => "rs_",
             Shape::Image => "ig_",
             Shape::Call(Form::Function) => "fc_",
@@ -948,7 +1090,7 @@ impl Item {
     }
 
     fn search(found: &crate::flow::Searched, ids: &mut Ids) -> Item {
-        let mut item = Item::new(Shape::WebSearch { failed: found.failed }, ids);
+        let mut item = Item::new(Shape::WebSearch(found.status), ids);
         json::object(&mut item.text, |o| {
             o.str("type", "search");
             search::input(o, found);
@@ -976,25 +1118,28 @@ impl Item {
         item
     }
 
-    fn write(&self, o: &mut Object<'_>, done: bool) {
+    fn write(&self, o: &mut Object<'_>, done: bool, logprobs: Option<&str>) {
         let kind = match self.shape {
-            Shape::WebSearch { .. } => "web_search_call",
-            Shape::Message => "message",
+            Shape::WebSearch(_) => "web_search_call",
+            Shape::Message | Shape::Refusal => "message",
             Shape::Reasoning => "reasoning",
             Shape::Image => "image_generation_call",
             Shape::Call(form) => form.item(),
         };
         o.str("id", &self.id);
         o.str("type", kind);
-        if done && matches!(self.shape, Shape::WebSearch { failed: true }) {
-            o.str("status", "failed");
-        } else if self.shape != Shape::Reasoning {
-            o.str("status", if done { "completed" } else { "in_progress" });
+        match self.shape {
+            Shape::WebSearch(SearchStatus::Failed) if done => o.str("status", "failed"),
+            Shape::WebSearch(SearchStatus::Incomplete) if done => o.str("status", "incomplete"),
+            Shape::Reasoning => {}
+            _ => o.str("status", if done { "completed" } else { "in_progress" }),
         }
         match self.shape {
-            Shape::WebSearch { .. } => {
+            Shape::WebSearch(_) => {
                 if done {
                     o.raw("action", &self.text);
+                } else {
+                    o.object("action", |o| o.str("type", "search"));
                 }
             }
             Shape::Image => {
@@ -1002,11 +1147,24 @@ impl Item {
                     o.escaped("result", &self.text);
                 }
             }
-            Shape::Message => {
+            Shape::Message | Shape::Refusal => {
                 o.str("role", "assistant");
                 o.list("content", |l| {
                     if done {
-                        l.object(|o| write_part(o, &self.text, &self.cites));
+                        l.object(|o| {
+                            if self.shape == Shape::Refusal {
+                                o.str("type", "refusal");
+                                o.escaped("refusal", &self.text);
+                            } else {
+                                write_part(o, &self.text, &self.cites);
+                                if let Some(tokens) = logprobs {
+                                    let out = o.key("logprobs");
+                                    out.push('[');
+                                    out.push_str(tokens);
+                                    out.push(']');
+                                }
+                            }
+                        });
                     }
                 });
             }
@@ -1176,7 +1334,7 @@ impl Client {
         let index = self.index;
         self.emit("response.output_item.added", out, |o| {
             o.put("output_index", index);
-            o.object("item", |o| item.write(o, false));
+            o.object("item", |o| item.write(o, false, None));
         });
         if item.shape == Shape::Message {
             self.about("response.content_part.added", &item.id, out, |o| {
@@ -1235,17 +1393,17 @@ impl Client {
             Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
             }
-            Shape::Reasoning | Shape::Image | Shape::Call(_) | Shape::WebSearch { .. } => {}
+            Shape::Reasoning | Shape::Refusal | Shape::Image | Shape::Call(_) | Shape::WebSearch(_) => {}
         }
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
             o.put("output_index", index);
-            o.object("item", |o| item.write(o, true));
+            o.object("item", |o| item.write(o, true, None));
         });
         if index > 0 {
             self.output.push(',');
         }
-        json::object(&mut self.output, |o| item.write(o, true));
+        json::object(&mut self.output, |o| item.write(o, true, None));
         self.index += 1;
     }
 
@@ -1291,9 +1449,9 @@ impl Write for Client {
         let item = Item::search(found, &mut self.ids);
         let id = item.id.clone();
         self.begin(item, out);
-        self.about("response.web_search_call.in_progress", &id, out, |_| {});
-        self.about("response.web_search_call.searching", &id, out, |_| {});
-        if !found.failed {
+        if found.status == SearchStatus::Completed {
+            self.about("response.web_search_call.in_progress", &id, out, |_| {});
+            self.about("response.web_search_call.searching", &id, out, |_| {});
             self.about("response.web_search_call.completed", &id, out, |_| {});
         }
         self.close(out);
@@ -1401,6 +1559,11 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 json::escape(&mut item.text, text);
                 item
             }
+            Piece::Refusal(text) => {
+                let mut item = Item::new(Shape::Refusal, ids);
+                json::escape(&mut item.text, text);
+                item
+            }
             Piece::Image(url) => {
                 let mut item = Item::new(Shape::Image, ids);
                 json::escape(&mut item.text, data_url(url).map_or("", |(_, data)| data));
@@ -1425,12 +1588,12 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         if !output.is_empty() {
             output.push(',');
         }
-        json::object(&mut output, |o| item.write(o, true));
+        json::object(&mut output, |o| item.write(o, true, answer.logprobs.as_deref()));
     }
     // 一个输出项都没有时给一条空消息，客户端按 `output[0]` 取正文（同 AxonHub）。
-    if output.is_empty() {
+    if output.is_empty() && answer.stop != Stop::Refusal {
         let item = Item::new(Shape::Message, ids);
-        json::object(&mut output, |o| item.write(o, true));
+        json::object(&mut output, |o| item.write(o, true, None));
     }
     let id = ids.next("resp_");
     let head = Head { id: &id, model: &answer.model, tier: &answer.tier, created: now(), status: status_of(answer.stop), output: &output };

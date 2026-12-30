@@ -42,7 +42,7 @@
 | `session` | 一行里的 `session` |
 | `class` | 请求类别：`main`、`subagent`、`workflow`、`compaction`、`auxiliary`、`unknown`。`compaction` 是一切 `compact` 不为空的，含边答边压的主对话 |
 | `origin` | `client`、`plugin`、`probe`、`hidden`、`test` |
-| `unpriced` | `1` 只要该计价却没有价钱的请求，口径同 `stats.cost_unknown`。计价插件没开时一条也没有 |
+| `cost_state` | `ok`、`partial`、`unpriced`、`unknown`、`off`、`pending`。和 `GET /api/requests/totals` 的 `cost_counts` 使用同一存储分类 |
 | `q` | 模型名或错误里含这一段，英文不分大小写 |
 | `stats` | `1` 时多返回 `stats` |
 
@@ -76,13 +76,14 @@ type Row = {
   gw_us: number; ttft_ms: number | null; duration_ms: number;
   usage: Usage;
   origin: 'client' | 'plugin' | 'probe' | 'hidden' | 'test'; plugin: string; replay_of: number | null;
-  cost_usd: number | null; cost_state: 'ok' | 'partial' | 'unpriced' | 'unknown' | 'off'; cost_pending: boolean;
+  cost_usd: number | null; cost_state: CostState; cost_pending: boolean;
 };
+type CostState = 'ok' | 'partial' | 'unpriced' | 'unknown' | 'off' | 'pending' | 'unclassified';
 type Stats = {                         // 全部符合条件的，不看 before 和 limit
   count: number; failed: number; usage: Usage;
   cache_rate: number | null;           // 0 到 1：缓存读 ÷（输入 + 缓存读 + 缓存写）
-  cost_usd: number | null;             // 算得出的加起来。一次都没算出来或没有开计价是 null
-  cost_unknown: number | null;         // 该计价却没有价钱的请求数。没有开计价是 null
+  cost_usd: number | null;             // 已知金额之和，无已知金额为空
+  cost_counts: Partial<Record<CostState, number>>;
   compactions: number;                 // compact 不为空的请求数
   compaction_cost_usd: number | null;  // 它们的花费，inline 算整个请求的。为空的条件同 cost_usd
   ttft_ms: number | null; duration_ms: number | null;  // 平均

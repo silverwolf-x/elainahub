@@ -25,6 +25,14 @@ fn base(model: &str) -> String {
     model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase()
 }
 
+pub fn minimax_can_disable(model_lower: &str) -> Option<bool> {
+    match model_lower.rsplit('/').next()? {
+        "minimax-m3" => Some(true),
+        "minimax-m4" | "minimax-m4-highspeed" | "minimax-m3.1-flash" => Some(false),
+        _ => None,
+    }
+}
+
 /// OpenAI 的推理模型：不收 `max_tokens` 和 `temperature`，收 `reasoning_effort`。
 pub fn openai_reasoner(model: &str) -> bool {
     let name = base(model);

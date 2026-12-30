@@ -160,13 +160,18 @@ impl HeaderSet {
     pub fn apply(&self, protocol: Protocol, headers: &mut HeaderMap) {
         match &self.auth {
             Auth::Key { key, bearer, only } => match (only, protocol) {
+                (Some(AuthHeader::Bedrock), Protocol::Messages) => {
+                    headers.insert(X_API_KEY, key.clone());
+                    headers.entry(HeaderName::from_static("anthropic-version"))
+                        .or_insert(HeaderValue::from_static("2023-06-01"));
+                }
                 (Some(AuthHeader::XApiKey), _) => {
                     headers.insert(X_API_KEY, key.clone());
                 }
                 (Some(AuthHeader::XGoogApiKey), _) | (None, Protocol::Gemini) => {
                     headers.insert(X_GOOG_API_KEY, key.clone());
                 }
-                (Some(AuthHeader::Bearer), _) | (None, Protocol::Chat | Protocol::Responses) => {
+                (Some(AuthHeader::Bearer | AuthHeader::Bedrock), _) | (None, Protocol::Chat | Protocol::Responses) => {
                     headers.insert(AUTHORIZATION, bearer.clone());
                 }
                 // 不知道对方读哪个，两个都给。
@@ -501,9 +506,13 @@ impl Account {
         }
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        !self.active.load(Relaxed) || self.stopped.load(Relaxed)
+    }
+
     /// 停用、冷却和令牌，不看上限。
     pub(crate) fn unfit(&self, job: &Job<'_>, now_ms: i64) -> Option<Unfit> {
-        if !self.active.load(Relaxed) || self.stopped.load(Relaxed) {
+        if self.is_stopped() {
             return Some(Unfit::Stopped);
         }
         let (expires, retry) = (self.expires_ms.load(Relaxed), self.retry_ms.load(Relaxed));
@@ -511,6 +520,11 @@ impl Account {
             return Some(Unfit::Token(retry));
         }
         self.cooling.check(self.key(job, Scope::AccountModel), now_ms).map(Unfit::Cooling)
+    }
+
+    pub(crate) fn accepts_reference(&self, now_ms: i64) -> bool {
+        let expires = self.expires_ms.load(Relaxed);
+        !self.is_stopped() && (expires == 0 || expires > now_ms)
     }
 
     pub(crate) fn inflight(&self) -> u32 {

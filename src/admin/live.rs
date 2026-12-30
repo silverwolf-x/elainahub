@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use elaina_plugin::operation;
 use hyper::Response;
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
@@ -18,7 +19,10 @@ use crate::App;
 use crate::config::Channel;
 use crate::notice::{Banner, frame};
 use crate::plugins::Event;
+use crate::secrets::Secrets;
 use crate::server::Body;
+use crate::store::parse::MAX_NAME;
+use crate::store::redact::{self, Known};
 use crate::types::{AccountView, Check, Origin, Protocol, RequestRecord};
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
@@ -36,6 +40,7 @@ pub(crate) struct Flight {
     pub(crate) id: u64,
     time_ms: i64,
     protocol: Protocol,
+    task_query: bool,
     origin: Origin,
     /// 客户端密钥的编号和客户端程序。
     key: Arc<str>,
@@ -53,6 +58,8 @@ pub(crate) struct Flight {
 struct Routed {
     model: String,
     stream: bool,
+    effort: Option<String>,
+    session: Option<u64>,
     upstream: Option<Protocol>,
     channel: u32,
     account: u32,
@@ -71,6 +78,8 @@ impl Flights {
         let route = Routed {
             model: req.model.clone(),
             stream: req.stream,
+            effort: None,
+            session: None,
             upstream: tried.map(|t| t.protocol),
             channel: tried.map_or(0, |t| t.channel_id),
             account: tried.map_or(0, |t| t.account_id),
@@ -81,6 +90,7 @@ impl Flights {
             id,
             time_ms: record.time_ms,
             protocol: req.protocol,
+            task_query: req.operation == operation::TASK_QUERY,
             origin: record.origin.clone(),
             key: req.client.clone(),
             client: crate::store::parse::program(&req.headers),
@@ -108,11 +118,18 @@ impl Flights {
 }
 
 impl Flight {
-    /// 读到了模型名。
-    pub(crate) fn named(&self, model: &str, stream: bool) {
+    pub(crate) fn named(&self, record: &RequestRecord, secrets: &Secrets) {
+        let req = &record.req;
+        let effort = req.facts.effort.as_deref().filter(|_| req.complete).map(|value| {
+            let known = Known::new(secrets, [&req.headers, &record.credentials]);
+            redact::text(value.to_owned(), &known, MAX_NAME)
+        });
+        let session = (req.complete && req.facts.session_known).then_some(req.facts.session);
         let mut route = lock(&self.route);
-        model.clone_into(&mut route.model);
-        route.stream = stream;
+        route.model.clone_from(&req.model);
+        route.stream = req.stream;
+        route.effort = effort;
+        route.session = session;
         drop(route);
         self.dirty.store(true, Relaxed);
     }
@@ -150,6 +167,7 @@ impl Flight {
             "id": self.id,
             "time_ms": self.time_ms,
             "protocol": self.protocol,
+            "task_query": self.task_query,
             "origin": self.origin.name(),
             "plugin": self.origin.plugin(),
             "key": &*self.key,
@@ -157,6 +175,8 @@ impl Flight {
             "upstream_protocol": route.upstream,
             "model": route.model,
             "stream": route.stream,
+            "effort": route.effort,
+            "session": route.session.map(|id| format!("{id:016x}")),
             "channel_id": route.channel,
             "channel": channel.map_or("", |c| c.name.as_str()),
             "account_id": route.account,
@@ -184,10 +204,12 @@ impl Feed {
 }
 
 /// `phone` 是请求用的手机口令，电脑上的页面是 None。
-pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
+pub(super) fn open(app: &App, phone: Option<&str>, ui_digest: Option<&str>) -> Response<Body> {
     let config = app.config();
     let version = env!("ELAINA_VERSION");
-    let hello = frame("hello", &json!({ "revision": config.revision, "language": config.language, "version": version }));
+    let hello = frame("hello", &json!({
+        "revision": config.revision, "language": config.language, "version": version, "ui_digest": ui_digest,
+    }));
     // 新打开的页面先拿到全部在途。
     let flying = app.flights.all();
     let ids: Vec<u64> = flying.iter().map(|f| f.id).collect();

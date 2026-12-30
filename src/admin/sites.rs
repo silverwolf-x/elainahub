@@ -291,9 +291,9 @@ where
 fn needs_login(why: &Value) -> bool {
     match why["key"].as_str().unwrap_or_default() {
         // 401 是令牌或密码不认了；new-api 密码错是 200，所以登录接口被拒也算，限流和站点自己出错不算。
-        "site.refused" => {
+        "site.refused" | "site.http_status" => {
             let login = why["args"]["path"].as_str().is_some_and(|path| path.ends_with("/login"));
-            why["args"]["status"].as_u64().is_some_and(|status| status == 401 || (login && status < 429))
+            why["args"]["status"].as_u64().is_some_and(|status| status == 401 || (login && matches!(status, 200..=299 | 400..=428)))
         }
         "site.captcha" | "site.two_factor" | "site.no_token" | "site.token_invalid" | "error.key_lost" => true,
         _ => false,

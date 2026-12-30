@@ -4,6 +4,7 @@
 use std::sync::LazyLock;
 
 use elaina_plugin::operation;
+use elaina_plugin::uncertain::{COMMITTED, FIRST_EVENT, PREAMBLE, REQUEST_TIMEOUT, TIMEOUT, UNDECODABLE};
 use hyper::HeaderMap;
 use regex_lite::Regex;
 use serde_json::Value;
@@ -28,12 +29,16 @@ pub enum Lost {
     Committed,
     /// 没连上，请求没有发出。
     Connect,
+    /// 地址无法使用，请求没有发出。
+    BadEndpoint,
     /// 复用的旧连接断开，本次请求没有写出任何字节。
     Reused,
     /// 流式请求迟迟没有首个事件。
     FirstEvent,
     /// 只收到前导就断了。
     Preamble,
+    /// 超时，已确认本次请求没有写出。
+    UnsentTimeout,
     /// 其余“已发出但没有可用结果”。
     Timeout,
     /// 2xx，但正文读不懂。
@@ -85,8 +90,10 @@ const fn cool(base_s: i64, max_s: i64, after: u8) -> Option<Cool> {
     Some(Cool { base_ms: base_s * 1000, max_ms: max_s * 1000, after })
 }
 
+const CONNECT_COOL: Option<Cool> = cool(10, 300, 3);
+
 macro_rules! rules {
-    ($($id:literal $scope:ident $next:ident $cool:expr, $when:expr;)*) => {
+    ($($id:tt $scope:ident $next:ident $cool:expr, $when:expr;)*) => {
         &[$(Rule { id: $id, scope: Scope::$scope, next: Next::$next, cool: $cool, when: $when }),*]
     };
 }
@@ -98,13 +105,15 @@ pub static RULES: &[Rule] = rules! {
         f.seen.kind == AccountKind::ClientLogin && (f.seen.status == 403 || f.bad_key())
     };
     14 None         Candidate   None, |f| f.lost(Lost::Convert);
-    15 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
-    10 Endpoint     Endpoint    cool(10, 300, 3), |f| f.lost(Lost::Connect);
-    11 None         SameOnce    None, |f| f.lost(Lost::Reused);
-    12 Route        UnknownOnce cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
-    13 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Preamble);
-    16 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Timeout);
-    60 None         Stop        None, |f| f.lost(Lost::Undecodable);
+    COMMITTED Route Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
+    10 Endpoint     Retry       CONNECT_COOL, |f| f.lost(Lost::Connect);
+    18 Endpoint     Endpoint    CONNECT_COOL, |f| f.lost(Lost::BadEndpoint);
+    11 None         Retry       None, |f| f.lost(Lost::Reused);
+    17 None         Retry       None, |f| f.lost(Lost::UnsentTimeout);
+    FIRST_EVENT Route Retry     cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
+    PREAMBLE Route  Retry       cool(10, 300, 3), |f| f.lost(Lost::Preamble);
+    TIMEOUT Route   Retry       cool(10, 300, 3), |f| f.lost(Lost::Timeout);
+    UNDECODABLE None Stop       None, |f| f.lost(Lost::Undecodable);
     61 None         Candidate   None, |f| f.lost(Lost::Empty);
     20 Account      Candidate   None, |f| f.window().is_some();
     21 Account      Candidate   cool(1800, 21600, 1), |f| f.broke();
@@ -137,9 +146,10 @@ pub static RULES: &[Rule] = rules! {
     46 None         Candidate   None, |f| {
         f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
-    50 Route        Route       cool(10, 300, 3), |f| {
+    50 Route        Retry       cool(10, 300, 3), |f| {
         matches!(f.seen.status, 503 | 529) || f.seen.status >= 500 && f.says(&["overloaded", "at capacity"])
     };
+    REQUEST_TIMEOUT None Retry  None, |f| f.seen.status == 408;
     42 None         Stop        None, |f| (400..500).contains(&f.seen.status);
     51 Route        Route       cool(10, 300, 3), |f| f.seen.status >= 500;
     99 None         Route       None, |_| true;
@@ -462,7 +472,12 @@ pub fn classify(seen: &Seen<'_>) -> Decision {
         22 | 50 => (rule.scope, facts.retry_after()),
         _ => (rule.scope, None),
     };
-    Decision { rule: rule.id, scope, next: rule.next, until_ms }
+    let next = if (500..=504).contains(&seen.status) && matches!(rule.id, 32 | 51) {
+        Next::Retry
+    } else {
+        rule.next
+    };
+    Decision { rule: rule.id, scope, next, until_ms }
 }
 
 pub fn rule(id: u8) -> Option<&'static Rule> {
@@ -477,7 +492,10 @@ pub fn describe(id: u8) -> Said {
 /// 流内错误事件相当于哪个状态码。0 表示认不出，按 R99 处理。
 pub fn normalize(data: &[u8]) -> u16 {
     let Some(json) = parse(data) else { return 0 };
-    let numeric = ["/error/code", "/error/status", "/status", "/status_code", "/error/status_code", "/code"]
+    let numeric = [
+        "/error/code", "/error/status", "/error/status_code", "/response/error/code", "/response/error/status",
+        "/response/error/status_code", "/status", "/status_code", "/code",
+    ]
         .iter()
         .filter_map(|p| match json.pointer(p)? {
             Value::Number(n) => n.as_u64(),

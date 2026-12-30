@@ -19,12 +19,15 @@ pub fn unsupported() -> String {
 pub fn content_parts<'a>(
     content: Option<Node<'a>>,
     mut read: impl FnMut(Node<'a>) -> Option<Part<'a>>,
-) -> Vec<Part<'a>> {
+) -> Result<Vec<Part<'a>>, String> {
     let mut parts = Vec::new();
     match content.map(|n| n.kind) {
         Some(Kind::Text(text)) if !text.is_empty() => parts.push(Part::Text(Block::new(text))),
         Some(Kind::List(items)) => {
             for item in items {
+                if item.str("type") == Some("refusal") && item.get("refusal").and_then(Node::text).is_none() {
+                    return Err("A refusal content block requires a refusal string".to_owned());
+                }
                 let missing = match item.str("type") {
                     Some("file" | "input_file") => Some("file"),
                     Some("input_image" | "output_image" | "image_url") => Some("image"),
@@ -39,7 +42,7 @@ pub fn content_parts<'a>(
         }
         _ => {}
     }
-    parts
+    Ok(parts)
 }
 
 #[derive(Default)]
@@ -73,6 +76,7 @@ pub struct Request<'a> {
     pub seed: Option<&'a str>,
     pub presence_penalty: Option<&'a str>,
     pub frequency_penalty: Option<&'a str>,
+    pub logprobs: Option<u8>,
 }
 
 /// 一段文字，和它后面的缓存断点。
@@ -123,6 +127,7 @@ pub struct Message<'a> {
 
 pub enum Part<'a> {
     Text(Block<'a>),
+    Refusal(Block<'a>),
     Media(Media<'a>),
     /// 原厂的文件编号等无法跨协议读取的附件，留到知道所在轮次时再处理。
     Missing(&'static str),
@@ -143,6 +148,18 @@ pub struct Media<'a> {
 }
 
 impl Media<'_> {
+    pub fn chat_audio_format(&self) -> Option<&'static str> {
+        let Source::Data { mime, .. } = &self.source else { return None };
+        let mime = mime.split(';').next()?.trim();
+        if ["audio/wav", "audio/x-wav"].iter().any(|kind| mime.eq_ignore_ascii_case(kind)) {
+            Some("wav")
+        } else if ["audio/mpeg", "audio/mp3"].iter().any(|kind| mime.eq_ignore_ascii_case(kind)) {
+            Some("mp3")
+        } else {
+            None
+        }
+    }
+
     /// 声明的 MIME 优先，缺省时才看扩展名。
     pub fn kind_av(&self) -> Option<&'static str> {
         match &self.source {
@@ -230,6 +247,7 @@ pub enum Choice<'a> {
     Auto,
     None,
     Required,
+    Search,
     Tool(Text<'a>),
 }
 
@@ -455,6 +473,8 @@ pub struct Usage {
     pub cache_read: u64,
     pub cache_write: u64,
     pub reasoning: u64,
+    pub input_details: crate::token_details::TokenDetails,
+    pub output_details: crate::token_details::TokenDetails,
 }
 
 impl Usage {

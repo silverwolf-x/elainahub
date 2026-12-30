@@ -1,9 +1,9 @@
 // 首页先画出页面框架，不等脚本。用法：node first-screen.mjs <打包好的网页目录>，在 ui/ 里跑。
 // 颜色取 theme.json，尺寸从界面代码里读，读不到就报错停下。
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { brotliCompressSync, gzipSync } from 'node:zlib';
+import { sha256 } from './artifacts.mjs';
+import { readUiEntry, variants, writeVariants } from './ui-entry.mjs';
 
 const out = process.argv[2];
 const read = (file) => fs.readFileSync(file, 'utf8');
@@ -45,15 +45,17 @@ body:not(:has(#app [role], #status.failed)) #frame { display: flex; }
 const html = `<div id="frame" aria-hidden="true"><nav><b></b>${'<i></i>'.repeat(pages)}</nav><main>${'<div></div>'.repeat(5)}</main></div>\n`;
 
 const index = read(path.join(out, 'index.html'));
-const [, old] = find(index, /href="\/(nsh-page\.[0-9a-f]{10}\.css)"/);
-const style = read(path.join(out, old)) + css;
+const { stylesheet, link } = readUiEntry(index);
+const style = read(path.join(out, stylesheet)) + css;
 // 样式文件会被浏览器一直缓存，内容变了名字也要变。
-const name = `nsh-page.${createHash('sha256').update(style).digest('hex').slice(0, 10)}.css`;
-for (const end of ['', '.br', '.gz']) fs.rmSync(path.join(out, old + end), { force: true });
+const name = `nsh-page.${sha256(style).slice(0, 10)}.css`;
 find(index, /<noscript>/);
-const page = index.replace(old, name).replace('<noscript>', html + '<noscript>');
-for (const [file, text] of [['index.html', page], [name, style]]) {
-  fs.writeFileSync(path.join(out, file), text);
-  fs.writeFileSync(path.join(out, file + '.br'), brotliCompressSync(text));
-  fs.writeFileSync(path.join(out, file + '.gz'), gzipSync(text, { level: 9 }));
-}
+const page = index.replace(link.tag, link.tag.replace(`href="${link.href}"`, `href="/${name}"`))
+  .replace('<noscript>', html + '<noscript>');
+// NSH 的 index.html 引用按内容命名的资源。摘要在加入自身的 meta 前计算。
+const digest = sha256(page);
+find(page, /<head>/);
+for (const file of variants(stylesheet)) fs.rmSync(path.join(out, file), { force: true });
+writeVariants(out, name, style);
+writeVariants(out, 'index.html', page.replace('<head>', `<head><meta name="elainahub-ui-digest" content="${digest}">`));
+fs.writeFileSync(path.join(out, 'digest.txt'), digest + '\n');

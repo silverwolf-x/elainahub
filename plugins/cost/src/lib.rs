@@ -14,12 +14,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use elaina_plugin::{
-    Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, hook, op, operation, plugin, task,
+    Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, hook, op, operation, outcome, plugin, task,
 };
 use serde_json::{Value as Json, json};
 
 use merge::merge;
-use prices::{Manual, Price, Terms, date, find, priced};
+use prices::{Manual, Price, Terms, date, find, priced, today};
 use table::{Rates, Table, Tier, Why, why};
 
 /// 联不上网时用的那份。
@@ -75,7 +75,7 @@ struct Cost {
 
 fn settings(text: &str) -> Result<Manual, String> {
     let all: Json = serde_json::from_str(text).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
-    Manual::parse(&all["prices"])
+    Manual::parse(&all["prices"], &all["alpha_search_prices"])
 }
 
 /// FNV-1a。同一种单价算出同一个编号，不用先查最大编号。文字前面带长度，不知道的价和 0 不一样。
@@ -158,20 +158,58 @@ impl Cost {
     /// 记下用到的单价，返回编号。每次都按主键查：库坏了会换成空的，记在内存里就再也不写了。
     fn price_id(&self, model: &str, price: &Price, time_ms: i64, out: &Out) -> Result<i64, String> {
         let id = fingerprint(model, price);
+        let dollars = |v: u64| v as f64 / 1e6;
+        let r = &price.rates;
+        self.store_price(id, time_ms, model, &price.source, out, || json!({
+            "in": dollars(r.input), "read": r.read.map(dollars), "write": r.write.map(dollars),
+            "write_1h": r.write_1h.map(dollars), "out": dollars(r.output), "note": price.note,
+        }))
+    }
+
+    fn store_price(
+        &self, id: i64, time_ms: i64, model: &str, source: &str, out: &Out, rates: impl FnOnce() -> Json,
+    ) -> Result<i64, String> {
         let mut found = false;
         self.host.select("SELECT id FROM ft_cost_price WHERE id = ?1", &[id.into()], |_| found = true)?;
         if !found {
-            let dollars = |v: u64| v as f64 / 1e6;
-            let r = &price.rates;
-            let rates = json!({
-                "in": dollars(r.input), "read": r.read.map(dollars), "write": r.write.map(dollars),
-                "write_1h": r.write_1h.map(dollars), "out": dollars(r.output), "note": price.note,
-            })
-            .to_string();
-            let row = [id.into(), time_ms.into(), model.into(), (&*price.source).into(), rates.as_str().into()];
+            let rates = rates().to_string();
+            let row = [id.into(), time_ms.into(), model.into(), source.into(), rates.as_str().into()];
             out.row("price", &row);
         }
         Ok(id)
+    }
+
+    fn search(&self, manual: &Manual, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
+        let (seq, channel, count, uncertain) = if view.detail_lost > 0 {
+            (0, view.channel, view.detail_lost, view.outcome == outcome::CANCELED)
+        } else if let Some(last) = view.tries.items().last() {
+            // 写入时只传可能收费的尝试，补算时只还原已选中的尝试。
+            let uncertain = !elaina_plugin::search_billed(last.status, last.rule, view.outcome);
+            (last.seq, last.channel, 1, uncertain)
+        } else {
+            return Ok(());
+        };
+        let rate = if uncertain { None } else { manual.search(channel) };
+        let (amount, price, state) = match rate {
+            None if uncertain => (None, None, State::Unknown),
+            None => (None, None, State::Unpriced),
+            Some(rate) => {
+                let total = u128::from(rate) * u128::from(count);
+                let amount = i64::try_from(total).ok();
+                let state = if amount.is_some() { State::Exact } else { State::Capped };
+                let kind = "/alpha/search";
+                let note = if view.late() { format!("late own {}", today()) } else { String::new() };
+                let rates = Rates { input: rate, output: 0, read: None, write: None, write_1h: None };
+                let snap = Price { rates, source: "manual".into(), note };
+                let price = self.store_price(fingerprint(kind, &snap), view.time_ms, kind, &snap.source, out, || {
+                    json!({ "per_call": rate as f64 / 1e9, "note": snap.note })
+                })?;
+                (Some(amount.unwrap_or(i64::MAX)), Some(price), state)
+            }
+        };
+        let id = view.request.id;
+        out.row("", &[(id >> 10).into(), id.into(), seq.into(), amount.into(), price.into(), (state as u8).into()]);
+        Ok(())
     }
 
     /// 算一笔，记一行。`prices` 是这笔账取的那一份手写价和价表：认名字和查价用同一份，中途换表也不会串。
@@ -207,7 +245,7 @@ impl Cost {
         Ok(())
     }
 
-    /// 首字前失败且没报用量才免计。出字后中断又没报用量的，金额未知。
+    /// 可能产生费用的尝试交给计价。缺用量时费用未知。
     fn attempt(
         &self,
         prices: (&Manual, &Table),
@@ -216,10 +254,6 @@ impl Cost {
         model: &str,
         out: &Out,
     ) -> Result<(), String> {
-        // 补算队列只收已判定要计价的尝试，重建时没有首字和规则。
-        if !view.late() && !elaina_plugin::billed(t.status, t.rule, t.ttft_ms != u32::MAX, t.tokens.state != MISSING) {
-            return Ok(());
-        }
         // 按上游报的档位计价，没报才看请求里写的。
         let tier = [t.tier_reported, t.tier_sent]
             .iter()
@@ -287,14 +321,16 @@ impl Plugin for Cost {
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
         let (manual, table) = (self.manual.get(), self.table.get());
         let prices: (&Manual, &Table) = (&manual, &table);
+        match view.request.operation {
+            operation::ALPHA_SEARCH => return self.search(&manual, view, out),
+            op if !operation::token_priced(op) => return Ok(()),
+            _ => {}
+        }
         if view.detail_lost > 0 {
             let model = view.request.model.text().unwrap_or_default();
             // 合起来的用量超过长上下文的门槛，不说明单个请求超过。档位也不知道。都按标准价。
             let terms = Terms { tier: Tier::Standard, context: 0, time_ms: view.time_ms, late: view.late() };
             return self.bill(prices, view, (0, view.channel, model), &view.tokens, terms, out);
-        }
-        if !matches!(view.request.operation, operation::GENERATE | operation::COMPACT) {
-            return Ok(());
         }
         view.tries.items().iter().enumerate().try_for_each(|(at, t)| {
             // 按官方名计价。用户给中转的写法单独定过价就照他的；官方名没有价（用户自己起的名字）就看原来的写法。

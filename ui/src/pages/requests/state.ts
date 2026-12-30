@@ -7,7 +7,7 @@ import { type Range, span } from "../../span";
 import { complain, type Sort, type Stretch } from "../../ui";
 
 /** 能点来筛的类别，名字就是接口的参数名。 */
-export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "transport", "status", "result", "class", "key", "unpriced", "session"] as const;
+export const KINDS = ["model", "channel", "account", "client", "effort", "protocol", "transport", "status", "result", "class", "key", "cost_state", "session"] as const;
 export type Kind = (typeof KINDS)[number];
 
 /** 筛选条件只有一份，就在地址里。 */
@@ -76,7 +76,7 @@ function tick() {
   if (!left.length) { clearInterval(ticking); ticking = undefined; }
 }
 const NO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0, reasoning: 0 } as Row["usage"];
-const BLANK = { key: "", client: "", upstream_model: "", reported_model: "", model_mismatch: false, upstream_ws: false, effort: null, effort_sent: null, tier: null, tier_used: null, session: null, result: "ok", status: 0, aborted: false, error: "", gw_us: 0, usage: NO_USAGE, origin: "client", plugin: "", cost_usd: null, cost_state: "unknown", flying: true } as const;
+const BLANK = { key: "", client: "", upstream_model: "", reported_model: "", model_mismatch: false, upstream_ws: false, effort: null, effort_sent: null, tier: null, tier_used: null, session: null, result: "ok", status: 0, aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, gen_reason: null, usage: NO_USAGE, origin: "client", plugin: "", cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
 // 连接本来就一直开着（横幅要用），在途表在这里记，切到请求页时马上就有。
 listen((event, data) => {
   if (event !== "flight") return;
@@ -171,6 +171,7 @@ export async function reload(y = 0) {
 /** 合计单独取：上百万条时它比列表慢，不拖着列表等。 */
 export async function sum() {
   const mine = filtered();
+  if (mine !== counted) totals.set(null);
   try {
     const got = await getTotals({ ...filter(), upto: pin() });
     if (mine !== filtered()) return;
@@ -217,6 +218,10 @@ const news = paced(async () => {
 export function refresh() {
   if (at() > 1) return news.later();
   list.later();
+  count.later();
+}
+export function refreshCosts(y: number) {
+  void reload(y);
   count.later();
 }
 

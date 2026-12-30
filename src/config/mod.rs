@@ -20,7 +20,9 @@ use crate::now_ms;
 use crate::said::Said;
 use crate::secrets::hex;
 use crate::store::redact::HeaderRules;
-use crate::types::{AccountConfig, AccountKind, Discovery, HiddenCheck, StorageConfig, Strategy};
+use crate::types::{
+    AccountConfig, AccountKind, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy, WebSearchModels, WebSearchSupport,
+};
 
 /// 一个渠道的发现缓存。
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -173,11 +175,40 @@ pub struct Channel {
     pub wallet: Option<u32>,
     /// 生效的端点和模型：发现结果是缓存，存在 `discovery.json`；配置里手写的 `endpoints` 和 `models` 盖过它。
     pub discovery: Discovery,
+    pub web_search: BTreeMap<Protocol, WebSearchModels>,
     /// 隐藏提示词的检测记录。
     pub hidden: Vec<HiddenCheck>,
 }
 
 impl Channel {
+    pub(crate) fn web_search(
+        &self, protocol: Protocol, prefix: &str, model: &str, kind: AccountKind,
+    ) -> Option<WebSearchSupport> {
+        let lookup = |entry: &WebSearchModels| {
+            if entry.prefix == prefix { entry.models.get(model).copied() } else { None }
+        };
+        let configured = self.web_search.get(&protocol).and_then(lookup);
+        let advertised = if protocol == Protocol::Messages && kind == AccountKind::ApiKey {
+            self.discovery.messages_web_search.as_ref().and_then(lookup)
+        } else {
+            None
+        };
+        let (supported, source) = match (configured, advertised) {
+            (Some(false), _) => (false, "config"),
+            (_, Some(false)) => (false, "models"),
+            (Some(true), _) => (true, "config"),
+            (_, Some(true)) => (true, "models"),
+            _ => return None,
+        };
+        let max_uses = match protocol {
+            Protocol::Messages => true,
+            Protocol::Responses => kind == AccountKind::ApiKey
+                && crate::channels::discover::preset("openai").is_some_and(|p| prefix == p.prefix(protocol)),
+            _ => false,
+        };
+        Some(WebSearchSupport { supported, source, max_uses })
+    }
+
     pub(crate) fn has_api_key(&self) -> bool {
         self.accounts.iter().any(|a| a.kind == AccountKind::ApiKey)
     }
@@ -252,8 +283,6 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     /// 全局代理。渠道和账号没有写自己的代理时用它。
     pub proxy: String,
-    /// 请求发出去却不知道结果时，要不要再发一次。可能多付一次输入的钱，换来对话不中断。
-    pub replay_unknown: bool,
     /// 没写开关的模型名算启用。关掉后只对外提供模型页里打开的和自定义的。
     pub auto_enable_models: bool,
     /// 会话多少分钟没有请求就不再固定账号，0 是不固定。
@@ -265,12 +294,20 @@ pub struct Config {
     pub max_body_mb: u32,
     pub max_total_body_mb: u32,
     pub wait_timeout: u32,
-    /// 包含首次发送，0 试完可用候选。
+    /// 仅计开始发送的尝试，包含首次。0 不限。
     pub max_tries: u32,
+    /// 同一候选的暂态重试次数，确认未发送时可在限时内重新轮选。
+    pub max_same_channel_retries: u32,
+    /// 暂态失败后再次发送前的等待毫秒数，实际至少 1 毫秒。
+    pub retry_delay_ms: u32,
     /// 渠道没写时的流中断超时（秒）。
     pub stream_timeout: u32,
-    /// 渠道没写时的首字超时（秒）。
+    /// 渠道没写时等上游响应头的超时（秒）。
     pub first_timeout: u32,
+    pub stream_header_after: u32,
+    pub stream_keepalive: u32,
+    pub stream_preamble_idle: u32,
+    pub stream_progress_timeout: u32,
     /// 渠道没写时用的账号挑法和粘性。
     pub strategy: Strategy,
     pub sticky: bool,
@@ -297,7 +334,6 @@ impl Default for Config {
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
             proxy: String::new(),
-            replay_unknown: false,
             auto_enable_models: true,
             sticky_minutes: 60,
             quota_percent: 95,
@@ -306,8 +342,14 @@ impl Default for Config {
             max_total_body_mb: 0,
             wait_timeout: 0,
             max_tries: 0,
+            max_same_channel_retries: 2,
+            retry_delay_ms: 1000,
             stream_timeout: 180,
             first_timeout: 600,
+            stream_header_after: 60,
+            stream_keepalive: 30,
+            stream_preamble_idle: 300,
+            stream_progress_timeout: 600,
             strategy: Strategy::default(),
             sticky: true,
             close_to_tray: false,
