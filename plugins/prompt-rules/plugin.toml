@@ -1,0 +1,46 @@
+id = "prompt-rules"
+version = "0.1.0"
+order = 410
+group = "route"
+icon = "client"
+default = false
+edits = true
+on_error = "fail"
+name = { zh = "提示词规则", en = "Prompt rules" }
+about = { zh = "按模型、访问密钥、渠道和客户端匹配规则，修改或拒绝指定的文本。", en = "Edit or deny selected text using rules scoped to a model, access key, channel or client." }
+off = { zh = "不执行提示词规则", en = "Prompt rules are inactive" }
+
+[text]
+invalid_rules = { zh = "规则 JSON 无效，第 %{line} 行第 %{column} 列", en = "Invalid rule JSON at line %{line}, column %{column}" }
+invalid_name = { zh = "规则 %{index} 的名称为空、重复或含控制字符", en = "Rule %{index} has a blank, duplicate or non-printable name" }
+invalid_path = { zh = "规则「%{name}」需要指定支持的提示词路径", en = "Rule “%{name}” needs a supported prompt path" }
+invalid_pattern = { zh = "规则「%{name}」的正则表达式无效或为空", en = "Rule “%{name}” has an invalid or empty regular expression" }
+invalid_body = { zh = "无法读取请求正文中的提示词字段", en = "Cannot read the prompt fields in the request body" }
+protected = { zh = "规则「%{name}」命中了受保护的提示词", en = "Rule “%{name}” matched protected prompt text" }
+output = { zh = "生成请求正文失败", en = "Cannot produce the request body" }
+
+[[setting]]
+key = "rules"
+type = "text"
+default = "[]"
+label = { zh = "规则（JSON 数组），按文档填写匹配条件、文本路径和动作。", en = "Rules (JSON array). See the documentation for scope, text paths and actions." }
+
+[[setting]]
+key = "edit_protected"
+type = "bool"
+default = false
+label = { zh = "允许规则修改客户端身份段、计费标记及缓存断点之前的文字。", en = "Allow rules to edit client identity text, billing markers and text through a cache breakpoint." }
+
+[[table]]
+columns = ["time_ms int", "request_id int", "attempt int", "rule text"]
+key = ["request_id", "attempt", "rule"]
+keep_days = 90
+
+[[view]]
+slot = "request"
+label = { zh = "命中的提示词规则", en = "Matched prompt rules" }
+sql = "SELECT attempt, rule FROM ft_prompt_rules WHERE request_id = ?1 ORDER BY attempt, rule"
+columns = [
+    { key = "attempt", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
+    { key = "rule", kind = "text", label = { zh = "规则", en = "Rule" } },
+]

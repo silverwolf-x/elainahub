@@ -147,6 +147,9 @@ impl Item {
         let mut rest = RECORD_BYTES;
         for t in &record.tries {
             headers += t.req_headers.len() + t.res_headers.len();
+            if let Some((sent, got)) = &t.ws_head {
+                headers += sent.len() + got.len();
+            }
             rest += t.events.iter().map(|e| e.len()).sum::<usize>();
         }
         Box::new(Item { record, body, headers: headers * HEADER_BYTES, rest })
@@ -171,6 +174,7 @@ impl Item {
         for t in &mut r.tries {
             t.req_headers = HeaderMap::new();
             t.res_headers = HeaderMap::new();
+            t.ws_head = None;
         }
         std::mem::take(&mut self.headers)
     }

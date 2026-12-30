@@ -3,6 +3,8 @@
 name = "中文"
 
 [error]
+private_metadata = "无法读取请求的 %{field}，未将正文发送给上游"
+body_rule_denied = "提示词规则「%{name}」拒绝了请求"
 site_missing = "站点不存在"
 local_only = "仅可在本机登录的管理页中查看凭据，移动端登录不支持"
 detail = "%{detail}"
@@ -345,6 +347,7 @@ model_not_text = "model 字段不是字符串"
 model_twice = "model 字段重复"
 model_bad_text = "model 字段不是有效的 JSON 字符串"
 body_too_large = "请求体超过 %{mib} MiB"
+private_error = "上游报错，原文已隐藏"
 bodies_too_large = "处理中的请求体总大小超过 %{mib} MiB，请稍后重试"
 body_cut = "请求体接收不完整"
 url_invalid = "上游地址无效：%{detail}"
@@ -642,6 +645,8 @@ nothing_listed = "该地址没有可用接口。模型列表返回：%{listed}�
 crashed = "检测过程中发生内部错误"
 
 [error.plugin]
+body_slots = "正文插件缺少与钩子配套的状态释放函数"
+body_close = "正文插件释放本次请求的状态失败"
 write = "写入 %{path} 失败：%{detail}"
 no_table = "插件清单中不存在表 %{name}"
 finding = "写入结论失败：%{detail}"
@@ -767,6 +772,7 @@ regex = "正则表达式错误：%{detail}"
 model_regex = "模型名 %{name}：%{why}"
 
 [error.db]
+header_trace = "请求头传输记录无法读取或写入"
 sqlite = "SQLite %{code}：%{why}"
 rollback = "%{why}；回滚失败：%{then}"
 nul = "文本包含空字符"

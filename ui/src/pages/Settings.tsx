@@ -142,7 +142,6 @@ function Updates() {
 
 function Advanced() {
   const now = () => state()!.headers;
-  const words = (): { value: "value" | "length"; text: string }[] => [{ value: "value", text: t("settings.header_value") }, { value: "length", text: t("settings.header_length") }];
   return (
     <>
       <Card flush>
@@ -152,9 +151,6 @@ function Advanced() {
       </Card>
       <Card title={t("settings.part_headers")} flush>
         <Flag path="/headers/enabled" value={now().enabled} title={t("settings.headers_on")} />
-        <Either path="/headers/unknown_response" value={now().unknown_response} title={t("settings.unknown_response")} options={words()} />
-        <Either path="/headers/unknown_request" value={now().unknown_request} title={t("settings.unknown_request")} options={words()} />
-        <Names path="/headers/record" value={now().record} title={t("settings.headers_record")} note={t("settings.headers_record_note")} />
       </Card>
     </>
   );

@@ -561,6 +561,25 @@ pub enum Transport {
     Sse,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum HeaderSend {
+    NotSent = 0,
+    #[default]
+    Unknown = 1,
+    Http = 2,
+    Websocket = 3,
+    ReusedWebsocket = 4,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HeaderTrace {
+    pub send: HeaderSend,
+    pub ws_request: Vec<(String, String)>,
+    pub ws_response: Vec<(String, String)>,
+}
+
 /// 热路径交给写线程的一次尝试。写线程解析后得到 `AttemptFacts`。
 #[derive(Clone, Debug)]
 pub struct Try {
@@ -582,8 +601,10 @@ pub struct Try {
     /// 为什么选它，是语言文件里 `attempt.` 开头的键。
     pub why: &'static str,
     pub body_bytes: u64,
-    /// 不含凭据。
+    /// 准备发给上游的头。写线程脱敏后才入库。
     pub req_headers: HeaderMap,
+    pub head_send: HeaderSend,
+    pub ws_head: Option<(HeaderMap, HeaderMap)>,
     pub res_headers: HeaderMap,
     /// 元数据与结束事件的切片，至多 8 条、256 KiB。
     pub events: Vec<Bytes>,
@@ -819,6 +840,7 @@ pub struct RequestRecord {
     pub duration_ms: u32,
     /// 发给客户端的头。
     pub res_headers: HeaderMap,
+    pub early_headers: bool,
     pub tries: Vec<Try>,
     /// 选路时跳过了谁：账号、规则或功能给出的原因。
     pub skipped: Vec<(u32, Said)>,
@@ -828,8 +850,11 @@ pub struct RequestRecord {
     pub body: Vec<Bytes>,
     /// 失败时的上游错误正文，至多 64 KiB。
     pub error_body: Bytes,
+    /// 官方 Messages 上游可能回显的元数据值，只用于遮罩错误。
+    pub(crate) error_identifiers: Option<Vec<String>>,
     /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
     pub efforts: Vec<(u32, Option<Box<str>>)>,
+    pub body_rules: Vec<(u32, Box<str>)>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -846,12 +871,15 @@ impl RequestRecord {
             gw_us: 0,
             duration_ms: 0,
             res_headers: HeaderMap::new(),
+            early_headers: false,
             tries: Vec::new(),
             skipped: Vec::new(),
             error: None,
             body: Vec::new(),
             error_body: Bytes::new(),
+            error_identifiers: None,
             efforts: Vec::new(),
+            body_rules: Vec::new(),
             plugins,
         }
     }
@@ -882,9 +910,12 @@ pub struct TryView {
     pub channel_id: u32,
     pub account_id: u32,
     pub body_bytes: u64,
-    /// 网关发给上游的头，不含凭据。过了保留期为空。
+    /// 准备给上游的头，值已脱敏。过了保留期为空。
     pub req_headers: Vec<(String, String)>,
+    pub header_trace: Option<HeaderTrace>,
     pub res_headers: Vec<(String, String)>,
+    pub effort_sent: Option<String>,
+    pub effort_reported: Option<String>,
     /// 流内事件带来的头。
     pub stream_headers: Vec<(String, String)>,
     /// 发往上游的协议。和请求的不同就是经过了转换。旧记录没有。
@@ -1007,6 +1038,7 @@ pub struct RequestDetail {
     pub req_headers: Vec<(String, String)>,
     /// 网关发给客户端的头。
     pub sent_headers: Vec<(String, String)>,
+    pub early_headers: Option<bool>,
     pub operation: u8,
     pub agent: u8,
     /// 编号见 `elaina_plugin::outcome`。
