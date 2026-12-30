@@ -14,6 +14,7 @@ use hyper::StatusCode;
 use crate::accounts::queue::Ticket;
 
 use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit, op_of};
+use crate::channels::cloud::{Cloud, cloudflare_response_model};
 use crate::channels::names::{Names, is_marked};
 use crate::config::{Channel, Config, ModelConfig};
 use crate::forward::references::Owner;
@@ -176,7 +177,29 @@ fn official_model(from: Protocol, model: &str) -> bool {
     official_preset(from).is_some_and(|p| p.login_models.iter().any(|start| model.starts_with(start.as_str())))
 }
 
-fn login_block(req: &RequestState, lane: &Lane, seat: &Seat, model: &str) -> Option<&'static str> {
+fn request_block(
+    req: &RequestState, lane: &Lane, seat: &Seat, model: &str, has_unbound_reference: bool,
+) -> Option<&'static str> {
+    if seat.protocol != Protocol::Chat && let Some(cloud) = Cloud::of(&lane.channel.preset) {
+        if has_unbound_reference {
+            return Some("attempt.cloud_reference");
+        }
+        let generate = match seat.protocol {
+            Protocol::Responses => req.path == "/responses",
+            Protocol::Messages => req.path == "/messages",
+            Protocol::Gemini => req.path.starts_with("/models/")
+                && (req.path.ends_with(":generateContent") || req.path.ends_with(":streamGenerateContent"))
+                && !matches!(model, "" | "." | "..")
+                && model.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')),
+            Protocol::Chat => false,
+        };
+        if !generate {
+            return Some("attempt.cloud_native_operation");
+        }
+        if cloud == Cloud::Cloudflare && (req.stream || !cloudflare_response_model(model)) {
+            return Some("attempt.cloudflare_responses");
+        }
+    }
     if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
         return Some("attempt.login_missing");
     }
@@ -307,7 +330,7 @@ impl Route {
             let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
             for seat in &*lane.seats {
                 if seat.protocol != self.from || seat.account.is_stopped()
-                    || login_block(req, lane, seat, model).is_some()
+                    || request_block(req, lane, seat, model, true).is_some()
                 {
                     continue;
                 }
@@ -428,7 +451,7 @@ impl Route {
         }
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
-        if let Some(reason) = login_block(req, lane, seat, model) {
+        if let Some(reason) = request_block(req, lane, seat, model, false) {
             return Some(Skip::Never(reason));
         }
         if seat.protocol != self.from {
@@ -686,7 +709,7 @@ impl Source {
             _ => discover::preset(&self.channel.preset)?.prefix(protocol),
         };
         let prefix = prefix.trim_end_matches('/');
-        (!prefix.is_empty()).then(|| prefix.into())
+        (!matches!(prefix, "" | "off")).then(|| prefix.into())
     }
 
     /// `vendor` 的模型不该发给这个渠道：它是另一家官方的地址。中转和认不出厂商的模型不算。
@@ -726,7 +749,9 @@ impl Source {
             Chat => &[Responses, Messages, Gemini],
             Gemini => &[Responses, Messages, Chat],
         };
-        let mut all = std::iter::once(&from).chain(others);
+        let cloud = Cloud::of(&self.channel.preset).is_some();
+        let mut all = std::iter::once(&from).chain(others)
+            .filter(|p| !cloud || **p == from || **p == Chat);
         let target = all.find_map(|protocol| Some((*protocol, self.prefix(*protocol)?)));
         let seat = |account: &Arc<Account>| {
             let (protocol, prefix) = match account.kind {

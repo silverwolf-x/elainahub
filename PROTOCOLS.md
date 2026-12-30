@@ -30,7 +30,7 @@
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 中途 system / developer | Chat、Responses 原位保留。Claude Opus 4.8、5 系列在 user 后且下一轮是 assistant 或已到末尾时用 system。其余 Claude 位置和 Gemini 原位降为 user。角色变化记入损失 | 已实测（假上游） | #154，559b7eb 只测 Chat 与 Responses 双向及 Claude 4.8 的合法位置。27a37e7 另测 Gemini 和 Claude 4.5 原位降级。损失字段只读代码。lib.rs fit_input，[Claude 位置限制](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
-| Codex 客户端元数据 | 发往任何上游前，网关删除安装、父线程、窗口标识头及 `session-id`、`thread-id` 和下划线变体。轮次元数据只保留识别到的 `request_kind`，`client_metadata` 另保留 `originator`、`x-openai-subagent`。元数据畸形时整块删除。无法安全读取外层正文时返回 400 | 只读过代码 | `forward/privacy.rs`，[Codex 正式版元数据字段](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/responses_metadata.rs) |
+| Codex 客户端元数据 | 发往任何上游前，网关删除安装、父线程、窗口标识头及 `session-id`、`thread-id` 和下划线变体。轮次元数据只保留识别到的 `request_kind`，`client_metadata` 另保留 `originator`、`x-openai-subagent`。百炼、Mistral 改写后的 Chat 正文与云渠道共用发送前清理。元数据畸形时整块删除。无法安全读取外层正文时返回 400 | 只读过代码 | `forward/privacy.rs`、`forward/proxy.rs` 的 `send_body`，[Codex 正式版元数据字段](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/responses_metadata.rs) |
 | Codex 隐私与重放 | 入站会话仍用于选路和连接复用。自动缓存键不读取已删除的标识。每次尝试处理出站头和正文。HTTP、WebSocket 握手和本轮消息共用过滤结果，WebSocket 重发全量或退回 HTTP 使用同一份已过滤正文 | 只读过代码 | `forward/proxy.rs`、`forward/scan.rs`、`accounts/client_login.rs` |
 | Messages 客户端元数据 | 计费行仅在官方 Messages 登录渠道保留。其余目标在转换前移除计费行，保留同一段里的其他文字。非官方目标移除已识别的账户或设备型 `metadata.user_id`，网关仍用原会话选路。计费块整体移除时记录附带缓存断点的损失 | 只读过代码 | `forward/privacy.rs`，[Anthropic Metadata](https://github.com/anthropics/anthropic-sdk-typescript/blob/main/src/resources/messages/messages.ts) |
 | 子任务缓存键 | Codex 登录渠道已有的自动补键使用合法的 `x-claude-code-agent-id`。仅有 Codex 轮次元数据中的线程编号时省略自动键。客户端显式传入的缓存键和会话选路保持原义 | 只读过代码 | `forward/scan.rs`、`channels/discover.rs` |
@@ -63,7 +63,7 @@
 | 工具编号和结果 | Gemini 按编号取结果，缺编号按同名先后取。转入 Gemini 按调用顺序发结果，不写历史 id。Claude 非法编号两端统一改写，带 64 位哈希 | 已实测（假上游） | #154，559b7eb 只测转入 Gemini 的同名调用逆序结果。27a37e7 另测 Gemini 同轮混用编号与名字，以及 a.b 和 a:b 改写后各自匹配。gemini.rs Calls、pairs.rs、signature.rs plain_id，[Vertex v1 声明](https://github.com/googleapis/googleapis/blob/master/google/cloud/aiplatform/v1/tool.proto) |
 | GLM、豆包的用户标识 | 少于 6 个字符不发，超过 128 换成会话编号或哈希 | 只读过代码 | #154，chat.rs |
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
-| 提示词规则 | `prompt-rules` 默认关闭。选路后按客户端正文匹配，命中的规则名记在详情。受保护文本默认不改。已启用时，规则加载或执行失败停止转发，生成请求等待选路及规则裁决才交付响应头 | 只读过代码 | [配置与复杂度](docs/plans/114-p0-4-prompt-rules.md) |
+| 提示词规则 | `prompt-rules` 默认关闭。选路后按客户端正文匹配，命中的规则名记在详情。云渠道的请求及百炼、Mistral 的 Chat 改写沿用规则处理后的正文。受保护文本默认不改。已启用时，规则加载或执行失败停止转发，生成请求等待选路及规则裁决才交付响应头 | 只读过代码 | [配置与复杂度](docs/plans/114-p0-4-prompt-rules.md) |
 | 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
 | 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数。包含已发送的跨协议付费搜索工具时停止重试 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
 | 联网搜索的转换 | 跨协议仅转换本轮声明并允许的搜索。禁用工具、点名普通函数或从允许列表排除搜索时省略搜索。Responses 可以和普通函数并列声明。按已选渠道、协议、端点前缀及最终上游模型查能力，区分支持、明确不支持和未知。Messages 读取同前缀模型列表的公开声明，也可按渠道配置实测结果。`claude_search`（Messages）和 `paid_search`（Responses、Gemini）默认关闭。缺能力、缺许可或无法保留工具选择及限制时按 R14 换候选，耗尽后返回原因。Messages 的 `max_uses` 与官方 API Key Responses 的 `max_tool_calls` 保留正整数上限。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[渠道配置](docs/architecture.md#12-协议转换)、[Messages 模型搜索能力](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/server_tools_capability.py) |
@@ -137,6 +137,22 @@
 | 上游非 2xx 的报错 | 换成客户端格式，认几种嵌套写法 | 已实测（假上游） | #144，src/routing/rules.rs message |
 
 ## 6. 各家特例
+
+### 公开 API 渠道
+
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 官方 Chat Completions 地址 | 百炼、豆包、LongCat、Mistral、NanoGPT、Fireworks、Cerebras、ModelScope、ZenMux、Jina 使用各自的地址前缀及 API 密钥，生成请求走共用 Chat 链路 | 只读过代码 | `channels/*.toml` 中各项的官方文档。Jina 的 Chat 接口当前用于文档 OCR |
+| 云平台显式配置 | `bedrock`、`cloudflare`、`vertex` 的端点须使用同一官方 HTTPS 主机和同一账户或项目范围。只填写原生端点时仅启用所填协议。有 `base_url` 时可同时提供 Chat。已有渠道仅以配置地址进行探测 | 只读过代码 | `src/channels/cloud.rs`、`src/config/read.rs`、`src/admin/upstreams.rs` |
+| 云原生端点请求限制 | 选中后发现请求方法、引用、存储或流式要求不受支持时，在这次尝试的 `why` 中记下具体原因，按 R14 继续选路，渠道不冷却。所有候选都因这些限制被拒时，返回带最后一次拒绝原因的 400。正文解析失败直接返回 400。已发排队保活时沿用错误事件收尾 | 只读过代码 | `src/forward/proxy.rs` 的 `attempt`、`fail` 和 `give_up`，`src/routing/rules.rs` 的 R14 |
+| Amazon Bedrock | Mantle 的 `/v1` 和 Runtime 的 `/openai/v1` 使用 Bedrock API 密钥作为 Bearer。显式 `endpoints.responses` 提供 `store: false` 的无状态生成，支持官方 SSE 和整段回复。默认 `us-east-1` Mantle 的预设保留模型目录和 Chat 探测 | 只读过代码 | [Bedrock Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html)、[Bedrock Responses](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html)。已存回复与后台任务待接入 |
+| Bedrock Anthropic Messages（M53） | 在 Mantle 或 Runtime 显式填写 `endpoints.messages` 为 `https://<bedrock-host>/anthropic/v1`。官方 Messages 请求使用 `x-api-key` 和 `anthropic-version`，回复按原协议转发。`InvokeModelWithResponseStream` 的 AWS 二进制事件流另行接入 | 只读过代码 | [Bedrock Anthropic Messages](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-messages-api.html) |
+| Cloudflare Workers AI | `endpoints.chat` 和 `endpoints.responses` 共用 `https://api.cloudflare.com/client/v4/accounts/<account>/ai/v1`，凭据为 Workers AI API token。Responses 仅接收 `@cf/openai/gpt-oss-120b`、`@cf/openai/gpt-oss-20b` 的非流式无状态生成，按实际出站模型筛选候选 | 只读过代码 | [Workers AI 的兼容端点](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/) |
+| Vertex AI | 同一项目位置下，Chat 使用 `/endpoints/openapi`，原生 Gemini 使用显式 `endpoints.gemini` 前缀 `https://<vertex-host>/v1/projects/<project>/locations/<location>/publishers/google`，也可使用 `v1beta1`。生成和流式生成使用用户提供的访问令牌。区域主机须与配置中的位置相同 | 只读过代码 | [Vertex Chat](https://docs.cloud.google.com/gemini/platform/models/migrate/openai/examples)、[Vertex streamGenerateContent](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/projects.locations.publishers.models/streamGenerateContent)。缓存引用、跨协议工具编号及令牌续期待接入 |
+| OpenCode Go | 选 `opencode` 渠道类型，用 Go API 密钥。手填 `endpoints.chat` 为 `https://opencode.ai/inference/go/openai/v1`，或手填 `endpoints.messages` 为 `https://opencode.ai/inference/go/anthropic/v1`。客户端提供会话头并经网关原样透传 | 只读过代码 | [Go 的 API 与会话要求](https://opencode.ai/docs/console/go/)、[接口地址](https://opencode.ai/docs/console/harnesses/#base-urls)。官方入口会转换文本模型协议，CT16 不需要在网关维护型号分派表 |
+| 百炼关闭思考（H4、CT8） | 转换插件按实际出站模型查可关闭名单。Chat 请求指定 `reasoning_effort: "none"` 时，以 `enable_thinking: false` 取代兼容字段及冲突的开关。跨协议也使用同一名单 | 只读过代码 | [百炼深度思考](https://www.alibabacloud.com/help/en/model-studio/deep-thinking)、`channels/bailian.toml`、`plugins/translate/src/chat.rs` |
+| Mistral Chat 历史回放（H54、CT28） | 转换插件优先保留助手的原生内容块、签名、引用和工具调用。只有兼容明文推理时，生成 `thinking` 块并保留正文与工具调用。Chat 回复沿直通链路转发 | 只读过代码 | [思考块与多轮对话](https://docs.mistral.ai/inference/conversations/reasoning)、[官方 SDK 的 ThinkChunk](https://github.com/mistralai/client-python/blob/main/src/mistralai/client/models/thinkchunk.py)、`plugins/translate/src/chat.rs` |
+| Mistral 兼容字段（H43、H54、H81） | 跨协议请求用 `random_seed`，省略 `stream_options`，丢弃 `user` 并记入字段损失。跨协议回复区分思考块与正文块，工具调用 ID 为字符串 `"null"` 时按缺失处理 | 只读过代码 | [Chat API](https://docs.mistral.ai/api/endpoint/chat)、`plugins/translate/src/chat.rs`。跨协议原生历史回放和 CT29 完整字段清理待交付 |
 
 ### DeepSeek
 | 功能 | 我们怎么做 | 状态 | 依据 |

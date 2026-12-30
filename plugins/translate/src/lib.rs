@@ -536,7 +536,8 @@ impl Plugin for Translate {
     /// 时间和空间 O(正文字节数)：解析一次，写一次。
     fn convert_open(&self, view: &ConvertView<'_>, out: &Out) -> Result<Convert, String> {
         let settings = self.settings.get();
-        let body = json::parse(view.body.bytes().unwrap_or_default())?;
+        let input = view.body.bytes().unwrap_or_default();
+        let body = json::parse(input)?;
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
             .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;
         let (client, upstream) = (view.from, view.to);
@@ -557,6 +558,14 @@ impl Plugin for Translate {
             sent: None,
         };
         if client == upstream {
+            if client == protocol::CHAT {
+                let clean = chat::native_request(&body, &mut context);
+                out.bytes(clean.as_deref().map_or(input, str::as_bytes));
+                if let Some(word) = context.sent {
+                    out.effort(word);
+                }
+                return Ok(Convert::Same(client));
+            }
             let Context { model, vendor, mut losses, .. } = context;
             let clean = signature::scrub(body.raw, &body, client, model, &vendor, &mut losses);
             out.bytes(clean.as_bytes());

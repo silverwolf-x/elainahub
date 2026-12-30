@@ -1,0 +1,9 @@
+# https://zenmux.ai/docs/guide/quickstart.html
+id = "zenmux"
+name = "ZenMux"
+base_url = "https://zenmux.ai/api"
+hosts = ["zenmux.ai"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://zenmux.ai/api/v1"

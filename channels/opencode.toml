@@ -1,0 +1,5 @@
+# https://opencode.ai/docs/console/go/
+# https://opencode.ai/docs/console/harnesses/#base-urls
+id = "opencode"
+name = "OpenCode Go"
+auth_header = "bearer"
