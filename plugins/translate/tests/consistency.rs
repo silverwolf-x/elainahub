@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 
 use elaina_plugin::{
-    ConvertView, Headers, Host, List, Out, RequestView, Str, This, VTable, Value as Cell, Visit, event, op, status,
+    About, ConvertView, Headers, Host, List, Out, RequestView, Str, This, VTable, Value as Cell, Visit, event, op, status,
 };
 use serde_json::{Value, json};
 
@@ -68,6 +68,7 @@ extern "C" fn no_headers(_: *const c_void, _: Visit, _: *mut c_void) {}
 struct Kit {
     table: &'static VTable,
     plugin: This,
+    about: About,
 }
 
 extern "C" fn channels(_: *const std::ffi::c_void, _: Out) {}
@@ -88,7 +89,7 @@ impl Kit {
         let mut sink = Sink::default();
         let plugin = (table.create)(&host, settings.to_string().as_str().into(), &out(&mut sink));
         assert!(!plugin.is_null(), "{}", sink.error);
-        Kit { table, plugin }
+        Kit { table, plugin, about: About::default() }
     }
 
     fn open(&self, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
@@ -117,7 +118,7 @@ impl Kit {
             quirks: "{}".into(),
             model: model.into(),
             body: body.into(),
-            about: Default::default(),
+            about: self.about,
         };
         let mut sink = Sink::default();
         let state = self.table.convert_open.expect("convert_open")(self.plugin, &view, &out(&mut sink));
@@ -1070,6 +1071,38 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": "2"}]});
     let error = kit.open((MESSAGES, RESPONSES), "m", false, &body.to_string()).err();
     same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
+    let mut mixed = json!({
+        "input": "hi",
+        "tools": [{"type": "function", "name": "run", "parameters": {"type": "object"}}, {"type": "web_search"}],
+        "include": ["web_search_call.action.sources"],
+    });
+    let mut enabled = Kit::new(&json!({"hosted_tools": "drop", "claude_search": true}));
+    enabled.about.can = 1 << 10;
+    let turn = enabled.open((RESPONSES, MESSAGES), "m", false, &mixed.to_string())?;
+    same!(turn.sent["tools"][0]["name"], json!("run"));
+    same!(turn.sent["tools"][1], json!({"type": "web_search_20250305", "name": "web_search"}));
+    same!(turn.sent["tool_choice"]["type"], json!("auto"));
+    same!(turn.losses, Vec::<String>::new());
+    for (paid, can, reason) in [(false, 1 << 10, "claude_search=false"), (true, 0, "supports_web_search!=true")] {
+        let mut blocked = Kit::new(&json!({"hosted_tools": "drop", "claude_search": paid}));
+        blocked.about.can = can;
+        let turn = blocked.open((RESPONSES, MESSAGES), "m", false, &mixed.to_string())?;
+        same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+        same!(turn.losses, [format!("tools[].web_search ({reason})")]);
+        let mut required = mixed.clone();
+        required["tool_choice"] = json!({"type": "web_search"});
+        let error = blocked.open((RESPONSES, MESSAGES), "m", false, &required.to_string()).err();
+        same!(error, Some(elaina_plugin::said!("search_unavailable", reason = reason).to_string()));
+    }
+    mixed["tool_choice"] = json!("none");
+    let turn = enabled.open((RESPONSES, MESSAGES), "m", false, &mixed.to_string())?;
+    same!(turn.sent["tool_choice"]["type"], json!("none"));
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    same!(turn.losses, Vec::<String>::new());
+    let undeclared = json!({"input": "hi", "tools": [{"type": "function", "name": "run"}]});
+    let turn = enabled.open((RESPONSES, MESSAGES), "m", false, &undeclared.to_string())?;
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    same!(turn.losses, Vec::<String>::new());
     // 分了组的工具，点名时没写组。
     let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "function", "name": "add"},
         "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});

@@ -137,10 +137,15 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
     let only = request.tools.is_empty();
     let vendor = context.quirks.str("vendor");
     let relay = vendor.is_none() && (forced || only);
-    let capable = !search.cached_only && context.about.can & (1 << 10) != 0;
-    let can = capable && match upstream {
+    let model_supports_search = context.about.can & (1 << 10) != 0;
+    let reason = match upstream {
+        protocol::MESSAGES if !context.settings.claude_search => Some("claude_search=false"),
+        protocol::MESSAGES if !model_supports_search => Some("supports_web_search!=true"),
+        _ => None,
+    };
+    let can = !search.cached_only && model_supports_search && match upstream {
         protocol::RESPONSES => (relay || matches!(vendor, Some("openai" | "codex"))) && search.blocked.is_none(),
-        protocol::MESSAGES => (relay || vendor == Some("anthropic")) && context.settings.claude_search
+        protocol::MESSAGES => reason.is_none() && matches!(vendor, None | Some("" | "anthropic"))
             && !(search.allowed.is_some() && search.blocked.is_some())
             && !request.tools.iter().any(|tool| tool.name == "web_search"),
         protocol::GEMINI => (relay || vendor == Some("gemini")) && only
@@ -149,8 +154,12 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
     };
     let caps_search = upstream == protocol::MESSAGES
         || (upstream == protocol::RESPONSES && vendor == Some("openai") && context.quirk("codex_login") != Some(true));
+    let unavailable = || match reason {
+        Some(reason) => elaina_plugin::said!("search_unavailable", reason = reason).to_string(),
+        None => elaina_plugin::said!("search_limits").to_string(),
+    };
     if search.max_uses.is_some() && (!can || !caps_search) {
-        return Err(elaina_plugin::said!("search_limits").to_string());
+        return Err(unavailable());
     }
     if can {
         if upstream == protocol::GEMINI && forced {
@@ -159,11 +168,17 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         }
         return Ok(());
     }
-    if forced || (only && context.client == protocol::MESSAGES) || search.allowed.is_some() || search.blocked.is_some() {
-        return Err(elaina_plugin::said!("search_limits").to_string());
+    if forced || (only && context.client == protocol::MESSAGES) || search.allowed.is_some() || search.blocked.is_some()
+        || (!context.settings.drop_hosted && reason.is_some())
+    {
+        return Err(unavailable());
     }
     context.hosted(&search.kind)?;
-    context.losses.add(&format!("tools[].{}", search.kind));
+    let loss = match reason {
+        Some(reason) => format!("tools[].{} ({reason})", search.kind),
+        None => format!("tools[].{}", search.kind),
+    };
+    context.losses.add(&loss);
     request.search = None;
     request.system.push(Block::new(NOTE));
     Ok(())
