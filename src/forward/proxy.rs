@@ -657,7 +657,7 @@ impl Flow {
             duration_ms: 0,
             ttft_ms: None,
             rule: 0,
-            why,
+            why: cloud_error.unwrap_or(why),
             body_bytes: req.body_bytes,
             // 凭据加上以后、发送之前才抄下来。
             req_headers: HeaderMap::new(),
@@ -672,10 +672,8 @@ impl Flow {
             ws_error: None,
         };
         if let Some(why) = cloud_error {
-            let message = Said::new(why);
-            record.skipped.push((account.id, message.clone()));
             self.log.begin(pick, entry, started_ms);
-            return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
+            return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, Said::new(why)).await;
         }
         let first = *self.first.get_or_insert(account.id);
         // 同协议的 Codex 客户端本来就合要求，不为它读整个正文。
@@ -1635,19 +1633,7 @@ impl Flow {
             }
             return self.deliver(*answer, outcome::ERROR);
         }
-        if let Some((status, mut message)) = self.lost.take() {
-            if status == StatusCode::BAD_REQUEST && self.sent == 0
-                && let Some((_, why)) = self.log.record().skipped.iter().rev().find(|(_, why)| {
-                    [
-                        "attempt.cloud_native_operation",
-                        "attempt.cloud_reference",
-                        "attempt.cloud_store",
-                        "attempt.cloudflare_responses",
-                    ].into_iter().any(|key| *why == Said::new(key))
-                })
-            {
-                message = why.clone();
-            }
+        if let Some((status, message)) = self.lost.take() {
             return reject(self.log, status, message);
         }
         let RequestRecord { req, skipped, .. } = self.log.record();
