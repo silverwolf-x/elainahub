@@ -804,7 +804,11 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     }
 
     // 基准时间是周五 08:00 UTC，10:00 起为空闲时段。
-    for (hour, peak, key) in [(0, Some(true), "bill.peak"), (2, None, "bill.off_peak")] {
+    for (hour, peak, key) in [
+        (0, Some(true), "bill.peak"),
+        (2, None, "bill.off_peak"),
+        (21 * 24, None, "bill.off_peak"),
+    ] {
         let r = record(1000 + hour * HOUR as u64, "deepseek-flash", samples[0].0, &plugins);
         let id = r.req.id;
         store.submit(r);
