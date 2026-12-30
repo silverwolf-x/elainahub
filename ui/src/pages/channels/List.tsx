@@ -456,8 +456,16 @@ function SiteRow(props: { row: string }) {
   const pickAll = () => { const on = !every(); picked.update((set) => { const next = new Set(set); for (const id of ids()) if (on) next.add(id); else next.delete(id); return next; }); };
   const box = () => <Checkbox disabled={!ids().length} label={t("common.select_name", { name: site().name })} on={every()} some={!every() && ids().some((id) => picked().has(id))} onChange={pickAll} />;
   const lead = () => <><Arrow groups on={isOpen(part())} onPress={() => fold(part())} /><Brand name={siteBrand(site().kind)} /></>;
-  const title = () => <><View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View><View class="h-4 flex-row items-center"><Label size="xs" tone={note()?.tone ?? "muted"} text={note()?.text ?? under(part())} tip={note()?.text ?? under(part())} /></View></>;
   const note = () => (part().main ? missing(site()) : undefined); // 只写在站点最大的那段
+  const wrapNote = () => part().main && site().why.balance === "site.no_login";
+  const title = () => (
+    <>
+      <View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View>
+      <View class={`${wrapNote() ? "min-h-4" : "h-4"} min-w-0 flex-row items-center`}>
+        <Label wrap={wrapNote()} size="xs" tone={note()?.tone ?? "muted"} text={note()?.text ?? under(part())} tip={note()?.text ?? under(part())} />
+      </View>
+    </>
+  );
   const money = () => (
     <If when={part().main}>
       <View class="items-end gap-0.5">
@@ -479,7 +487,7 @@ function SiteRow(props: { row: string }) {
     <Movable row={props.row} name={site().name} label={`${range(part())} ${site().name}`} open={isOpen(part())} onPress={() => go("channels", String(site().id))}>
       {(grip) => (
         <If when={stacked()} else={
-          <Cells class={`h-13 ${FOCUS} ${paint(every())}`} lead={<>{box()}{grip()}</>} n={range(part())} dim={!site().enabled}
+          <Cells class={`${wrapNote() ? "min-h-13 py-1" : "h-13"} ${FOCUS} ${paint(every())}`} lead={<>{box()}{grip()}</>} n={range(part())} dim={!site().enabled}
             name={<>{lead()}<View class="min-w-0 flex-1 gap-0.5">{title()}</View></>} api={<Protocols list={channelFaces(part().list)} />} count={<Groups part={part()} />} accounts={part().list.flatMap((one) => one.accounts)}
             money={money()} today={<Today usd={used().usd} n={used().n} />} recent={<Recent list={recentIn(new Set(part().list.map((one) => one.id)))} />} tools={tools()} />
         }>
@@ -540,12 +548,14 @@ function AccountRow(props: { id: number }) {
       <Switch label={t("common.enable_name", { name: T.accountName(one()) })} on={one().enabled} onChange={(on) => void save([{ channel: found().channel.id, account: props.id, name: "enabled", value: on }], t(on ? "channels.enabled_name" : "channels.disabled_name", { name: T.accountName(one()) }))} />
     </View>
   );
-  const see = () => t("common.see_of", { name: T.accountName(one()) });
+  const accountName = () => T.accountName(one());
+  const displayName = () => accountName() === one().email ? accountName().replace(/[@.]/g, "$&\u200b") : accountName();
+  const see = () => t("common.see_of", { name: accountName() });
   const rail = () => windowSize().width >= 360;
   const name = () => (
     <View class={`min-w-0 flex-1 flex-row items-center gap-1.5 ${one().enabled ? "" : DIM}`}>
       <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5">
-        <Jump label={see()} query={{ account: String(props.id) }} class="max-w-full"><Label wrap text={T.accountName(one())} tip={see()} /></Jump>
+        <Jump label={see()} query={{ account: String(props.id) }} class="max-w-full"><Label wrap text={displayName()} tip={see()} /></Jump>
         <If when={!stacked() && one().plan}><Pill text={one().plan} /></If>
       </View>
       <PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} /><AccountGuard account={props.id} />
