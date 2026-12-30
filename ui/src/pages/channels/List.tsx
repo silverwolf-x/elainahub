@@ -7,7 +7,7 @@ import * as T from "../../text";
 import { Brand, BrandLead, BrandRest, Button, Card, Checkbox, createDrop, Dialog, DropLine, Empty, FACES_WIDTH, Field, FloatBar, Grip, Icon, IconButton, type IconName, keepOffset, Label, Mini, type MenuOption, MoreMenu, pageWidth, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, SearchField, Select, share, Shown, StateMark, Switch, Tap, TextField, textWidth, tip, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
-import { AccountGuard, brandsOf, channelFaces, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, Today, usable, usedWindowName, Windows, windowsOf } from "./cells";
+import { AccountGuard, brandsOf, channelFaces, facesOf, Fleet, Gauge, groupLook, guardMark, host, Left, lowOf, marksOf, PrintIcon, printOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, Today, usable, usedWindowName, Windows, windowsOf } from "./cells";
 import { gather, order, place, placeAt, placing, scattered, toSiteTop } from "./order";
 import { pick } from "./Site";
 import { pasteKeys, SiteStep, sync } from "./SiteLogin";
@@ -224,7 +224,7 @@ function Notes(props: { channel: Channel }) {
   const url = () => host(props.channel.base_url) || t("channels.official_url");
   return (
     <View class="h-4 min-w-0 flex-row items-center gap-2 overflow-hidden">
-      <Each of={marksOf(props.channel)} key={(one) => one.key}>{(one, at) => <Mini icon={one().icon} tone={one().tone} text={at() && size() !== "wide" ? "" : one().text} tip={one().tip} shrink />}</Each>
+      <Each of={marksOf(props.channel)} key={(one) => one.key}>{(one, at) => <Mini icon={one().icon} tone={one().tone} text={at() && size() !== "wide" && one().key !== "guard" ? "" : one().text} tip={one().tip} shrink />}</Each>
       <View class="min-w-0 shrink-1000 flex-row"><Label size="xs" tone="muted" text={url()} tip={url()} /></View>
     </View>
   );
@@ -332,6 +332,10 @@ function Cells(props: { class: string; lead: JSX.Element; n: string; dim?: boole
 const pickBox = (channel: () => Channel) => <Checkbox label={t("common.select_name", { name: nameOf(channel()) })} on={picked().has(channel().id)} onChange={() => picked.update((set) => toggle(set, channel().id))} />;
 const spentOn = (id: number, account?: number) => { const usage = () => (account ? today().account.get(String(account)) : usageOf(id)); return <Today usd={usage()?.cost_usd} n={usage()?.requests} query={account ? { account: String(account) } : { channel: String(id) }} />; };
 /** 分组的状态和倍率，写在账号列。站点关了它也不会用。 */
+function GuardMark(props: { accounts: Account[] }) {
+  return <If when={guardMark(props.accounts)}>{(mark) => <Mini icon={mark().icon} tone={mark().tone} text={mark().text} tip={mark().tip} shrink />}</If>;
+}
+
 function GroupState(props: { channel: Channel }) {
   const look = () => groupLook(props.channel, props.channel.enabled && groupOf().get(props.channel.id)?.site.enabled !== false);
   const ratio = () => ratioText(groupOf().get(props.channel.id)?.ratio ?? null);
@@ -354,7 +358,7 @@ function ChannelRow(props: { id: number }) {
   const purse = () => { const now = group(), mine = now && sharedBalance(now.site.id); return mine ? (parts().get(`c${props.id}`)?.main ? mine : []) : one().accounts; };
   const brands = computed(() => brandsOf(one()));
   const title = () => <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><BrandRest names={brands()} /><PrintIcon print={printOf(one())} bad={false} run={keyOf(props.id)} /></View>;
-  const note = () => <If when={group()} else={<Notes channel={one()} />}>{(group) => <View class="h-4 flex-row items-center"><Label size="xs" tone="muted" text={group().site.name} /></View>}</If>;
+  const note = () => <If when={group()} else={<Notes channel={one()} />}>{(group) => <View class="h-4 min-w-0 flex-row items-center gap-1.5"><GuardMark accounts={one().accounts} /><Label size="xs" tone="muted" text={group().site.name} /></View>}</If>;
   const count = () => (
     <If when={group()} else={<If when={one().accounts.length}><View style={sites().length ? { maxWidth: 96 } : {}}><Accounts channel={one()} /></View></If>}>
       {() => <GroupState channel={one()} />}
@@ -461,7 +465,8 @@ function SiteRow(props: { row: string }) {
   const title = () => (
     <>
       <View class="h-5 min-w-0 flex-row items-center"><Label strong text={site().name} tip={site().name} /></View>
-      <View class={`${wrapNote() ? "min-h-4" : "h-4"} min-w-0 flex-row items-center`}>
+      <View class={`${wrapNote() ? "min-h-4" : "h-4"} min-w-0 flex-row items-center gap-1.5`}>
+        <GuardMark accounts={part().list.flatMap((one) => one.accounts)} />
         <Label wrap={wrapNote()} size="xs" tone={note()?.tone ?? "muted"} text={note()?.text ?? under(part())} tip={note()?.text ?? under(part())} />
       </View>
     </>
@@ -510,7 +515,7 @@ function GroupRow(props: { id: number }) {
   const off = () => !one().enabled || groupOf().get(props.id)?.site.enabled === false;
   const inside = Inside();
   const back = inside ? "bg-card" : "bg-background";
-  const title = () => <><BrandLead names={brandsOf(one())} /><Label text={name()} tip={name()} /><PrintIcon print={printOf(one())} run={keyOf(props.id)} /></>;
+  const title = () => <><BrandLead names={brandsOf(one())} /><Label text={name()} tip={name()} /><PrintIcon print={printOf(one())} run={keyOf(props.id)} /><GuardMark accounts={one().accounts} /></>;
   return (
     <Movable row={`g${props.id}`} name={name()} label={`${at()} ${name()}`} onPress={() => go("channels", String(props.id))}>
       {(grip) => (

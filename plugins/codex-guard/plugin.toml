@@ -1,5 +1,5 @@
 id = "codex-guard"
-version = "0.2.0"
+version = "0.2.1"
 order = 1030
 group = "detect"
 icon = "reasoning"
@@ -200,4 +200,16 @@ columns = [
     { key = "seq", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
     { key = "signal", kind = "tag", label = { zh = "信号", en = "Signal" }, values = { model = { zh = "返回模型不一致", en = "Reported model differs" }, top_p = { zh = "top_p 偏低", en = "Low top_p" }, safety = { zh = "安全缓冲已关闭", en = "Safety buffering off" } } },
     { key = "detail", kind = "text", label = { zh = "说明", en = "Detail" } },
+]
+
+[[view]]
+slot = "overview"
+label = { zh = "请求列表信号", en = "Request list signals" }
+sql = """
+SELECT request_id, group_concat(DISTINCT signal) AS signals
+FROM ft_codex_guard_signal WHERE request_id >= ?1 AND ?1 > 0
+GROUP BY request_id ORDER BY request_id"""
+columns = [
+    { key = "request_id", kind = "number", label = { zh = "请求编号", en = "Request ID" } },
+    { key = "signals", kind = "text", label = { zh = "信号", en = "Signals" } },
 ]

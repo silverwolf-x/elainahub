@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal, Storage } from "nsh";
-import { Failure, getTotals, listen, listRequests, online, readRequestLog, type RequestQuery, type RequestSort, type Row, type Totals, why } from "../../api";
+import { call, Failure, getTotals, listen, listRequests, online, type PluginList, type PluginTable, readRequestLog, type RequestQuery, type RequestSort, type Row, type Totals, why } from "../../api";
 import { paced } from "../../pace";
 import { route, setQuery } from "../../shell/routes";
 import { type Range, span } from "../../span";
@@ -54,6 +54,32 @@ const pin = () => (at() > 1 ? Number(query().upto) || undefined : undefined);
 export const pages = () => Math.max(1, Math.ceil((totals()?.count ?? 0) / size()));
 
 export const all = signal<Row[]>([]);
+export const guardSignals = signal<ReadonlyMap<number, string>>(new Map());
+let guardTurn = 0;
+async function loadGuard(items: Row[]) {
+  const mine = ++guardTurn;
+  if (!items.length) { guardSignals.set(new Map()); return; }
+  const ids = new Set(items.map((row) => row.id));
+  try {
+    const { items: plugins } = await call<PluginList>("GET", "plugins");
+    if (mine !== guardTurn) return;
+    const plugin = plugins.find((one) => one.id === "codex-guard" && one.enabled && !one.stopped);
+    const at = plugin?.manifest.view?.findIndex((one) => one.slot === "overview") ?? -1;
+    const next = new Map<number, string>();
+    if (at >= 0) {
+      const first = items.reduce((min, row) => Math.min(min, row.id), Infinity);
+      const table = await call<PluginTable>("GET", `plugins/codex-guard/view/${at}?subject=${first}`);
+      for (const [id, signals] of table.rows) {
+        if (typeof id === "number" && ids.has(id) && typeof signals === "string") next.set(id, signals);
+      }
+    }
+    if (mine === guardTurn) guardSignals.set(next);
+  } catch (error) {
+    if (mine !== guardTurn) return;
+    guardSignals.set(new Map());
+    console.warn("codex-guard request signals", error);
+  }
+}
 export const totals = signal<Totals | null>(null);
 export const totalsProblem = signal("");
 export const phase = signal<"loading" | "ready" | "failed">("loading");
@@ -76,6 +102,11 @@ const NO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0, cache_wri
 const BLANK = { key: "", client: "", upstream_model: "", reported_model: "", model_mismatch: false, upstream_ws: false, effort: null, effort_sent: null, tier: null, tier_used: null, session: null, result: "ok", status: 0, aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, gen_reason: null, usage: NO_USAGE, origin: "client", plugin: "", cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
 // 连接本来就一直开着（横幅要用），在途表在这里记，切到请求页时马上就有。
 listen((event, data) => {
+  if (event === "config" || (event === "plugin" && (data as { plugin: string }).plugin === "codex-guard")) {
+    guardSignals.set(new Map());
+    if (route().page === "requests") void loadGuard(all());
+    else ++guardTurn;
+  }
   if (event !== "flight") return;
   const { rows, ids } = data as { rows: Row[]; ids: number[] };
   const at = Date.now();
@@ -119,6 +150,7 @@ function showPage(items: Row[], keep: boolean, started: number) {
     all.set(keep ? items.concat(all().filter((row) => !got.has(row.id))) : items);
     if (next.size !== flying().size) flying.set(next);
   });
+  void loadGuard(all());
   if (awaiting) list.later();
 }
 /** 同一编号只有一行：数据库里有了就用数据库的。实时行按编号混排。 */

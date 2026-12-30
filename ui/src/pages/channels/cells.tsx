@@ -105,6 +105,19 @@ export function groupLook(channel: Channel, on = channel.enabled): Look {
 }
 /** 渠道名下面的小标记：先是坏的，再是要留意的。没有问题就是空的。 */
 export interface Mark { key: string; icon: IconName; tone: Tone; text: string; tip: string; bad?: boolean }
+export function guardMark(accounts: Account[]): Mark | undefined {
+  const degraded: string[] = [], suspect: string[] = [];
+  const statuses = guardStatuses();
+  for (const one of accounts) {
+    const state = statuses.get(one.id)?.state;
+    if (state === "degraded") degraded.push(T.accountName(one));
+    if (state === "suspect") suspect.push(T.accountName(one));
+  }
+  const names = degraded.length ? degraded : suspect;
+  if (!names.length) return;
+  const text = t(degraded.length ? "channels.guard_degraded_count" : "channels.guard_suspect_count", { n: names.length });
+  return { key: "guard", icon: "warn", tone: degraded.length ? "red" : "yellow", text, tip: [text, ...names].join("\n") };
+}
 export function marksOf(channel: Channel): Mark[] {
   const out: Mark[] = [];
   const add = (key: string, icon: IconName, tone: Tone, text: string, tip: string, bad = false) => out.push({ key, icon, tone, text, tip, bad });
@@ -127,6 +140,8 @@ export function marksOf(channel: Channel): Mark[] {
   if (purses.some((one) => one.low)) add("low", "balance", "yellow", t("channels.mark_low"), t("channels.mark_low"), purses.every((one) => one.left <= 0));
   const print = printOf(channel);
   if (print?.verdict === "mismatch") add("print", "fingerprint", "red", t("channels.mark_mismatch"), VERDICT.mismatch.text(print.model, print.first), true);
+  const guard = guardMark(channel.accounts);
+  if (guard) out.push(guard);
   const rate = channel.accounts.find((one) => one.balance?.rate != null)?.balance?.rate;
   if (rate != null && rate !== 1) add("rate", "ratio", "muted", `${t("channels.multiplier")} ×${rate}`, t("channels.multiplier"));
   const extra = extraOf(channel);
