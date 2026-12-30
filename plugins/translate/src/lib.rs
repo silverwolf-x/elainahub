@@ -4,6 +4,7 @@
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
 use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
 
+mod aisdk;
 mod cache_marks;
 mod carry;
 mod chat;
@@ -25,6 +26,7 @@ use ir::{Choice, Effort, Field, Losses, Part, Reasoning, Request};
 use json::Node;
 
 struct Settings {
+    ai_sdk: bool,
     signature: bool,
     reasoning_carry: bool,
     custom_tools: bool,
@@ -42,6 +44,7 @@ impl Settings {
         let all = json::parse(text.as_bytes())?;
         let on = |key: &str| all.get(key).and_then(Node::as_bool).unwrap_or(true);
         Ok(Settings {
+            ai_sdk: on("ai_sdk"),
             signature: on("signature"),
             reasoning_carry: on("reasoning_carry"),
             custom_tools: on("custom_tools"),
@@ -187,6 +190,7 @@ impl Turn {
             return Ok(());
         }
         match kind {
+            event::SSE if self.client == aisdk::CLIENT && name == "error" => flow.fail("The upstream reported an error"),
             event::SSE => match data.trim_ascii() {
                 b"" => {}
                 b"[DONE]" => {
@@ -194,10 +198,15 @@ impl Turn {
                     flow.finish();
                 }
                 data => match json::parse(data) {
+                    Ok(node) if self.client == aisdk::CLIENT && node.get("error").is_some() => {
+                        flow.fail("The upstream reported an error");
+                    }
                     Ok(node) => self.reader.event(name, &node, flow)?,
+                    Err(error) if self.client == aisdk::CLIENT => return Err(error),
                     Err(_) => flow.losses.add("event:(not JSON)"),
                 },
             },
+            event::BODY if self.client == aisdk::CLIENT => return Err("Expected a Chat Completions event stream".into()),
             event::BODY => {
                 flow.whole(collector(self.client, Ids::new(self.seed)));
                 self.reader.body(&json::parse(data)?, flow)?;
@@ -498,6 +507,34 @@ impl Plugin for Translate {
     /// 时间和空间 O(正文字节数)：解析一次，写一次。
     fn convert_open(&self, view: &ConvertView<'_>, out: &Out) -> Result<Convert, String> {
         let settings = self.settings.get();
+        if view.request.path.text() == Some("/ai-sdk") {
+            if !settings.ai_sdk || view.to != protocol::CHAT {
+                return Err(elaina_plugin::said!("aisdk_disabled").to_string());
+            }
+            let model = view.model.text().unwrap_or_default();
+            let body = aisdk::request(view.body.bytes().unwrap_or_default(), model)?;
+            out.bytes(&body);
+            let seed = seed(view.request.id);
+            let flow = Flow::new(
+                Setup {
+                    seed,
+                    client: aisdk::CLIENT,
+                    upstream: protocol::CHAT,
+                    vendor: String::new(),
+                    model: model.to_owned(),
+                    names: names::Names::default(),
+                    keep_seals: false,
+                    carry: settings.reasoning_carry,
+                    losses: Losses::default(),
+                    hide: false,
+                },
+                Box::new(aisdk::Client::new(Ids::new(seed))),
+            );
+            let turn = Turn {
+                client: aisdk::CLIENT, seed, reader: reader(protocol::CHAT), flow, report: settings.loss_report,
+            };
+            return Ok(Convert::Turn(Box::new(turn)));
+        }
         let body = json::parse(view.body.bytes().unwrap_or_default())?;
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
             .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;

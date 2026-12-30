@@ -834,6 +834,16 @@ impl Plugins {
         Some(Converter(plugin.clone()))
     }
 
+    pub(crate) fn ai_sdk_converter(&self) -> Option<Converter> {
+        let plugin = self.all.iter().find(|plugin| {
+            plugin.id() == "translate"
+                && !plugin.stopped()
+                && plugin.vtable.convert_open.is_some()
+                && plugin.manifest.settings.iter().any(|setting| setting.key == "ai_sdk")
+        })?;
+        Some(Converter(plugin.clone()))
+    }
+
     /// 装了但没启用、能转换这个协议的插件，返回插件页上显示的名字。会看一遍插件目录，只在请求已经失败时用。
     pub fn idle_converter(&self, from: Protocol) -> Option<String> {
         let mut known = self.known().into_iter();

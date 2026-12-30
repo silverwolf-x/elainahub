@@ -480,6 +480,10 @@ impl Watch {
                 responses(kind, event.data, hold, !event.cut.is_empty())
             }
             Protocol::Chat => match self.api {
+                Some(Api::AiSdk) if event.name == b"error"
+                    || member(event.data, "error").is_some_and(|error| error != b"null") => {
+                    Look { failed: true, ..QUIET }
+                }
                 Some(api @ (Api::ImageEdit | Api::Transcription | Api::Speech)) => {
                     media(api, type_of(event.name, front), event.data)
                 }

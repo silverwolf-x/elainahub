@@ -22,6 +22,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
+use crate::forward::native::Api;
 use crate::forward::proxy::generates;
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
@@ -829,7 +830,7 @@ impl Relay {
         let path = self.log.record.as_deref().map_or("", |r| &r.req.path);
         matches!(self.upstream(), Protocol::Messages | Protocol::Responses)
             || generates(path)
-            || matches!(path, "/completions" | "/images/edits" | "/audio/transcriptions" | "/audio/speech")
+            || matches!(Api::of(path), Some(Api::Completion | Api::ImageEdit | Api::Transcription | Api::Speech | Api::AiSdk))
     }
 
     /// 这个协议的流是不是已经说完。
@@ -913,7 +914,6 @@ impl Relay {
         let text = reason.text(&self.log.language());
         if self.answer.sse {
             let message = self.log.masked(text.clone());
-            let native = cut_event(self.log.record().req.protocol, &message);
             let told = match &mut self.answer.pipe {
                 // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {
@@ -929,6 +929,12 @@ impl Relay {
                 _ => false,
             };
             if !told {
+                let req = &self.log.record().req;
+                let native = if Api::of(&req.path) == Some(Api::AiSdk) {
+                    format!("data: {}\n\n", json!({"type": "error", "errorText": message})).into()
+                } else {
+                    cut_event(req.protocol, &message)
+                };
                 if self.answer.torn {
                     self.answer.ready.push_back(Bytes::from_static(b"\n\n"));
                 }

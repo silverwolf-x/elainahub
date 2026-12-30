@@ -287,7 +287,7 @@ impl Flow {
     /// 时间和空间 O(图的长度)。
     pub fn image(&mut self, url: &str) {
         let fits = match self.client {
-            protocol::CHAT => true,
+            protocol::CHAT | crate::aisdk::CLIENT => true,
             protocol::RESPONSES | protocol::GEMINI => data_url(url).is_some(),
             _ => false,
         };

@@ -149,6 +149,7 @@ pub(crate) async fn forward(
         .then(|| "/models/".len()..path.rfind(':').unwrap_or(path.len()))
         .filter(|range| path.get(range.clone()).is_some());
     let api = (protocol == Protocol::Chat).then(|| Api::of(&path)).flatten();
+    let ai_sdk = api == Some(Api::AiSdk);
     let compressed = headers.get(CONTENT_ENCODING).is_some_and(|v| v != "identity");
     let req = RequestState {
         id,
@@ -157,7 +158,7 @@ pub(crate) async fn forward(
         operation: operation(&path),
         agent,
         class: elaina_plugin::class::UNKNOWN,
-        stream: path.ends_with(":streamGenerateContent"),
+        stream: ai_sdk || path.ends_with(":streamGenerateContent"),
         path,
         model: String::new(),
         facts: scan::header_facts(&headers, &app.secrets),
@@ -169,6 +170,9 @@ pub(crate) async fn forward(
     };
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
     log.record().credentials = credentials;
+    if ai_sdk && plugins.ai_sdk_converter().is_none() {
+        return reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("error.ai_sdk_converter"));
+    }
     if compressed {
         return reject(log, StatusCode::UNSUPPORTED_MEDIA_TYPE, Said::new("error.body_compressed"));
     }
@@ -267,7 +271,7 @@ pub(crate) async fn forward(
     log.named();
     if !allowed {
         let message = match model {
-            Some((name, _)) => Said::new("error.model_denied").with("model", name),
+            Some((name, _)) => Said::new("error.model_denied").with("model", name.as_str()),
             None => Said::new("error.model_unnamed"),
         };
         return reject(log, StatusCode::FORBIDDEN, message);
@@ -513,6 +517,7 @@ enum Step {
 enum Unsendable {
     NoThinkingChange,
     Convert(Said),
+    Reject(StatusCode, Said),
     /// 插件出错又不能跳过。
     Refused(Said),
 }
@@ -758,6 +763,10 @@ impl Flow {
         if self.rewritten {
             headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         }
+        if self.api == Some(Api::AiSdk) {
+            headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
         self.collect = streams && !self.streaming();
         let (mut path, body, pipe) = match apart(self.upload.size() as usize, || self.outgoing_body(&channel, target, &model_sent, forced)) {
@@ -767,6 +776,10 @@ impl Flow {
             }
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
+            }
+            Err(Unsendable::Reject(status, message)) => {
+                self.log.end(outcome::ERROR, 14);
+                return Step::Reject(status, message);
             }
             Err(Unsendable::Refused(message)) => return self.refuse(message),
         };
@@ -1196,6 +1209,9 @@ impl Flow {
         }
         let target = self.log.this().protocol;
         let event_stream = header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream"));
+        if self.api == Some(Api::AiSdk) && !event_stream {
+            return Held::Lost(Lost::Undecodable, Said::new("error.ai_sdk_reply"));
+        }
         let native_media = matches!(self.api, Some(Api::Speech | Api::Transcription | Api::AudioTranslation));
         let has_json = header(CONTENT_TYPE).map_or(self.api != Some(Api::Speech), |v| v.starts_with(b"application/json"));
         if native_media && !event_stream && !has_json {
@@ -1612,6 +1628,24 @@ impl Flow {
     ) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
+        if self.api == Some(Api::AiSdk) {
+            let converter = plugins.ai_sdk_converter().ok_or_else(|| {
+                Unsendable::Reject(StatusCode::SERVICE_UNAVAILABLE, Said::new("error.ai_sdk_converter"))
+            })?;
+            let whole = self.latest();
+            let req = &self.log.record().req;
+            let opening = Opening {
+                from: self.protocol, to: target, stream: true, req, quirks: "{}", model,
+                body: &whole, about: self.snapshot.routes.index.about(model),
+            };
+            let (body, conversion) = converter.open(&opening)
+                .map_err(|why| Unsendable::Reject(StatusCode::BAD_REQUEST, why))?;
+            let effort = scan::effort(&body);
+            let seq = self.log.this().seq;
+            self.log.record().efforts.push((seq, effort));
+            let pipe = Pipe::Convert(Box::new(Convert::new(conversion, None)));
+            return Ok((native_path(target, model, true), body.into(), pipe));
+        }
         let converter = plugins.converter(self.protocol, target);
         let renamed = self.found.clone().filter(|(name, _)| name != model);
         if self.upload.form.is_some() {
@@ -1822,6 +1856,10 @@ impl Flow {
             headers.remove(CONTENT_LENGTH);
             let kind = if answer.sse { "text/event-stream" } else { "application/json" };
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind));
+            if self.api == Some(Api::AiSdk) && answer.sse {
+                headers.insert("x-vercel-ai-ui-message-stream", HeaderValue::from_static("v1"));
+                headers.insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            }
         } else if answer.sse || answer.source.is_none() {
             // 收完的由正文自己报长度。流可能要在末尾补一个错误事件，不能写死长度。
             headers.remove(CONTENT_LENGTH);

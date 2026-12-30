@@ -56,6 +56,7 @@ pub(crate) enum Api {
     ImageEdit,
     Transcription,
     AudioTranslation,
+    AiSdk,
 }
 
 impl Api {
@@ -71,6 +72,7 @@ impl Api {
             "/images/edits" => Self::ImageEdit,
             "/audio/transcriptions" => Self::Transcription,
             "/audio/translations" => Self::AudioTranslation,
+            "/ai-sdk" => Self::AiSdk,
             _ => return None,
         })
     }
