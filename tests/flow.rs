@@ -105,6 +105,9 @@ struct Seen {
     body: String,
 }
 
+/// 官方 Claude 的原话，出自用户遇到的一次失败。
+const BOUND: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". The `system` prompt and the `tools` list both differ from when this block was created."}}"#;
+
 /// 慢上游收到请求和测试放行，两个信号。
 type Gate = Arc<[Notify; 2]>;
 
@@ -161,6 +164,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         let reply = COMPACTED.replace("compaction", kind).replacen("r1", response_id, 1);
                         *response.body_mut() = Full::new(reply.into());
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path.starts_with("/bound/") && body.windows(17).any(|w| w == br#""type":"thinking""#) {
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from_static(BOUND.as_bytes()));
                     } else if path.starts_with("/bad/") {
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -638,9 +644,40 @@ fn failover_stream_usage_and_restart() {
         let talk = [headers[0], ("session_id", "search-error")];
         let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
         assert_eq!(status, 529, "{}", String::from_utf8_lossy(&body));
-        let seen = seen.lock().expect("lock");
-        assert_eq!(seen.len() - before, 3);
-        assert_eq!(seen[before + 2].path, "/bad/search/v1/messages");
+        {
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len() - before, 3);
+            assert_eq!(seen[before + 2].path, "/bad/search/v1/messages");
+        }
+        // 思考签名对不上时上游还没开始回答，带着付费搜索也要去掉思考重发一次。新型号不许关思考，自适应的不能改。
+        let prefix = format!("{mock}/bound/v1");
+        let mut one = channel(prefix.clone());
+        one["discovery"]["models"] = json!(["claude-opus-5-6"]);
+        one["discovery"]["messages_web_search"] = json!({"prefix": prefix, "models": {"claude-opus-5-6": true}});
+        api.admin(&gateway, "POST", "/api/upstreams", one);
+        let seal = r#"elaina:anthropic:["hmm","c2ln"]"#;
+        let converted = json!({"model": "claude-opus-5-6", "stream": true, "reasoning": {"effort": "medium"},
+            "tools": [{"type": "function", "name": "run"}, {"type": "web_search"}],
+            "input": [{"role": "user", "content": "hi"},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": seal},
+                {"type": "function_call", "call_id": "c1", "name": "run", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"}]});
+        let direct = json!({"model": "claude-opus-5-6", "stream": true, "max_tokens": 9, "thinking": {"type": "adaptive"},
+            "tools": [{"name": "run", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "", "signature": "c2ln"},
+                    {"type": "tool_use", "id": "c1", "name": "run", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]}]});
+        for (url, ask) in [(&responses, converted), (&messages, direct)] {
+            let before = seen.lock().expect("lock").len();
+            let (status, body) = api.send("POST", url, &headers, ask.to_string());
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len() - before, 2);
+            let body: Value = serde_json::from_str(&seen[before + 1].body).expect("json");
+            assert_eq!(body["thinking"]["type"], "adaptive");
+            assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+        }
     }
     // `stream` 排在大段正文后面：网关曾当成非流式回一段 JSON，客户端一直重发，每次都计费。
     let made = api.admin(&gateway, "POST", "/api/upstreams", json!({"preset": "codex", "login": "oauth"}));

@@ -841,7 +841,8 @@ pub fn without_encrypted_reasoning(body: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// 去掉 Messages 请求里历史回复的 thinking 块，其余字节不动。没有可去的返回 `None`。只剩思考的回复整条去掉。
-/// 最后一条回复调了工具时，开着思考就要求它带 thinking 块，这时把顶层的 `thinking` 改成关闭。时间 O(正文)。
+/// 最后一条回复调了工具时，`enabled` 要求它带 thinking 块，这时把顶层的 `thinking` 改成关闭。`adaptive` 没有这个要求，
+/// 新型号也不许关闭，所以不动。时间 O(正文)。
 pub fn without_thinking(body: &[u8]) -> Option<Vec<u8>> {
     let messages = member(body, "messages")?;
     let (mut kept, mut changed, mut tools) = (Vec::new(), false, false);
@@ -869,11 +870,26 @@ pub fn without_thinking(body: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let out = replaced(body, messages, &[&b"["[..], &kept.join(&b","[..]), b"]"].concat());
-    let thinking = member(&out, "thinking").filter(|_| tools);
+    let thinking = member(&out, "thinking").filter(|old| tools && is(old, b"\"enabled\""));
     Some(match thinking {
         Some(old) => replaced(&out, old, br#"{"type":"disabled"}"#),
         None => out,
     })
+}
+
+/// 历史里有思考块时，请 Claude 丢掉和这段对话对不上的，不整条拒绝。只在写明 `adaptive` 时能加，不用加的返回 `None`。
+/// 时间 O(正文)。
+pub fn with_drop_block(body: &[u8]) -> Option<Vec<u8>> {
+    // 转换插件写的正文没有空格。工具参数里碰巧有同样的字也没关系，没有可丢的块时这项设置不起作用。
+    if !["\"type\":\"thinking\"", "\"type\":\"redacted_thinking\""].iter().any(|kind| memmem::find(body, kind.as_bytes()).is_some()) {
+        return None;
+    }
+    let old = member(body, "thinking")?;
+    if member(old, "type") != Some(&b"\"adaptive\""[..]) || member(old, "block_binding").is_some() {
+        return None;
+    }
+    let new = [&old[..old.len() - 1], br#","block_binding":{"prefix_mismatch_behavior":"drop_block"}}"#].concat();
+    Some(replaced(body, old, &new))
 }
 
 /// 给 Messages 请求里没带 thinking 块的历史回复开头补一个空的，DeepSeek 的思考模式要求每条都带；其余字节不动。
