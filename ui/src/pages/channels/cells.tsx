@@ -1,12 +1,12 @@
 import { t } from "nsh/i18n";
-import { Canvas, computed, Text, token, View } from "nsh";
+import { Canvas, computed, signal, Text, token, View } from "nsh";
 import { FAILURES } from "../../shell/routes";
 import { Jump } from "../../shell/Jump";
 import { type Account, type Balance, type Channel, type Endpoint, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
 import { brandTitle, Dots, type Face, Icon, type IconName, isBrand, Label, Mini, modelBrands, PROTOCOLS, tip, type Tone } from "../../ui";
 import { channels, groupOf, groupsIn, type Print, prints, refusedKey, sites } from "./state";
-import { GROW } from "../../ui/tokens";
+import { GROW, TEXT } from "../../ui/tokens";
 import { runOf, testing, VERDICT } from "./test";
 
 export const STRATEGY = [
@@ -93,7 +93,8 @@ export function stateOf(account: Account): Look {
   }
   return { get text() { return t("channels.st_ok"); }, tone: "green", icon: "ok", note: account.notice.map(say).join(" · ") };
 }
-export const usable = (accounts: Account[]) => accounts.filter((one) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state) && !refusedKey(one));
+const quotaAvailable = (one: Account) => one.enabled && !["needs_login", "restricted", "cooling", "disabled"].includes(one.status.state) && !refusedKey(one);
+export const usable = (accounts: Account[]) => accounts.filter(quotaAvailable);
 /** 一个分组现在怎么样：能用的账号说了算，都不能用时看第一个。 */
 export function groupLook(channel: Channel, on = channel.enabled): Look {
   const check = channel.check;
@@ -284,75 +285,136 @@ export function Left(props: { accounts: Holder[] }) {
   );
 }
 
-export const windowTone = (used: number) => (used >= 950 ? "red" : used >= 800 ? "yellow" : "default") as "red" | "yellow" | "default";
-/** 重置时间已过、还没再查的窗口按没用过算。 */
-const usedOf = (one: QuotaWindow) => (one.reset_at_ms > 0 && one.reset_at_ms <= Date.now() ? 0 : one.used_permille);
-/** 用完了、还没到重置时间的窗口，几个都用完时取最晚恢复的。 */
-const spentOf = (account: Account) => account.windows.filter((one) => usedOf(one) >= 1000 && one.reset_at_ms > Date.now()).sort((a, b) => b.reset_at_ms - a.reset_at_ms)[0];
-/** 列头用的短名：单个模型的窗口只写型号。 */
-export const windowName = (label: string) => (label === "7d fable" ? fullName(label) : label.replace(/^\d+[hd] (?=\S)/, ""));
-/** 提示里写全名。`7d fable` 是网关给 Fable 周限额定的键，换成人看得懂的叫法。 */
-const fullName = (label: string) => (label === "7d fable" ? t("channels.fable_week") : label);
-const ORDER = ["5h", "7d"];
-/** 这些账号里出现过的额度窗口，5h、7d 在前。 */
-export const windowsOf = (accounts: Account[]) => [...new Set(accounts.flatMap((one) => one.windows.map((window) => window.label)))].sort((a, b) => (ORDER.indexOf(a) + 1 || 9) - (ORDER.indexOf(b) + 1 || 9) || a.localeCompare(b));
-const UNIT: Record<string, number> = { h: 3600000, d: 86400000 };
-/** 窗口多长，写在名字开头（5h、7d）。认不出的是 null。 */
-const lengthOf = (label: string) => { const [, n, unit] = /^(\d+)([hd])\b/.exec(label) ?? []; return n ? Number(n) * UNIT[unit] : null; };
-/** 一个渠道的一种窗口：各账号已用的平均，就是这一池子还剩多少。登录失效的不算。even 是匀速用的话现在该用到多少，窗口多长或几时重置有一样不知道就没有。 */
-export function gaugeOf(accounts: Account[], label: string) {
-  const live = accounts.filter((one) => one.enabled && !["needs_login", "restricted", "disabled"].includes(one.status.state));
-  const list = live.flatMap((one) => one.windows.filter((window) => window.label === label).map((window) => ({ one, used: usedOf(window), reset: window.reset_at_ms }))).sort((a, b) => b.used - a.used);
-  if (!list.length) return null;
-  const used = list.reduce((sum, one) => sum + one.used, 0) / list.length;
-  const most = list[0];
-  const reset = most.reset > Date.now() ? t("channels.resets", { when: T.until(most.reset) }) : t("channels.reset_unknown");
-  const length = lengthOf(label);
-  const even = length && list.every((one) => one.reset > Date.now()) ? list.reduce((sum, one) => sum + Math.max(0, Math.min(1, 1 - (one.reset - Date.now()) / length)) * 1000, 0) / list.length : null;
-  return { used, even, reset: most.reset, tip: list.length > 1 ? t("channels.gauge_many", { n: list.length, used: T.percent(used / 1000), name: T.accountName(most.one), most: T.percent(most.used / 1000), reset }) : `${fullName(label)} · ${reset}` };
-}
-/** 快用完：最紧的窗口用了八成，或者余额低。 */
-export const lowOf = (channel: Channel) => pursesOf(balanceOf(channel)).some((one) => one.low) || windowsOf(channel.accounts).some((label) => (gaugeOf(channel.accounts, label)?.used ?? 0) >= 800);
+const WARNING = 800;
+export const windowTone = (used: number, redAt = 950): "red" | "yellow" | "default" => used >= redAt ? "red" : used >= WARNING ? "yellow" : "default";
 
-/** 额度：数字和下面一条细条。row 是把重置时间也写出来。 */
-export function Gauge(props: { accounts: Account[]; label: string; reset?: boolean }) {
-  const now = () => gaugeOf(props.accounts, props.label);
+const quotaClock = signal(Date.now());
+setInterval(() => quotaClock.set(Date.now()), 30_000);
+
+const usedOf = (one: QuotaWindow, now = Date.now()) => one.reset_at_ms > 0 && one.reset_at_ms <= now ? 0 : one.used_permille;
+const spentOf = (account: Account) => account.windows.filter((one) => usedOf(one) >= 1000 && one.reset_at_ms > Date.now()).sort((a, b) => b.reset_at_ms - a.reset_at_ms)[0];
+export const windowName = (label: string) => label === "7d fable" ? fullName(label) : label.replace(/^\d+[hd] (?=\S)/, "");
+const fullName = (label: string) => label === "7d fable" ? t("channels.fable_week") : label;
+export const usedWindowName = (label: string) => t("channels.window_used", { name: windowName(label) });
+const ORDER = ["5h", "7d"];
+const windowOrder = (a: string, b: string) => (ORDER.indexOf(a) + 1 || 9) - (ORDER.indexOf(b) + 1 || 9) || a.localeCompare(b);
+export const windowsOf = (accounts: Account[]) => [...new Set(accounts.flatMap((one) => one.windows.map((window) => window.label)))].sort(windowOrder);
+const UNIT: Record<string, number> = { h: 3600000, d: 86400000 };
+const lengthOf = (label: string) => { const [, n, unit] = /^(\d+)([hd])\b/.exec(label) ?? []; return n ? Number(n) * UNIT[unit] : 0; };
+
+type QuotaTone = ReturnType<typeof windowTone> | "muted";
+function quotaWindow(account: Account, window: QuotaWindow, available: boolean, now: number) {
+  const used = usedOf(window, now);
+  const left = Math.max(0, window.reset_at_ms - now);
+  const length = lengthOf(window.label);
+  const even = left && length ? Math.max(0, 1 - left / length) * 1000 : null;
+  const tone: QuotaTone = available ? windowTone(used, 900) : "muted";
+  const ahead = even === null ? 0 : used - even;
+  return { account, label: window.label, used, even, ahead, left, reset: window.reset_at_ms, tone,
+    fast: available && even !== null && ahead >= 100 && used >= even * 1.25 } as const;
+}
+type QuotaReading = ReturnType<typeof quotaWindow>;
+export function accountQuota(account: Account) {
+  const available = quotaAvailable(account);
+  const now = quotaClock();
+  return account.windows.map((window) => quotaWindow(account, window, available, now)).sort((a, b) => windowOrder(a.label, b.label));
+}
+export function quotaTip(one: QuotaReading) {
+  const used = quotaPercent(one.used);
+  const reset = one.left ? t("channels.resets_at", { when: resetTime(one.reset) })
+    : t(one.reset > 0 ? "channels.quota_reset_passed" : "channels.reset_unknown");
+  const title = `${T.accountName(one.account)} · ${fullName(one.label)} · ${t("channels.quota_value", { used })} · ${reset}`;
+  const state = one.tone === "muted" ? stateOf(one.account).text : "";
+  if (one.even === null) return [title, state].filter(Boolean).join("\n");
+  const gap = (Math.round(one.used) - Math.round(one.even)) / 10;
+  const pace = t("channels.quota_pace", { even: quotaPercent(one.even), used });
+  const speed = t(gap > 0 ? "channels.quota_ahead" : gap < 0 ? "channels.quota_behind" : "channels.quota_even", { gap: Math.abs(gap) });
+  return [title, state, `${pace} · ${speed}`].filter(Boolean).join("\n");
+}
+const resetTime = (at: number) => `${T.date(at)} ${T.clock(at).slice(0, 5)}`;
+const quotaPercent = (used: number) => {
+  const rounded = Math.round(used);
+  return T.percent(rounded / 1000, rounded % 10 ? 1 : 0);
+};
+
+export const lowOf = (channel: Channel) => {
+  const now = quotaClock();
+  return pursesOf(balanceOf(channel)).some((one) => one.low)
+    || channel.accounts.some((account) => quotaAvailable(account) && account.windows.some((window) => usedOf(window, now) >= WARNING));
+};
+
+export function Gauge(props: { accounts: Account[]; label: string }) {
+  const readings = computed(() => {
+    const now = quotaClock();
+    return props.accounts.flatMap((account) => {
+      const window = account.windows.find((one) => one.label === props.label);
+      return window ? [quotaWindow(account, window, quotaAvailable(account), now)] : [];
+    });
+  });
+  const top = computed(() => {
+    const visible: QuotaReading[] = [];
+    for (const one of readings()) {
+      const at = visible.findIndex((other) => other.used < one.used);
+      if (at >= 0) visible.splice(at, 0, one);
+      else if (visible.length < 4) visible.push(one);
+      if (visible.length > 4) visible.pop();
+    }
+    return visible;
+  });
+  const hint = computed(() => {
+    const known = new Set(readings().map((one) => one.account.id));
+    const missing = props.accounts.filter((one) => !known.has(one.id));
+    return [...readings().map(quotaTip), ...missing.map((one) => `${T.accountName(one)} · ${fullName(props.label)} · ${t("channels.no_limits")}`)].join("\n\n");
+  });
   return (
-    <If when={now()} else={<Text class="text-right text-sm text-faint">{props.reset ? "–" : ""}</Text>}>
-      {(one) => (
-        <View tooltip={tip(one().tip)} accessibilityLabel={`${fullName(props.label)} ${T.percent(one().used / 1000)}`} class="gap-1.5">
-          <View class="h-5 flex-row items-center justify-end">
-            <If when={props.reset && one().reset > Date.now()}><Mini icon="refresh" text={T.brief(one().reset - Date.now())} tip={t("channels.resets", { when: T.until(one().reset) })} /></If>
-            <Text class={`flex-1 text-right text-sm tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
+    <If when={readings().length}>
+      <View class="h-7.5 justify-center" tooltip={tip(hint())} accessibilityLabel={hint()}>
+        <If when={props.accounts.length === 1} else={
+          <View class="flex-row items-center gap-1">
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Each of={top()} key={(one) => one.account.id}>{(one) => <Level value={one().used / 1000} tone={one().tone} even={one().even} dense />}</Each>
+            </View>
+            <If when={readings().length > 4}><Label size="xs" tone="muted" text={`+${readings().length - 4}`} /></If>
           </View>
-          <Level value={one().used / 1000} tone={windowTone(one().used)} />
-        </View>
-      )}
+        }>
+          <Text class={`h-5 text-right text-sm tabular-nums ${TEXT[readings()[0]?.tone ?? "default"]}`}>{quotaPercent(readings()[0]?.used ?? 0)}</Text>
+          <If when={readings()[0]}>{(one) => <Level value={one().used / 1000} tone={one().tone} even={one().even} />}</If>
+        </If>
+      </View>
     </If>
   );
 }
-/** 一个账号的额度：每个窗口一行，名字、用了多少、几时重置，顺序和 windowsOf 一样。O(窗口数)。 */
-export function Windows(props: { account: Account; most?: number }) {
-  const list = () => windowsOf([props.account]).slice(0, props.most).map((label) => { const window = props.account.windows.find((one) => one.label === label)!; return { label, used: usedOf(window), reset: window.reset_at_ms }; });
+
+export function Windows(props: { account: Account; except?: string[]; resetTime?: boolean; stacked?: boolean }) {
+  const list = computed(() => {
+    const all = accountQuota(props.account);
+    return props.except ? all.filter((one) => !props.except?.includes(one.label)) : all;
+  });
   return (
     <View class="w-full">
       <Each of={list()} key={(one) => one.label}>
         {(one) => (
-          <View tooltip={tip(`${fullName(one().label)} · ${one().reset > Date.now() ? t("channels.resets", { when: T.until(one().reset) }) : t("channels.reset_unknown")}`)} accessibilityLabel={`${fullName(one().label)} ${T.percent(one().used / 1000)}`} class="h-4.5 flex-row items-center gap-1.5">
-            <View class="w-14"><Label size="xs" tone="muted" text={windowName(one().label)} /></View>
-            {/* 条短于 40 就换到第二行，被这一行的高度盖住，只留数字。 */}
-            <View class="h-full min-w-0 flex-1 flex-row flex-wrap overflow-hidden"><View class="h-full w-0" /><View class="h-full min-w-10 flex-1 justify-center"><Level value={one().used / 1000} tone={windowTone(one().used)} /></View></View>
-            <Text class={`w-8 text-right text-xs font-semibold tabular-nums ${{ red: "text-destructive", yellow: "text-warning", default: "text-foreground" }[windowTone(one().used)]}`}>{T.percent(one().used / 1000)}</Text>
-            <Text class="w-6.5 text-right text-xs tabular-nums text-muted-foreground">{one().reset > Date.now() ? T.brief(one().reset - Date.now()) : "–"}</Text>
+          <View tooltip={tip(quotaTip(one()))} accessibilityLabel={quotaTip(one())} class={props.stacked ? "gap-0.5 py-0.5" : "h-4.5 flex-row items-center gap-1.5"}>
+            <View class={props.stacked ? "flex-row justify-between gap-1.5" : "w-14 shrink-0"}><Label size="xs" tone={one().tone === "muted" ? "faint" : "muted"} text={windowName(one().label)} />
+              <If when={props.stacked}><Label size="xs" tone="muted" text={one().left ? resetTime(one().reset) : "–"} /></If>
+            </View>
+            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+              <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={one().tone} even={one().even} /></View>
+              <Text class={`min-w-9 shrink-0 text-right text-xs font-semibold tabular-nums ${TEXT[one().tone]}`}>{quotaPercent(one().used)}</Text>
+            </View>
+            <If when={!props.stacked}><Text class={`${props.resetTime ? "min-w-21" : "w-6.5"} shrink-0 text-right text-xs tabular-nums text-muted-foreground`}>{one().left ? (props.resetTime ? resetTime(one().reset) : T.brief(one().left)) : "–"}</Text></If>
           </View>
         )}
       </Each>
     </View>
   );
 }
-/** 细条，两个节点。绿是还多，黄是用了八成，红是快没了。 */
-export const Level = (props: { value: number; tone: "red" | "yellow" | "default" }) => (
-  <View class="h-1 overflow-hidden rounded-full bg-track"><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok" }[props.tone]}`} style={{ translate: [`${Math.min(100, Math.max(0, props.value * 100)) - 100}%`, 0] }} /></View>
+
+export const Level = (props: { value: number; tone: QuotaTone; even?: number | null; dense?: boolean }) => (
+  <View class={`relative justify-center ${props.dense || props.even === undefined ? "h-1" : "h-2"}`}>
+    <View class={`overflow-hidden rounded-full bg-track ${props.dense ? "h-0.5" : "h-1"}`}><View class={`h-full rounded-full ${GROW} ${{ red: "bg-destructive", yellow: "bg-warning", default: "bg-dot-ok", muted: "bg-muted-foreground" }[props.tone]}`} style={{ translate: [`${Math.min(100, Math.max(0, props.value * 100)) - 100}%`, 0] }} /></View>
+    <If when={props.even != null}><View class={`absolute inset-y-0 w-px rounded-full ${props.tone === "muted" ? "bg-muted-foreground" : "bg-foreground"}`} style={{ left: `${(props.even ?? 0) / 10}%` }} /></If>
+  </View>
 );
 const FLEET = { ok: "edge", wait: "warning", bad: "destructive", off: "track" } as const;
 export const kindOf = (one: Account): keyof typeof FLEET => { const look = stateOf(one); return look.tone === "red" ? "bad" : look.tone === "yellow" ? "wait" : look.tone === "faint" ? "off" : "ok"; };

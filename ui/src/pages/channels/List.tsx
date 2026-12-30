@@ -7,7 +7,7 @@ import * as T from "../../text";
 import { Brand, BrandLead, BrandRest, Button, Card, Checkbox, createDrop, Dialog, DropLine, Empty, FACES_WIDTH, Field, FloatBar, Grip, Icon, IconButton, type IconName, keepOffset, Label, Mini, type MenuOption, MoreMenu, pageWidth, Pill, PressArea, PROTOCOLS, protocolPill, Protocols, SearchField, Select, share, Shown, StateMark, Switch, Tap, TextField, textWidth, tip, toast } from "../../ui";
 import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
-import { brandsOf, channelFaces, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, Today, usable, windowName, windowsOf } from "./cells";
+import { brandsOf, channelFaces, facesOf, Fleet, Gauge, groupLook, host, Left, lowOf, marksOf, PrintIcon, printOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, sharingSite, siteBrand, siteKind, StateMini, Today, usable, usedWindowName, Windows, windowsOf } from "./cells";
 import { gather, order, place, placeAt, placing, scattered, toSiteTop } from "./order";
 import { pick } from "./Site";
 import { pasteKeys, SiteStep, sync } from "./SiteLogin";
@@ -373,7 +373,7 @@ function ChannelRow(props: { id: number }) {
             <If when={one().accounts.length}>
               <View class="flex-row items-end gap-4 pl-13">
                 <View class={group() ? "" : "w-16"}>{count()}</View>
-                <Each of={windowsOf(one().accounts).slice(0, 3)} key={(label) => label}>{(label) => <View class="min-w-0 max-w-28 flex-1"><Label size="xs" tone="muted" text={windowName(label())} /><Gauge accounts={one().accounts} label={label()} /></View>}</Each>
+                <Each of={windowsOf(one().accounts).slice(0, 3)} key={(label) => label}>{(label) => <View class="min-w-0 max-w-28 flex-1"><Label size="xs" tone="muted" text={usedWindowName(label())} tip={usedWindowName(label())} /><Gauge accounts={one().accounts} label={label()} /></View>}</Each>
                 <If when={purse().length}><View class="flex-1 items-end"><Left accounts={purse()} /></View></If>
               </View>
             </If>
@@ -539,11 +539,19 @@ function AccountRow(props: { id: number }) {
   );
   return (
     <If when={stacked()} else={
-      <Cells class="h-11 bg-background" lead={<><View class="w-4" /><View class="w-4" /></>} n="" name={<><Rail /><View class="min-w-0 flex-1 flex-row pl-8">{name()}</View></>}
-        api={<StateMini account={one()} />} count={<View class="items-start"><Mini icon="priority" text={String(one().priority)} tip={t("channels.priority_help")} /></View>} accounts={[one()]}
-        money={<Left accounts={[one()]} />} today={spentOn(found().channel.id, props.id)} recent={<Recent list={one().recent} query={{ account: String(props.id) }} />} tools={act()} />
+      <View class="bg-background">
+        <Cells class="h-11 bg-background" lead={<><View class="w-4" /><View class="w-4" /></>} n="" name={<><Rail /><View class="min-w-0 flex-1 flex-row pl-8">{name()}</View></>}
+          api={<StateMini account={one()} />} count={<View class="items-start"><Mini icon="priority" text={String(one().priority)} tip={t("channels.priority_help")} /></View>} accounts={[one()]}
+          money={<Left accounts={[one()]} />} today={spentOn(found().channel.id, props.id)} recent={<Recent list={one().recent} query={{ account: String(props.id) }} />} tools={act()} />
+        <If when={one().windows.some((window) => !labels().includes(window.label))}>
+          <View class="max-w-80 py-1 pl-22 pr-3"><Windows account={one()} except={labels()} /></View>
+        </If>
+      </View>
     }>
-      <View class="min-h-11 flex-row items-center gap-2 border-b border-line bg-background py-2 pl-22 pr-3"><CardRail />{name()}<StateMini account={one()} /><If when={one().windows[0]} else={<Left accounts={[one()]} />}>{(window) => <View class="w-14"><Gauge accounts={[one()]} label={window().label} /></View>}</If>{act()}</View>
+      <View class="border-b border-line bg-background py-2 pl-22 pr-3">
+        <View class="min-h-7 flex-row items-center gap-2"><CardRail />{name()}<StateMini account={one()} /><If when={!one().windows.length}><Left accounts={[one()]} /></If>{act()}</View>
+        <If when={one().windows.length}><Windows account={one()} /></If>
+      </View>
     </If>
   );
 }
@@ -568,7 +576,7 @@ function Head(props: { ids: number[] }) {
         <View class={inside ? "pl-6.5" : "pl-12.5"} style={nameCell()}>{word(t(inside ? "channels.site_group" : "common.channel"))}</View>
         <View style={share(FACES_WIDTH, 0)}>{word(t("common.api"))}</View>
         <View style={share(countWidth())}>{word(t(inside ? "common.status" : sites().length ? "channels.groups_or_accounts" : "channels.accounts"))}</View>
-        <If when={labels().length}><View class="flex-row" style={{ ...share(gauges(), 0), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <Text class="truncate text-right text-xs text-muted-foreground" style={share(span().gauge, 0)}>{windowName(label())}</Text>}</Each></View></If>
+        <If when={labels().length}><View class="flex-row" style={{ ...share(gauges(), 0), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <Text class="truncate text-right text-xs text-muted-foreground" tooltip={tip(usedWindowName(label()))} style={share(span().gauge, 0)}>{usedWindowName(label())}</Text>}</Each></View></If>
         <View class="items-end" style={share(span().money)}><If when={!inside || props.ids.some((id) => sharingSite(id) === undefined)}>{word(t("common.balance"))}</If></View>
         <View class="items-end" style={share(span().today)}>{word(t("common.today"))}</View>
         <If when={span().recent}><View class="items-end" style={share(span().recent)}><If when={!inside}>{word(t("channels.recent_short"))}</If></View></If>

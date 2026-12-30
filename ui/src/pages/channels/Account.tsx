@@ -90,7 +90,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               <Fact name={t("channels.last_error")} tone="red" text={say(one().last_error)} see={{ label: t("board.see_failed"), query: { account: String(one().id), ...FAILURES }, before: close }} />
             </Section>
             <If when={one().kind !== "client_login" && (one().plan_quota || sharingSite(props.channel.id) === undefined)}>
-              <Section title={one().plan_quota ? t("common.quota") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy()[`quota${one().id}`]} onPress={() => void checkQuota(one())} />}>
+              <Section title={one().windows.length || one().plan_quota ? t("channels.quota_used") : t("common.balance")} actions={<Button size="sm" variant="ghost" icon="refresh" text={t("channels.check_now")} busy={busy()[`quota${one().id}`]} onPress={() => void checkQuota(one())} />}>
                 <If when={one().windows.length}><Windows account={one()} /></If>
                 <If when={one().plan_quota} else={<View class="flex-row items-center gap-2"><Left accounts={[one()]} /><Label size="xs" tone="muted" grow wrap text={say(one().balance?.error) || (one().balance?.checked_ms ? t("channels.checked_at", { ago: T.ago(one().balance!.checked_ms) }) : t("channels.never_checked"))} /></View>}>
                   <If when={!one().windows.length}><Label wrap tone={noLimits(one()).tone} text={noLimits(one()).full} /></If>
