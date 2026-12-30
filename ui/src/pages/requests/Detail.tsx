@@ -46,6 +46,7 @@ const DIFF = {
   changed: { sign: "~", label: "requests.headers_changed", box: "bg-warning-soft", tone: "yellow" },
   added: { sign: "+", label: "requests.headers_added", box: "bg-success-soft", tone: "green" },
   removed: { sign: "−", label: "requests.headers_removed", box: "bg-destructive-soft", tone: "red" },
+  same: { sign: "=", label: "requests.headers_same", box: "", tone: "muted" },
 } as const;
 type Change = { name: string; before: string | null; after: string | null; kind: keyof typeof DIFF };
 
@@ -61,19 +62,19 @@ function compare(before: Pair[], after: Pair[] | null) {
     return entries;
   };
   const left = collect(before), right = collect(after ?? []);
-  const changed: Change[] = [];
-  const counts = { changed: 0, added: 0, removed: 0 };
+  const list: Change[] = [], same: Change[] = [];
+  const counts = { changed: 0, added: 0, removed: 0, same: 0 };
   for (const key of new Set([...left.keys(), ...right.keys()])) {
     const a = left.get(key), b = right.get(key);
     const oldValue = a?.values.join(", ") ?? null;
     const newValue = b?.values.join(", ") ?? null;
-    const kind = after === null || oldValue === newValue ? null
+    const kind = after === null || oldValue === newValue ? "same"
       : oldValue === null ? "added" : newValue === null ? "removed" : "changed";
-    if (!kind) continue;
-    counts[kind]++;
-    changed.push({ name: (a ?? b)!.name, before: oldValue, after: newValue, kind });
+    // 没送出就没有对照，只列不计数。
+    if (after !== null) counts[kind]++;
+    (kind === "same" ? same : list).push({ name: (a ?? b)!.name, before: oldValue, after: newValue, kind });
   }
-  return { list: changed, counts };
+  return { list: [...list, ...same], counts };
 }
 
 function changes(full: Full, attempt?: Try) {
@@ -98,7 +99,7 @@ function changes(full: Full, attempt?: Try) {
 type HeaderBlock = ReturnType<typeof changes>[number];
 
 function HeaderDiff(props: { block: HeaderBlock }) {
-  const counts = () => (["changed", "added", "removed"] as const).filter((key) => props.block.counts[key]);
+  const counts = () => (["changed", "added", "removed", "same"] as const).filter((key) => props.block.counts[key]);
   return (
     <View class="overflow-hidden rounded-lg border border-border">
       <View class="min-h-8 flex-row flex-wrap items-center gap-x-2 border-b border-line bg-head px-2.5 py-1">
@@ -113,8 +114,10 @@ function HeaderDiff(props: { block: HeaderBlock }) {
           <View class={windowSize().width < 520 ? "" : "w-36 shrink-0"}><Label text={row().name} size="xs" mono wrap /></View>
           <View class="min-w-0 flex-1 flex-row items-start gap-1.5">
             <Label text={row().before ?? "–"} size="xs" mono tone="muted" wrap grow />
-            <Label text="→" size="xs" tone={DIFF[row().kind].tone} />
-            <Label text={row().after ?? "–"} size="xs" mono wrap grow strong />
+            <If when={row().kind !== "same"}>
+              <Label text="→" size="xs" tone={DIFF[row().kind].tone} />
+              <Label text={row().after ?? "–"} size="xs" mono wrap grow strong />
+            </If>
           </View>
         </View>
       )}</Each>
