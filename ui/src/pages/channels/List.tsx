@@ -531,6 +531,7 @@ function AccountRow(props: { id: number }) {
     </View>
   );
   const see = () => t("common.see_of", { name: T.accountName(one()) });
+  const rail = () => windowSize().width >= 360;
   const name = () => (
     <View class={`min-w-0 flex-1 flex-row items-center gap-1.5 ${one().enabled ? "" : DIM}`}>
       <Jump label={see()} query={{ account: String(props.id) }}><Label text={T.accountName(one())} tip={see()} /></Jump><PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} /><AccountGuard account={props.id} />
@@ -548,8 +549,9 @@ function AccountRow(props: { id: number }) {
         </If>
       </View>
     }>
-      <View class="border-b border-line bg-background py-2 pl-22 pr-3">
-        <View class="min-h-7 flex-row items-center gap-2"><CardRail />{name()}<StateMini account={one()} /><If when={!one().windows.length}><Left accounts={[one()]} /></If>{act()}</View>
+      <View class={`relative border-b border-line bg-background py-2 pr-3 ${rail() ? "pl-22" : "pl-3"}`}>
+        <If when={rail()}><CardRail /></If>
+        <View class="min-h-7 flex-row items-center gap-2">{name()}<StateMini account={one()} /><If when={!one().windows.length}><Left accounts={[one()]} /></If>{act()}</View>
         <If when={one().windows.length}><Windows account={one()} /></If>
       </View>
     </If>
