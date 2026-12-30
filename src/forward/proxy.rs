@@ -54,6 +54,7 @@ use crate::{App, Snapshot, admin, now_ms};
 /// 大正文同步解析和转换会占用异步工作线程。沿用 256 KiB 调度门槛，实际开销还取决于节点数和转义密度。
 const BLOCKING_BODY: usize = 256 * 1024;
 const UNSENT_RETRY_WINDOW: Duration = Duration::from_secs(60);
+const MIN_RECOVERY_DELAY: Duration = Duration::from_secs(1);
 fn deadline(start: Instant, timeout: Duration) -> Option<Instant> {
     (!timeout.is_zero()).then(|| start + timeout)
 }
@@ -737,6 +738,7 @@ impl Flow {
         let max_tries = config.max_tries;
         let max_retries = config.max_same_channel_retries;
         let retry_delay = Duration::from_millis(u64::from(config.retry_delay_ms).max(1));
+        let recovery_delay = retry_delay.max(MIN_RECOVERY_DELAY);
         let bound = self.bound.is_some();
         let bound_expiry = self.bound.as_ref().and_then(|bound| bound.until.map(|until| (until, bound.kind)));
         let bound_until = bound_expiry.map(|(until, _)| until);
@@ -744,6 +746,7 @@ impl Flow {
         let mut retries = 0;
         let mut replays = HashMap::new();
         let mut retry_at: Option<Instant> = None;
+        let mut restart_at = None;
         let mut recovery_end = None;
         let mut retry_by = None;
         let mut until = 0;
@@ -786,6 +789,7 @@ impl Flow {
                             return missing_reference(self.log, kind);
                         }
                         if retry_by.is_some() && self.tried.restart() {
+                            retry_at = restart_at.take();
                             continue;
                         }
                         until = earliest;
@@ -814,6 +818,7 @@ impl Flow {
                     let pinned = bound || self.log.compacts() == Some(CompactKind::Remote);
                     // 未发出的失败允许再轮一遍，但已经用掉的重发次数仍然计入。
                     let can_replay = unsent || replays.get(&slot).copied().unwrap_or(0) < max_retries;
+                    retry_at = Some(now + retry_delay);
                     if retries < max_retries && can_replay {
                         retries += 1;
                         if !unsent {
@@ -825,6 +830,7 @@ impl Flow {
                             break;
                         }
                         same = Some((pick, REPLAY));
+                        retry_at = Some(now + recovery_delay);
                     } else {
                         let next = match scope {
                             Scope::Endpoint => Next::Endpoint,
@@ -832,8 +838,10 @@ impl Flow {
                             _ => Next::Candidate,
                         };
                         route.exclude(slot, next, &mut self.tried, unsent);
+                        if unsent {
+                            restart_at = Some(now + recovery_delay);
+                        }
                     }
-                    retry_at = Some(now + retry_delay);
                 }
                 Step::Stop => break,
                 Step::Deliver(answer, outcome) => return self.deliver(*answer, outcome),
@@ -1142,7 +1150,7 @@ impl Flow {
         let needs_socket = self.bound.as_ref().is_some_and(|bound| bound.owner.socket.is_some()
             || bound.kind == Kind::Response && account.kind == AccountKind::Codex);
         let sent = match ready {
-            Err(message) => Err((Lost::Local, message)),
+            Err(message) => Err((Lost::BadEndpoint, message)),
             Ok((client, request)) => {
                 if retry_by.is_some_and(|end| Instant::now() >= end) {
                     self.log.end(outcome::ERROR, 17);
@@ -1290,7 +1298,7 @@ impl Flow {
                         }
                         Err(ws::Unopened::Transport(error)) if permanent_connect_error(&error) => {
                             self.log.this().head_send = HeaderSend::NotSent;
-                            return Err((Lost::Local, Said::new("attempt.connect_failed").with("why", explain(&error))));
+                            return Err((Lost::BadEndpoint, Said::new("attempt.connect_failed").with("why", explain(&error))));
                         }
                         Err(ws::Unopened::Timeout) if needs_socket => return Err((Lost::UnsentTimeout, Said::rule(17))),
                         Err(unopened) if needs_socket && !matches!(&unopened, ws::Unopened::Refused(_)) => {
@@ -1474,7 +1482,7 @@ impl Flow {
                     return Ok(Sent::UploadFailed(message));
                 }
                 let lost = if e.is_connect() {
-                    if permanent_connect_error(&e) { Lost::Local } else { Lost::Connect }
+                    if permanent_connect_error(&e) { Lost::BadEndpoint } else { Lost::Connect }
                 } else {
                     match not_written {
                         Some(true) => Lost::Reused,

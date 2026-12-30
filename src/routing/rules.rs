@@ -28,6 +28,8 @@ pub enum Lost {
     Committed,
     /// 没连上，请求没有发出。
     Connect,
+    /// 地址无法使用，请求没有发出。
+    BadEndpoint,
     /// 复用的旧连接断开，本次请求没有写出任何字节。
     Reused,
     /// 流式请求迟迟没有首个事件。
@@ -87,6 +89,8 @@ const fn cool(base_s: i64, max_s: i64, after: u8) -> Option<Cool> {
     Some(Cool { base_ms: base_s * 1000, max_ms: max_s * 1000, after })
 }
 
+const CONNECT_COOL: Option<Cool> = cool(10, 300, 3);
+
 macro_rules! rules {
     ($($id:literal $scope:ident $next:ident $cool:expr, $when:expr;)*) => {
         &[$(Rule { id: $id, scope: Scope::$scope, next: Next::$next, cool: $cool, when: $when }),*]
@@ -101,7 +105,8 @@ pub static RULES: &[Rule] = rules! {
     };
     14 None         Candidate   None, |f| f.lost(Lost::Convert);
     15 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
-    10 Endpoint     Retry       cool(10, 300, 3), |f| f.lost(Lost::Connect);
+    10 Endpoint     Retry       CONNECT_COOL, |f| f.lost(Lost::Connect);
+    18 Endpoint     Endpoint    CONNECT_COOL, |f| f.lost(Lost::BadEndpoint);
     11 None         Retry       None, |f| f.lost(Lost::Reused);
     17 None         Retry       None, |f| f.lost(Lost::UnsentTimeout);
     12 Route        Retry       cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
