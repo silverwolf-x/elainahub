@@ -88,23 +88,23 @@ jobs:
           path: dist/reuse/ui
           digest-mismatch: error
       - &toolchain
-        if: steps.inputs.outputs.rust_changed != 'false'
+        if: steps.sources.outputs.rust_changed != 'false'
         uses: dtolnay/rust-toolchain@stable
       # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，合并后才会重存。
       - &lock
         name: Resolve dependencies
-        if: steps.inputs.outputs.rust_changed != 'false'
+        if: steps.sources.outputs.rust_changed != 'false'
         run: cargo generate-lockfile
       # 只缓存依赖。本仓库的 crate 每次重编（cache-workspace-crates 默认 false），改了的代码不会用到旧产物。
       # shared-key 让两个任务用同一份缓存。
       - &cache
-        if: steps.inputs.outputs.rust_changed != 'false'
+        if: steps.sources.outputs.rust_changed != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: build
           save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !inputs.test_build }}
       - name: Build rust ${{ steps.inputs.outputs.rust_key }}
-        if: steps.inputs.outputs.rust_changed != 'false' && !inputs.test_build
+        if: steps.sources.outputs.rust_changed != 'false' && !inputs.test_build
         run: bash .github/scripts/check.sh job_build
       - name: Test build
         if: inputs.test_build
@@ -121,10 +121,10 @@ jobs:
       # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
       - &nsh
         name: Install NSH
-        if: steps.inputs.outputs.ui_changed == 'true' || github.ref_type == 'tag'
+        if: steps.sources.outputs.ui_changed == 'true' || github.ref_type == 'tag'
         uses: native-shell/setup-nsh@v1
       - name: Build ui ${{ steps.inputs.outputs.ui_key }}
-        if: steps.inputs.outputs.ui_changed == 'true'
+        if: steps.sources.outputs.ui_changed == 'true'
         run: bash .github/scripts/ui.sh
       - name: Assemble build
         if: steps.inputs.outcome == 'success'
