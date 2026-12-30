@@ -123,16 +123,16 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 完整回复的分类用量 | Chat 与 Gemini 保留目标能表示的输入和输出文本、图片、音频分类。缺省分类省略，显式 0 保留，已知分类和超过原厂总量时拒绝。Chat 输出图片、Gemini 的缓存与工具提示词细分，以及目标为 Responses 或 Messages 的多模态分类记有损。 | 源码核对 | [Chat 细分字段](https://github.com/openai/openai-python/blob/main/src/openai/types/completion_usage.py)、[Gemini UsageMetadata](https://ai.google.dev/api/generate-content#UsageMetadata) |
 | 费用统计 | Chat、Messages、Responses、Gemini generateContent 分开保留流式累计用量和停止原因，重复快照不累加。generateContent 两者任一先到都能确认完整用量 | 已实测（假上游） | #148、#158，src/forward/tap.rs Watch::see、src/store/parse.rs Found::merge、plugins/cost/src/lib.rs record。四协议直通均记为输入 1000、输出 50，未测真实扣费 |
 | Gemini Interactions 用量与费用 | 创建读取顶层 `usage` 或 `interaction.completed` 的 `interaction.usage`。`interaction.status_update`、`step.stop` 和 `step.delta.metadata.total_usage` 只保留最新累计值，单步 `step_usage` 不入账。终态带计价字段即完整，只有累计值或断流且已读到用量则记部分，缺用量则费用未知。单独的 `interaction.cancelled` 读取顶层用量。输入为 `max(0, total_input_tokens − total_cached_tokens + total_tool_use_tokens)`，缓存读为 `total_cached_tokens`，输出为 `total_output_tokens + total_thought_tokens`，推理为 `total_thought_tokens`。输入含缓存、输出与思考分列由官方说明及样例推断，工具提示词独立于输入的证据较弱，沿用 generateContent 将其归入输入的计费口径。 | 源码核对 | [Interactions API](https://aistudio.google.com/api-reference/interactions-api)、[Streaming](https://aistudio.google.com/docs/streaming)、[Long Decode](https://aistudio.google.com/docs/long-decode)，src/forward/session/jobs.rs、src/store/parse.rs |
-| 尝试计费 | 确认未发送或上游明确拒绝且无内容、无用量时免计。选路排队时尚未发起的尝试不计费。WebSocket 握手后开始写入本轮请求时才可能计费。响应头前取消时，已发出或发送状态不明且缺用量，费用记为未知。收到 2xx 后中断且缺用量也记为未知。文本生成见过内容且最终用量全零时视为缺失。Responses 的完整结束事件覆盖临时用量，空或无法识别的最终用量记为缺失。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算 | 只读过代码 | sdk/src/lib.rs billed、store/parse.rs billable_tries、store/cost.rs recover_history、forward/relay.rs Log::observe、forward/proxy.rs socket 和 response。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |
+| 尝试计费 | 确认未发送或上游明确拒绝且无内容、无用量时免计。选路排队时尚未发起的尝试不计费。WebSocket 握手后开始写入本轮请求时才可能计费。响应头前取消时，已发出或发送状态不明且缺用量，费用记为未知。收到 2xx 后中断且缺用量也记为未知。文本生成见过内容且最终用量全零时视为缺失。Responses 的完整结束事件覆盖临时用量，空或无法识别的最终用量记为缺失。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算 | 源码核对，2xx 断流账单用例待运行 | #208，sdk/src/lib.rs billed、store/parse.rs billable_tries、store/cost.rs bill、forward/relay.rs Log::observe、tests/flow.rs failover_stream_usage_and_restart。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |
 
 ## 4. 流式
 
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 事件顺序 | 按客户端格式重新发事件，内容块一个接一个，不交错 | 已实测（假上游） | flow.rs Flow；#144 |
-| 保活 | 可提前回应的 SSE 请求用同一个转发任务等响应。从请求到达满 60 秒先发 200 和保活，随后每隔 30 秒发一次。转换流交付内容后仍可保活。Messages 用 ping，Codex 用 keepalive，其他客户端在流开头用 SSE 注释 | 本 PR 只读过代码 | #190，forward/proxy.rs forward、server.rs Body::Waiting、forward/relay.rs ping |
+| 保活 | 可提前回应的 SSE 请求用同一个转发任务等响应。从请求到达默认满 60 秒先发 200 和保活，随后默认每隔 30 秒发一次。上游已发出前导事件时也可提前回应。转换流交付内容后仍可保活。Messages 用 ping，Codex 用 keepalive，其他客户端在流开头用 SSE 注释 | 源码核对，前导后停滞用例待运行 | #190，forward/proxy.rs forward、server.rs Body::Waiting、forward/relay.rs ping、tests/flow.rs failover_stream_usage_and_restart |
 | 提前回应后的响应 | 上游晚到的响应头用于判定和记录。上游忽略 identity 时，gzip 和 deflate 流边解边发，其他编码按流内错误收尾 | 本 PR 只读过代码 | #190，forward/proxy.rs receive、deliver，forward/encoding.rs |
-| 流超时 | 响应头默认 600 秒。头到达后，内容前无字节默认 300 秒，首个有效内容有自请求到达起 600 秒的绝对期限，重试沿用该期限。内容后渠道段间默认 180 秒。前导达到 64 个事件或 256 KiB 且仍无内容时结束当次尝试 | 本 PR 只读过代码 | #190、#208，forward/proxy.rs first_deadline、hold，forward/tap.rs Tap::gate，forward/relay.rs Relay::wait |
+| 流超时 | 响应头默认 600 秒。头到达后，内容前无字节默认 300 秒，首个有效内容有自请求到达起 600 秒的绝对期限，重试沿用该期限。内容后渠道段间默认 180 秒。前导达到 64 个事件或 256 KiB 且仍无内容时结束当次尝试。提前回 200 后耗尽重试时，Responses 用 response.failed 收尾 | 源码核对，前导后停滞用例待运行 | #190、#208，forward/proxy.rs first_deadline、hold、give_up，forward/tap.rs Tap::gate，forward/relay.rs cut_event、Relay::wait，tests/flow.rs failover_stream_usage_and_restart |
 | 首字和输出速率 | 转换前只对已识别的文字、推理、工具参数和媒体输出计时。逐次记录发送、首字节、首内容、首文字、末输出、终止和清理。成功尝试的最终输出用量除以首末输出间隔。明细和小时汇总只使用合格样本 | 本 PR 只读过代码 | #192，forward/tap.rs Watch::see，forward/relay.rs Log，store/writer.rs generation、usage_timing_hourly |
 | 中途断流 | Messages 需要 `message_stop`，Responses 需要协议终止事件。终止事件必须包含完整的 JSON 对象。首条终止或错误事件截住后续输出。直通流的末帧只有空行缺失时补齐空行。缺少有效终止事件时发客户端格式的错误，保留已收到的用量。已转发上游错误时按原错误记为未完成 | 部分实测 | 压测 911717f 验证原有直通与转换断流。终止事件、补空行和错误优先级为源码核对。forward/tap.rs、forward/relay.rs |
 | SSE 缓冲上限 | 单事件数据最多 8 MiB。合成完整回复、收集压缩结果以及跨协议转换各限 32 MiB。超限报错，直通和转换共用 SSE 分帧 | 源码核对 | forward/tap.rs、forward/relay.rs、forward/proxy.rs、translate/src/lib.rs |
@@ -168,7 +168,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 上游回 429 | 换成客户端格式原样带回 | 已实测（假上游） | 压测 911717f（直通和转换各 20 次） |
 | 处理中的请求体合计额度不足 | 默认不限，设限时等额度，单个正文超过总额度回 413，等额度时还不知道是否流式，不能保活 | 只读过代码 | #163，forward/upload.rs |
 | 上游没回内容 | 开了空回复重试时换号；被审核拦下的不重发 | 已实测（假上游） | #145 |
-| 请求发出后断开 | 有效内容仍未交付时按同请求重试处理。交付后记为不完整。每次尝试各存一行，状态、开始时间、耗时、原因和已收到的用量在请求详情查看 | 本 PR 只读过代码 | #208，forward/proxy.rs run、forward/relay.rs end、store/writer.rs、store/query.rs |
+| 请求发出后断开 | 可重试的流在交付有效内容前沿用同一条请求记录，提前发出的保活不影响换号。交付内容后断流记为不完整。每次尝试各存一行，状态、开始时间、耗时、原因、用量和费用在请求详情查看 | 源码核对，提前回应后断流换号用例待运行 | #190、#208，forward/proxy.rs run、hold、forward/relay.rs end、store/writer.rs、store/query.rs、tests/flow.rs failover_stream_usage_and_restart |
 | 上游非 2xx 的报错 | 换成客户端格式，认几种嵌套写法 | 已实测（假上游） | #144，src/routing/rules.rs message |
 
 ## 6. 各家特例
@@ -333,7 +333,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
 | 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，纯冷却最多等 60 秒。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
 | 账号限额查询 | 全局最多 4 个。定时任务跳过已排队或正在查询的账号，同一账号等待期间查到的结果直接复用。更换凭据后旧查询不能覆盖新状态和横幅 | 只读过代码 | src/accounts/mod.rs usage_due、limits、checked，src/tasks.rs watch_usage |
-| 账号排队保活 | 提前回应保留原排位和请求任务，客户端断开时随响应体释放。等上游头、等内容及重试期间沿用同一条保活路径。启用正文规则的生成请求等候期间暂不提前回应，带元数据且可提前回应的请求先校验外层正文 | 本 PR 只读过代码 | #190、#208，forward/proxy.rs run、choose，server.rs Body::Waiting |
+| 账号排队保活 | 提前回应保留原排位和请求任务，客户端断开时随响应体释放。等上游头、等内容及重试期间沿用同一条保活路径。生成请求的正文规则按所选渠道、协议与模型执行，改写后的正文可能被本地校验拒绝。绑定引用也可能在排队或鉴权时失效。这两类请求保留最终 HTTP 错误状态，等候期间不提前提交响应头。带元数据且可提前回应的请求先校验外层正文 | 源码核对 | #190、#208，forward/proxy.rs forward、run、choose、attempt、edit_body、missing_reference，server.rs Body::Waiting |
 | 连上游 | 按代理和访问权限分池，按目标去重预热；HTTP/1 每主机空闲位从 16 增至 64，覆盖 50 并发，跟随 AxonHub 在 90 秒回收。按物理连接识别复用，结束后限量读尾部，减少新建 TCP 和临时端口耗尽 | 部分实测 | #157，lib.rs warm、forward/upstream.rs pooled、pick、reused。5503 次请求的业务 TCP 从 129 条降至 50 条；第 7 节两版日志中上游 10048 从 433 次降至 0 次，未单独验证各措施的贡献。对照 AxonHub llm/httpclient/client.go:76 |
 | 重试和冷却 | 暂态失败后原候选默认再发 2 次，默认等 1000 毫秒，设为 0 时通常等 1 毫秒。确认未发出时，恢复轮选及超出单渠道次数的原候选重试每轮至少等 1000 毫秒，恢复最多 60 秒。R18 沿用 R10 的地址冷却，当前请求的后续轮次跳过该地址。首内容绝对期限、开始发送次数、取消和关机仍可终止重试 | 本 PR 只读过代码 | #208，forward/proxy.rs run、fail，routing/route.rs Tried、Route::pick。单渠道默认值和固定延迟取自 AxonHub |
 | 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |
