@@ -173,36 +173,55 @@ fn tokens(usage: &Usage, state: UsageState) -> Tokens {
 pub struct Tries<'a> {
     room: [MaybeUninit<TryView<'a>>; 4],
     many: Vec<TryView<'a>>,
-}
-
-impl Default for Tries<'_> {
-    fn default() -> Self {
-        Tries { room: [const { MaybeUninit::uninit() }; 4], many: Vec::new() }
-    }
+    protocols: Vec<u8>,
+    officials: Vec<Str<'a>>,
+    contexts: Vec<u64>,
 }
 
 impl<'a> Tries<'a> {
-    pub fn fill(&mut self, record: &'a Parsed, losses: &'a [String]) -> &[TryView<'a>] {
-        if record.tries.len() > self.room.len() {
-            self.many.extend(tries(record, losses));
-            return &self.many;
+    pub fn new(
+        record: &'a Parsed, losses: &'a [String], selected: impl Iterator<Item = (usize, &'a ParsedTry)>,
+    ) -> Self {
+        let mut batch = Self {
+            room: [const { MaybeUninit::uninit() }; 4],
+            many: Vec::new(),
+            protocols: Vec::new(),
+            officials: Vec::new(),
+            contexts: Vec::new(),
+        };
+        let many = record.tries.len() > batch.room.len();
+        for (slot, (t, view)) in tries(record, losses, selected).enumerate() {
+            if many {
+                batch.many.push(view);
+            } else {
+                batch.room[slot].write(view);
+            }
+            batch.protocols.push(t.protocol as u8);
+            batch.officials.push(t.official.as_deref().map_or(Str::NONE, Str::from));
+            batch.contexts.push(t.context);
         }
-        let mut used = 0;
-        for (slot, view) in self.room.iter_mut().zip(tries(record, losses)) {
-            slot.write(view);
-            used += 1;
-        }
-        // SAFETY: 前 `used` 个刚写好。
-        unsafe { std::slice::from_raw_parts(self.room.as_ptr().cast(), used) }
+        batch
+    }
+
+    pub fn items(&self) -> (&[TryView<'a>], &[u8], &[Str<'a>], &[u64]) {
+        let views: &[TryView<'a>] = if self.many.is_empty() {
+            // SAFETY: 走栈上数组时，每个协议都对应一个已初始化的尝试。
+            unsafe { std::slice::from_raw_parts(self.room.as_ptr().cast(), self.protocols.len()) }
+        } else {
+            &self.many
+        };
+        (views, &self.protocols, &self.officials, &self.contexts)
     }
 }
 
 /// `losses` 要么是空的，要么和 `record.tries` 一一对应。
-fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = TryView<'a>> {
+fn tries<'a>(
+    record: &'a Parsed, losses: &'a [String], selected: impl Iterator<Item = (usize, &'a ParsedTry)>,
+) -> impl Iterator<Item = (&'a ParsedTry, TryView<'a>)> {
     let last = record.tries.len().saturating_sub(1);
-    record.tries.iter().enumerate().map(move |(at, t)| {
+    selected.map(move |(at, t)| {
         let f = &t.facts;
-        TryView {
+        (t, TryView {
             seq: t.seq,
             rule: t.rule,
             partial: f.partial,
@@ -237,7 +256,7 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             turnstate_removed: u8::from(t.turnstate_removed),
             response_headers: recorded(&t.res_headers),
             losses: text(losses.get(at).map(String::as_str).filter(|l| !l.is_empty())),
-        }
+        })
     })
 }
 
