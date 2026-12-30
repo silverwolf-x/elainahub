@@ -22,11 +22,12 @@ use memchr::memmem;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::accounts::client_login::Login;
+use crate::channels::cloud::{Cloud, NativeRequest};
 use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
 use crate::forward::encoding::Decoded;
 use crate::forward::outgoing::{
-    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
+    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, provider_id, quirks, translate_headers, upstream_uri,
     wire_headers,
 };
 use crate::forward::privacy::{self, BodyCache, MessagesPrivacy};
@@ -291,6 +292,7 @@ pub(crate) async fn forward(
         no_replay: false,
         padded_for: None,
         sealed: false,
+        cloud_body: None,
         rewritten: false,
         collect: false,
         missing: None,
@@ -564,6 +566,7 @@ struct Flow {
     padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
     sealed: bool,
+    cloud_body: Option<Result<NativeRequest, &'static str>>,
     /// 这一次把旧写法的压缩请求改成了新写法。
     rewritten: bool,
     /// 客户端要整段回复，这一次却只能向上游要流，收完再合成。
@@ -718,35 +721,30 @@ impl Flow {
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         let target = pick.protocol;
+        let cloud_error = if target != Protocol::Chat
+            && let Some(cloud) = Cloud::of(&channel.preset)
+        {
+            if self.method != Method::POST {
+                Some("attempt.cloud_native_operation")
+            } else {
+                let upload = &self.upload;
+                let body = self.cloud_body.get_or_insert_with(|| NativeRequest::read(target, &upload.whole()));
+                match body {
+                    Ok(body) => body.check(cloud, target).err(),
+                    Err(why) => return Step::Reject(StatusCode::BAD_REQUEST, Said::new(*why)),
+                }
+            }
+        } else {
+            None
+        };
         let started_ms = now_ms();
         let first = *self.first.get_or_insert(account.id);
-        // 同协议的 Codex 客户端本来就合要求，不为它读整个正文。
-        let req = &self.log.record().req;
-        let forced = (account.kind == AccountKind::Codex
-            && req.operation == operation::GENERATE
-            && (target != self.protocol || req.agent != agent::CODEX))
-            .then(|| discover::preset("codex").map(|p| &p.forced))
-            .flatten();
 
         let record = self.log.record();
         let seq = record.tries.len() as u32 + 1;
         let req = &record.req;
         let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
-        let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
-        let losses = if target != self.protocol {
-            let removed = privacy::headers(&mut headers);
-            translate_headers(&mut headers, target);
-            removed
-        } else {
-            Vec::new()
-        };
-        let attempt =
-            AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
-        let carried = headers.contains_key(TURN_STATE);
-        let allowed = plugins.outbound(&attempt, &mut headers);
-        // 第一次尝试时由插件删：客户端带来的状态不是这个账号签发的。
-        let turnstate_removed = turnstate_removed || carried && !headers.contains_key(TURN_STATE);
-        let entry = Try {
+        let mut entry = Try {
             seq,
             channel_id: channel.id,
             account_id: account.id,
@@ -763,7 +761,7 @@ impl Flow {
             timing: Default::default(),
             rule: 0,
             error: None,
-            why,
+            why: cloud_error.unwrap_or(why),
             body_bytes: req.body_bytes,
             // 凭据加上以后、发送之前才抄下来。
             req_headers: HeaderMap::new(),
@@ -772,13 +770,34 @@ impl Flow {
             res_headers: HeaderMap::new(),
             events: Vec::new(),
             partial: false,
-            turnstate_removed,
-            losses,
+            turnstate_removed: false,
+            losses: Vec::new(),
             upstream_ws: false,
             ws_conn: 0,
             ws_fallback: 0,
             ws_error: None,
         };
+        if let Some(why) = cloud_error {
+            self.log.begin(pick, entry);
+            return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, Said::new(why)).await;
+        }
+        // 同协议的 Codex 客户端本来就合要求，不为它读整个正文。
+        let forced = (account.kind == AccountKind::Codex
+            && req.operation == operation::GENERATE
+            && (target != self.protocol || req.agent != agent::CODEX))
+            .then(|| discover::preset("codex").map(|p| &p.forced))
+            .flatten();
+        let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
+        if target != self.protocol {
+            entry.losses = privacy::headers(&mut headers);
+            translate_headers(&mut headers, target);
+        }
+        let attempt =
+            AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
+        let carried = headers.contains_key(TURN_STATE);
+        let allowed = plugins.outbound(&attempt, &mut headers);
+        // 第一次尝试时由插件删：客户端带来的状态不是这个账号签发的。
+        entry.turnstate_removed = turnstate_removed || carried && !headers.contains_key(TURN_STATE);
         let prefix = pick.prefix.clone();
         self.log.begin(pick, entry);
         if let Err(message) = allowed {
@@ -910,6 +929,7 @@ impl Flow {
         let ready = app.upstreams.for_account(&channel, &account, &self.snapshot.config.proxy).and_then(|client| Ok((client, request?)));
         let socket = channel.websocket
             && target == Protocol::Responses
+            && Cloud::of(&channel.preset).is_none()
             && !self.rewritten
             && self.log.record().req.operation == operation::GENERATE
             && self.log.compacts().is_none()
@@ -1832,14 +1852,16 @@ impl Flow {
         if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
             return Err(Unsendable::Convert(Said::new("attempt.no_converter")));
         }
-        // 同协议只有带着我们自己的签名标记时才需要清洗。标记来自转换，没有候选会转换就不找，正文原样发。
         let same = target == self.protocol;
+        let chat_adapter = same && target == Protocol::Chat && converter.as_ref().is_some_and(|c| c.id() == "translate");
+        let chat_request = chat_adapter && op == operation::GENERATE && matches!(provider_id(channel), "bailian" | "mistral");
+        // 其他同协议转换只在需清理本地签名标记时调用。
         if let Some(converter) = converter
             && self.generates
-            && (!same || self.snapshot.routes.mixed(self.protocol))
+            && (!same || chat_request || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            if !same || memmem::find(&whole, b"elaina:").is_some() {
+            if !same || chat_request || memmem::find(&whole, b"elaina:").is_some() {
                 let projected = self.project_client_metadata(&whole)?;
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();
@@ -1852,6 +1874,13 @@ impl Flow {
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body, about };
                 match converter.open(&opening) {
                     Ok((mut body, mut conversion)) => {
+                        if chat_request {
+                            if let Some(effort) = conversion.effort.take() {
+                                let seq = self.log.this().seq;
+                                self.log.record().efforts.push((seq, Some(effort)));
+                            }
+                            return Ok((path, self.send_body(Some(body), None)?, Pipe::Direct));
+                        }
                         self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
                         self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same;
                         if !same && target == Protocol::Messages
@@ -1876,7 +1905,7 @@ impl Flow {
                         let body = self.send_body(Some(body), None)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
-                    Err(why) if !same => return Err(Unsendable::Convert(why.into())),
+                    Err(why) if !same || chat_request => return Err(Unsendable::Convert(why.into())),
                     Err(why) if converter.must_not_skip() => {
                         return Err(Unsendable::Refused(Said::new("attempt.plugin_failed").with("why", why)));
                     }
