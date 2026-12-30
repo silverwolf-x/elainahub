@@ -337,19 +337,27 @@ impl Flow {
 
     /// 画出来的图走客户端协议自己的图片位置。不写进正文：下一轮会当文字发回来按 Token 计费。
     /// 时间和空间 O(图的长度)。
-    pub fn image(&mut self, url: &str) {
+    pub fn image(&mut self, url: &str) -> Result<(), String> {
+        let embedded = data_url(url);
         let fits = match self.client {
-            protocol::CHAT => true,
-            protocol::RESPONSES | protocol::GEMINI => data_url(url).is_some(),
+            protocol::CHAT => !self.complete_body || embedded.is_some() || url.starts_with("https://") || url.starts_with("http://"),
+            protocol::RESPONSES | protocol::GEMINI => embedded.is_some(),
             _ => false,
         };
-        if !fits {
+        if !fits || self.complete_body && embedded.is_some_and(|(mime, data)| !mime.starts_with("image/") || data.is_empty()) {
+            if self.complete_body {
+                return Err(elaina_plugin::said!("image_output_unsupported").to_string());
+            }
             self.losses.add("response.images");
-            return;
+            return Ok(());
         }
-        if self.queued(|| Waiting::Image(url.to_owned())) {
-            return;
+        if !self.queued(|| Waiting::Image(url.to_owned())) {
+            self.write_image(url);
         }
+        Ok(())
+    }
+
+    fn write_image(&mut self, url: &str) {
         self.end_thought();
         self.writer.image(url, &mut self.out);
     }
@@ -564,7 +572,7 @@ impl Flow {
                 Waiting::Boundary => self.text_boundary(),
                 Waiting::Text(text) => self.text(&text),
                 Waiting::Refusal(text) => self.refusal(&text),
-                Waiting::Image(url) => self.image(&url),
+                Waiting::Image(url) => self.write_image(&url),
                 Waiting::Cite(cite) => self.cite(cite),
                 Waiting::Search(found) => self.searched(found),
                 Waiting::Thinking(text) => self.thinking(&text),

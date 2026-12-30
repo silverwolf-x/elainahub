@@ -662,6 +662,13 @@ impl Upstream {
                 }
             }
             "web_search_call" => self.searches.item(item, flow),
+            "image_generation_call" if flow.is_complete_body() => {
+                let data = item.str("result").filter(|_| matches!(item.str("status"), None | Some("completed")))
+                    .ok_or_else(|| item.at(&["error", "message"]).and_then(Node::text)
+                        .unwrap_or("Responses did not return a completed image").to_owned())?;
+                let mime = image_mime(data).ok_or("Responses returned an unknown image format")?;
+                flow.image(&format!("data:{mime};base64,{data}"))?;
+            }
             "reasoning" => {
                 if !streamed {
                     for (at, part) in item.list("summary").iter().chain(item.list("content")).enumerate() {
@@ -741,6 +748,19 @@ impl Upstream {
             }
             _ => {}
         }
+    }
+}
+
+fn image_mime(base64: &str) -> Option<&'static str> {
+    let bytes = messages::decoded_bytes(base64.get(..16)?)?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|tag| tag == b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
     }
 }
 

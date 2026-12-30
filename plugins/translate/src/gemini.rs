@@ -633,12 +633,24 @@ impl Upstream {
             {
                 if mime.starts_with("image/") && let Some(data) = blob.str("data") {
                     flow.seal_from(Some("image"), seal, false);
-                    flow.image(&format!("data:{mime};base64,{data}"));
+                    flow.image(&format!("data:{mime};base64,{data}"))?;
                     return Ok(());
+                }
+                if flow.is_complete_body() && mime.starts_with("image/") {
+                    return Err("Gemini image part has no data".to_owned());
                 }
                 if flow.is_complete_body() && mime.starts_with("audio/") {
                     return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
                 }
+            }
+            if flow.is_complete_body()
+                && let Some(file) = part.get("fileData").or_else(|| part.get("file_data"))
+                && file.str("mimeType").or_else(|| file.str("mime_type")).is_some_and(|mime| mime.starts_with("image/"))
+            {
+                let url = file.str("fileUri").or_else(|| file.str("file_uri")).ok_or("Gemini image file has no URI")?;
+                flow.seal_from(Some("image"), seal, false);
+                flow.image(url)?;
+                return Ok(());
             }
             if let Kind::Object(fields) = &part.kind {
                 for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {

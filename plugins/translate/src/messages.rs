@@ -317,6 +317,10 @@ fn write_text(list: &mut List<'_>, block: &Block<'_>) {
 
 /// base64 解成 UTF-8 文字，不是的给 `None`。时间和空间 O(长度)。
 pub(crate) fn decoded(data: &str) -> Option<String> {
+    String::from_utf8(decoded_bytes(data)?).ok()
+}
+
+pub(crate) fn decoded_bytes(data: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() / 4 * 3);
     let (mut bits, mut have) = (0u32, 0u32);
     let mut padding = 0;
@@ -349,7 +353,7 @@ pub(crate) fn decoded(data: &str) -> Option<String> {
     if have == 6 || bits & ((1 << have) - 1) != 0 || padding != 0 && padding * 2 != have {
         return None;
     }
-    String::from_utf8(out).ok()
+    Some(out)
 }
 
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {

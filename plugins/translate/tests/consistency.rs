@@ -668,6 +668,19 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(turn.sent["messages"][1]["refusal"], json!("无法回答"));
     same!(turn.sent["messages"][1]["content"], json!(""));
     holds!(kit.open((CHAT, GEMINI), "m", false, &chat_history).is_err(), "目标必须能表达历史拒答");
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jFz0AAAAASUVORK5CYII=";
+    let whole = json!({"output": [{"type":"image_generation_call","status":"completed","result":png}]});
+    let mut turn = kit.open((GEMINI, RESPONSES), "m", false, &ask(GEMINI))?;
+    let answer = turn.whole(&whole)?;
+    same!(answer["candidates"][0]["content"]["parts"][0]["inlineData"], json!({"mimeType":"image/png","data":png}));
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", false, &ask(MESSAGES))?;
+    holds!(turn.whole(&whole).is_err(), "Messages 无原生图片回复，必须明确报错");
+    let mut turn = kit.open((CHAT, GEMINI), "m", false, &ask(CHAT))?;
+    let whole = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+        {"fileData":{"mimeType":"image/png","fileUri":"https://example.test/image.png"}}
+    ]}}]});
+    let answer = turn.whole(&whole)?;
+    same!(answer["choices"][0]["message"]["images"][0]["image_url"]["url"], json!("https://example.test/image.png"));
     Ok(())
 }
 
