@@ -32,6 +32,7 @@
 设置保存后对新请求生效，无需重启。数字可选常用值或自定义整数。
 
 - **账号隔离**。客户端 Cookie 从不发给上游。Codex 轮次状态只回给签发它的出站身份，来源未知时删除。
+- **客户端特征适配**。`claude_adaptation` 和 `codex_adaptation` 默认关，只给官方 Claude、Codex 登录账号发往对应官方地址的生成请求补客户端特征，真实官方客户端透传；新标识按本机密钥和账号编号生成，不搬运被隐私过滤删掉的值。
 - **转发 → 账号选择**。等空位的时间默认不限（0 秒），账号名额和正文额度共用。
 - **转发 → 失败与超时**。最大尝试次数默认不限（0 次），包含首次。等上游响应默认 600 秒，内容后流式空闲默认 180 秒。渠道可跟随全局或指定秒数，设 0 关闭对应限制。结果不明时默认报错，非流式请求可开启一次重发。
 - **转发 → SSE 保活和流式时限**。从收到请求起，默认 60 秒先发送 SSE 响应头，每隔 30 秒保活。等首字时，上游连续 300 秒无字节或请求达到 600 秒绝对时限即结束。各项可单独调节，设 0 关闭对应计时。
@@ -44,6 +45,7 @@
 | 核心 `quota_percent`<br/>`src/routing/route.rs` | 显示 5 小时和 7 天额度，按最近 10 段官方价和总涨幅估算 Codex、Claude 整份额度，显示下界或参考同套餐账号，快用完时少选它 | 参考 claude-terminal 的 `limits` 和 magpie 的 `window_spend`。从每次响应头里还原，不额外发请求。“快用完时少选”是我们自己加的，只在同层还有别家时生效 | [cpamp `usage/claude_quota_headers.go:194-211`](https://github.com/cpamp-hq/cpamp/blob/0b7a8c15a198f840da35a5f7fcde92069b270585/apps/manager-server/internal/usage/claude_quota_headers.go#L194-L211)，移植<br/>[ccLoad `util/classifier.go:778-810`](https://github.com/caidaoli/ccLoad/blob/86c91c586a019be2e9c5486e4844c08ce328b5f3/internal/util/classifier.go#L778-L810)，移植 | head、rank | 读几个头，一次原子写 | 额度用尽后的冷却照常，它在核心里 | 开 | 已做 |
 | 核心 `retry_empty`<br/>`src/forward/proxy.rs` | 成功但没内容时换一家 | 空回复不算提交，所以还能换一家，客户端无感 | [axonhub `pipeline/empty_response.go:29-75`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/llm/pipeline/empty_response.go#L29-L75)，重写<br/>[9router `services/emptyFailover.js:152-197`](https://github.com/decolua/9router/blob/e6214d74f5830fb8f2301cdf449d471031f0e154/open-sse/services/emptyFailover.js#L152-L197)，移植 | attempt_end | 提交前一次判断 | 空回复原样给客户端 | 关 | 已做 |
 | 账号的并发和每分钟上限<br/>账号设置 `concurrency`、`rpm`（`src/accounts/mod.rs`） | 每个上游的并发和每分钟上限 | 不等上游报 429 就先排开 | [axonhub `orchestrator/channel_limiter.go:69`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/orchestrator/channel_limiter.go#L69)，移植<br/>[axonhub `orchestrator/channel_request_tracker.go:48-64`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/orchestrator/channel_request_tracker.go#L48-L64)，移植 | rank | 一次原子加减 | 不限 | 关 | 已做 |
+| 核心 `claude_adaptation`、`codex_adaptation`<br/>`src/forward/adapt.rs` | 给官方 Claude、Codex 登录账号发往对应官方地址的生成请求补官方客户端特征：头、身份句、按账号的 user_id、工具名前缀和 `?beta=true`。只对非官方客户端，第三方和 API 密钥不改 | 让官方后端把网关的登录账号请求当成官方 CLI。标识按账号派生，换账号换一组，不复用被隐私删掉的客户端值 | [#191](https://github.com/silverwolf-x/elainahub/issues/191)，规则<br/>[axonhub `anthropic/claudecode/outbound.go:21-48`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/anthropic/claudecode/outbound.go#L21-L48)，重写<br/>[axonhub `openai/codex/outbound.go:306-396`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/openai/codex/outbound.go#L306-L396)，重写<br/>[CLIProxyAPI `helps/claude_device_profile.go`](https://github.com/router-for-me/CLIProxyAPI/blob/d7cf8b6/internal/runtime/executor/helps/claude_device_profile.go)，思路<br/>sub2api 只对登录账号且非 Claude Code 客户端做，条件对照见 #191 | 无，核心转发 | 没命中时每次尝试两次 O(1) 判定，命中才改正文（时间 O(正文)）和头 | 客户端请求原样发 | 关 | 已做 |
 
 ### 降智
 
@@ -65,6 +67,7 @@
 
 - 往返头记录的体积是实测，设计阶段原型测得，见架构文档 15.4。
 - `cred-client-login` 默认编译进来，但要你添加客户端自带登录的账号 才会用到。
+- 客户端特征适配的开关默认关，只在 `config.toml` 的 `[server]` 或管理接口里改，界面没有控件。用例在 `tests/client_adaptation.rs`，只过代码核对，没在本机跑过，也没接真实登录账号验证；版本号写死在常量里，不自动跟官方版本。
 - axonhub 的 `llm/` 目录是 LGPL-3.0，其余部分是 Apache-2.0，所以同一个仓库会同时出现“移植”和“重写”。
 - 界面 `ui/` 也能整个去掉，思路来自 GoModel 的轻量控制台。
 

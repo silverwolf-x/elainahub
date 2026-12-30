@@ -9,6 +9,7 @@
 - “只读过代码”包括对照官方文档和源码。编译通过不算协议实测。尚未实现的标“没做”。
 - #154 未使用真实账号。GPT、Claude、Gemini 官方上游没有逐项验证。
 - #154 的 559b7eb、27a37e7 在本机运行 PR 便携版，用脚本接一次性假上游。普通转换请求的 X-Title 已核对，Codex 登录后端只比对代码。
+- #233 的厂商历史思考、#213 的后台 Interactions 补账和 #191 的客户端特征适配只读过代码：新增用例在 `plugins/translate/tests/consistency.rs`、`tests/interactions.rs`、`tests/client_adaptation.rs`，仓库里没有本机运行记录（#191 的 plans 注明用例没在本机跑过），也没有打真实上游。
 
 ## 1. 支持表
 
@@ -21,7 +22,7 @@
 | Messages | 转换 | 转换 | 直通 | 转换 |
 | Gemini | 转换 | 转换 | 转换 | 直通 |
 
-- 直通保留原文，按需换模型名、清理签名标记，修正 Messages 的非法工具编号。Codex 敏感元数据在每次发往上游前过滤。
+- 直通保留原文，按需换模型名、清理签名标记，修正 Messages 的非法工具编号。Codex 敏感元数据在每次发往上游前过滤。默认关闭的客户端特征适配在过滤之后补官方客户端特征，见第 2 节。
 - 转换只管生成回复的请求。数 Token、图片生成、语音、向量等接口不转换。
 - 客户端要整段回复、上游只给流时，网关收齐后拼成一份。
 - OpenAI Realtime 的 WebSocket 入口是 GET /v1/realtime，简写 /realtime，仅使用支持原生 Chat 地址的 API 密钥账号。
@@ -60,6 +61,8 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 中途 system / developer | Chat、Responses 原位保留。Claude Opus 4.8、5 系列在 user 后且下一轮是 assistant 或已到末尾时用 system。其余 Claude 位置和 Gemini 原位降为 user。角色变化记入损失 | 已实测（假上游） | #154，559b7eb 只测 Chat 与 Responses 双向及 Claude 4.8 的合法位置。27a37e7 另测 Gemini 和 Claude 4.5 原位降级。损失字段只读代码。lib.rs fit_input，[Claude 位置限制](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
 | Codex 客户端元数据 | 发往任何上游前，网关删除安装、父线程、窗口标识头及 `session-id`、`thread-id` 和下划线变体。轮次元数据只保留识别到的 `request_kind`，`client_metadata` 另保留 `originator`、`x-openai-subagent`。百炼、Mistral 改写后的 Chat 正文与云渠道共用发送前清理。元数据畸形时整块删除。无法安全读取外层正文时返回 400 | 只读过代码 | `forward/privacy.rs`、`forward/proxy.rs` 的 `send_body`，[Codex 正式版元数据字段](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/responses_metadata.rs) |
 | Codex 隐私与重放 | 入站会话仍用于选路和连接复用。自动缓存键不读取已删除的标识。每次尝试处理出站头和正文。HTTP、WebSocket 握手和本轮消息共用过滤结果，WebSocket 重发全量或退回 HTTP 使用同一份已过滤正文 | 只读过代码 | `forward/proxy.rs`、`forward/scan.rs`、`accounts/client_login.rs` |
+| 客户端特征适配 | `claude_adaptation`（Claude）和 `codex_adaptation`（Codex）放在 `[server]`，默认关，界面没有开关，只能改配置或管理接口。只对网关保存的官方登录账号（Claude、Codex）发往对应官方地址的生成请求生效；数 Token、压缩等接口、客户端自带登录、API 密钥账号和第三方渠道都不改。客户端本来就是官方客户端时原样透传：Claude Code 按 `user-agent: claude-cli/...` 识别，Codex 按 `originator` 或 `user-agent` 以 `codex` 开头识别。Claude：`User-Agent` 换 `claude-cli/2.1.287 (external, cli)`，缺的 `anthropic-version`、`x-app`、`x-stainless-*` 等头补上，`anthropic-beta` 和客户端已有的合并去重，`system` 最前加固定身份句并标缓存（第一块已经是这句不重复加，正文已有 4 个 `cache_control` 时不带标记），`metadata.user_id` 换成按账号派生的新版 JSON，非服务端工具名加 `proxy_` 前缀、回复里去掉，地址补 `?beta=true`。Codex：`User-Agent` 换 `codex_cli_rs/0.159.0`，`originator` 和 `version` 强制成 `codex_cli_rs` 和 `0.159.0`，`session-id`、`thread-id`、`x-codex-window-id`、`x-codex-installation-id`、`x-client-request-id`、`x-codex-turn-metadata` 用按账号派生的新值，`x-codex-beta-features`、`conversation_id` 缺才补，`x-openai-internal-codex-responses-lite` 只在客户端明确发 `true` 时保留，`client_metadata.originator` 同步成 `codex_cli_rs`。不做客户端归属头清理和 guardian 头 | 只读过代码 | #191，`src/forward/adapt.rs`、`src/forward/proxy.rs`、`src/forward/relay.rs`，[plans/191](docs/plans/191-client-adaptation.md)。用例 `tests/client_adaptation.rs` 没在本机跑过 |
+| 适配的标识来源 | 在出站隐私过滤之后补网关自己的值，由本机密钥和账号编号派生（HMAC）：同一账号同一会话稳定，换账号就换一组，重启不变，换库就不同。被隐私过滤删掉的客户端原值绝不搬运到其他字段；Codex 的会话种子只用过滤后保留的会话头或客户端密钥编号，`request_kind` 保留过滤剩下的协议字段。Claude 的会话号可以在客户端声明的会话编号上按账号再派生一层 | 只读过代码 | #191，`src/forward/adapt.rs`、`src/secrets.rs` derive，项目出站隐私规则 |
 | Messages 客户端元数据 | 计费行仅在官方 Messages 登录渠道保留。其余目标在转换前移除计费行，保留同一段里的其他文字。非官方目标移除已识别的账户或设备型 `metadata.user_id`，网关仍用原会话选路。计费块整体移除时记录附带缓存断点的损失 | 只读过代码 | `forward/privacy.rs`，[Anthropic Metadata](https://github.com/anthropics/anthropic-sdk-typescript/blob/main/src/resources/messages/messages.ts) |
 | 子任务缓存键 | Codex 登录渠道已有的自动补键使用合法的 `x-claude-code-agent-id`。仅有 Codex 轮次元数据中的线程编号时省略自动键。客户端显式传入的缓存键和会话选路保持原义 | 只读过代码 | `forward/scan.rs`、`channels/discover.rs` |
 | 插件代发的账号地址 | 登录账号从界面和插件登记的可用协议中选择该账号支持的协议，使用转发共用的官方地址。API 密钥账号使用渠道探测的端点或渠道基础地址 | 只读过代码 | `plugins/task.rs`、`channels/discover.rs`、`accounts/oauth.rs` |
@@ -80,8 +83,9 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 输出上限 | Claude 手动思考不提高客户端上限。预算触顶时尽量给回答留 4096，思考至少 1024，上限 ≤1024 时关闭思考。压低或取消预算均记损失 | 部分实测 | #159，messages.rs write。Haiku 4.5 假上游验证未指定上限和 2000、1025、1024 三个边界值。[Claude 预算约束](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) |
 | 预算与档位 | 0 关闭，正预算依次按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | 已实测（假上游） | #154，559b7eb 只测 5000、5001、15000、15001、30000、30001 到 Responses 的映射。其余只读代码。ir.rs Reasoning，AxonHub anthropic/thinking.go |
 | 不要显示思考 | 传给 Gemini、Claude 上游，回给这两种客户端时滤掉思考文字 | 已实测（假上游） | #144，flow.rs Flow::thinking（假上游只核对了发给 Gemini 的内容） |
-| 历史思考文字 | DeepSeek、Kimi、GLM、MiMo、MiniMax 按渠道回传 | 已实测（真实上游） | 仅 DeepSeek，251a238，两轮思考加工具结果 |
-| DeepSeek 历史缺思考块 | 转给它的 Claude 接口时补空块 | 已实测（真实上游） | 经网关打过真实上游：Chat 客户端转它的 Claude 接口，网关补空块，200 |
+| 历史思考回传 | DeepSeek、Kimi、GLM、MiMo、MiniMax 要求把历史思考放回去，渠道写了 `carry_reasoning` 就听它的，没写按模型名认。同协议 Chat 直通也过转换插件补 `reasoning_content`：原有的字面量保留（空串也算），`null` 换成空串，没有时照抄 `reasoning` 的文字；DeepSeek 每条助手消息都补，其余厂商只补带工具调用的回复。正文明确关掉思考（`reasoning_effort`、`reasoning.effort` 或字符串 `reasoning` 为 `none`，`thinking.type` 为 `disabled`，思考预算 0，`enable_thinking` 为 false）时不补。其他厂商的 Chat 直通正文原样发 | 已实测（真实上游）；直通补占位和关掉思考跳过只读过代码 | 251a238 只测 DeepSeek 两轮思考加工具结果。直通补占位见 #233，`chat.rs` reasoning_pad、`carry.rs` muted、`outgoing.rs` carries_reasoning、`proxy.rs` outgoing_body，用例 consistency.rs 第 21 条 |
+| 转到 Responses 的历史思考 | 目标厂商要求回传历史思考、又没有本厂签名的推理时，历史思考写成 `reasoning` 项的 `summary`（`summary_text`），不带密文；文字为空但这条回复带工具调用时也写一个空的 summary 项。别的厂商照旧丢弃历史思考。Responses 直通遇到我们自己标的 `elaina:carry:` 无签名推理时去掉标记、保留摘要，别家的推理整条去掉 | 只读过代码 | #233，`responses.rs` write_message、`signature.rs` reasoning_item，consistency.rs 第 21 条。五家厂商的这个形状都没打真实上游 |
+| DeepSeek 历史缺思考块 | 转给它的 Claude 接口补空 thinking 块；Chat 接口补空 `reasoning_content`（`null` 换空串） | 已实测（真实上游）；Chat 补法只读过代码 | 经网关打过真实上游：Chat 客户端转它的 Claude 接口，网关补空块，200。Chat 补法见 #233，`scan.rs` with_reasoning_content、`proxy.rs` strip |
 | 结构化输出 | JSON 模式和 JSON Schema 互转。发给 Responses 上游时补一句含 json 的提醒 | 已实测（真实上游） | DeepSeek，251a238（JSON 模式；JSON Schema 没测）；不写严格模式另经 95c3bc8 假上游 |
 | 采样参数 | 型号不收时去掉并记丢失；Claude 的 temperature 超过 1 截到 1 | 只读过代码 | messages.rs sampling；chat.rs write_sampling |
 | seed 和两个惩罚项 | 带到 Chat、Gemini 上游，其余记丢失 | 已实测（假上游） | #144（假上游只核对了 Gemini） |
@@ -140,7 +144,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | SSE 缓冲上限 | 单事件数据最多 8 MiB。合成完整回复、收集压缩结果以及跨协议转换各限 32 MiB。超限报错，直通和转换共用 SSE 分帧 | 源码核对 | forward/tap.rs、forward/relay.rs、forward/proxy.rs、translate/src/lib.rs |
 | 上游头的传输记录 | 拟发送头独立记录。有 HTTP 响应才确认 HTTP 请求头已发送。WS 有握手响应才记录握手两端的头。复用只发帧时显示本轮无握手。流内事件和提前回包各自显示 | 只读过代码 | `forward/proxy.rs`、`forward/ws.rs`、`store/query.rs` |
 | Responses 功能响应头 | 同协议回传上游的模型表标识、轮次状态及安全缓冲声明。提前回包时记录随后收到的上游头，客户端响应头已在此前提交 | 只读过代码 | `forward/proxy.rs`、`forward/outgoing.rs` |
-| 账号隔离 | 客户端 Cookie 从不发给上游。Codex 轮次状态只回给签发它的出站身份，来源未知时删除。同一请求内换号时清除轮次状态和客户端工作区头。规则由网关执行 | 双账号假上游用例见 tests/flow.rs，真实账号未测 | #193，`src/server.rs`、`src/forward/proxy.rs`、`src/forward/outgoing.rs`、`src/routing/sticky.rs`、`tests/flow.rs` |
+| 账号隔离 | 客户端 Cookie 从不发给上游。Codex 轮次状态只回给签发它的出站身份，来源未知时删除。同一请求内换号时清除轮次状态和客户端工作区头。客户端特征适配（默认关闭）的新标识在隐私过滤后按账号派生，换号换一组，不搬运被删的客户端原值。规则由网关执行 | 双账号假上游用例见 tests/flow.rs，真实账号未测 | #193、#191，`src/server.rs`、`src/forward/proxy.rs`、`src/forward/outgoing.rs`、`src/forward/adapt.rs`、`src/routing/sticky.rs`、`tests/flow.rs` |
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
@@ -150,9 +154,10 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | Gemini 缓存引用 | 识别 `cachedContent` 和 `cached_content`。没有有效绑定时，仅有一个符合请求条件的原生 Gemini 账号才原样交给它判断。冷却账号仍计入。无法确定归属时回 400 | 源码核对 | G12。当前基线没有创建 Gemini 缓存的入口 |
 | Realtime 双向连接 | 校验上游握手后升级下游，共用 WebSocket 分帧器。转发至多 8 MiB 的 JSON 文本消息及控制帧，发送前处理客户端元数据，交付上游错误前遮罩原文。首个 `session.created` 的编号先登记，连接结束即移除，连接最长 60 分钟。客户端未发关闭帧即断开时只记取消。上游异常断开和协议错误记为不完整并写警告 | 源码核对 | [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket)，forward/session.rs、forward/ws.rs |
 | Gemini Interactions 续接 | 创建回复及 SSE 的 `interaction.created` 在交付编号前登记。首包和后续块共用事件边界，事件和等待编号的暂存各限 1 MiB。允许 `interaction.completed` 省略状态，`requires_continuation` 结束当前 HTTP 请求并交付续写所需字段。显式取消、失败和不完整结果照常转发。未到终态的断流发原生错误，并保留此前已读到的累计用量 | 源码核对 | [Gemini Interactions API](https://aistudio.google.com/api-reference/interactions-api)、[Long Decode](https://aistudio.google.com/docs/long-decode)，forward/session/jobs.rs、forward/relay.rs |
+| Gemini Interactions 后台任务补账 | 创建缺用量时仍记未知。客户端之后查询（GET）的回包里交互已是终态（completed、failed、cancelled、incomplete）且能算出非零用量时，把用量和费用补回创建它的那条请求：请求、最后一次尝试和它所在的那一小时汇总在同一事务里按差额加上，用量状态改完整，费用按新用量重算。只补库里用量仍未知的创建请求，所以查多少次、同时查几次都只收一次；创建请求还没写进库时按 0、200、500 毫秒重试，仍找不到就写日志不补。重启后内存里的任务绑定清空，编号对不上就不补，费用保持未知。查询本身仍免费，网关不主动去问上游任务状态 | 只读过代码 | #213，`forward/session/jobs.rs` backfill、`store/interaction.rs`、`store/parse.rs` finished。用例 `tests/interactions.rs` 仓库里没有运行记录 |
 | 视频任务 | 先登记再交付编号，查询、下载和删除按绑定选路。multipart 复用单次媒体接口的扫描和暂存，每次读 64 KiB，每份至多 64 MiB，同时至多 8 份。模型缺省 `sora-2`，表单填写上游模型原名 | 源码核对 | OpenAI 视频接口历史文档，forward/session/jobs.rs、forward/multipart.rs、forward/upload.rs |
 | 会话与任务引用 | 共用客户端密钥作用域的 16,384 条索引及定时清扫。交互和视频绑定保留 24 小时，Realtime 随连接释放。已有引用冲突在本地拒绝，未知引用仅交给唯一符合条件的原生账号。登记失败显示上游编号，在可以区分任务归属时尝试取消 Gemini 任务 | 源码核对 | forward/references.rs、forward/session.rs、routing/route.rs |
-| 会话与任务失败和费用 | 确认没有渠道提供模型时，沿用普通转发的判断，回 404，仅在运行日志写入脱敏原因。普通转发尚未发送且所有候选（至少一个）都因登录账号不支持该模型而被跳过时，也按此处理。上游 HTTP 4xx/5xx 走共用规则，记录编号和冷却或停用。创建和续接走单次发送，按共用规则确认未发送。记录计划发送头及 HTTP 或 WebSocket 握手确认状态。查询、取消、删除、下载及登记失败后的回滚取消均免费。可能计费的创建、续接和 Realtime 缺少用量时记费用未知。后台 Interactions 创建缺用量时仍记未知，后续查询暂未回填创建账单 | 源码核对 | forward/proxy.rs、forward/session.rs、forward/session/jobs.rs、sdk/src/lib.rs |
+| 会话与任务失败和费用 | 确认没有渠道提供模型时，沿用普通转发的判断，回 404，仅在运行日志写入脱敏原因。普通转发尚未发送且所有候选（至少一个）都因登录账号不支持该模型而被跳过时，也按此处理。上游 HTTP 4xx/5xx 走共用规则，记录编号和冷却或停用。创建和续接走单次发送，按共用规则确认未发送。记录计划发送头及 HTTP 或 WebSocket 握手确认状态。查询、取消、删除、下载及登记失败后的回滚取消均免费。可能计费的创建、续接和 Realtime 缺少用量时记费用未知。后台 Interactions 创建缺用量时仍记未知，客户端查询到终态并带用量时补回创建请求（见上表后台任务补账）。 | 源码核对 | forward/proxy.rs、forward/session.rs、forward/session/jobs.rs、sdk/src/lib.rs |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
 ## 5. 出错
@@ -166,7 +171,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
 | 思考签名被拒 | 去掉历史思考在同一账号重试一次，带着付费搜索也重试。“bound to a different conversation” 不论什么状态码都认。顶层 `thinking` 只有是 `enabled` 且最后一条回复调了工具时才改成关闭，`adaptive` 不动 | 已实测（假上游） | #147，src/routing/rules.rs R41、forward/scan.rs without_thinking，[官方的处理办法](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation) |
 | 思考块和前文对不上 | 别的协议转到官方 Claude 地址，型号会核对前文（Fable、Mythos 5.1 起，Opus、Sonnet、Haiku 5.5 起）、历史里有思考块且 `thinking` 是 `adaptive` 时，主动写 `block_binding.prefix_mismatch_behavior=drop_block` 和 beta 头，上游只丢对不上的块。中转站、Bedrock、Vertex 和 Messages 直通不写，靠上一行恢复 | 已实测（假上游） | src/forward/scan.rs with_drop_block、outgoing.rs binds_thinking，[官方说明](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)。CLIProxyAPI `claude_executor_request.go:480-522`、ccLoad `anthropic_wire.go:3154-3184` 同样主动写。没打过真实上游 |
-| DeepSeek 要求回传思考 | 补空块重试一次 | 已实测（假上游） | #148，src/routing/rules.rs |
+| DeepSeek 要求回传思考 | 补空的历史思考后同账号重试一次：同协议时 Messages 补空的 thinking 块，Chat 补空的 `reasoning_content`，Responses 和 Gemini 没有对应补法；跨协议时等转成目标协议，目标是 Messages 或 Chat 才补 | 已实测（假上游）；Chat 和跨协议补法只读过代码 | #148 只测 Claude 接口的 thinking 块。Chat 补法和跨协议补见 #233，`scan.rs` with_reasoning_content、`proxy.rs` strip |
 | 账号额度金额 | 写线程在读数和结算后按最近 10 段官方价与总涨幅估算整份额度，平读仅延长当前档，下次结算更新下界，历史可借自同套餐账号 | 只读过代码 | src/store/estimate.rs |
 | 限流和额度用完 | 换账号或换渠道，并让出问题的账号冷却 | 只读过代码 | src/routing/rules.rs |
 | 上游拒绝凭据 | 请求、查额度和渠道检测共用 R31。401 或 400、403 正文明示密钥失效（含 Gemini 的 `API_KEY_INVALID`）才记给被测账号。客户端自带的凭据由 R02 原样返回错误，不影响共享账号。首次冷却 5 分钟，连续 3 次停用。API 密钥提示已失效，Codex 和 Claude 登录提示重新登录，Claude 长期令牌提示重新生成。全部候选冷却也不越过 R31，503 提示“账号凭据已失效”并给出剩余秒数。成功、立即重试或更换凭据可恢复 | 只读过代码 | #172，routing/rules.rs、accounts/mod.rs、channels/discover.rs、routing/route.rs |
@@ -200,7 +205,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 |---|---|---|---|
 | 缓存命中用量 | 读它自己的字段 | 只读过代码 | chat.rs usage_of |
 | 思考强度 | Chat 写 reasoning_effort。关掉时 Chat 和 Messages 写 thinking.type=disabled，Responses 写 reasoning.effort=none | 已实测（假上游） | #144 只测 Chat 关闭。[Chat 和 Messages](https://api-docs.deepseek.com/guides/thinking_mode)、[Responses](https://api-docs.deepseek.com/api/create-response/) |
-| 历史思考 | 回传；Claude 接口缺了补空块 | 已实测（真实上游） | 见第 2 节 |
+| 历史思考 | 回传；Claude 接口缺了补空 thinking 块，Chat 接口缺了补空 `reasoning_content`，关掉思考时不补 | 已实测（真实上游）；Chat 补法只读过代码 | 见第 2 节 |
 
 ### 智谱 GLM
 | 功能 | 我们怎么做 | 状态 | 依据 |
@@ -213,7 +218,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | kimi-k3 不收 thinking 字段 | 关思考写最低强度并记丢失 | 只读过代码 | chat.rs write；platform.kimi.ai |
-| 历史思考 | 回传 | 只读过代码 | carry.rs |
+| 历史思考 | 回传；Chat 直通只给带工具调用的回复补空的 `reasoning_content`，普通回复原样发，关掉思考时不补 | 只读过代码 | carry.rs、chat.rs reasoning_pad，consistency.rs 第 21 条 |
 
 ### Gemini
 | 功能 | 我们怎么做 | 状态 | 依据 |
@@ -285,9 +290,11 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 
 ## 8. 和 AxonHub 比
 
-DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思考用 thinking disabled。两项都只读过代码。客户端归属头按项目规则保留，未采用 AxonHub 的 Codex 头清理。
+DeepSeek 开启思考时给历史助手消息补 reasoning_content，我们照做：同协议 Chat 直通也给每条助手消息补 `reasoning_content`，明确关掉思考时不补。MiMo 关思考用 thinking disabled。两项都只读过代码。转到 Responses 时把没签名的历史思考写成 `summary` 是我们自己加的，AxonHub 按厂商挑字段名（`reasoning_content`、`reasoning` 或都不带），没有摘要写法。客户端归属头按项目规则保留，未采用 AxonHub 的 Codex 头清理。
 
-学它的：收完整个请求再选路；历史思考签名挂在工具调用上；没有编号的 Codex 启动项名单；推理按项分开；严格工具用 VALIDATED。
+#191 的客户端特征适配学了 AxonHub 的 Claude Code 和 Codex 做法：`claude-cli` 的 User-Agent、`x-stainless-*` 等特征头、官方 beta 列表、固定 system 身份句、`proxy_` 工具名前缀、`?beta=true`、新版 `metadata.user_id`，以及 Codex 的 `codex_cli_rs` 身份、`session-id`/`thread-id`/窗口/安装/轮次元数据、`x-codex-beta-features`、`conversation_id` 和 Responses Lite 只在客户端明确打开时保留。条件学 sub2api 的「登录账号 + 非 Claude Code 客户端」。和 AxonHub 不同：只对网关里的官方登录账号、发往对应官方地址的生成请求补，默认关，真实官方客户端透传；标识按账号派生（AxonHub 用固定值或客户端值），会话号可以在客户端声明的会话编号上按账号再派一层，被隐私规则删掉的客户端值不搬运；工具名回程只剥自己加过的，计费行保留原有的。没学的：`X-Claude-Code-Session-Id` 伪造、Codex guardian 头、客户端归属头清理、伪造思考签名、sub2api 的计费行重写（CCH 签名），以及按官方版本自动更新常量的版本发现插件。
+
+学它的：收完整个请求再选路；历史思考签名挂在工具调用上；没有编号的 Codex 启动项名单；推理按项分开；严格工具用 VALIDATED；历史缺思考字段时补占位；官方登录账号的客户端特征（默认关闭）。
 
 和它不一样的：
 
@@ -308,11 +315,16 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 - Claude 客户端收图（另有人在做）。
 - 切换中转站后旧思考签名让官方 Claude 回 400：靠去掉思考重试和主动写 `drop_block`，只用假上游测过。
 - 大请求在没有分片的路径上的发送、客户端侧长时间空闲的关闭时间。
+- 客户端特征适配的版本号写死在常量里（Claude `2.1.287`、Codex `0.159.0`），不自动跟官方版本；开关不在界面上，只能改配置或管理接口。`X-Claude-Code-Session-Id`、guardian 头、计费行重写（CCH 签名）和客户端归属头清理不做。
+- 转到 Responses 的历史思考只按无签名的 `summary_text` 写；同协议 Messages 缺思考块仍靠 R47 重试补空块，不主动补。
 
 没验证：
 - 标“只读过代码”的各行只过了编译。
 - 除 DeepSeek 的直连确认外，转换路径没有逐项打真实上游。
 - Claude Code 的自动压缩请求头值没看到。
+- 厂商历史思考的直通补占位、关掉思考跳过和 Responses 摘要只读过代码；五家（DeepSeek、Kimi、GLM、MiMo、MiniMax）的 Responses 形状都没打真实上游。
+- #213 的后台任务补账只读过代码，用例 `tests/interactions.rs` 仓库里没有运行记录，没有真实 Gemini Interactions 上游验证。
+- #191 的客户端特征适配没接真实 Claude、Codex 登录账号验证上游是否接受、缓存命中变化；用例 `tests/client_adaptation.rs` 没在本机跑过；Gemini 非流式回复的字节模式还原可能误改工具参数里的同形 `name` 字段。
 
 ## 10. 做法出处
 
@@ -324,6 +336,9 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | `translate`：自定义工具<br/>`plugins/translate/src/custom_tools.rs` | [pansy `proto/responses.rs:78-101`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/responses.rs#L78-L101)，移植<br/>[pansy `proto/responses.rs:582-606`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/proto/responses.rs#L582-L606)，移植 |
 | `translate`：缓存断点<br/>`plugins/translate/src/cache_marks.rs` | [CLIProxyAPI `executor/claude_executor_cloaking.go:5450-5530`](https://github.com/router-for-me/CLIProxyAPI/blob/41c5a700726273757b3b754fea054f6ebc31e68d/internal/runtime/executor/claude_executor_cloaking.go#L5450-L5530)，移植<br/>[axonhub `anthropic/ensure_cache_control.go:225-231`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/llm/transformer/anthropic/ensure_cache_control.go#L225-L231)，重写 |
 | `translate`：丢失报告<br/>`plugins/translate` | [Switchyard `src/util.rs:55-68`](https://github.com/NVIDIA-NeMo/Switchyard/blob/718e0ef1efcce6eeec84948c45bd72705d3bf3a0/crates/switchyard-translation/src/util.rs#L55-L68)，移植<br/>[Switchyard `src/diagnostic.rs`](https://github.com/NVIDIA-NeMo/Switchyard/blob/718e0ef1efcce6eeec84948c45bd72705d3bf3a0/crates/switchyard-translation/src/diagnostic.rs)，移植 |
+| `forward`：客户端特征适配（Claude Code）<br/>`src/forward/adapt.rs` | [AxonHub `anthropic/claudecode/outbound.go:21-48`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/anthropic/claudecode/outbound.go#L21-L48)、[`97-206`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/anthropic/claudecode/outbound.go#L97-L206)，重写<br/>[AxonHub `anthropic/claudecode/constants.go`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/anthropic/claudecode/constants.go)，重写<br/>条件（登录账号且客户端不是 Claude Code）对照 sub2api，见 #191 |
+| `forward`：客户端特征适配（Codex）<br/>`src/forward/adapt.rs` | [AxonHub `openai/codex/outbound.go:306-396`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/openai/codex/outbound.go#L306-L396)，重写<br/>[AxonHub `openai/codex/headers.go:122-139`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/openai/codex/headers.go#L122-L139)，重写 |
+| `translate`：历史思考直通补齐<br/>`plugins/translate/src/chat.rs` | [AxonHub `deepseek/outbound.go:126-131`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/deepseek/outbound.go#L126-L131)，重写（每条助手消息补空 `reasoning_content`） |
 
 ## 11. 并发
 
