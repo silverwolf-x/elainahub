@@ -65,8 +65,13 @@ extern "C" fn log(_: *const c_void, _: u8, _: Str<'_>) {}
 extern "C" fn query(_: *const c_void, _: Str<'_>, _: List<'_, Cell<'_>>, _: Out) -> u8 {
     status::FAILED
 }
-extern "C" fn no_header(_: *const c_void, _: Str<'_>) -> Str<'static> {
-    Str::NONE
+extern "C" fn image_header(_: *const c_void, name: Str<'_>) -> Str<'static> {
+    match name.text() {
+        Some("host") => "localhost".into(),
+        Some("x-elaina-image-base") => "https://gateway.test".into(),
+        Some("user-agent") => "codex/1".into(),
+        _ => Str::NONE,
+    }
 }
 extern "C" fn no_headers(_: *const c_void, _: Visit, _: *mut c_void) {}
 
@@ -78,8 +83,22 @@ struct Kit {
 }
 
 extern "C" fn channels(_: *const std::ffi::c_void, _: Out) {}
-extern "C" fn keep_image(_: *const c_void, _: Str<'_>, _: Str<'_>, _: Out) {}
-extern "C" fn load_image(_: *const c_void, _: Str<'_>, _: Out) {}
+const IMAGE: &str = "00001000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png";
+thread_local! {
+    static STORED: std::cell::RefCell<(String, String)> = Default::default();
+}
+extern "C" fn keep_image(_: *const c_void, url: Str<'_>, meta: Str<'_>, out: Out) {
+    STORED.with(|slot| *slot.borrow_mut() = (url.text().unwrap_or_default().into(), meta.text().unwrap_or_default().into()));
+    out.put(op::RESULT, 0, IMAGE.into(), Str::NONE);
+}
+extern "C" fn load_image(_: *const c_void, name: Str<'_>, out: Out) {
+    if name.text() == Some(IMAGE) {
+        STORED.with(|slot| {
+            let pair = slot.borrow();
+            out.put(op::RESULT, 0, pair.0.as_str().into(), pair.1.as_str().into());
+        });
+    }
+}
 
 struct Turn<'k> {
     kit: &'k Kit,
@@ -116,7 +135,7 @@ impl Kit {
             top_p: f64::NAN,
             body_bytes: body.len() as u64,
             path: Str::NONE,
-            headers: Headers { ctx: std::ptr::null(), get: no_header, each: no_headers },
+            headers: Headers { ctx: std::ptr::null(), get: image_header, each: no_headers },
             models: List::new(&[]),
         };
         let quirks = self.quirks.to_string();
@@ -779,7 +798,26 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     let answer = turn.whole(&whole)?;
     same!(answer["candidates"][0]["content"]["parts"][0]["inlineData"], json!({"mimeType":"image/png","data":png}));
     let mut turn = kit.open((MESSAGES, RESPONSES), "m", false, &ask(MESSAGES))?;
-    holds!(turn.whole(&whole).is_err(), "Messages 无原生图片回复，必须明确报错");
+    let answer = turn.whole(&whole)?;
+    let link = format!("https://gateway.test/images/{IMAGE}");
+    same!(answer["content"][0]["text"].as_str().unwrap_or_default().trim(), link.as_str());
+    let history = |url: &str| messages(&[
+        json!({"role":"user", "content":"draw"}),
+        json!({"role":"assistant", "content":[{"type":"text","text":url},{"type":"text","text":url}]}),
+        json!({"role":"user", "content":"again"}),
+    ]);
+    let next = kit.open((MESSAGES, GEMINI), "m", false, &history(&link))?;
+    same!(next.raw.matches(png).count(), 1);
+    let expired = kit.open((MESSAGES, GEMINI), "m", false, &history(&link.replace("aaaa", "bbbb")))?;
+    holds!(expired.raw.contains("图片已过期") && expired.raw.contains("again"), "{}", expired.raw);
+    let foreign = kit.open((MESSAGES, GEMINI), "m", false, &history(&link.replace("gateway", "foreign")))?;
+    holds!(foreign.raw.contains("foreign.test") && !foreign.raw.contains(png), "{}", foreign.raw);
+    let mut codex = kit.open((RESPONSES, GEMINI), "m", false, &ask(RESPONSES))?;
+    let picture = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+        {"inlineData":{"mimeType":"image/png","data":png}}
+    ]}}]});
+    let answer = codex.whole(&picture)?;
+    holds!(answer.to_string().contains(&link), "{answer}");
     let mut turn = kit.open((CHAT, GEMINI), "m", false, &ask(CHAT))?;
     let whole = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
         {"fileData":{"mimeType":"image/png","fileUri":"https://example.test/image.png"}}

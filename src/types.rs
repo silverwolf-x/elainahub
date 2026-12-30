@@ -1230,6 +1230,9 @@ pub struct HealthRow {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
+    /// 图片按整条记录清理。0 表示该项不限。
+    pub image_days: u32,
+    pub image_max_mb: u32,
     /// 请求明细。插件表各自有清单里写的天数。
     pub detail_days: u32,
     pub finding_days: u32,
@@ -1239,7 +1242,7 @@ pub struct StorageConfig {
 
 impl Default for StorageConfig {
     fn default() -> StorageConfig {
-        StorageConfig { detail_days: 90, finding_days: 365, max_mb: 512 }
+        StorageConfig { image_days: 0, image_max_mb: 0, detail_days: 90, finding_days: 365, max_mb: 512 }
     }
 }
 

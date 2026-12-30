@@ -21,7 +21,7 @@ pub(crate) const HOP_BY_HOP: [&str; 8] = [
     "transfer-encoding",
     "upgrade",
 ];
-const NOT_FORWARDED: [&str; 4] = ["host", "content-length", "accept-encoding", "expect"];
+const NOT_FORWARDED: [&str; 5] = ["x-elaina-image-base", "host", "content-length", "accept-encoding", "expect"];
 /// 属于签发它的那个账号，换了账号就不能带过去。
 pub(crate) const TURN_STATE: &str = "x-codex-turn-state";
 /// 换协议时不能带过去的头。
@@ -67,7 +67,7 @@ pub(crate) fn carries_reasoning(channel: &Channel, model: &str) -> bool {
 }
 
 /// 转换用的预设兼容规则及本次候选的联网搜索能力。O(规则数)。
-pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>) -> String {
+pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>, image_budget: usize) -> String {
     let id = provider_id(channel);
     let mut all = match discover::preset(id) {
         Some(preset) => {
@@ -79,6 +79,8 @@ pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web
         }
         None => Default::default(),
     };
+    all.insert("image_budget".into(), image_budget.into());
+    all.insert("image_channel".into(), channel.id.into());
     if codex_login {
         all.insert("codex_login".into(), true.into());
     }

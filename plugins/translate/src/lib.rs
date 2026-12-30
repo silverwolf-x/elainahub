@@ -656,8 +656,11 @@ impl Plugin for Translate {
         if request.logprobs.is_some() && (context.stream || !logprobs::supported(client, upstream)) {
             return Err(logprobs::UNSUPPORTED.to_owned());
         }
-        if client == protocol::MESSAGES {
-            images::restore(&mut request, &self.host, upstream)?;
+        let links = links(self.host, view, &context);
+        if client == protocol::MESSAGES && let Some(links) = &links {
+            let budget = if quirks.get("image_budget").is_some() { quirks.number("image_budget") } else { 32 << 20 };
+            images::restore(&mut request, links, upstream, budget, settings.signature,
+                quirks.str("image_gone").unwrap_or("图片已过期"));
         }
         signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
@@ -717,7 +720,7 @@ impl Plugin for Translate {
                 carry: settings.reasoning_carry,
                 losses,
                 hide: request.hide_thoughts,
-                links: links(self.host, view),
+                links,
             },
             // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
             match view.stream {
@@ -771,15 +774,15 @@ impl Plugin for Translate {
 }
 
 /// Claude 和 Codex 客户端要链接：Messages 回复放不下图，Codex 不把 `image_generation_call` 存盘。
-fn links(host: Host, view: &ConvertView<'_>) -> Option<Links> {
+fn links(host: Host, view: &ConvertView<'_>, context: &Context<'_>) -> Option<Links> {
     let headers = &view.request.headers;
     let wants = view.from == protocol::MESSAGES
         || view.from == protocol::RESPONSES && headers.find("user-agent").is_some_and(|a| a.to_ascii_lowercase().contains("codex"));
-    let at = headers.find("host").filter(|_| wants)?;
-    // Host 不带端口时整个就是主机名；IPv6 在方括号里。
-    let name = at.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(at, |(name, _)| name);
-    let local = name.eq_ignore_ascii_case("localhost") || name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    Some(Links { host, base: format!("http://{at}"), local })
+    let at = headers.find("x-elaina-image-base").filter(|_| wants)?;
+    let (local, base) = at.strip_prefix("local ").map_or((false, at), |base| (true, base));
+    let source = serde_json::json!([view.to, context.vendor, context.model, context.quirks.number("image_channel")]).to_string();
+    let client = view.request.client.text().unwrap_or_default().to_owned();
+    Some(Links { host, base: base.to_owned(), local, source, client })
 }
 
 /// 编号的种子。两次请求不同就行，不用随机。

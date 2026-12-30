@@ -234,10 +234,11 @@ pub struct Setup {
 /// 图存在主程序里，回给客户端链接。
 pub struct Links {
     pub host: Host,
-    /// `http://<这次请求的 Host>`。
+    /// 网关实际监听地址或管理员设置的外部地址。
     pub base: String,
-    /// 客户端在本机，链接前再给文件路径。
     pub local: bool,
+    pub client: String,
+    pub source: String,
 }
 
 impl Links {
@@ -246,12 +247,13 @@ impl Links {
         if data_url(url).is_none() {
             return url.to_owned();
         }
-        match self.host.keep(url, seal) {
+        let record = serde_json::json!([self.local, self.client, self.source, seal]).to_string();
+        match self.host.keep(url, &record) {
             Ok(path) => {
                 let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
                 let link = format!("{}/images/{name}", self.base);
                 // 前后留换行：`claude -p` 把相邻的正文块直接拼在一起。
-                if self.local { format!("\n{path}\n{link}\n") } else { format!("\n{link}\n") }
+                format!("\n{link}\n")
             }
             Err(why) => {
                 self.host.note(2, &why);

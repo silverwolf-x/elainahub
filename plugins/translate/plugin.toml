@@ -55,7 +55,7 @@ no_contents = { zh = "缺少 contents", en = "contents is missing" }
 gemini_blocked = { zh = "Gemini 拒绝了该输入：%{reason}", en = "Gemini rejected this input: %{reason}" }
 gemini_bad_call = { zh = "Gemini 返回的工具调用格式错误：%{reason}", en = "Gemini returned a malformed tool call: %{reason}" }
 image_lost = { zh = "图片没能保存：%{detail}", en = "The image could not be saved: %{detail}" }
-image_gone = { zh = "对话里的图片 %{name} 已读不到（图片保留 7 天、最多 500 MB）：%{detail}。请新建对话", en = "Image %{name} in this conversation can no longer be read (images are kept 7 days, 500 MB at most): %{detail}. Start a new conversation" }
+convert_image_gone = { zh = "图片已过期", en = "Image expired" }
 no_candidates = { zh = "上游响应缺少 candidates", en = "The upstream response has no candidates" }
 n_above_one = { zh = "格式转换不支持 n 大于 1", en = "n above 1 cannot be converted" }
 old_functions = { zh = "不支持转换旧版 functions 字段，请改用 tools", en = "The old functions field cannot be converted; use tools" }

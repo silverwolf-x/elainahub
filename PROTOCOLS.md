@@ -32,7 +32,7 @@
 - [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket) 使用标准升级和 API 密钥。[AxonHub](https://github.com/looplj/axonhub/blob/a3a36e4/internal/server/routes.go) 和 [new-api](https://github.com/QuantumNous/new-api/blob/06d1b71/router/relay-router.go) 都给实时接口独立入口。
 - [Gemini Interactions](https://ai.google.dev/api/interactions) 的资源与事件按官方字段处理，对照 [AxonHub](https://github.com/looplj/axonhub/blob/a3a36e4/internal/server/routes.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。
 - 视频沿用 [OpenAI 视频接口](https://developers.openai.com/api/docs/guides/video-generation) 的资源路径。任务生命周期对照 [new-api](https://github.com/QuantumNous/new-api/blob/06d1b71/router/video-router.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。OpenAI 自有 Videos API 于 2026-09-24 停服，当前用途是接兼容上游。[OpenAI 停服记录](https://developers.openai.com/api/docs/deprecations#2026-03-24-sora-2-video-generation-models-and-videos-api)
-- 模型画的图存在数据目录的 `images/` 下，回复里给客户端链接 `GET /images/<名字>`。只认 64 位十六进制加 png、jpg、webp、gif，查 Host，不要密钥（名字是哈希，猜不到），返回文件并带 `nosniff`。适用哪些客户端见第 3 节。生成图片的接口本身仍不转换。
+- 模型画的图单条原子存进 `images/`。`GET /images/<随机授权名>` 只返回图，不返回签名和路径。真实回环连接签发的本机链接只许回环连接读取；局域网或显式配置 `[server] image_base_url` 的 HTTP(S) 外部地址签发 15 分钟授权。地址来自连接本地端点或配置，不信客户端 Host。
 
 ### 单次请求接口
 
@@ -102,7 +102,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
 | 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数。带着付费搜索工具时也重试，这时上游还没开始回答 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
 | 联网搜索的转换 | 跨协议仅转换本轮声明并允许的搜索。禁用工具、点名普通函数或从允许列表排除搜索时省略搜索。Responses 可以和普通函数并列声明。点名搜索，或要求必须用工具而只有搜索可用，算必须搜索，其余算可选。许可 `claude_search`（Messages）和 `paid_search`（Responses、Gemini）默认关闭。能力先看本渠道同前缀的配置和模型列表声明，没有就看价表，两处都没有时可选的不搜，必须的照发。缺许可、不支持或限制保留不了时，可选的搜索去掉并记丢失 `tools[].web_search`，在系统提示词里告诉模型不能搜，请求照发；必须搜索的按 R14 换候选，耗尽后返回原因。严格转换开着时，去掉搜索按丢字段拒绝。Messages 的 `max_uses` 照发，Responses 的 `max_tool_calls` 只在官方 API Key 上保留。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[渠道配置](docs/architecture.md#12-协议转换)、[Messages 模型搜索能力](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/server_tools_capability.py) |
-| 历史里的图片链接 | Messages 客户端发回的正文块整块正是网关写的链接时，换回图再发给上游。上游是 Gemini 时把存下的签名挂成 `thoughtSignature`。Responses 和 Chat 的模型消息放不了图，链接文字留下，图补进下一条用户消息。图已被清掉时整个请求报 `image_gone` 并写明原因 | 只读过代码 | #152、#183，`plugins/translate/src/images.rs` restore、`src/images.rs` load |
+| 历史里的图片链接 | 只在 Messages 输入转协议时认助手独立文字块里的同源授权名。按客户端隔离，Gemini 只恢复同渠道、协议、厂商、型号的签名；Chat/Responses 把图补进下一条用户消息。每个名字最多展开一次，按 32 MiB 与请求上限剩余量较小者在加载前限制，已失效或超预算改为占位文字 | 只读过代码 | #152，images.rs |
 
 ## 3. 回复怎么转
 
@@ -116,7 +116,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
 | 完整回复的图片 | Responses 的 PNG、JPEG、WebP 结果转成有类型的内嵌图。Gemini 的内嵌图可转 Chat 和 Responses，Gemini 的 HTTP(S) 图片网址可转 Chat。目标放不下图片、原厂图片任务失败或缺少结果时返回错误。 | 源码核对 | [Responses 图片项](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_item.py)、[Gemini Part](https://ai.google.dev/api/caching#Part) |
-| 图片给 Claude、Codex 客户端 | Messages 客户端和带 codex User-Agent 的 Responses 客户端收到的是链接：图存进数据目录 `images/`，文件名是内容的 SHA-256 加扩展名，Gemini 的思考签名存在同名 `.sig`，保留 7 天、最多 500 MB，随每小时清理删最旧的，“存储”页可清。本机请求（Host 是回环地址）在链接前多给一行绝对路径。链接怎么换回图见第 2 节。Chat 客户端和以前一样，图放在 `message.images` 里直接发 | 只读过代码 | [Messages 输出块](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/content_block.py)、[Claude 收图草稿 #152](https://github.com/silverwolf-x/elainahub/pull/152)、#183，`src/images.rs`、`plugins/translate/src/flow.rs` Links |
+| 图片给 Claude、Codex 客户端 | Messages 输出链接，Codex Responses 保留原图并附链接；不给绝对路径。随机授权名含 224 位随机数，图、来源和签名同记录写入和清理。`[storage] image_days` 和 `image_max_mb` 默认 0（不限），单项删除失败继续清理 | 静态核对，待运行 consistency 第 12 条 | [Messages 输出块](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/content_block.py)、[Claude 收图草稿 #152](https://github.com/silverwolf-x/elainahub/pull/152)、#183，`src/images.rs`、`plugins/translate/src/flow.rs` Links |
 | 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。混合路由下带 elaina: 标记的历史才进入清洗，未知厂商保留原生 Claude 搜索密文 | 部分实测 | #154 559b7eb 验证同网址跨块独立标题，#153 7d5cbd4 验证四种客户端单块引用。直通策略变更见 PR。flow.rs、signature.rs |
 | Messages 联网搜索结果转 Responses | 流式和完整回复按工具调用编号配对。同一调用只交付一次，网址按收到顺序去重。工具错误转 `failed`，只有调用却没有结果转 `incomplete`。原厂错误码写进转换丢失记录，来源写进 `web_search_call.action.sources`。已经返回的搜索换成带状态和来源的历史文字。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[Messages 工具错误与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)、[Responses 搜索结果](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_web_search.py) |
 | 联网搜索结果转 Gemini | 只有已完成的搜索项为 `groundingMetadata` 提供查询和搜索来源。 | 源码核对 | gemini.rs、search.rs |

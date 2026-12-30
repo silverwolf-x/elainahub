@@ -1,17 +1,14 @@
-//! 模型画的图：存进数据目录 `images/`，文件名是内容的 SHA-256，同一张只存一份。
-//! 旁边的 `<文件名>.sig` 是随图回来的 Gemini 思考签名。
-
+//! 每次签发一个随机授权名，时间、来源、签名和图片作为一条不可变记录原子发布。
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
 pub const DIR: &str = "images";
-const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
-const MAX_BYTES: u64 = 500 * 1024 * 1024;
+const LINK_MS: i64 = 15 * 60 * 1000;
 const TYPES: [(&str, &str); 4] = [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp"), ("gif", "image/gif")];
 
 /// 只认 64 位小写十六进制加已知扩展名，所以拼不出别的目录。返回图片类型。
@@ -27,38 +24,50 @@ pub fn keep(data_dir: &Path, url: &str, seal: &str) -> Result<PathBuf, String> {
     let ext = TYPES.iter().find(|t| t.1 == mime).map(|t| t.0).ok_or_else(|| format!("unsupported image type {mime}"))?;
     let write = || -> Result<PathBuf, String> {
         let bytes = STANDARD.decode(data).map_err(|e| e.to_string())?;
-        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
-        let name: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        // 前 4 字节供转换器在读盘前核算展开预算，其余 224 位是随机能力令牌。
+        let size = u32::try_from(url.len() + seal.len()).map_err(|_| "image too large")?;
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&size.to_be_bytes());
+        aws_lc_rs::rand::fill(&mut id[4..]).map_err(|_| "random unavailable")?;
+        let name = crate::secrets::hex(&id);
         let dir = data_dir.join(DIR);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{name}.{ext}"));
-        put(&path, &bytes).map_err(|e| e.to_string())?;
-        if !seal.is_empty() {
-            put(&dir.join(format!("{name}.{ext}.sig")), seal.as_bytes()).map_err(|e| e.to_string())?;
+        let part = path.with_added_extension("part");
+        let record = [&crate::now_ms().to_be_bytes()[..], &(seal.len() as u32).to_be_bytes(), seal.as_bytes(), &bytes].concat();
+        if let Err(error) = fs::write(&part, record).and_then(|_| fs::rename(&part, &path)) {
+            let _ = fs::remove_file(part);
+            return Err(error.to_string());
         }
         Ok(path)
     };
     off_worker(write)
 }
 
-/// 先写临时文件再改名，读的人看不到半张图。
-fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let part = path.with_added_extension(format!("{:?}.part", std::thread::current().id()));
-    fs::write(&part, bytes)?;
-    fs::rename(&part, path)
+/// HTTP 只读图片字节，不能读出随图保存的来源和签名。非本机授权 15 分钟失效。
+pub fn read(path: &Path, peer_local: Option<bool>) -> io::Result<(Vec<u8>, String)> {
+    let missing = || io::Error::from(ErrorKind::NotFound);
+    let mut record = fs::read(path)?;
+    let issued = i64::from_be_bytes(record.get(..8).ok_or_else(missing)?.try_into().unwrap());
+    let len = u32::from_be_bytes(record.get(8..12).ok_or_else(missing)?.try_into().unwrap()) as usize;
+    let end = 12usize.checked_add(len).ok_or_else(missing)?;
+    let seal = std::str::from_utf8(record.get(12..end).ok_or_else(missing)?).map_err(|_| missing())?;
+    if let Some(local) = peer_local {
+        let local_only = seal.starts_with("[true,");
+        if local_only && !local || !local_only && !(0..LINK_MS).contains(&crate::now_ms().saturating_sub(issued)) {
+            return Err(missing());
+        }
+    }
+    let seal = seal.to_owned();
+    record.drain(..end);
+    Ok((record, seal))
 }
 
-/// 读回一张图：data URL 和它的签名（没有签名是空串）。
 pub fn load(data_dir: &Path, name: &str) -> Result<(String, String), String> {
     let mime = mime_of(name).ok_or("not an image name")?;
     let path = data_dir.join(DIR).join(name);
     off_worker(|| {
-        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-        let seal = match fs::read_to_string(path.with_added_extension("sig")) {
-            Ok(seal) => seal,
-            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.to_string()),
-        };
+        let (bytes, seal) = read(&path, None).map_err(|e| e.to_string())?;
         Ok((format!("data:{mime};base64,{}", STANDARD.encode(bytes)), seal))
     })
 }
@@ -72,26 +81,40 @@ fn off_worker<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// 删掉过期的，再从最旧的删到总量上限以内。没有这个目录不算错。时间 O(n log n)，空间 O(n)。
-pub fn sweep(data_dir: &Path) -> io::Result<()> {
+pub fn sweep(data_dir: &Path, storage: &crate::types::StorageConfig) -> io::Result<()> {
+    if storage.image_days == 0 && storage.image_max_mb == 0 {
+        return Ok(());
+    }
     let entries = match fs::read_dir(data_dir.join(DIR)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     let mut files = Vec::new();
+    let mut failure = None;
     for entry in entries {
-        let entry = entry?;
-        let meta = entry.metadata()?;
-        files.push((meta.modified()?, meta.len(), entry.path()));
-    }
-    files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    let oldest = SystemTime::now() - KEEP;
-    let mut total = 0;
-    for (time, len, path) in files {
-        total += len;
-        if time < oldest || total > MAX_BYTES {
-            fs::remove_file(path)?;
+        let item = entry.and_then(|e| {
+            let meta = e.metadata()?;
+            Ok((meta.modified()?, meta.len(), e.path()))
+        });
+        match item {
+            Ok(item) if item.2.file_name().and_then(|s| s.to_str()).and_then(mime_of).is_some() => files.push(item),
+            Ok(_) => (),
+            Err(e) => failure = Some(e),
         }
     }
-    Ok(())
+    files.sort_unstable_by_key(|item| item.0);
+    let now = SystemTime::now();
+    let mut total: u64 = files.iter().map(|item| item.1).sum();
+    for (time, len, path) in files {
+        let expired = storage.image_days != 0 && now.duration_since(time).unwrap_or_default().as_secs() / 86400 >= u64::from(storage.image_days);
+        let over = storage.image_max_mb != 0 && total > u64::from(storage.image_max_mb) << 20;
+        if expired || over {
+            match fs::remove_file(path) {
+                Ok(()) => total -= len,
+                Err(e) => failure = Some(e),
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }

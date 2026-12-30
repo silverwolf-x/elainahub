@@ -609,7 +609,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
     }
     if let Some(server) = root.child("server")? {
         server.known(&[
-            "listen", "allowed_hosts", "proxy", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
+            "listen", "allowed_hosts", "image_base_url", "proxy", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
             "claude_adaptation", "codex_adaptation",
             "strategy", "sticky", "max_tries", "max_same_channel_retries", "retry_delay_ms", "stream_timeout", "first_timeout",
             "stream_header_after", "stream_keepalive", "stream_preamble_idle", "stream_progress_timeout",
@@ -619,6 +619,13 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         config.listen = if listen.is_empty() { DEFAULT_LISTEN.into() } else { listen };
         check_listen(&config.listen).map_err(|e| server.wrong("listen", e))?;
         config.allowed_hosts = server.list("allowed_hosts")?.unwrap_or_default();
+        config.image_base_url = server.text("image_base_url")?.trim_end_matches('/').to_owned();
+        if !config.image_base_url.is_empty() && !config.image_base_url.parse::<hyper::Uri>().is_ok_and(|uri| {
+            matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some_and(|a| !a.as_str().contains('@'))
+                && uri.query().is_none()
+        }) {
+            return Err(server.wrong("image_base_url", Said::new("error.detail").with("detail", "Expected an HTTP(S) base URL")));
+        }
         config.proxy = proxy(&server, secret)?;
         config.auto_enable_models = server.flag("auto_enable_models")?.unwrap_or(true);
         config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
@@ -666,9 +673,11 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         };
     }
     if let Some(storage) = root.child("storage")? {
-        storage.known(&["detail_days", "finding_days", "max_mb"]);
+        storage.known(&["image_days", "image_max_mb", "detail_days", "finding_days", "max_mb"]);
         let usual = StorageConfig::default();
         config.storage = StorageConfig {
+            image_days: storage.number("image_days", usual.image_days, 0..=u32::MAX)?,
+            image_max_mb: storage.number("image_max_mb", usual.image_max_mb, 0..=u32::MAX)?,
             detail_days: storage.number("detail_days", usual.detail_days, 1..=u32::MAX)?,
             finding_days: storage.number("finding_days", usual.finding_days, 1..=u32::MAX)?,
             max_mb: storage.number("max_mb", usual.max_mb, 1..=u32::MAX)?,

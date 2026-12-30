@@ -213,7 +213,7 @@ impl Writer {
                 lock(&self.shared.status).clean_paused = paused;
                 if go {
                     // 图片删不掉只记一笔，别的照常清。
-                    if let Err(e) = crate::images::sweep(&self.shared.dir) {
+                    if let Err(e) = crate::images::sweep(&self.shared.dir, &self.storage) {
                         self.shared.write_errors.fetch_add(1, Relaxed);
                         self.shared.note(Said::new("error.db.images").with("detail", e.to_string()));
                     }

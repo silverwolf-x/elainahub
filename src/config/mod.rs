@@ -281,6 +281,7 @@ pub struct Config {
     pub listen: String,
     /// 除本机名字以外，管理接口还接受哪些 Host。反向代理和局域网访问用。
     pub allowed_hosts: Vec<String>,
+    pub image_base_url: String,
     /// 全局代理。渠道和账号没有写自己的代理时用它。
     pub proxy: String,
     /// 没写开关的模型名算启用。关掉后只对外提供模型页里打开的和自定义的。
@@ -337,6 +338,7 @@ impl Default for Config {
             language: crate::said::DEFAULT.into(),
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
+            image_base_url: String::new(),
             proxy: String::new(),
             auto_enable_models: true,
             sticky_minutes: 60,
