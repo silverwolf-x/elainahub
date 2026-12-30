@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::accounts::Account;
 use crate::config::Channel;
 use crate::forward::outgoing::outgoing_headers;
+use crate::forward::privacy;
 use crate::forward::upstream::explain;
 use crate::said::Said;
 use crate::secrets::Secrets;
@@ -110,6 +111,10 @@ async fn fetch(
     // 目录要接上网关的模型再给客户端，不能只拿到一个 304。
     headers.remove(IF_NONE_MATCH);
     login.apply(&mut headers);
+    let losses = privacy::headers(&mut headers);
+    if !losses.is_empty() {
+        log::debug!("登录目录移除的客户端元数据字段：{losses:?}");
+    }
     let mut request = Request::new(Bytes::new().into());
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;

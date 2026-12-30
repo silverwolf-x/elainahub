@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr;
 
-use elaina_plugin::{AttemptView, Headers, List, RecordView, RequestView, Str, Tokens, TryView, Visit};
+use elaina_plugin::{AttemptView, Headers, List, RecordView, RequestView, RuleHit, Str, Tokens, TryView, Visit};
 use hyper::HeaderMap;
 
 use crate::secrets::Secrets;
@@ -248,9 +248,11 @@ pub fn record<'a>(
     (tries, protocols, officials, contexts): (&'a [TryView<'a>], &'a [u8], &'a [Str<'a>], &'a [u64]),
     body: bool,
     late: bool,
+    body_rules: &'a [RuleHit<'a>],
 ) -> RecordView<'a> {
     let some = |text: &'a str| if text.is_empty() { Str::NONE } else { text.into() };
     RecordView {
+        body_rules: List::new(body_rules),
         outcome: record.outcome,
         detail_lost: record.detail_lost,
         status: record.status,
