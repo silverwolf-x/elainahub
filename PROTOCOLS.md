@@ -37,7 +37,11 @@
 | `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code` | 源码核对 |
 | `/v1/decisions` | 要求 `input` 和非空 `questions` 数组，拒绝 `stream: true` | 源码核对 |
 | `/v1/systemone`、`/typesafe/v1/systemone` | 要求 `state` 和非空 `questions` 对象，保留答案的键 | 源码核对 |
-| `/v1/audio/speech` | 响应头到达后按块读写音频，保留内容类型 | 源码核对 |
+| `/v1/audio/speech` | 按块读写音频，保留内容类型。SSE 识别 `speech.audio.done` | 源码核对 |
+| `/v1/images/edits` | 保留图片和蒙版的原始字节，识别 `image_edit.completed`。带 `previous_request_id` 的续接拒绝 | 源码核对 |
+| `/v1/audio/transcriptions`、`/v1/audio/translations` | 按内容类型返回 JSON、纯文本、字幕或原生 SSE。转写 SSE 识别 `transcript.text.done` | 源码核对 |
+
+multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB 文件块读写临时文件，收完正文并检查单一 `model` 后才发给上游。临时磁盘空间为 O(上传字节)，容量限制沿用 `max_body_mb` 和 `max_total_body_mb`。
 
 ## 2. 请求怎么转
 

@@ -11,6 +11,9 @@ pub(crate) enum Api {
     Decisions,
     SystemOne,
     Speech,
+    ImageEdit,
+    Transcription,
+    AudioTranslation,
 }
 
 impl Api {
@@ -23,6 +26,9 @@ impl Api {
             "/decisions" => Self::Decisions,
             "/systemone" => Self::SystemOne,
             "/audio/speech" => Self::Speech,
+            "/images/edits" => Self::ImageEdit,
+            "/audio/transcriptions" => Self::Transcription,
+            "/audio/translations" => Self::AudioTranslation,
             _ => return None,
         })
     }

@@ -22,6 +22,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::accounts::client_login::Login;
 use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
+use crate::forward::multipart::Multipart;
 use crate::forward::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
     wire_headers,
@@ -167,6 +168,18 @@ pub(crate) async fn forward(
     if compressed {
         return reject(log, StatusCode::UNSUPPORTED_MEDIA_TYPE, Said::new("error.body_compressed"));
     }
+    let multipart = if matches!(api, Some(Api::ImageEdit | Api::Transcription | Api::AudioTranslation)) {
+        let kind = log.record().req.headers.get(CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default();
+        match Multipart::from_content_type(kind) {
+            Ok(None) if api != Some(Api::ImageEdit) => {
+                return reject(log, StatusCode::UNSUPPORTED_MEDIA_TYPE, Said::new("error.multipart_type"));
+            }
+            Ok(form) => form,
+            Err(key) => return reject(log, StatusCode::BAD_REQUEST, Said::new(key)),
+        }
+    } else {
+        None
+    };
     // 整个收完再选路：是不是流式、会话、强度、层级、是不是压缩，一开始就都看得准。
     clock.pause();
     let seconds = snapshot.config.wait_timeout;
@@ -175,7 +188,7 @@ pub(crate) async fn forward(
     let (upload, received) = tokio::select! {
         biased;
         _ = stop.changed() => return shutting_down(log),
-        result = Upload::read(body, Scan::new(protocol == Protocol::Gemini), &snapshot.config, &mut left) => result,
+        result = Upload::read(body, Scan::new(protocol == Protocol::Gemini), multipart, &snapshot.config, &mut left) => result,
     };
     clock.resume();
     let upload = Arc::new(upload);
@@ -184,6 +197,11 @@ pub(crate) async fn forward(
         return cut_short(log, unread);
     }
 
+    if api == Some(Api::ImageEdit) && upload.form.is_none()
+        && apart(upload.size() as usize, || scan::member(&upload.whole(), "previous_request_id").is_some())
+    {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.image_edit_continuation"));
+    }
     if let Some(api @ (Api::Decisions | Api::SystemOne)) = api {
         let result = apart(upload.size() as usize, || api.validate(&upload.whole()));
         if let Err(key) = result {
@@ -195,7 +213,7 @@ pub(crate) async fn forward(
     }
     let found = match &in_path {
         Some(range) => log.record().req.path.get(range.clone()).map(|name| (name.to_owned(), range.clone())),
-        None => upload.scan.model().cloned(),
+        None => upload.form.as_ref().map(|form| &form.model).or_else(|| upload.scan.model()).cloned(),
     };
     let found = if api == Some(Api::Moderation) && found.is_none() {
         let body = upload.whole();
@@ -313,7 +331,7 @@ pub(crate) async fn forward(
 fn note(req: &mut RequestState, upload: &Upload, app: &App) {
     req.complete = true;
     req.body_bytes = upload.size();
-    req.stream |= upload.scan.stream();
+    req.stream |= upload.form.as_ref().map_or_else(|| upload.scan.stream(), |form| form.stream);
     let given = std::mem::replace(&mut req.facts, upload.scan.facts(&app.secrets));
     if given.session_known {
         (req.facts.session, req.facts.session_known) = (given.session, true);
@@ -1147,7 +1165,9 @@ impl Flow {
         }
         let target = self.log.this().protocol;
         let event_stream = header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream"));
-        if self.api == Some(Api::Speech) && !event_stream {
+        let native_media = matches!(self.api, Some(Api::Speech | Api::Transcription | Api::AudioTranslation));
+        let has_json = header(CONTENT_TYPE).map_or(self.api != Some(Api::Speech), |v| v.starts_with(b"application/json"));
+        if native_media && !event_stream && !has_json {
             return Held::Commit;
         }
         if event_stream {
@@ -1532,6 +1552,13 @@ impl Flow {
         let op = self.log.record().req.operation;
         let converter = plugins.converter(self.protocol, target);
         let renamed = self.found.clone().filter(|(name, _)| name != model);
+        if self.upload.form.is_some() {
+            if model.is_empty() || model.trim() != model || model.chars().any(char::is_control) {
+                return Err(Unsendable::Convert(Said::new("error.multipart_model")));
+            }
+            let name = renamed.as_ref().map(|(_, range)| (range, Bytes::copy_from_slice(model.as_bytes())));
+            return Ok((self.log.record().req.path.clone(), self.upload.body(name), Pipe::Direct));
+        }
         if let Some(Api::Moderation) = self.api
             && let Some((_, range)) = self.found.as_ref().filter(|(_, range)| range.is_empty())
         {

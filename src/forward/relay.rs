@@ -824,10 +824,12 @@ impl Relay {
         self.answer.ready.push_back(ping(req.protocol, req.agent, self.opened));
     }
 
-    /// 这个路径的流说完时一定有结束标记。图片、语音这类子资源各有各的结尾，不替它们下结论。
+    /// 此接口的 SSE 流需要收到结束事件。
     fn marked(&self) -> bool {
         let path = self.log.record.as_deref().map_or("", |r| &r.req.path);
-        matches!(self.upstream(), Protocol::Messages | Protocol::Responses) || generates(path) || path == "/completions"
+        matches!(self.upstream(), Protocol::Messages | Protocol::Responses)
+            || generates(path)
+            || matches!(path, "/completions" | "/images/edits" | "/audio/transcriptions" | "/audio/speech")
     }
 
     /// 这个协议的流是不是已经说完。

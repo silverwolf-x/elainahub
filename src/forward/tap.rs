@@ -11,8 +11,8 @@ use memchr::{memchr, memmem};
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
-use crate::forward::scan::{filled, member};
 use crate::forward::native::Api;
+use crate::forward::scan::{filled, member};
 use crate::types::Protocol;
 
 /// 日志里一个事件或正文最多留这么多。更长的留头尾两段。
@@ -390,6 +390,23 @@ fn chat(data: &[u8], hold: bool, first: bool, completion: bool) -> Look {
     Look { content: !choices || hold && (blocked || any_filled(data, fields)), finished, keep, ..QUIET }
 }
 
+fn media(api: Api, kind: &[u8], data: &[u8]) -> Look {
+    let (change, end) = match api {
+        Api::ImageEdit => (&b"image_edit.partial_image"[..], &b"image_edit.completed"[..]),
+        Api::Transcription => (&b"transcript.text.delta"[..], &b"transcript.text.done"[..]),
+        Api::Speech => (&b"speech.audio.delta"[..], &b"speech.audio.done"[..]),
+        _ => return QUIET,
+    };
+    if kind == b"error" || is_error(data) {
+        return Look { failed: true, ..QUIET };
+    }
+    if kind == end || data == b"[DONE]" {
+        return Look { content: kind == end, finished: true, ended: true, keep: Keep::Usage, ..QUIET };
+    }
+    let content = kind == change || api == Api::Transcription && kind == b"transcript.text.segment";
+    Look { content, keep: Keep::Usage, ..QUIET }
+}
+
 fn gemini(data: &[u8], hold: bool, first: bool) -> Look {
     if data.starts_with(b"{\"error\"") || !has(data, "\"candidates\"") && is_error(data) {
         return Look { failed: true, ..QUIET };
@@ -462,7 +479,12 @@ impl Watch {
                 };
                 responses(kind, event.data, hold, !event.cut.is_empty())
             }
-            Protocol::Chat => chat(event.data, hold, first, self.api == Some(Api::Completion)),
+            Protocol::Chat => match self.api {
+                Some(api @ (Api::ImageEdit | Api::Transcription | Api::Speech)) => {
+                    media(api, type_of(event.name, front), event.data)
+                }
+                _ => chat(event.data, hold, first, self.api == Some(Api::Completion)),
+            },
             Protocol::Gemini => gemini(event.data, hold, first),
         };
         self.content |= look.content;
