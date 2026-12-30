@@ -199,6 +199,7 @@ fn claude_adaptation() {
     let ask = json!({
         "model": "claude-sonnet-5-6", "max_tokens": 16,
         "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {"user_id": "third-party_session_sess-1"},
         "tools": [{"name": "Read", "input_schema": {"type": "object"}}]
     });
 
@@ -219,7 +220,7 @@ fn claude_adaptation() {
     // 打开开关。
     api.set(&gateway, "/server/claude_adaptation", &json!(true));
 
-    // 1. 非官方客户端：补头、合并 beta、身份句、按账号 user_id、工具名前缀、?beta=true、响应还原。
+    // 1. 非官方客户端：补头、合并 beta、身份句、按账号和正文会话 user_id、工具名前缀、?beta=true、响应还原。
     let (status, reply) = api.send(
         "POST",
         &format!("{messages}?beta=false&beta=&beta=true"),
@@ -228,7 +229,6 @@ fn claude_adaptation() {
             ("user-agent", "third-party/1.0"),
             ("anthropic-beta", "custom-beta"),
             ("x-app", "mine"),
-            ("x-claude-code-session-id", "sess-1"),
         ],
         ask.to_string(),
     );
@@ -256,7 +256,7 @@ fn claude_adaptation() {
     let (status, _) = api.send(
         "POST",
         &messages,
-        &[("authorization", &auth), ("user-agent", "third-party/1.0"), ("x-claude-code-session-id", "sess-1")],
+        &[("authorization", &auth), ("user-agent", "third-party/1.0")],
         ask.to_string(),
     );
     assert_eq!(status, 200);
@@ -329,7 +329,7 @@ fn claude_adaptation() {
     let (status, _) = api.send(
         "POST",
         &messages,
-        &[("authorization", &auth), ("user-agent", "third-party/1.0"), ("x-claude-code-session-id", "sess-1")],
+        &[("authorization", &auth), ("user-agent", "third-party/1.0")],
         ask.to_string(),
     );
     assert_eq!(status, 200);
@@ -501,7 +501,6 @@ fn codex_adaptation() {
         ("session-id", "secret-client-session"),
         ("x-codex-installation-id", "client-header-install"),
         ("x-codex-window-id", "client-header-window"),
-        ("x-codex-turn-metadata", turn.as_str()),
     ];
     let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
     assert_eq!(status, 200);
