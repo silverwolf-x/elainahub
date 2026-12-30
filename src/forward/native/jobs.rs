@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -160,10 +159,10 @@ impl Events {
         Self { frames: Frames::new(PREAMBLE_LIMIT), created: None, terminal: None }
     }
 
-    pub(crate) fn feed(&mut self, chunk: &[u8]) -> bool {
+    pub(crate) fn feed(&mut self, chunk: &[u8], log: &mut Log) -> usize {
         let Self { frames, created, terminal } = self;
         let mut content = false;
-        frames.feed(chunk, |event| {
+        let whole = frames.feed(chunk, |event| {
             if !event.cut.is_empty() {
                 return;
             }
@@ -188,7 +187,18 @@ impl Events {
                 _ => {}
             }
         });
-        content
+        if content {
+            log.first_content();
+        }
+        whole
+    }
+
+    pub(crate) fn cut_event(message: &str) -> Bytes {
+        let data = serde_json::json!({
+            "event_type": "error",
+            "error": {"code": "upstream_cut", "message": message}
+        });
+        format!("event: error\ndata: {data}\n\n").into()
     }
 }
 
@@ -367,7 +377,7 @@ pub(crate) async fn forward(
     {
         engine.native_references.remove(&binding);
     }
-    let (mut head, mut body) = response.into_parts();
+    let (mut head, body) = response.into_parts();
     for name in HOP_BY_HOP {
         head.headers.remove(name);
     }
@@ -400,13 +410,18 @@ pub(crate) async fn forward(
             return complete(log, head, Bytes::new());
         }
     }
-    let mut events = sse.then(|| Box::new(Events::new()));
-    let mut buffered = VecDeque::new();
+    if sse {
+        head.headers.remove(CONTENT_LENGTH);
+        log.record().req.stream = true;
+        log.this().transport = Transport::Sse;
+    }
+    let mut answer = Answer::new(head, Source::Http(body), Pipe::Direct);
+    answer.sse = sse;
+    answer.interactions = sse.then(|| Box::new(Events::new()));
     if let Some(place) = reservation {
-        let events = events.as_mut().expect("streaming interaction");
-        let created = timeout(JSON_WAIT, async {
+        let preamble = async {
             let mut bytes = 0;
-            while let Some(chunk) = body.frame().await {
+            while let Some(chunk) = answer.source.as_mut().expect("interaction source").frame().await {
                 let frame = chunk.map_err(|error| {
                     Said::new("attempt.stream_broken").with("detail", log.masked(error.to_string()))
                 })?;
@@ -415,10 +430,8 @@ pub(crate) async fn forward(
                 if bytes > PREAMBLE_LIMIT {
                     return Err(Said::new("error.session_response_limit"));
                 }
-                if events.feed(&data) {
-                    log.first_content();
-                }
-                buffered.push_back(data);
+                answer.feed(data, &mut log)?;
+                let events = answer.interactions.as_mut().expect("streaming interaction");
                 if let Some(id) = events.created.take() {
                     return Ok(Some(id));
                 }
@@ -427,7 +440,12 @@ pub(crate) async fn forward(
                 }
             }
             Err(Said::new("error.session_response"))
-        }).await;
+        };
+        let created = tokio::select! {
+            biased;
+            _ = stop.changed() => return reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down")),
+            created = timeout(JSON_WAIT, preamble) => created,
+        };
         let id = match created {
             Ok(Ok(id)) => id,
             Ok(Err(error)) => return reject(log, StatusCode::BAD_GATEWAY, error),
@@ -437,18 +455,11 @@ pub(crate) async fn forward(
             return reject(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response"));
         }
     }
-    if sse {
-        log.record().req.stream = true;
-        log.this().transport = Transport::Sse;
-    }
-    log.record().status = head.status.as_u16();
-    log.record().res_headers.clone_from(&head.headers);
+    log.record().status = answer.head.status.as_u16();
+    log.record().res_headers.clone_from(&answer.head.headers);
     if !sse {
-        log.succeed(&head.headers);
+        log.succeed(&answer.head.headers);
     }
-    let mut answer = Answer::new(head, Source::Http(body), Pipe::Direct);
-    answer.ready = buffered;
-    answer.interactions = events;
     let status = answer.head.status;
     let headers = std::mem::take(&mut answer.head.headers);
     let mut relay = Relay::new(log, answer);

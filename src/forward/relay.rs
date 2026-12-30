@@ -22,6 +22,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
+use crate::forward::native::jobs::Events;
 use crate::forward::proxy::generates;
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
@@ -414,7 +415,7 @@ pub(crate) struct Answer {
     pub(crate) pipe: Pipe,
     /// 只有读得懂的 SSE 流才有。
     pub(crate) tap: Option<Tap>,
-    pub(crate) interactions: Option<Box<crate::forward::native::jobs::Events>>,
+    pub(crate) interactions: Option<Box<Events>>,
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
@@ -482,10 +483,16 @@ impl Answer {
     }
 
     pub(crate) fn feed(&mut self, chunk: Bytes, log: &mut Log) -> Result<(), Said> {
-        let whole = self.tap.as_mut().map_or(chunk.len(), |tap| log.observe(tap, &chunk));
-        if self.interactions.as_mut().map_or(self.tap.is_none() && !chunk.is_empty(), |events| events.feed(&chunk)) {
-            log.first_content();
-        }
+        let whole = if let Some(events) = &mut self.interactions {
+            events.feed(&chunk, log)
+        } else if let Some(tap) = &mut self.tap {
+            log.observe(tap, &chunk)
+        } else {
+            if !chunk.is_empty() {
+                log.first_content();
+            }
+            chunk.len()
+        };
         // WebSocket 不会自己收尾，终止事件由旁路认。
         if let (Some(Source::Socket(live)), Some(tap)) = (&mut self.source, &self.tap)
             && (tap.ended() || tap.failed().is_some())
@@ -858,8 +865,11 @@ impl Relay {
 
     /// 上游关了流。
     fn finish(&mut self) {
-        if self.answer.interactions.as_ref().is_some_and(|events| events.terminal.is_none()) {
-            return self.cut(Said::new("attempt.unfinished"));
+        if let Some(events) = &self.answer.interactions {
+            if events.terminal.is_none() {
+                return self.cut(Said::new("attempt.unfinished"));
+            }
+            self.answer.tail.clear();
         }
         if let Err(e) = self.answer.last_event(&mut self.log) {
             return self.cut(e);
@@ -932,9 +942,14 @@ impl Relay {
         });
         self.log.punish(&decision);
         let text = reason.text(&self.log.language());
-        if self.answer.sse {
+        let interactions = self.answer.interactions.is_some();
+        if self.answer.sse && !(interactions && self.answer.torn) {
             let message = self.log.masked(text.clone());
-            let native = cut_event(self.log.record().req.protocol, &message);
+            let native = if interactions {
+                Events::cut_event(&message)
+            } else {
+                cut_event(self.log.record().req.protocol, &message)
+            };
             let told = match &mut self.answer.pipe {
                 // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {
