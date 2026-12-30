@@ -42,68 +42,94 @@ function doubts(full: Full, bill: Bill): string[] {
   return [...out, ...told];
 }
 type Pair = [name: string, value: string];
-type HeaderBlock = { id: string; title: string; note?: string; list: Pair[] };
+const DIFF = {
+  changed: { label: "requests.headers_changed", box: "bg-warning-soft", tone: "yellow" },
+  added: { label: "requests.headers_added", box: "bg-success-soft", tone: "green" },
+  removed: { label: "requests.headers_removed", box: "bg-destructive-soft", tone: "red" },
+} as const;
+type Change = { name: string; before: string | null; after: string | null; kind: keyof typeof DIFF | null };
 
-function headerGroups(full: Full, attempt: Try | undefined): HeaderBlock[] {
-  const trace = attempt?.header_trace;
-  const group = (id: string, title: string, pairs: Pair[] = [], note?: string): HeaderBlock => {
-    const entries = new Map<string, string[]>();
-    let truncated = false;
+function compare(before: Pair[], after: Pair[] | null) {
+  const collect = (pairs: Pair[]) => {
+    const entries = new Map<string, { name: string; values: string[] }>();
     for (const [name, value] of pairs) {
-      const values = entries.get(name);
-      if (values) values.push(value);
-      else entries.set(name, [value]);
-      truncated ||= (value === "" && name.startsWith("[") && name.includes(" 16 KiB")) || value.endsWith(" (truncated)");
+      const key = name.toLowerCase();
+      const entry = entries.get(key);
+      if (entry) entry.values.push(value);
+      else entries.set(key, { name, values: [value] });
     }
-    const list = Array.from(entries, ([name, values]): Pair => [name, values.join(", ")]);
-    return { id, title, note: [note, truncated && t("requests.headers_truncated")].filter(Boolean).join(" · "), list };
+    return entries;
   };
-  const blocks = [group("from_client", t("requests.headers_from_client"), full.req_headers)];
-  if (attempt) {
-    const sent = trace?.send;
-    blocks.push(group("prepared", t("requests.headers_prepared"), attempt.req_headers));
-    if (sent === "http") {
-      blocks.push(group("wire_request", t("requests.headers_on_wire"), attempt.req_headers));
-    } else if (sent !== "websocket" || !trace?.ws_request.length) {
-      const status = sent === "not_sent" ? "requests.headers_not_sent"
-        : sent === "reused_websocket" ? "requests.headers_ws_reused"
-        : "requests.headers_unknown";
-      blocks.push(group("wire_request", t(trace?.ws_request.length ? "requests.headers_http_delivery" : "requests.headers_on_wire"), [], t(status)));
-    }
-    if (trace?.ws_request.length) {
-      blocks.push(group("ws_request", t("requests.headers_ws_request"), trace.ws_request));
-    }
-    if (trace?.ws_response.length) {
-      blocks.push(group("ws_response", t("requests.headers_ws_response"), trace.ws_response));
-    }
-    if (!attempt.upstream_ws && (sent !== "websocket" || !trace?.ws_response.length)) {
-      blocks.push(group("upstream_http", t("requests.headers_upstream_http"), attempt.res_headers));
-    }
-    if (attempt.stream_headers.length) {
-      blocks.push(group("stream", t(attempt.upstream_ws ? "requests.headers_ws_event" : "requests.headers_stream_event"), attempt.stream_headers));
-    }
+  const left = collect(before), right = collect(after ?? []);
+  const changed: Change[] = [], same: Change[] = [];
+  const counts = { changed: 0, added: 0, removed: 0 };
+  for (const key of new Set([...left.keys(), ...right.keys()])) {
+    const a = left.get(key), b = right.get(key);
+    const oldValue = a?.values.join(", ") ?? null;
+    const newValue = b?.values.join(", ") ?? null;
+    const kind = after === null || oldValue === newValue ? null
+      : oldValue === null ? "added" : newValue === null ? "removed" : "changed";
+    const row: Change = { name: (a ?? b)!.name, before: oldValue, after: newValue, kind };
+    if (kind) {
+      counts[kind]++;
+      changed.push(row);
+    } else same.push(row);
   }
-  const early = full.early_headers === true ? "requests.headers_early"
-    : full.early_headers === false ? "requests.headers_regular" : "requests.headers_early_unknown";
-  blocks.push(group("to_client", t("requests.headers_to_client"), full.sent_headers, t(early)));
-  return blocks;
+  return { list: [...changed, ...same], counts };
 }
 
-function HeaderGroup(props: { block: HeaderBlock; search: string }) {
-  const shown = () => props.block.list.filter(([name, value]) => (name + " " + value).toLowerCase().includes(props.search));
+function changes(full: Full, attempt?: Try) {
+  const trace = attempt?.header_trace;
+  const unsent = !attempt || trace?.send === "not_sent";
+  const request = unsent ? null : trace?.ws_request.length ? trace.ws_request : attempt.req_headers;
+  const response = [...(trace?.ws_response.length ? trace.ws_response : attempt?.res_headers ?? []), ...(attempt?.stream_headers ?? [])];
+  const block = (id: string, title: string, before: Pair[], after: Pair[] | null, status = "") => {
+    const truncated = (pairs: Pair[]) => pairs.some(([name, value]) =>
+      (value === "" && name.startsWith("[") && name.includes(" 16 KiB")) || value.endsWith(" (truncated)"));
+    const note = [status, (truncated(before) || (after && truncated(after))) && t("requests.headers_truncated")].filter(Boolean).join(" · ");
+    return { id, title, note, ...compare(before, after) };
+  };
+  return [
+    block("request", t("requests.headers_request"), full.req_headers, request,
+      unsent ? t("requests.headers_not_sent") : trace?.send === "reused_websocket" ? t("requests.headers_ws_reused") : ""),
+    block("response", t("requests.headers_response"), response, full.sent_headers,
+      full.early_headers === true ? t("requests.headers_early") : ""),
+  ];
+}
+
+type HeaderBlock = ReturnType<typeof changes>[number];
+
+function HeaderDiff(props: { block: HeaderBlock; search: string }) {
+  const shown = computed(() => props.block.list.filter(({ name, before, after }) =>
+    [name, before, after].some((value) => value?.toLowerCase().includes(props.search))));
+  const counts = () => (["changed", "added", "removed"] as const)
+    .filter((key) => props.block.counts[key])
+    .map((key) => t(DIFF[key].label, { n: props.block.counts[key] })).join(" · ");
   return (
     <View class="overflow-hidden rounded-lg border border-border">
-      <View class="min-h-8 flex-row items-center gap-2 border-b border-line bg-head px-2.5">
-        <Label text={props.block.title} size="xs" strong />
-        <Label text={props.block.note ?? ""} size="xs" tone="muted" wrap grow />
+      <View class="min-h-8 flex-row flex-wrap items-center gap-x-2 border-b border-line bg-head px-2.5 py-1">
+        <Label text={props.block.title} size="xs" strong wrap />
+        <Label text={props.block.note} size="xs" tone="muted" wrap grow />
+        <If when={counts()}><Label text={counts()} size="xs" tone="muted" wrap /></If>
       </View>
-      <Each of={shown()} key={([name]) => name}>{(entry) => (
-        <View class="flex-row items-start gap-2 px-2.5 py-1">
-          <View class="w-40"><Label text={entry()[0]} size="xs" mono tone="muted" tip={entry()[0]} /></View>
-          <Label text={entry()[1]} size="xs" mono wrap grow />
-        </View>
-      )}</Each>
-      <If when={!shown().length && (props.block.list.length || !props.block.note)}>
+      <Each of={shown()} key={(row) => row.name}>{(row) => {
+        const look = () => { const { kind } = row(); return kind ? DIFF[kind] : null; };
+        return (
+          <View class={`gap-1 px-2.5 py-1 ${windowSize().width < 520 ? "" : "flex-row items-start gap-2"} ${look()?.box ?? ""}`}>
+            <View class={windowSize().width < 520 ? "" : "w-36 shrink-0"}>
+              <Label text={row().name} size="xs" mono tone={look() ? "default" : "muted"} wrap />
+            </View>
+            <If when={look()} else={<Label text={row().before ?? ""} size="xs" mono tone="muted" wrap grow />}>{(style) => (
+              <View class="min-w-0 flex-1 flex-row items-start gap-1.5">
+                <Label text={row().before ?? "–"} size="xs" mono tone="muted" wrap grow />
+                <Label text="→" size="xs" tone={style().tone} />
+                <Label text={row().after ?? "–"} size="xs" mono wrap grow strong />
+              </View>
+            )}</If>
+          </View>
+        );
+      }}</Each>
+      <If when={!shown().length}>
         <View class="p-2.5"><Label text={t(props.block.list.length ? "common.no_match" : "requests.no_record")} size="xs" tone="muted" /></View>
       </If>
     </View>
@@ -188,7 +214,12 @@ function Comparison(props: { full: Full; attempt?: Try }) {
 }
 
 const asText = (blocks: HeaderBlock[]) => blocks.map(({ title, note, list }) =>
-  [title, note, ...list.map(([name, value]) => value ? name + ": " + value : name)].filter(Boolean).join("\n"),
+  [`# ${title}`, note, ...list.flatMap(({ name, kind, before, after }) => {
+    if (!kind) return [`  ${name}: ${before}`];
+    if (kind === "added") return [`+ ${name}: ${after}`];
+    if (kind === "removed") return [`- ${name}: ${before}`];
+    return [`- ${name}: ${before}`, `+ ${name}: ${after}`];
+  })].filter(Boolean).join("\n"),
 ).join("\n\n");
 
 /** 点了关抽屉，只看和它一样的请求。 */
@@ -214,7 +245,7 @@ export function Detail() {
   });
   const blocks = computed(() => {
     const record = full();
-    return record ? headerGroups(record, selectedAttempt()) : [];
+    return record ? changes(record, selectedAttempt()) : [];
   });
   const attemptSelect = () => (
     <If when={(full()?.tries.length ?? 0) > 1}>
@@ -305,7 +336,7 @@ export function Detail() {
             <SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class={windowSize().width < 520 ? "w-24" : "w-44"} />
             <CopyButton label={t("requests.copy_masked")} text={() => asText(blocks())} />
           </View>}>
-            <Each of={blocks()} key={(one) => one.id}>{(one) => <HeaderGroup block={one()} search={find().toLowerCase()} />}</Each>
+            <Each of={blocks()} key={(one) => one.id}>{(one) => <HeaderDiff block={one()} search={find().toLowerCase()} />}</Each>
           </Section>
           <Section title={t("requests.tries")} note={full().tries.length > 1 ? t("requests.tried_n", { n: full().tries.length }) : full().result === "ok" ? t("requests.first_try") : ""} ref={(view) => (places.tries = view)}>
             <Each of={full().tries} key={(one) => one.seq}>{(one) => {

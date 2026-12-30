@@ -185,7 +185,7 @@ banned = "The account is restricted or deactivated."
 refresh_failed = "The token expired and the last refresh failed"
 
 [check]
-hidden_signal = "Extra input tokens the upstream counts per request: about %{n} (an injected prompt or a billing rule)"
+hidden_signal = "Extra input tokens the upstream counts per request: about %{n}"
 hidden_none = "No anomaly found"
 hidden_unmeasured = "Not measured yet"
 hidden_unknown = "Unknown: the upstream did not report usage"

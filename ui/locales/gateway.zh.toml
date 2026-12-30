@@ -185,7 +185,7 @@ banned = "账号已被限制或禁用。"
 refresh_failed = "令牌已过期，上次刷新失败"
 
 [check]
-hidden_signal = "上游单次多计输入 Token：约 %{n}（可能注入了提示词，也可能由计费规则所致）"
+hidden_signal = "上游单次多计输入 Token：约 %{n}"
 hidden_none = "未发现异常"
 hidden_unmeasured = "暂无测量结果"
 hidden_unknown = "无法判断：上游未返回用量"

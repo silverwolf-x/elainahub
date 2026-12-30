@@ -19,9 +19,9 @@ settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the se
 setting_int = { zh = "设置项 %{key} 必须为整数", en = "Setting %{key} must be a whole number" }
 setting_method = { zh = "设置项 %{key} 不是支持的检测方法", en = "Setting %{key} is not a known check method" }
 daily_bad = { zh = "设置项 daily 无效：%{detail}", en = "Setting daily is invalid: %{detail}" }
-signal_model = { zh = "请求模型 %{sent}，上游返回 %{other}。只是线索，不能单独证明降智。", en = "Requested %{sent}. The upstream reported %{other}. This signal alone cannot establish a downgrade." }
-signal_top_p = { zh = "未指定 top_p，上游返回 %{value}。只是线索，不能单独证明降智。", en = "The request omitted top_p. The upstream reported %{value}. This signal alone cannot establish a downgrade." }
-signal_safety = { zh = "安全缓冲响应头显示已关闭。只是线索，不能单独证明降智。", en = "The response header reports that safety buffering is off. This signal alone cannot establish a downgrade." }
+signal_model = { zh = "请求模型 %{sent}，上游返回 %{other}。", en = "Requested %{sent}. The upstream reported %{other}." }
+signal_top_p = { zh = "未指定 top_p，上游返回 %{value}。", en = "The request omitted top_p. The upstream reported %{value}." }
+signal_safety = { zh = "安全缓冲响应头显示已关闭。", en = "The response header reports that safety buffering is off." }
 no_account = { zh = "账号不存在", en = "No such account" }
 client_login = { zh = "该账号使用客户端凭据，不参与检测", en = "This account uses the client credential and is not checked" }
 no_responses = { zh = "该渠道不支持 Responses 格式，无法检测", en = "This channel does not support the Responses format and cannot be checked" }
@@ -156,7 +156,7 @@ columns = [
 
 [[view]]
 slot = "account"
-label = { zh = "检测记录（经验规则，不能单独作为降智依据）", en = "Check history (heuristics, not proof on their own)" }
+label = { zh = "检测记录", en = "Check history" }
 sql = "SELECT time_ms AS time, method, result, detail, top_p, model_seen FROM ft_codex_guard_check WHERE account = ?1 ORDER BY time_ms DESC LIMIT 20"
 columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },

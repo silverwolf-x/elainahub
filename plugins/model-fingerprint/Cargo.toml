@@ -1,6 +1,6 @@
 [package]
 name = "model-fingerprint"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license-file = "../../LICENSE"
 description = "模型指纹"

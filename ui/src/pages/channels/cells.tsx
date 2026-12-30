@@ -212,7 +212,6 @@ export function AccountGuard(props: { account: Account; detail?: boolean }) {
           <Pill text={t("channels.guard_badge")} tone="yellow" tip={hint()} />
           <View class="min-w-0 flex-1 gap-0.5">
             <Label size="xs" tone={tone()} wrap text={[status(), signal(), checked()].join(" · ")} />
-            <Label size="xs" tone="muted" wrap text={t("channels.guard_caution")} />
           </View>
         </View>
       </If>

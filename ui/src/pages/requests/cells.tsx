@@ -68,7 +68,7 @@ const Money = (props: { row: Row }) => {
     </If>
   </If>;
 };
-/** 费用只供参考时才有。列表里不知道原因，点开看费用那一段。 */
+/** 费用不完整时，点击查看原因。 */
 const Partial = (props: { row: Row }) => <If when={props.row.cost_state === "partial"}><Tap label={t("requests.see_partial")} onPress={() => open(props.row.id, "cost")}><Icon name="warn" size="sm" tone="yellow" /></Tap></If>;
 export const TaskQuery = (props: { row: Row }) => <If when={props.row.task_query}><Pill text={t("requests.task_query")} /></If>;
 const Subagent = () => <Pill text={t("requests.subagent")} tip={t("requests.subagent_request")} />;
@@ -121,7 +121,6 @@ const guardTip = (row: Row) => {
     model ? t("requests.reported_model_note", { sent: row.upstream_model || row.model, model }) : found?.includes("model") && t("channels.guard_model"),
     found?.includes("top_p") && t("channels.guard_top_p"),
     found?.includes("safety") && t("channels.guard_safety"),
-    t("channels.guard_caution"),
   ].filter(Boolean).join("\n");
 };
 const marks = (row: Row) => [guardTip(row), tierOf(row)?.tip, row.compact && compactLine(row), renamed(row) && t("common.pair", { name: t("requests.upstream_name"), value: renamed(row) })].filter(Boolean);

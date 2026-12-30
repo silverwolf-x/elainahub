@@ -1,5 +1,5 @@
 id = "model-fingerprint"
-version = "0.1.0"
+version = "0.1.1"
 order = 1035
 group = "detect"
 icon = "fingerprint"
@@ -26,7 +26,7 @@ label = { zh = "评分", en = "Score" }
 
 [[view]]
 slot = "account"
-label = { zh = "模型指纹（仅与参考库模型比对，不能单独作为掺假依据）", en = "Model fingerprint (compared only with the reference models, not proof on its own)" }
+label = { zh = "模型指纹", en = "Model fingerprint" }
 sql = "SELECT time_ms AS time, model, first, valid, ranking FROM ft_model_fingerprint WHERE account = ?1 ORDER BY time_ms DESC LIMIT 20"
 columns = [
     { key = "time", kind = "time", label = { zh = "时间", en = "Time" } },
