@@ -7,9 +7,21 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use bytes::{Bytes, BytesMut};
+use tokio::sync::SemaphorePermit;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 pub(crate) const BLOCK: usize = 64 * 1024;
+
+pub(super) struct Spool {
+    file: File,
+    _slot: Option<SemaphorePermit<'static>>,
+}
+
+impl Spool {
+    pub(super) fn new(file: File, slot: Option<SemaphorePermit<'static>>) -> Self {
+        Self { file, _slot: slot }
+    }
+}
 
 pub(crate) async fn create() -> io::Result<tokio::fs::File> {
     let file = spawn_blocking(|| {
@@ -52,7 +64,7 @@ fn read(file: &File, at: u64, size: usize) -> io::Result<Bytes> {
 }
 
 pub(crate) struct Reader {
-    file: Arc<File>,
+    file: Arc<Spool>,
     at: u64,
     end: u64,
     edit: Option<(Range<u64>, Bytes)>,
@@ -60,7 +72,7 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn new(file: Arc<File>, end: u64, edit: Option<(&Range<usize>, Bytes)>) -> Self {
+    pub(super) fn new(file: Arc<Spool>, end: u64, edit: Option<(&Range<usize>, Bytes)>) -> Self {
         let edit = edit.map(|(range, bytes)| (range.start as u64..range.end as u64, bytes));
         Self { file, at: 0, end, edit, read: None }
     }
@@ -78,7 +90,7 @@ impl Reader {
             let stop = self.edit.as_ref().map_or(self.end, |(range, _)| range.start);
             let size = (stop - at).min(BLOCK as u64) as usize;
             let file = self.file.clone();
-            spawn_blocking(move || read(&file, at, size))
+            spawn_blocking(move || read(&file.file, at, size))
         });
         let result = ready!(Pin::new(task).poll(cx));
         self.read = None;

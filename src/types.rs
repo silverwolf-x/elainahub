@@ -132,6 +132,7 @@ pub struct RequestView {
     pub id: u64,
     pub time_ms: i64,
     pub protocol: Protocol,
+    pub task_query: bool,
     pub channel: String,
     pub model: String,
     pub reported_model: String,

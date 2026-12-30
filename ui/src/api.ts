@@ -156,6 +156,7 @@ export interface Row {
   id: number; time_ms: number;
   key: string; client: string;
   protocol: Protocol; upstream_protocol: Protocol | null;
+  task_query: boolean;
   model: string; upstream_model: string; reported_model: string; model_mismatch: boolean;
   channel_id: number; channel: string; account_id: number; account: string;
   stream: boolean;

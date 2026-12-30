@@ -37,7 +37,7 @@ struct Capture {
 }
 
 pub(crate) struct Form {
-    pub(crate) model: (String, Range<usize>),
+    pub(crate) model: Option<(String, Range<usize>)>,
     pub(crate) stream: bool,
 }
 
@@ -49,6 +49,7 @@ pub(crate) struct Multipart {
     capture: Option<Capture>,
     model: Option<(String, Range<usize>)>,
     stream: Option<bool>,
+    video: bool,
 }
 
 impl Multipart {
@@ -71,7 +72,17 @@ impl Multipart {
             capture: None,
             model: None,
             stream: None,
+            video: false,
         }))
+    }
+
+    pub(super) fn video(mut self) -> Self {
+        self.video = true;
+        self
+    }
+
+    pub(super) fn is_video(&self) -> bool {
+        self.video
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
@@ -87,8 +98,10 @@ impl Multipart {
         if !matches!(self.part, Part::Done) {
             return Err(BAD);
         }
-        let model = self.model.ok_or("error.model_field")?;
-        Ok(Form { model, stream: self.stream.unwrap_or(false) })
+        if self.model.is_none() && !self.video {
+            return Err("error.model_field");
+        }
+        Ok(Form { model: self.model, stream: self.stream.unwrap_or(false) })
     }
 
     fn consume(&mut self, n: usize) {
@@ -120,7 +133,7 @@ impl Multipart {
                     if end > LIMIT {
                         return Err(BAD);
                     }
-                    let field = field_of(&self.buffer[..end])?;
+                    let field = field_of(&self.buffer[..end], self.video)?;
                     self.consume(end + 4);
                     if !matches!(field, Field::Other) {
                         self.capture = Some(Capture { field, start: self.at, value: Vec::new() });
@@ -156,7 +169,8 @@ impl Multipart {
 
     fn data(&mut self, n: usize) -> Result<(), &'static str> {
         if let Some(capture) = &mut self.capture {
-            if n > MODEL_LIMIT - capture.value.len() {
+            let limit = if self.video { 256 } else { MODEL_LIMIT };
+            if n > limit - capture.value.len() {
                 return Err(BAD);
             }
             capture.value.extend_from_slice(&self.buffer[..n]);
@@ -208,7 +222,7 @@ fn delimiter(tail: &[u8], eof: bool) -> Result<Delimiter, &'static str> {
     }
 }
 
-fn field_of(headers: &[u8]) -> Result<Field, &'static str> {
+fn field_of(headers: &[u8], video: bool) -> Result<Field, &'static str> {
     let text = std::str::from_utf8(headers).map_err(|_| BAD)?;
     let mut disposition = None;
     let mut encoded = false;
@@ -228,6 +242,9 @@ fn field_of(headers: &[u8]) -> Result<Field, &'static str> {
         return Err(BAD);
     }
     let name = parameter(value, "name")?.ok_or(BAD)?;
+    if video && name.eq_ignore_ascii_case("client_metadata") {
+        return Err("error.video_metadata");
+    }
     let field = match name.as_ref() {
         "model" => Field::Model,
         "stream" => Field::Stream,

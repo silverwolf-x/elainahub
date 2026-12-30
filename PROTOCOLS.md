@@ -24,6 +24,12 @@
 - 直通保留原文，按需换模型名、清理签名标记，修正 Messages 的非法工具编号。Codex 敏感元数据在每次发往上游前过滤。
 - 转换只管生成回复的请求。数 Token、图片生成、语音、向量等接口不转换。
 - 客户端要整段回复、上游只给流时，网关收齐后拼成一份。
+- OpenAI Realtime 的 WebSocket 入口是 GET /v1/realtime，简写 /realtime，仅使用支持原生 Chat 地址的 API 密钥账号。
+- Gemini Interactions 支持创建、查询、取消和删除，接受 /v1beta/interactions、/v1/interactions 和简写 /interactions。
+- OpenAI 兼容视频支持 POST /v1/videos、GET 和 DELETE /v1/videos/{id}、GET /v1/videos/{id}/content。可省略 /v1，/videos/generations 和 /video/generations 归一为 /videos。
+- [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket) 使用标准升级和 API 密钥。[AxonHub](https://github.com/looplj/axonhub/blob/a3a36e4/internal/server/routes.go) 和 [new-api](https://github.com/QuantumNous/new-api/blob/06d1b71/router/relay-router.go) 都给实时接口独立入口。
+- [Gemini Interactions](https://ai.google.dev/api/interactions) 的资源与事件按官方字段处理，对照 [AxonHub](https://github.com/looplj/axonhub/blob/a3a36e4/internal/server/routes.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。
+- 视频沿用 [OpenAI 视频接口](https://developers.openai.com/api/docs/guides/video-generation) 的资源路径。任务生命周期对照 [new-api](https://github.com/QuantumNous/new-api/blob/06d1b71/router/video-router.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。OpenAI 自有 Videos API 于 2026-09-24 停服，当前用途是接兼容上游。[OpenAI 停服记录](https://developers.openai.com/api/docs/deprecations#2026-03-24-sora-2-video-generation-models-and-videos-api)
 
 ### 单次请求接口
 
@@ -138,6 +144,11 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | WebSocket 只发新增内容 | Codex 同一连接、参数和历史前缀吻合时只发 `previous_response_id` 和新增 `input`。自动续接的首条消息明确回 `previous_response_not_found` 时可用原完整历史再发一次 | 部分实测 | #150 验证自动续接。新改动为源码核对。forward/proxy.rs socket、forward/ws.rs |
 | Responses 引用 | 仅原生 `/responses` 的已完成回复登记响应 ID 和文件引用。流式以 `response.completed` 为完成证据，非流式要求 `status: completed`。`incomplete` 不登记。登记失败写日志，回复照常交付。绑定使用原下游密钥、渠道、账号、地址及适用的 WebSocket 连接。引用冲突在本地拒绝。混合引用沿用已知绑定。全未知或过期时，仅有一个符合请求条件的原生协议账号才交给上游判断。冷却账号仍计入，转发后不换号重试。Codex 续接仍须原 WebSocket 连接 | 源码核对 | R12、R24、H28、R92、C4、C9、T45、T46、GT49。文件引用来自 `file_citation` 和 `file_path`。HTTP 用 `Accept-Encoding: identity`，直通回复整体压缩或完整 JSON 超过 32 MiB 时跳过登记。[OpenAI Responses 状态](https://developers.openai.com/api/reference/resources/responses/methods/create) |
 | Gemini 缓存引用 | 识别 `cachedContent` 和 `cached_content`。没有有效绑定时，仅有一个符合请求条件的原生 Gemini 账号才原样交给它判断。冷却账号仍计入。无法确定归属时回 400 | 源码核对 | G12。当前基线没有创建 Gemini 缓存的入口 |
+| Realtime 双向连接 | 校验上游握手后升级下游，共用 WebSocket 分帧器。转发至多 8 MiB 的 JSON 文本消息及控制帧，发送前处理客户端元数据，交付上游错误前遮罩原文。首个 `session.created` 的编号先登记，连接结束即移除，连接最长 60 分钟。客户端未发关闭帧即断开时只记取消。上游异常断开和协议错误记为不完整并写警告 | 源码核对 | [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket)，forward/session.rs、forward/ws.rs |
+| Gemini Interactions 续接 | 创建回复及 SSE 的 `interaction.created` 在交付编号前登记。首包和后续块共用事件边界，事件和等待编号的暂存各限 1 MiB。允许 `interaction.completed` 省略状态，保留显式失败、取消和不完整结果。未到终态的断流发原生错误 | 源码核对 | [Gemini Interactions API](https://ai.google.dev/api/interactions)，forward/session/jobs.rs、forward/relay.rs |
+| 视频任务 | 先登记再交付编号，查询、下载和删除按绑定选路。multipart 复用单次媒体接口的扫描和暂存，每次读 64 KiB，每份至多 64 MiB，同时至多 8 份。模型缺省 `sora-2`，表单填写上游模型原名 | 源码核对 | OpenAI 视频接口历史文档，forward/session/jobs.rs、forward/multipart.rs、forward/upload.rs |
+| 会话与任务引用 | 共用客户端密钥作用域的 16,384 条索引及定时清扫。交互和视频绑定保留 24 小时，Realtime 随连接释放。已有引用冲突在本地拒绝，未知引用仅交给唯一符合条件的原生账号。登记失败显示上游编号，在可以区分任务归属时尝试取消 Gemini 任务 | 源码核对 | forward/references.rs、forward/session.rs、routing/route.rs |
+| 会话与任务失败和费用 | HTTP 4xx/5xx 走共用规则，记录编号和冷却或停用。创建和续接走单次发送，按共用规则确认未发送。记录计划发送头及 HTTP 或 WebSocket 握手确认状态。查询、取消、删除、下载及登记失败后的回滚取消均免费。可能计费的创建、续接和 Realtime 缺少用量时记费用未知 | 源码核对 | forward/session.rs、forward/session/jobs.rs、sdk/src/lib.rs |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
 ## 5. 出错

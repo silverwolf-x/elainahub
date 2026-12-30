@@ -14,6 +14,7 @@ use serde_json::value::RawValue;
 
 use crate::forward::proxy::generates;
 use crate::forward::scan::session_header;
+use crate::forward::session::jobs::ROLLBACK_WHY;
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::secrets::Secrets;
@@ -118,9 +119,17 @@ pub struct Parsed {
 }
 
 impl Parsed {
+    pub(super) fn multiple_for_cost(&self) -> bool {
+        operation::token_priced(self.operation)
+            && self.tries.iter().filter(|t| t.why != ROLLBACK_WHY).take(2).count() == 2
+    }
+
     pub(crate) fn billable_tries(&self) -> impl Iterator<Item = (usize, &ParsedTry)> {
         let last = self.tries.len().saturating_sub(1);
         self.tries.iter().enumerate().filter(move |(at, t)| {
+            if t.why == ROLLBACK_WHY {
+                return false;
+            }
             let sent = !t.header_trace.as_ref().is_some_and(|trace| {
                 matches!(trace.send, crate::types::HeaderSend::NotSent)
             });

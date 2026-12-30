@@ -20,7 +20,7 @@ impl<'a> SearchReply<'a> {
     }
 }
 
-pub(crate) fn systemone_model(query: &str) -> Result<Option<(String, Range<usize>)>, &'static str> {
+pub(crate) fn query_model(query: &str) -> Result<Option<(String, Range<usize>)>, &'static str> {
     let mut start = 0;
     let mut found = None;
     for part in query.split('&') {

@@ -1,6 +1,6 @@
 //! 收完并扫描客户端请求体再选路。JSON 块保留在内存，multipart 块保存到临时文件。
 use std::collections::VecDeque;
-use std::{fs::File, io};
+use std::io;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -19,7 +19,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::forward::multipart::{Form, Multipart};
 use crate::forward::scan::Scan;
-use crate::forward::spool::{self, Reader};
+use crate::forward::spool::{self, Reader, Spool};
 use crate::said::Said;
 
 /// 仅用于拒收后的后台续读。
@@ -30,6 +30,8 @@ const LARGE: u64 = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(120);
 const LINGER: Duration = Duration::from_secs(2);
 static DRAINS: Semaphore = Semaphore::const_new(64);
+static VIDEO_SPOOLS: Semaphore = Semaphore::const_new(8);
+const VIDEO_LIMIT: u64 = 64 * 1024 * 1024;
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static ADMIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -151,7 +153,7 @@ fn drain(mut source: Incoming) {
 #[derive(Default)]
 struct Kept {
     chunks: Vec<Bytes>,
-    file: Option<Arc<File>>,
+    file: Option<Arc<Spool>>,
     share: Share,
 }
 
@@ -181,10 +183,22 @@ impl Upload {
     ) -> Result<(), Unread> {
         let total = source.size_hint().exact();
         let pool = u64::from(config.max_total_body_mb) << 20;
-        let max = [pool, u64::from(config.max_body_mb) << 20].into_iter().filter(|&n| n != 0).min().unwrap_or(u64::MAX);
+        let video = multipart.as_ref().is_some_and(Multipart::is_video);
+        let cap = if video { VIDEO_LIMIT } else { u64::MAX };
+        let max = [pool, u64::from(config.max_body_mb) << 20].into_iter()
+            .filter(|&n| n != 0).fold(cap, u64::min);
         if total.is_some_and(|n| n > max) {
             return Err(Unread::too_large(max));
         }
+        let slot = if video {
+            Some(VIDEO_SPOOLS.try_acquire().map_err(|_| Unread {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                reason: Said::new("error.video_spool_busy"),
+                gone: false,
+            })?)
+        } else {
+            None
+        };
         let Kept { chunks, file, share } = self.kept.get_mut().unwrap_or_else(PoisonError::into_inner);
         // 已知长度一次预留。分块上传独占增长权，防止多个半份正文互等。
         let _growing = if pool == 0 || total == Some(0) {
@@ -230,7 +244,7 @@ impl Upload {
         if let Some((form, mut out)) = spooled {
             self.form = Some(form.finish().map_err(|key| Unread::bad(Said::new(key)))?);
             out.flush().await.map_err(Unread::spool)?;
-            *file = Some(Arc::new(out.into_std().await));
+            *file = Some(Arc::new(Spool::new(out.into_std().await, slot)));
         }
         Ok(())
     }
@@ -311,6 +325,14 @@ pub struct SendBody {
 #[derive(Debug)]
 pub struct UploadReadError(io::Error);
 
+impl UploadReadError {
+    pub(super) fn reason(error: &(dyn std::error::Error + 'static)) -> Option<Said> {
+        std::iter::successors(Some(error), |&cause| cause.source())
+            .find_map(|cause| cause.downcast_ref::<Self>())
+            .map(|error| Said::new("error.multipart_storage").with("detail", error.to_string()))
+    }
+}
+
 impl std::fmt::Display for UploadReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)
@@ -334,7 +356,7 @@ impl SendBody {
             None => SendBody { queue: chunks.into(), file: None, remaining: length },
         }
     }
-    fn spooled(file: Arc<File>, length: u64, rename: Option<(&Range<usize>, Bytes)>) -> Self {
+    fn spooled(file: Arc<Spool>, length: u64, rename: Option<(&Range<usize>, Bytes)>) -> Self {
         let remaining = rename.as_ref().map_or(length, |(range, name)| {
             length - range.len() as u64 + name.len() as u64
         });
@@ -365,6 +387,7 @@ impl HttpBody for SendBody {
             }
             Err(error) => {
                 this.remaining = 0;
+                log::warn!("读取媒体暂存文件失败（{:?}）", error.kind());
                 Err(UploadReadError(error))
             }
         }))

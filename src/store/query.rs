@@ -4,7 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use elaina_plugin::{class, outcome};
+use elaina_plugin::{class, operation, outcome};
 use serde::Serialize;
 
 use super::writer::{header_key, id_at, state_code};
@@ -33,7 +33,7 @@ const ONE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mi
             - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
             AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws,
-    r.cost_nano, c.state, c.pending, t.gen_ms, t.gen_tokens, t.gen_reason
+    r.cost_nano, c.state, c.pending, t.gen_ms, t.gen_tokens, t.gen_reason, r.operation
     FROM request r JOIN request_info i ON i.id = r.id
     LEFT JOIN request_cost c ON c.request_id = r.id
     LEFT JOIN attempt_timing t ON t.request_id = r.id AND t.seq = i.attempts WHERE r.id = ?1";
@@ -206,6 +206,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         id: small(row, 0),
         time_ms: row.int(0) >> 10,
         protocol: protocol(row, 1).unwrap_or(Protocol::Chat),
+        task_query: row.int(47) == i64::from(operation::TASK_QUERY),
         channel: row.text(2),
         model,
         reported_model: row.text(4),

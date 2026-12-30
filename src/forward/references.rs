@@ -14,6 +14,8 @@ pub(super) const MAX_IDS: usize = 64;
 pub(super) const MAX_ID_BYTES: usize = 512;
 const CAPACITY: usize = 16_384;
 const TTL: Duration = Duration::from_secs(30 * 60);
+const JOB_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const REALTIME_TTL: Duration = Duration::from_secs(60 * 60);
 
 pub(super) type Scope = [u8; 32];
 
@@ -22,6 +24,28 @@ pub(crate) enum Kind {
     Response,
     File,
     GeminiCache,
+    Interaction,
+    Video,
+    Realtime,
+}
+
+impl Kind {
+    fn session(self) -> bool {
+        matches!(self, Self::Interaction | Self::Video | Self::Realtime)
+    }
+
+    fn ttl(self) -> Duration {
+        match self {
+            Self::Interaction | Self::Video => JOB_TTL,
+            Self::Realtime => REALTIME_TTL,
+            _ => TTL,
+        }
+    }
+}
+
+pub(super) fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 pub(crate) type Reference = (Kind, Arc<str>);
@@ -36,6 +60,15 @@ pub(crate) struct Owner {
     protocol: Protocol,
     login: u64,
     pub(super) socket: Option<ws::Binding>,
+    pub(super) session: Option<Arc<Session>>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Session {
+    pub(super) model: Arc<str>,
+    pub(super) prefix: Arc<str>,
+    pub(super) version: u32,
+    pub(super) authorization: [u8; 32],
 }
 
 impl Owner {
@@ -52,6 +85,7 @@ impl Owner {
             protocol,
             login: if account.kind == AccountKind::ClientLogin { login } else { 0 },
             socket: None,
+            session: None,
         }
     }
 
@@ -69,6 +103,10 @@ impl Owner {
     fn same_route(&self, other: &Self) -> bool {
         self.account.ptr_eq(&other.account) && self.prefix == other.prefix && self.protocol == other.protocol
             && self.login == other.login
+    }
+
+    fn same_binding(&self, other: &Self) -> bool {
+        self.same_route(other) && self.socket == other.socket && self.session == other.session
     }
 }
 
@@ -92,17 +130,39 @@ struct Index {
     // 冲突的键保留到期时间，续接时无法选到其中任一账号。
     owned: BTreeMap<Key, (Option<Owner>, Instant)>,
     expiry: BTreeSet<(Instant, Key)>,
+    // 已交给客户端的会话和任务引用只按期限或显式删除释放。
+    sessions: BTreeSet<(Instant, Key)>,
+    reserved: usize,
 }
 
 impl Index {
-    fn evict_first(&mut self) {
-        let (_, key) = self.expiry.pop_first().expect("the reference index is not empty");
+    fn queue(&mut self, kind: Kind) -> &mut BTreeSet<(Instant, Key)> {
+        if kind.session() { &mut self.sessions } else { &mut self.expiry }
+    }
+
+    fn take(&mut self, key: &Key) -> Option<(Option<Owner>, Instant)> {
+        let (owner, until) = self.owned.remove(key)?;
+        self.queue(key.1.0).remove(&(until, key.clone()));
+        Some((owner, until))
+    }
+
+    fn put(&mut self, key: Key, owner: Option<Owner>, until: Instant) {
+        self.queue(key.1.0).insert((until, key.clone()));
+        self.owned.insert(key, (owner, until));
+    }
+
+    fn evict(&mut self) -> Option<()> {
+        let (_, key) = self.expiry.pop_first()?;
         self.owned.remove(&key);
+        Some(())
     }
 
     fn sweep(&mut self, now: Instant) {
-        while self.expiry.first().is_some_and(|(until, _)| *until <= now) {
-            self.evict_first();
+        for queue in [&mut self.expiry, &mut self.sessions] {
+            while queue.first().is_some_and(|(until, _)| *until <= now) {
+                let (_, key) = queue.pop_first().expect("an expired reference");
+                self.owned.remove(&key);
+            }
         }
     }
 }
@@ -153,6 +213,10 @@ impl References {
         }
         let mut index = self.lock();
         let now = Instant::now();
+        index.sweep(now);
+        if index.sessions.len() + index.reserved + ids.len() > CAPACITY {
+            return Err(Said::new("error.session_capacity"));
+        }
         let mut conflict = false;
         let mut entries = Vec::with_capacity(ids.len());
         for id in ids {
@@ -161,24 +225,88 @@ impl References {
                 owner.socket = None;
             }
             let key = Key(scope, id);
-            let conflicted = if let Some((old, until)) = index.owned.remove(&key) {
-                index.expiry.remove(&(until, key.clone()));
-                until > now && old.as_ref().is_none_or(|old| !old.same_route(&owner) || old.socket != owner.socket)
-            } else {
-                false
-            };
+            let conflicted = index.take(&key).is_some_and(|(old, _)|
+                old.as_ref().is_none_or(|old| !old.same_binding(&owner)));
             conflict |= conflicted;
             entries.push((key, (!conflicted).then_some(owner)));
         }
-        while index.owned.len() + entries.len() > CAPACITY {
-            index.evict_first();
+        while index.owned.len() + index.reserved + entries.len() > CAPACITY {
+            index.evict().expect("an evictable reference");
         }
-        let until = now + TTL;
         for (key, owner) in entries {
-            index.owned.insert(key.clone(), (owner, until));
-            index.expiry.insert((until, key));
+            let until = now + key.1.0.ttl();
+            index.put(key, owner, until);
         }
         if conflict { Err(Said::new("attempt.reference_conflict")) } else { Ok(()) }
+    }
+
+    pub(super) fn reserve(self: &Arc<Self>, scope: Scope, kind: Kind) -> Option<Reservation> {
+        debug_assert!(kind.session());
+        let mut index = self.lock();
+        index.sweep(Instant::now());
+        if index.owned.len() + index.reserved >= CAPACITY {
+            index.evict()?;
+        }
+        index.reserved += 1;
+        Some(Reservation { index: Some(self.clone()), scope, kind })
+    }
+
+    pub(super) fn remove_session(&self, scope: Scope, reference: &Reference, bound: &Bound) {
+        let mut index = self.lock();
+        let key = Key(scope, reference.clone());
+        if let Some((Some(owner), _)) = index.owned.get(&key)
+            && let (Some(current), Some(bound)) = (&owner.session, &bound.owner.session)
+            && Arc::ptr_eq(current, bound)
+        {
+            index.take(&key);
+        }
+    }
+}
+
+pub(super) struct Reservation {
+    index: Option<Arc<References>>,
+    scope: Scope,
+    kind: Kind,
+}
+
+pub(super) enum BindError {
+    Invalid,
+    Conflict { can_cancel: bool },
+}
+
+impl Reservation {
+    pub(super) fn bind(mut self, reference: &Reference, owner: Owner) -> Result<Bound, BindError> {
+        if reference.0 != self.kind || !valid_session_id(&reference.1) {
+            return Err(BindError::Invalid);
+        }
+        let references = self.index.take().expect("an active reservation");
+        let mut index = references.lock();
+        index.reserved -= 1;
+        let key = Key(self.scope, reference.clone());
+        let now = Instant::now();
+        let until = now + self.kind.ttl();
+        if let Some((old, old_until)) = index.owned.get(&key).filter(|(_, until)| *until > now) {
+            if let Some(old) = old.as_ref().filter(|old| old.same_binding(&owner)) {
+                return Ok(Bound { owner: old.clone(), kind: self.kind, until: Some(*old_until) });
+            }
+            // 同一服务上的冲突编号可能就是先前已交付的任务。
+            let origin = |value: &str| value.parse::<hyper::Uri>().ok().and_then(|uri| uri.authority().cloned());
+            let can_cancel = old.as_ref().is_some_and(|old| origin(&old.prefix) != origin(&owner.prefix));
+            index.take(&key);
+            index.put(key, None, until);
+            return Err(BindError::Conflict { can_cancel });
+        }
+        index.take(&key);
+        index.put(key, Some(owner.clone()), until);
+        Ok(Bound { owner, kind: self.kind, until: Some(until) })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(index) = &self.index {
+            index.lock().reserved -= 1;
+        }
     }
 }
 

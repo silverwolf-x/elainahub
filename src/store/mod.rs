@@ -26,6 +26,7 @@ use hyper::HeaderMap;
 use tokio::sync::broadcast;
 use tokio::task::block_in_place;
 
+use crate::forward::session::jobs::ROLLBACK_WHY;
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
@@ -283,7 +284,7 @@ impl Queue {
         } else {
             operation::token_priced(op)
                 && r.tries.iter().rev().enumerate().any(|(at, t)| {
-                    if matches!(t.head_send, HeaderSend::NotSent) {
+                    if t.why == ROLLBACK_WHY || matches!(t.head_send, HeaderSend::NotSent) {
                         return false;
                     }
                     let state = if at == 0 { state } else { usage_of(t, outcome::ERROR).1 };

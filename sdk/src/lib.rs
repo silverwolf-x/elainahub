@@ -236,6 +236,8 @@ pub mod operation {
     pub const MODELS: u8 = 3;
     pub const ALPHA_SEARCH: u8 = 4;
     pub const MODERATION: u8 = 5;
+    /// 查询、取消、删除或下载已经创建的任务。
+    pub const TASK_QUERY: u8 = 6;
 
     pub const fn token_priced(op: u8) -> bool {
         matches!(op, GENERATE | COMPACT)
@@ -396,7 +398,7 @@ fn retry_result_unknown(status: u16, rule: u8) -> bool {
 /// 生成或压缩是否可能已经产生费用。确认未发送的取消不属于 `canceled_after_send`。
 pub fn billed(status: u16, rule: u8, has_content: bool, has_usage: bool, canceled_after_send: bool) -> bool {
     let success = (200..300).contains(&status);
-    has_usage || has_content || rule == 0 && (success || status == 0 && canceled_after_send)
+    has_usage || has_content || status == 101 || rule == 0 && (success || status == 0 && canceled_after_send)
         || retry_result_unknown(status, rule)
         || (status == 0 || success) && matches!(rule, uncertain::COMMITTED | uncertain::UNDECODABLE)
 }

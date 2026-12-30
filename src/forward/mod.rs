@@ -10,6 +10,7 @@ pub mod proxy;
 pub(crate) mod references;
 pub(crate) mod relay;
 pub mod scan;
+pub(crate) mod session;
 pub(crate) mod spool;
 pub mod tap;
 pub mod upload;

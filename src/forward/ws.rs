@@ -25,14 +25,14 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, timeout};
 
 use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
 use crate::forward::upstream::HttpClient;
 
-const HANDSHAKE: Duration = Duration::from_secs(15);
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(15);
 /// 上游限一条连接的寿命，提前关。
 const LIFETIME: Duration = Duration::from_secs(50 * 60);
 /// 空闲的连接留多久。和 AxonHub 的默认值一样（`llm/transformer/openai/responses/websocket_executor.go` 的
@@ -52,8 +52,8 @@ const RECORD_MESSAGE: usize = 4 * 1024 * 1024;
 const IDLE_RECORD_BYTES: usize = 32 * KEPT_OUTPUT;
 
 const CONTINUATION: u8 = 0;
-const TEXT: u8 = 1;
-const CLOSE: u8 = 8;
+pub(super) const TEXT: u8 = 1;
+pub(super) const CLOSE: u8 = 8;
 const PING: u8 = 9;
 const PONG: u8 = 10;
 
@@ -139,7 +139,7 @@ impl Inflate {
 }
 
 /// 101 回应里的 `sec-websocket-accept` 对不对。
-fn accepted(headers: &HeaderMap, key: &str) -> bool {
+pub(crate) fn accepted(headers: &HeaderMap, key: &str) -> bool {
     let text = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     let want = STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes()));
     headers.get("sec-websocket-accept").is_some_and(|v| v.as_bytes() == want.as_bytes())
@@ -429,30 +429,43 @@ fn frame(out: &mut BytesMut, opcode: u8, payload: &[u8]) -> io::Result<()> {
 
 /// 组一个客户端帧，必须掩码。`fin` 表示这是消息的最后一片。
 fn part(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    pack(out, fin, opcode, payload, true)
+}
+
+fn pack(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8], masked: bool) -> io::Result<()> {
     let mut mask = [0; 4];
-    rand::fill(&mut mask).map_err(|_| io::Error::other("random"))?;
+    if masked {
+        rand::fill(&mut mask).map_err(|_| io::Error::other("random"))?;
+    }
+    let flag = u8::from(masked) << 7;
     out.put_u8(u8::from(fin) << 7 | opcode);
     match payload.len() {
-        n @ 0..126 => out.put_u8(0x80 | n as u8),
+        n @ 0..126 => out.put_u8(flag | n as u8),
         n @ 126..=0xffff => {
-            out.put_u8(0x80 | 126);
+            out.put_u8(flag | 126);
             out.put_u16(n as u16);
         }
         n => {
-            out.put_u8(0x80 | 127);
+            out.put_u8(flag | 127);
             out.put_u64(n as u64);
         }
     }
-    out.put_slice(&mask);
-    out.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+    if masked {
+        out.put_slice(&mask);
+        out.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+    } else {
+        out.put_slice(payload);
+    }
     Ok(())
 }
 
 /// 服务端帧的拆解状态，可以在任意字节处断开。
 #[derive(Default)]
 struct Decoder {
-    header: [u8; 10],
+    header: [u8; 14],
     have: usize,
+    masked: bool,
+    mask_at: usize,
     /// 帧头读完后是正文剩下的字节数。
     payload: Option<u64>,
     control: Vec<u8>,
@@ -468,35 +481,59 @@ struct Decoder {
 
 impl Decoder {
     /// SSE 事件写进 `events`，要回给上游的帧写进 `replies`。
-    fn feed(&mut self, mut input: &[u8], events: &mut BytesMut, replies: &mut BytesMut) -> io::Result<()> {
+    fn feed(&mut self, input: &[u8], events: &mut BytesMut, replies: &mut BytesMut) -> io::Result<()> {
+        self.decode(input, &mut |opcode, data| match opcode {
+            PING => frame(replies, PONG, data),
+            CLOSE => frame(replies, CLOSE, data),
+            PONG => Ok(()),
+            _ => {
+                for line in data.split(|&byte| byte == b'\n') {
+                    events.put_slice(b"data: ");
+                    events.put_slice(line);
+                    events.put_u8(b'\n');
+                }
+                events.put_u8(b'\n');
+                Ok(())
+            }
+        })
+    }
+
+    fn decode(&mut self, mut input: &[u8], each: &mut impl FnMut(u8, &[u8]) -> io::Result<()>) -> io::Result<()> {
         while !input.is_empty() && self.close.is_none() {
             let Some(left) = self.payload else {
                 self.header[self.have] = input[0];
                 self.have += 1;
                 input = &input[1..];
-                self.start(events, replies)?;
+                self.start(each)?;
                 continue;
             };
             let take = usize::try_from(left).unwrap_or(usize::MAX).min(input.len());
             let (now, rest) = input.split_at(take);
             input = rest;
-            if self.header[0] & 0x0f >= CLOSE {
-                self.control.extend_from_slice(now);
+            let target = if self.header[0] & 0x0f >= CLOSE { &mut self.control } else { &mut self.message };
+            if self.masked {
+                let key = &self.header[self.have - 4..self.have];
+                let start = self.mask_at;
+                target.extend(now.iter().enumerate().map(|(at, byte)| byte ^ key[(start + at) & 3]));
+                self.mask_at = (start + take) & 3;
             } else {
-                self.message.extend_from_slice(now);
+                target.extend_from_slice(now);
             }
             self.payload = Some(left - take as u64);
             if left == take as u64 {
-                self.end(events, replies)?;
+                self.end(each)?;
             }
         }
         Ok(())
     }
 
     /// 帧头够了就解开它。
-    fn start(&mut self, events: &mut BytesMut, replies: &mut BytesMut) -> io::Result<()> {
+    fn start(&mut self, each: &mut impl FnMut(u8, &[u8]) -> io::Result<()>) -> io::Result<()> {
         if self.have < 2 {
             return Ok(());
+        }
+        if (self.header[1] & 0x80 != 0) != self.masked {
+            return Err(io::Error::other("websocket: bad frame mask"));
         }
         let short = self.header[1] & 0x7f;
         let need = match short {
@@ -504,11 +541,11 @@ impl Decoder {
             127 => 10,
             _ => 2,
         };
-        if self.have < need {
+        if self.have < need + 4 * usize::from(self.masked) {
             return Ok(());
         }
         let compressed = self.header[0] & 0x40 != 0;
-        if self.header[0] & 0x30 != 0 || self.header[1] & 0x80 != 0
+        if self.header[0] & 0x30 != 0
             || compressed && (self.inflate.is_none() || self.header[0] & 0x0f != TEXT)
         {
             return Err(io::Error::other("websocket: bad frame header"));
@@ -530,18 +567,19 @@ impl Decoder {
         if opcode < CLOSE && length > MAX_MESSAGE.saturating_sub(self.message.len()) as u64 {
             return Err(io::Error::other("websocket: message exceeds 8 MiB"));
         }
+        self.mask_at = 0;
         self.payload = Some(length);
         if length == 0 {
-            self.end(events, replies)?;
+            self.end(each)?;
         }
         Ok(())
     }
 
-    fn end(&mut self, events: &mut BytesMut, replies: &mut BytesMut) -> io::Result<()> {
+    fn end(&mut self, each: &mut impl FnMut(u8, &[u8]) -> io::Result<()>) -> io::Result<()> {
         self.have = 0;
         self.payload = None;
         match self.header[0] & 0x0f {
-            PING => frame(replies, PONG, &self.control)?,
+            opcode @ (PING | PONG) => each(opcode, &self.control)?,
             CLOSE => {
                 if self.control.len() == 1 {
                     return Err(io::Error::other("websocket: incomplete close code"));
@@ -553,9 +591,8 @@ impl Decoder {
                 };
                 let why = std::str::from_utf8(why).map_err(io::Error::other)?;
                 self.close = Some((code, format!("{code} {why}").trim_end().to_owned()));
-                frame(replies, CLOSE, &self.control)?;
+                each(CLOSE, &self.control)?;
             }
-            PONG => {}
             _ if self.header[0] & 0x80 != 0 => {
                 self.open = false;
                 let mut body = std::mem::take(&mut self.message);
@@ -563,20 +600,62 @@ impl Decoder {
                     body = self.inflate.as_mut().ok_or_else(|| io::Error::other("websocket: unnegotiated compression"))?
                         .message(&mut body)?;
                 }
-                let text = std::str::from_utf8(&body).map_err(io::Error::other)?;
+                std::str::from_utf8(&body).map_err(io::Error::other)?;
                 if self.record.as_mut().is_some_and(|record| body.len() > RECORD_MESSAGE || !record.end(&body)) {
                     self.record = None;
                 }
-                for line in text.split('\n') {
-                    events.put_slice(b"data: ");
-                    events.put_slice(line.as_bytes());
-                    events.put_u8(b'\n');
-                }
-                events.put_u8(b'\n');
+                each(TEXT, &body)?;
             }
             _ => {}
         }
         Ok(())
+    }
+}
+
+fn disconnected(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected)
+}
+
+/// 返回关闭帧的状态码。客户端直接断开时返回 `None`。
+pub(super) async fn relay_messages(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    from_client: bool,
+    mut edit: impl FnMut(u8, &[u8]) -> io::Result<Option<Bytes>>,
+) -> io::Result<Option<u16>> {
+    let mut decoder = Decoder { masked: from_client, ..Decoder::default() };
+    let mut buffer = [0; READ];
+    let mut out = BytesMut::new();
+    loop {
+        let read = match from.read(&mut buffer).await {
+            Ok(0) if from_client => return Ok(None),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "websocket: connection lost without a close frame")),
+            Ok(read) => read,
+            Err(error) if from_client && disconnected(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let decoded = decoder.decode(&buffer[..read], &mut |opcode, raw| {
+            let edited = edit(opcode, raw)?;
+            pack(&mut out, true, opcode, edited.as_deref().unwrap_or(raw), from_client)
+        });
+        if !out.is_empty() {
+            let written = async {
+                to.write_all(&out).await?;
+                to.flush().await
+            }.await;
+            if let Err(error) = written {
+                if !from_client && decoded.is_ok() && disconnected(&error) {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            out.clear();
+        }
+        decoded?;
+        if let Some((code, _)) = decoder.close {
+            return Ok(Some(code));
+        }
     }
 }
 

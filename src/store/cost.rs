@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value as Json, json};
 
 use super::{HourKey, request_hour, writer::state_code};
+use crate::forward::session::jobs::ROLLBACK_WHY;
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
@@ -20,6 +21,12 @@ const CACHE_GUESSED: i64 = 4;
 const CAPPED: i64 = 5;
 const HEAD_TRACE: &str =
     "LEFT JOIN header_trace h ON a.seq BETWEEN 1 AND 255 AND h.key = ((a.request_id << 8) | a.seq)";
+pub(super) const MULTIPLE_TRIES: &str =
+    "EXISTS (SELECT 1 FROM attempt WHERE request_id = r.id AND why <> ?1 LIMIT 1 OFFSET 1)";
+
+pub(super) fn rollback_why() -> String {
+    json!(Said::new(ROLLBACK_WHY)).to_string()
+}
 
 fn confirmed_unsent(row: &Stmt<'_>, at: i32) -> bool {
     !row.is_null(at) && row.int(at) == HeaderSend::NotSent as i64
@@ -210,13 +217,14 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
         return Ok(None);
     }
     db.transaction(|tx| {
-        let sql = "SELECT r.id, r.cost_nano, r.cost_state, r.operation,
+        let sql = format!("SELECT r.id, r.cost_nano, r.cost_state, r.operation,
              r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'),
-             coalesce((SELECT attempts FROM request_info WHERE id = r.id), 0) > 1, r.outcome
-             FROM request r WHERE r.id > ?1 AND r.id <= ?2 AND NOT EXISTS
+             {MULTIPLE_TRIES}, r.outcome
+             FROM request r WHERE r.id > ?2 AND r.id <= ?3 AND NOT EXISTS
                (SELECT 1 FROM request_cost c WHERE c.request_id = r.id)
-             ORDER BY r.id LIMIT ?3";
-        let rows = tx.rows(sql, &[Value::Int(from), Value::Int(stop), Value::Int(CHUNK as i64)], |r| {
+             ORDER BY r.id LIMIT ?4");
+        let rollback = rollback_why();
+        let rows = tx.rows(&sql, &[Value::Text(&rollback), Value::Int(from), Value::Int(stop), Value::Int(CHUNK as i64)], |r| {
             (r.int(0), (!r.is_null(1)).then(|| r.int(1)), CostState::from_code(r.int(2)), r.int(3) as u8,
                 Cell { channel: r.int(4) as u32, account: r.int(5) as u32, model: r.text(6), key: r.text(7),
                     protocol: r.int(8) as u8, own: r.int(9) != 0 }, r.int(10) != 0, r.int(11) as u8)
@@ -224,7 +232,7 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
         let made = made(tx)?;
         let mut attempts = tx.cached(&format!(
             "SELECT a.seq, a.status, a.rule, a.ttft_ms, a.usage_state, h.send FROM attempt a
-             {HEAD_TRACE} WHERE a.request_id = ?1 ORDER BY a.seq DESC"
+             {HEAD_TRACE} WHERE a.request_id = ?1 AND a.why <> ?2 ORDER BY a.seq DESC"
         ))?;
         for (id, nano, old, op, cell, multiple, result) in &rows {
             let search = *op == operation::ALPHA_SEARCH;
@@ -233,7 +241,7 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
             let mut billed = false;
             let mut missing_cancel = None;
             if search || token_priced {
-                attempts.bind_all(&[Value::Int(*id)])?;
+                attempts.bind_all(&[Value::Int(*id), Value::Text(&rollback)])?;
                 let mut canceled = *result == outcome::CANCELED;
                 while attempts.step()? {
                     let status = attempts.int(1) as u16;
@@ -444,7 +452,7 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
            EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
            a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
            a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state, i.seq, h.send,
-           a.request_id > (SELECT value FROM meta WHERE key = 'cost_history_end')
+           a.request_id > (SELECT value FROM meta WHERE key = 'cost_history_end'), a.why <> ?2
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
          LEFT JOIN request_cost rc ON rc.request_id = a.request_id
@@ -459,7 +467,8 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
     } else {
         "bill.stopped"
     };
-    let all = db.rows(&sql, &[id], |r| {
+    let rollback = rollback_why();
+    let all = db.rows(&sql, &[id, Value::Text(&rollback)], |r| {
         let mut one = json!({ "seq": r.int(0), "state": CostState::Off, "usd": null, "source": r.text(5),
             "note": [], "lines": [] });
         let op = r.int(1) as u8;
@@ -473,7 +482,7 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
             // 老记录的取消仍可从已落盘的计价输入确认。
             let sent_cancel = result == outcome::CANCELED && last && (r.is_null(19) || !r.is_null(20));
             let search = op == operation::ALPHA_SEARCH;
-            let billed = if !sent {
+            let billed = if !sent || r.int(23) == 0 {
                 false
             } else if !r.is_null(19) && r.int(22) != 0 {
                 // 新记录的计价输入覆盖所有尝试，且不随请求头一起过期。

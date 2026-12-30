@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use elaina_plugin::operation;
 use hyper::Response;
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
@@ -39,6 +40,7 @@ pub(crate) struct Flight {
     pub(crate) id: u64,
     time_ms: i64,
     protocol: Protocol,
+    task_query: bool,
     origin: Origin,
     /// 客户端密钥的编号和客户端程序。
     key: Arc<str>,
@@ -88,6 +90,7 @@ impl Flights {
             id,
             time_ms: record.time_ms,
             protocol: req.protocol,
+            task_query: req.operation == operation::TASK_QUERY,
             origin: record.origin.clone(),
             key: req.client.clone(),
             client: crate::store::parse::program(&req.headers),
@@ -164,6 +167,7 @@ impl Flight {
             "id": self.id,
             "time_ms": self.time_ms,
             "protocol": self.protocol,
+            "task_query": self.task_query,
             "origin": self.origin.name(),
             "plugin": self.origin.plugin(),
             "key": &*self.key,

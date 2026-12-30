@@ -76,7 +76,7 @@ const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
 pub(crate) struct Engine {
     pub(crate) app: Arc<App>,
     pub(crate) references: Arc<references::References>,
-    stopped: tokio::sync::watch::Receiver<bool>,
+    pub(super) stopped: tokio::sync::watch::Receiver<bool>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
 }
@@ -228,7 +228,7 @@ pub(crate) async fn forward(
     }
     let found = match &in_path {
         Some(range) => log.record().req.path.get(range.clone()).map(|name| (name.to_owned(), range.clone())),
-        None => upload.form.as_ref().map(|form| &form.model).or_else(|| upload.scan.model()).cloned(),
+        None => upload.form.as_ref().and_then(|form| form.model.as_ref()).or_else(|| upload.scan.model()).cloned(),
     };
     if api == Some(Api::AudioTranslation) && upload.form.as_ref().is_some_and(|form| form.stream) {
         return reject(log, StatusCode::BAD_REQUEST, Said::new("error.native_stream"));
@@ -253,7 +253,7 @@ pub(crate) async fn forward(
         return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field"));
     }
     let query_model = if api == Some(Api::SystemOne) {
-        match crate::forward::native::systemone_model(&query) {
+        match crate::forward::native::query_model(&query) {
             Ok(model) => model,
             Err(key) => return reject(log, StatusCode::BAD_REQUEST, Said::new(key)),
         }
@@ -535,7 +535,7 @@ fn shutting_down(log: Log) -> Response<Body> {
     reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down"))
 }
 
-fn reject(log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
+pub(super) fn reject(log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
     refused(log, status, say, None, None, None)
 }
 
@@ -1473,11 +1473,7 @@ impl Flow {
                 if e.is_connect() || not_written.is_some() {
                     self.log.this().head_send = HeaderSend::NotSent;
                 }
-                let mut chain = std::iter::successors(
-                    Some(&e as &(dyn std::error::Error + 'static)), |&cause| cause.source(),
-                );
-                if let Some(error) = chain.find_map(|cause| cause.downcast_ref::<UploadReadError>()) {
-                    let message = Said::new("error.multipart_storage").with("detail", error.to_string());
+                if let Some(message) = UploadReadError::reason(&e) {
                     return Ok(Sent::UploadFailed(message));
                 }
                 let lost = if e.is_connect() {
@@ -2485,7 +2481,7 @@ fn origin(headers: &HeaderMap) -> Option<String> {
 }
 
 /// 只保留错误正文开头。截断时立即释放连接，转发前仍须遮掉不完整的尾部。
-async fn read_error(answer: &mut Answer, log: &mut Log, progress_by: Option<Instant>) -> Option<Said> {
+pub(super) async fn read_error(answer: &mut Answer, log: &mut Log, progress_by: Option<Instant>) -> Option<Said> {
     let until = Instant::now() + ERROR_BODY_WAIT;
     let until = progress_by.map_or(until, |progress| progress.min(until));
     let mut text = Vec::new();

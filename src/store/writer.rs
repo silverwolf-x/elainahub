@@ -401,6 +401,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         id: p.id,
         time_ms: p.time_ms,
         protocol: p.protocol,
+        task_query: p.operation == operation::TASK_QUERY,
         channel: last.map(|t| t.channel.as_ref().to_owned()).unwrap_or_default(),
         model: p.model.clone(),
         reported_model: reported_model.to_owned(),
@@ -841,8 +842,7 @@ fn save(
                 billed = true;
                 input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context), Value::Int(p.time_ms)])?;
             }
-            let multiple = operation::token_priced(p.operation) && p.tries.len() > 1;
-            let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted(), multiple)?;
+            let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted(), p.multiple_for_cost())?;
             inserts.add(tx, p, cost, cache, keep_headers)?;
             cost::classify(tx, p.id as i64, cost)?;
             cost::count_hour(tx, &cost::Cell::from(&key), key.hour, cost.state, 1, 1)?;

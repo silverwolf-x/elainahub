@@ -28,6 +28,7 @@ use crate::forward::native::Api;
 use crate::forward::proxy::generates;
 use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
+use crate::forward::session::jobs::{Events, Terminal};
 use crate::forward::tap::{Event, Tap, type_of};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
@@ -160,11 +161,15 @@ impl Log {
 
     /// 响应头成功，但正文或流内事件报了错。内部探测只记录判定，不在这里操作号池。
     pub(crate) fn rejection(&mut self, error: &[u8]) -> Decision {
+        self.classify(rules::normalize(error), &HeaderMap::new(), error, None)
+    }
+
+    pub(super) fn classify(&mut self, status: u16, headers: &HeaderMap, body: &[u8], lost: Option<Lost>) -> Decision {
         classify(&Seen {
-            status: rules::normalize(error),
-            headers: &HeaderMap::new(),
-            body: error,
-            lost: None,
+            status,
+            headers,
+            body,
+            lost,
             op: self.record().req.operation,
             kind: self.kind(),
             now_ms: crate::now_ms(),
@@ -225,6 +230,16 @@ impl Log {
     pub(crate) fn first_body(&mut self) {
         let elapsed = millis(self.start);
         self.this().ttft_ms.get_or_insert(elapsed);
+    }
+
+    pub(super) fn first_content(&mut self) {
+        if self.this().ttft_ms.is_none() {
+            let now = millis(self.start);
+            let this = self.this();
+            this.ttft_ms = Some(now);
+            this.timing.first_content_ms = Some(now);
+            self.flight.first(now);
+        }
     }
 
     fn observe(&mut self, chunk: &Bytes, each: impl FnMut(&Event<'_>)) -> Option<usize> {
@@ -364,7 +379,7 @@ impl Log {
         self.masked_text(text, MAX_ERROR)
     }
 
-    fn masked_text(&mut self, text: String, max: usize) -> String {
+    pub(super) fn masked_text(&mut self, text: String, max: usize) -> String {
         let app = self.app.clone();
         let record = self.record();
         let known = Known::new(&app.secrets, [&record.req.headers, &record.credentials])
@@ -526,6 +541,7 @@ pub(crate) struct Answer {
     /// `None` 表示收完了，或者不再读了。
     pub(crate) source: Option<Source>,
     pub(crate) pipe: Pipe,
+    pub(super) interactions: Option<Box<Events>>,
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
@@ -548,6 +564,7 @@ impl Answer {
             ready: VecDeque::new(),
             source: Some(source),
             pipe,
+            interactions: None,
             sse: false,
             error: Bytes::new(),
             error_cut: false,
@@ -598,17 +615,32 @@ impl Answer {
             live.over(tap.failed().is_none() && !tap.incomplete());
         }
         if matches!(self.pipe, Pipe::Direct) {
-            let chunk = if log.tap.as_ref().is_some_and(|tap| tap.ended() || tap.failed().is_some()) {
+            let chunk = if self.interactions.as_ref().is_some_and(|events| events.terminal.is_some())
+                || log.tap.as_ref().is_some_and(|tap| tap.ended() || tap.failed().is_some())
+            {
                 chunk.slice(..whole)
             } else {
                 chunk
             };
             self.pass(chunk, whole);
+            if whole != 0
+                && self.interactions.as_ref().is_some_and(|events| matches!(events.terminal, Some(Terminal::Failed(_))))
+            {
+                self.mask_interaction_error(log);
+            }
         }
         Ok(())
     }
 
     fn inspect(&mut self, chunk: &Bytes, log: &mut Log) -> Result<usize, Said> {
+        if let Some(events) = &mut self.interactions {
+            let whole = events.feed(chunk, log)?;
+            let pending = if whole == 0 { self.tail_bytes + chunk.len() } else { chunk.len() - whole };
+            if events.terminal.is_none() && pending > MAX_TAIL {
+                return Err(Said::new("error.session_response_limit"));
+            }
+            return Ok(whole);
+        }
         let mut pieces = Vec::new();
         let mut result = Ok(());
         let pipe = &mut self.pipe;
@@ -669,7 +701,7 @@ impl Answer {
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.torn || self.tail_bytes > MAX_TAIL {
+        if self.interactions.is_none() && (self.torn || self.tail_bytes > MAX_TAIL) {
             self.flush();
             self.torn = true;
         }
@@ -691,6 +723,12 @@ impl Answer {
         }
     }
 
+    fn mask_interaction_error(&mut self, log: &mut Log) {
+        let raw = self.ready.make_contiguous().concat();
+        let shown = log.masked_text(String::from_utf8_lossy(&raw).into_owned(), usize::MAX);
+        self.ready = VecDeque::from([shown.into()]);
+    }
+
     /// 已经收到、还没给客户端的开头几百字节，报错时用。
     pub(crate) fn heard(&self) -> Vec<u8> {
         self.ready.iter().chain(&self.tail).flat_map(|chunk| chunk.iter().copied()).take(MAX_ERROR).collect()
@@ -698,13 +736,19 @@ impl Answer {
 
     /// 上游关了流。最后一个事件没有空行收尾，但内容完整，就照样算数。返回有没有这样的事件。
     pub(crate) fn last_event(&mut self, log: &mut Log) -> Result<bool, Said> {
-        if !log.tap.as_ref().is_some_and(Tap::unclosed) {
+        if !log.tap.as_ref().is_some_and(Tap::unclosed)
+            && !self.interactions.as_ref().is_some_and(|events| events.terminal.is_none() && events.unclosed())
+        {
             return Ok(false);
         }
         let blank = Bytes::from_static(b"\n\n");
-        let whole = self.inspect(&blank, log)?;
-        if matches!(self.pipe, Pipe::Direct) {
-            self.pass(blank.slice(..whole), whole);
+        if self.interactions.is_some() {
+            self.feed(blank, log)?;
+        } else {
+            let whole = self.inspect(&blank, log)?;
+            if matches!(self.pipe, Pipe::Direct) {
+                self.pass(blank.slice(..whole), whole);
+            }
         }
         Ok(true)
     }
@@ -933,6 +977,16 @@ impl Relay {
 
     /// 看旁路有没有新发现。
     fn watch(&mut self) {
+        if self.linger.is_none()
+            && let Some(terminal) = self.answer.interactions.as_ref().and_then(|events| events.terminal.as_ref())
+        {
+            if matches!(terminal, Terminal::Complete) {
+                let headers = self.log.this().res_headers.clone();
+                self.log.succeed(&headers);
+            }
+            self.linger = Some(Instant::now() + LINGER);
+            self.timer = None;
+        }
         let Some(tap) = &mut self.log.tap else { return };
         if matches!(self.answer.pipe, Pipe::Direct) {
             self.opened |= tap.created();
@@ -1002,6 +1056,9 @@ impl Relay {
         if self.answer.bad_frame {
             return false;
         }
+        if let Some(events) = &self.answer.interactions {
+            return matches!(events.terminal, Some(Terminal::Complete));
+        }
         let Some(tap) = &self.log.tap else { return false };
         let strict = matches!(self.upstream(), Protocol::Messages | Protocol::Responses);
         tap.ended() || !strict && tap.finished()
@@ -1015,6 +1072,12 @@ impl Relay {
     fn finish(&mut self) {
         if let Err(e) = self.answer.last_event(&mut self.log) {
             return self.cut(e);
+        }
+        if let Some(events) = &self.answer.interactions {
+            if events.terminal.is_none() {
+                return self.cut(Said::new("attempt.unfinished"));
+            }
+            self.watch();
         }
         if self.failed_inside() {
             return;
@@ -1034,6 +1097,23 @@ impl Relay {
     fn failed_inside(&mut self) -> bool {
         if self.answer.bad_frame {
             return false;
+        }
+        if let Some(terminal) = self.answer.interactions.as_ref().and_then(|events| events.terminal.as_ref()) {
+            let (outcome, rule, why) = match terminal {
+                Terminal::Complete => return false,
+                Terminal::Failed(error) => {
+                    let decision = self.log.rejection(error);
+                    self.log.punish(&decision);
+                    self.log.record().error_body = self.log.masked_text(
+                        String::from_utf8_lossy(error).into_owned(), usize::MAX).into();
+                    (outcome::INCOMPLETE, decision.rule, None)
+                }
+                Terminal::Canceled => (outcome::CANCELED, 0, None),
+                Terminal::Incomplete => (outcome::INCOMPLETE, 0, Some(Said::new("attempt.session_incomplete"))),
+            };
+            self.answer.source = None;
+            self.settle(outcome, rule, why);
+            return true;
         }
         let Some(error) = self.log.tap.as_ref().and_then(Tap::failed).cloned() else { return false };
         if matches!(&self.answer.pipe, Pipe::Convert(c) if c.broken && c.fallback.is_none()) {
@@ -1064,7 +1144,9 @@ impl Relay {
             return;
         }
         // 该说的都说完了，之后连接怎么断都不影响客户端。
-        if !self.answer.bad_frame && self.log.tap.as_ref().is_some_and(Tap::ended) {
+        if !self.answer.bad_frame && (self.log.tap.as_ref().is_some_and(Tap::ended)
+            || self.answer.interactions.is_some() && self.done())
+        {
             let detail = self.log.masked(reason.text(&self.log.language()));
             log::debug!("上游结束事件之后读取停止：{detail}");
             match self.answer.end() {
@@ -1106,7 +1188,9 @@ impl Relay {
             };
             if !told {
                 let req = &self.log.record().req;
-                let native = if Api::of(&req.path) == Some(Api::AiSdk) {
+                let native = if self.answer.interactions.is_some() {
+                    Events::cut_event(&message)
+                } else if Api::of(&req.path) == Some(Api::AiSdk) {
                     ai_sdk_error(&message)
                 } else {
                     cut_event(req.protocol, &message)
