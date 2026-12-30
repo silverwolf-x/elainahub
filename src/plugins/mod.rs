@@ -1066,6 +1066,10 @@ pub struct Opening<'a> {
 }
 
 impl Converter {
+    pub(crate) fn id(&self) -> &str {
+        self.0.id()
+    }
+
     /// 出错时要不要让请求失败，而不是跳过。
     pub fn must_not_skip(&self) -> bool {
         self.0.must_not_skip()

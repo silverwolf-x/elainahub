@@ -160,13 +160,18 @@ impl HeaderSet {
     pub fn apply(&self, protocol: Protocol, headers: &mut HeaderMap) {
         match &self.auth {
             Auth::Key { key, bearer, only } => match (only, protocol) {
+                (Some(AuthHeader::Bedrock), Protocol::Messages) => {
+                    headers.insert(X_API_KEY, key.clone());
+                    headers.entry(HeaderName::from_static("anthropic-version"))
+                        .or_insert(HeaderValue::from_static("2023-06-01"));
+                }
                 (Some(AuthHeader::XApiKey), _) => {
                     headers.insert(X_API_KEY, key.clone());
                 }
                 (Some(AuthHeader::XGoogApiKey), _) | (None, Protocol::Gemini) => {
                     headers.insert(X_GOOG_API_KEY, key.clone());
                 }
-                (Some(AuthHeader::Bearer), _) | (None, Protocol::Chat | Protocol::Responses) => {
+                (Some(AuthHeader::Bearer | AuthHeader::Bedrock), _) | (None, Protocol::Chat | Protocol::Responses) => {
                     headers.insert(AUTHORIZATION, bearer.clone());
                 }
                 // 不知道对方读哪个，两个都给。
