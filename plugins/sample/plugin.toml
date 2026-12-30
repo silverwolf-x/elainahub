@@ -7,7 +7,7 @@ name = { zh = "示例插件", en = "Sample" }
 about = { zh = "供插件开发者参考的示例，日常无需启用。", en = "An example for plugin developers. Not needed for daily use." }
 off = { zh = "无影响", en = "No effect" }
 tick = true
-# 每对协议只能有一个插件管。这一对没有别人要，主程序也只在正文带签名标记时才叫它。
+# 每对协议只能有一个插件管。先关闭「接口格式转换」再启用示例插件，主程序只在正文带签名标记时才调用它。
 converts = ["chat>chat"]
 
 [text]

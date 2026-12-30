@@ -934,7 +934,10 @@ fn losses_are_told(kit: &Kit) -> Check {
     let answer = json!({"status": "completed", "output": [{"type": "message", "content": [
         {"type": "output_text", "text": "hi", "annotations": [{"type": "file_citation", "file_id": "file_1"}]}
     ]}]});
-    holds!(turn.whole(&answer).err().is_some_and(|error| error.contains("response.annotations")), "严格转换须拒绝有损回复");
+    holds!(
+        turn.whole(&answer).err().is_some_and(|error| error.contains("response.output[].content[].annotations")),
+        "严格转换须拒绝有损回复"
+    );
     Ok(())
 }
 
