@@ -21,7 +21,7 @@ const SENTENCE: &str = "You are Claude Code, Anthropic's official CLI for Claude
 const STREAM: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":1}}}\n\n\
 event: content_block_start\n\
-data: {\"type\":\"content_block_start\",\"index\":0,\ndata: \"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\" : \"proxy_Read\",\"input\":{\"nested\":{\"name\":\"proxy_Read\"}}}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\" : \"proxy_Read\",\"input\":{\"nested\":{\"name\":\"proxy_Read\"}}}}\n\n\
 event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
 event: message_delta\n\
