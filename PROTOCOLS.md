@@ -21,7 +21,7 @@
 | Messages | 转换 | 转换 | 直通 | 转换 |
 | Gemini | 转换 | 转换 | 转换 | 直通 |
 
-- 直通保留原文，按需换模型名、清理签名标记，修正 Messages 的非法工具编号。客户端归属头原样透传，Codex 也一样。
+- 直通保留原文，按需换模型名、清理签名标记，修正 Messages 的非法工具编号。客户端专属元数据按目标和换号状态判断是否发送。
 - 转换只管生成回复的请求。数 Token、图片生成、语音、向量等接口不转换。
 - 客户端要整段回复、上游只给流时，网关收齐后拼成一份。
 
@@ -30,6 +30,9 @@
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 中途 system / developer | Chat、Responses 原位保留。Claude Opus 4.8、5 系列在 user 后且下一轮是 assistant 或已到末尾时用 system。其余 Claude 位置和 Gemini 原位降为 user。角色变化记入损失 | 已实测（假上游） | #154，559b7eb 只测 Chat 与 Responses 双向及 Claude 4.8 的合法位置。27a37e7 另测 Gemini 和 Claude 4.5 原位降级。损失字段只读代码。lib.rs fit_input，[Claude 位置限制](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
+| Codex 客户端元数据 | 非 Codex 登录端点或同一请求换号时，去掉安装头、轮次元数据头及 Responses 正文的 `client_metadata`。原会话信息仍参与选路。无法安全读取正文时返回 400 | 只读过代码 | `forward/privacy.rs`，[Codex 正式版元数据字段](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/responses_metadata.rs) |
+| Messages 客户端元数据 | 计费行仅在官方 Messages 登录渠道保留。其余目标在转换前移除计费行，保留同一段里的其他文字。非官方目标移除已识别的账户或设备型 `metadata.user_id`，网关仍用原会话选路。计费块整体移除时记录附带缓存断点的损失 | 只读过代码 | `forward/privacy.rs`，[Anthropic Metadata](https://github.com/anthropics/anthropic-sdk-typescript/blob/main/src/resources/messages/messages.ts) |
+| 子任务缓存键 | Codex 登录渠道已有的自动补键只使用合法的下游子任务编号。子任务编号缺失时省略自动键。客户端显式传入的缓存键和会话选路保持原义 | 只读过代码 | `forward/scan.rs`、`channels/discover.rs` |
 | 只有系统提示 | Messages 和 Gemini 只收到开头指令时拒绝转换 | 只读过代码 | lib.rs fit_input |
 | 图片和文件 | 仅末条 user 直接上传且无法表达时拒绝。旧附件、助手图片和工具结果无法表达时，原位注明类型并记损失。Gemini 可接收助手图片，仅有 file_id 时不跨厂商读取 | 部分实测 | #154，lib.rs fit_media、responses.rs read_item。假上游验证旧文件和助手图片替换、末条 file_id 返回 400。工具结果附件只读代码 |
 | 音视频 | Chat 和 Gemini 可传内嵌音频和视频。Chat 不接收音频网址，Messages 和 Responses 不接收音视频。无法表达时同上 | 已实测（假上游） | #154，559b7eb 只测本轮 Chat 音频转 Messages 被拒且假上游未收到请求。其余只读代码。ir.rs kind_av |
@@ -86,9 +89,11 @@
 |---|---|---|---|
 | 事件顺序 | 按客户端格式重新发事件，内容块一个接一个，不交错 | 已实测（假上游） | flow.rs Flow；#144 |
 | 保活 | 转换中的流 30 秒没字时发一次。Claude 发 ping，Responses 发 keepalive 事件，其余发注释行 | 已实测（假上游） | #148，src/forward/relay.rs Relay::wait |
-| 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。无排队总期限，首字和空闲超时按各自阶段生效。账号排队已提交时不再另计 60 秒 | 部分实测 | #156、#163，forward/proxy.rs hold、relay.rs Relay::wait |
+| 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。无排队总期限，首字和空闲超时按各自阶段生效。账号排队已提交时不再另计 60 秒。启用提示词规则的生成请求及可能带私有元数据的请求先等选路，再裁决是否发送 | 部分实测 | #156、#163，forward/proxy.rs hold、relay.rs Relay::wait。新增裁决条件只读过代码 |
 | 长时间无数据 | 超过渠道的流超时（默认 180 秒）就断开并报错 | 只读过代码 | src/forward/relay.rs |
 | 中途断流 | 用客户端格式的错误事件收尾，不补假的结束。已转发上游错误事件后关机或断开，按原错误记为未完成，不再补第二个错误 | 部分实测 | 压测 911717f 直通和转换各 20 次都收到错误事件。关机和断开时的错误优先级只读过代码，forward/relay.rs failed_inside、interrupt、drop |
+| 上游头的传输记录 | 拟发送头独立记录。有 HTTP 响应才确认 HTTP 请求头已发送。WS 有握手响应才记录握手两端的头。复用只发帧时显示本轮无握手。流内事件和提前回包各自显示 | 只读过代码 | `forward/proxy.rs`、`forward/ws.rs`、`store/query.rs` |
+| Responses 功能响应头 | 同协议回传上游的模型表标识、轮次状态及安全缓冲声明。换号时清除旧轮次状态。提前回包时记录随后收到的上游头，客户端响应头已在此前提交 | 只读过代码 | `forward/proxy.rs`、`forward/outgoing.rs`、`plugins/turnstate` |
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |

@@ -156,6 +156,8 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
             why: "tier",
             body_bytes: 2,
             req_headers: HeaderMap::new(),
+            head_send: Default::default(),
+            ws_head: None,
             res_headers: HeaderMap::new(),
             events: vec![Bytes::new()],
             partial: false,

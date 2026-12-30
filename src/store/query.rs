@@ -18,8 +18,8 @@ use crate::store::cost::{self, Cost, CostState, NANO};
 use crate::store::redact::{HeaderList, read_back};
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
-    Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
-    RequestView, ResultFilter, StorageView, Transport, TransportFilter, TryView, Usage, UsageBy, UsageRow, UsageState,
+    Compact, CompactKind, CompareRow, HeaderSend, HeaderTrace, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort,
+    RequestTotals, RequestView, ResultFilter, StorageView, Transport, TransportFilter, TryView, Usage, UsageBy, UsageRow, UsageState,
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
@@ -168,7 +168,11 @@ impl<'a> Pairs<'a> {
             if id != 0 && !self.seen.contains_key(&id) {
                 self.lookup.bind(1, Value::Int(id))?;
                 let found = self.lookup.step()?;
-                let pair = if found { (self.lookup.text(0), self.lookup.text(1)) } else { Default::default() };
+                let pair = if found {
+                    (self.lookup.text(0), self.lookup.text(1))
+                } else {
+                    ("[缺少头字段字典项]".into(), String::new())
+                };
                 self.lookup.reset();
                 self.seen.insert(id, pair);
             }
@@ -234,14 +238,52 @@ fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
     }
 }
 
-/// 一条请求的几组头：第几次尝试，发出、收到、流内。
-fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<Vec<(u32, [HeaderList; 3])>, DbError> {
-    let mut rows = db.prepare("SELECT key, req, res, stream FROM headers WHERE key BETWEEN ?1 AND ?2 ORDER BY key")?;
+#[derive(Default)]
+struct Heads {
+    req: HeaderList,
+    res: HeaderList,
+    stream: HeaderList,
+    trace: Option<HeaderTrace>,
+    early: Option<bool>,
+}
+
+fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<HashMap<u32, Heads>, DbError> {
+    let mut rows = db.prepare(
+        "SELECT h.key, h.req, h.res, h.stream, t.early, t.ws, t.send
+         FROM headers h LEFT JOIN header_trace t ON h.key = t.key
+         WHERE h.key BETWEEN ?1 AND ?2",
+    )?;
     rows.bind_all(&[Value::Int(header_key(id, 0)), Value::Int(header_key(id, u8::MAX))])?;
-    let mut out = Vec::new();
+    let mut out = HashMap::new();
     while rows.step()? {
-        let lists = [pairs.decode(rows.column(1))?, pairs.decode(rows.column(2))?, pairs.decode(rows.column(3))?];
-        out.push(((rows.int(0) & 0xff) as u32, lists));
+        let trace = if rows.is_null(6) {
+            None
+        } else {
+            let send = match rows.int(6) {
+                n if n == HeaderSend::NotSent as i64 => HeaderSend::NotSent,
+                n if n == HeaderSend::Http as i64 => HeaderSend::Http,
+                n if n == HeaderSend::Websocket as i64 => HeaderSend::Websocket,
+                n if n == HeaderSend::ReusedWebsocket as i64 => HeaderSend::ReusedWebsocket,
+                _ => HeaderSend::Unknown,
+            };
+            let (mut ws_request, mut ws_response): (HeaderList, HeaderList) = if rows.is_null(5) {
+                Default::default()
+            } else {
+                serde_json::from_str(&rows.text(5)).map_err(|_| DbError::new(1, Said::new("error.db.header_trace")))?
+            };
+            for (name, value) in ws_request.iter_mut().chain(&mut ws_response) {
+                *value = read_back(name, value, pairs.secrets);
+            }
+            Some(HeaderTrace { send, ws_request, ws_response })
+        };
+        let groups = Heads {
+            req: pairs.decode(rows.column(1))?,
+            res: pairs.decode(rows.column(2))?,
+            stream: pairs.decode(rows.column(3))?,
+            early: (!rows.is_null(4)).then(|| rows.int(4) != 0),
+            trace,
+        };
+        out.insert((rows.int(0) & 0xff) as u32, groups);
     }
     Ok(out)
 }
@@ -455,18 +497,18 @@ fn detail(db: &Db, secrets: &Secrets, id: u64, priced: bool) -> Result<Option<Re
     let key = i64::try_from(id).unwrap_or(i64::MAX);
     let mut views = db.rows(ONE, &[Value::Int(key)], |r| view(r, priced))?;
     let Some(view) = views.pop() else { return Ok(None) };
-    let mut all: HashMap<u32, [HeaderList; 3]> = headers(db, &mut Pairs::new(db, secrets)?, key)?.into_iter().collect();
+    let mut all = headers(db, &mut Pairs::new(db, secrets)?, key)?;
     let sql = format!(
         "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request_info WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
-         a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error FROM attempt a
+         a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error, a.effort_sent, a.effort_reported FROM attempt a
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
          WHERE a.request_id = ?1 ORDER BY a.seq"
     );
     let tries = db.rows(&sql, &[Value::Int(key)], |r| {
         let seq = small(r, 0);
-        let [req_headers, res_headers, stream_headers] = all.remove(&seq).unwrap_or_default();
+        let heads = all.remove(&seq).unwrap_or_default();
         TryView {
             seq,
             channel: r.text(1),
@@ -486,17 +528,20 @@ fn detail(db: &Db, secrets: &Secrets, id: u64, priced: bool) -> Result<Option<Re
             channel_id: small(r, 10),
             account_id: small(r, 11),
             body_bytes: small(r, 12),
-            req_headers,
-            res_headers,
-            stream_headers,
+            req_headers: heads.req,
+            res_headers: heads.res,
+            stream_headers: heads.stream,
+            header_trace: heads.trace,
             protocol: protocol(r, 19),
             upstream_ws: r.int(21) != 0,
             ws_conn: r.int(22).unsigned_abs(),
             ws_fallback: small(r, 23),
             ws_error: maybe_text(r, 24),
+            effort_sent: maybe_text(r, 25),
+            effort_reported: maybe_text(r, 26),
         }
     })?;
-    let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();
+    let client = all.remove(&0).unwrap_or_default();
     let mut rest =
         db.prepare("SELECT r.operation, i.agent, r.outcome, i.body_bytes, i.skipped
             FROM request r JOIN request_info i ON i.id = r.id WHERE r.id = ?1")?;
@@ -509,8 +554,9 @@ fn detail(db: &Db, secrets: &Secrets, id: u64, priced: bool) -> Result<Option<Re
     let skipped = if rest.is_null(4) { Vec::new() } else { serde_json::from_str(&rest.text(4)).map_err(bad)? };
     Ok(Some(RequestDetail {
         view,
-        req_headers,
-        sent_headers,
+        req_headers: client.req,
+        sent_headers: client.res,
+        early_headers: client.early,
         operation: small(&rest, 0),
         agent: small(&rest, 1),
         outcome: small(&rest, 2),
@@ -670,7 +716,7 @@ impl Store {
             let headers = db.int(
                 "SELECT (SELECT ifnull(sum(ifnull(length(req), 0) + ifnull(length(res), 0) + ifnull(length(stream), 0)), 0)
                  FROM headers) + (SELECT ifnull(sum(length(CAST(name AS BLOB)) + ifnull(length(CAST(value AS BLOB)), 0)), 0)
-                 FROM header_pair)",
+                 FROM header_pair) + (SELECT ifnull(sum(length(CAST(ws AS BLOB))), 0) FROM header_trace)",
                 &[],
             )?;
             let made = db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_bodies'", &[])? > 0;

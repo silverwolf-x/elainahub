@@ -15,13 +15,32 @@ pub type HeaderList = Vec<(String, String)>;
 
 const SECRET_ENDS: [&str; 4] = ["key", "auth", "authorization", "token"];
 const SECRET_PARTS: [&str; 4] = ["secret", "password", "signature", "cookie"];
-const SIGNAL_PREFIXES: &[&str] = &["anthropic-ratelimit-", "x-ratelimit-"];
 const SIGNALS: &[&str] = &[
     "accept",
     "accept-encoding",
     "accept-language",
     "anthropic-beta",
     "anthropic-dangerous-direct-browser-access",
+    "anthropic-ratelimit-input-tokens-limit",
+    "anthropic-ratelimit-input-tokens-remaining",
+    "anthropic-ratelimit-input-tokens-reset",
+    "anthropic-ratelimit-output-tokens-limit",
+    "anthropic-ratelimit-output-tokens-remaining",
+    "anthropic-ratelimit-output-tokens-reset",
+    "anthropic-ratelimit-requests-limit",
+    "anthropic-ratelimit-requests-remaining",
+    "anthropic-ratelimit-requests-reset",
+    "anthropic-ratelimit-tokens-limit",
+    "anthropic-ratelimit-tokens-remaining",
+    "anthropic-ratelimit-tokens-reset",
+    "anthropic-ratelimit-unified-5h-reset",
+    "anthropic-ratelimit-unified-5h-status",
+    "anthropic-ratelimit-unified-5h-utilization",
+    "anthropic-ratelimit-unified-7d-reset",
+    "anthropic-ratelimit-unified-7d-status",
+    "anthropic-ratelimit-unified-7d-utilization",
+    "anthropic-ratelimit-unified-reset",
+    "anthropic-ratelimit-unified-status",
     "anthropic-version",
     "cache-control",
     "cf-ray",
@@ -38,8 +57,11 @@ const SIGNALS: &[&str] = &[
     "originator",
     "request-id",
     "retry-after",
+    "sec-websocket-protocol",
+    "sec-websocket-version",
     "server",
     "transfer-encoding",
+    "upgrade",
     "user-agent",
     "version",
     "x-claude-code-request-class",
@@ -50,6 +72,15 @@ const SIGNALS: &[&str] = &[
     "x-models-etag",
     "x-oai-request-id",
     "x-openai-model",
+    "x-ratelimit-limit-project-tokens",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-remaining-project-tokens",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-reset-project-tokens",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-reset-tokens",
     "x-request-id",
     "x-stainless-arch",
     "x-stainless-lang",
@@ -62,7 +93,7 @@ const SIGNALS: &[&str] = &[
 ];
 
 fn public(name: &str) -> bool {
-    !is_secret(name) && (SIGNALS.contains(&name) || SIGNAL_PREFIXES.iter().any(|p| name.starts_with(p)))
+    SIGNALS.binary_search(&name).is_ok()
 }
 
 /// 名字看上去就装着凭据的头。
@@ -131,17 +162,21 @@ impl<'a> Known<'a> {
         mask::appears(text, &self.given) || self.secrets.found_in(text)
     }
 
-    fn header(&self, name: &str, raw: &[u8]) -> String {
-        if !public(name) {
+    fn header(&self, name: &str, raw: &[u8], sensitive: bool) -> String {
+        if sensitive || !public(name) {
             return hidden(raw.len());
         }
         let lossy = String::from_utf8_lossy(raw);
         if self.found_in(&lossy) {
             return hidden(raw.len());
         }
+        let truncated = lossy.len() > MAX_VALUE;
         let mut text = cut(lossy.as_ref().to_owned(), MAX_VALUE);
         if matches!(lossy, Cow::Owned(_)) {
             text.push_str(" (non-UTF-8)");
+        }
+        if truncated {
+            text.push_str(" (truncated)");
         }
         text
     }
@@ -166,14 +201,7 @@ pub(super) fn read_back(name: &str, value: &str, secrets: &Secrets) -> String {
 
 /// 时间 O(头数 × (头名长 + 值长 × 密钥数))。在写线程上跑。
 pub fn redact(headers: &HeaderMap, known: &Known<'_>) -> HeaderList {
-    let mut out = redact_pairs(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())), known);
-    // 标了 sensitive 的值（账号里自定义的请求头）不看名字，一律按密钥遮。
-    for (shown, (_, value)) in out.iter_mut().zip(headers) {
-        if value.is_sensitive() {
-            shown.1 = hidden(value.as_bytes().len());
-        }
-    }
-    out
+    redact_values(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes(), value.is_sensitive())), known)
 }
 
 /// 头名要是小写。出错时整组丢弃，原值不会漏出去。
@@ -181,11 +209,18 @@ pub fn redact_pairs<'h>(
     headers: impl Iterator<Item = (&'h str, &'h [u8])>,
     known: &Known<'_>,
 ) -> HeaderList {
+    redact_values(headers.map(|(name, value)| (name, value, false)), known)
+}
+
+fn redact_values<'h>(
+    headers: impl Iterator<Item = (&'h str, &'h [u8], bool)>,
+    known: &Known<'_>,
+) -> HeaderList {
     let all = || {
         let mut out = HeaderList::new();
         let mut total = 0;
-        for (name, raw) in headers {
-            let shown = known.header(name, raw);
+        for (name, raw, sensitive) in headers {
+            let shown = known.header(name, raw, sensitive);
             total += name.len() + shown.len();
             if total > MAX_TOTAL {
                 out.push(("[超过 16 KiB，后面的头没有记录]".to_owned(), String::new()));

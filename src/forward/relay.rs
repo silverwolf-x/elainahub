@@ -161,6 +161,9 @@ impl Log {
         if let Some(upload) = &self.upload
             && let Some(record) = &mut self.record
             && !self.private_body
+            && !upload.scan.codex_metadata()
+            && !upload.scan.billing_candidate()
+            && !(record.req.protocol == Protocol::Messages && upload.scan.messages_user())
             && record.plugins.keeps_body()
         {
             record.body = upload.kept();
@@ -289,6 +292,10 @@ impl Drop for Log {
         self.app.flights.end(self.flight.id);
         let Some(mut record) = self.record.take() else { return };
         record.duration_ms = millis(self.start);
+        if self.private_body && !record.error_body.is_empty() {
+            record.error_body = Bytes::new();
+            record.error.get_or_insert_with(|| Said::new("attempt.private_error"));
+        }
         let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。
         if let Ok(runtime) = Handle::try_current() {
@@ -950,7 +957,7 @@ impl Relay {
         }
         let losses = self.answer.take_losses();
         if !losses.is_empty() {
-            self.log.this().losses = losses;
+            self.log.this().losses.extend(losses);
         }
         // 已经定过结果的响应（错误正文、空回复）只是在把剩下的发完。
         if self.log.end(outcome, rule).is_some() {

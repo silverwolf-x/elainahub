@@ -26,6 +26,7 @@ use crate::forward::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
     wire_headers,
 };
+use crate::forward::privacy::{BodyCache, Privacy};
 use crate::forward::relay::{self, Answer, Convert, Log, Pipe, Relay, Source};
 use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
@@ -38,7 +39,7 @@ use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
 use crate::server::{Body, coded_reply, json_reply};
 use crate::types::{
-    AccountKind, AttemptState, CompactKind, Next, Protocol, RequestRecord, RequestState, Transport, Try,
+    AccountKind, AttemptState, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Transport, Try,
 };
 use crate::{App, Snapshot, admin, now_ms};
 
@@ -237,6 +238,9 @@ pub(crate) async fn forward(
     let mut queue = Queue::default();
     if req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
         && !(generates && plugins.body_enabled())
+        && !upload.scan.codex_metadata()
+        && !upload.scan.billing_candidate()
+        && !(protocol == Protocol::Messages && upload.scan.messages_user())
         && !req.headers.contains_key(hyper::header::UPGRADE)
         && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"))
     {
@@ -267,6 +271,7 @@ pub(crate) async fn forward(
         stripped: None,
         edited: None,
         body_states: BodyStates::default(),
+        private: BodyCache::default(),
         uncached: false,
         auto_cache: false,
         padded_for: None,
@@ -354,7 +359,7 @@ fn shutting_down(log: Log) -> Response<Body> {
 }
 
 fn reject(log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
-    refused(log, status, say, None, None)
+    refused(log, status, say, None, None, None)
 }
 
 /// `marker` 是给 Claude Code 认的拒绝原因，只写给 Messages 客户端。
@@ -364,6 +369,7 @@ fn refused(
     say: impl Into<Said>,
     code: Option<String>,
     marker: Option<&str>,
+    retry_after: Option<HeaderValue>,
 ) -> Response<Body> {
     log.keep_request();
     let code = code.map(|c| log.masked(c));
@@ -382,7 +388,10 @@ fn refused(
         return crate::server::reply(StatusCode::OK, "text/event-stream", event);
     }
     record.status = status.as_u16();
-    let response = coded_reply(record.req.protocol, status, &message, code);
+    let mut response = coded_reply(record.req.protocol, status, &message, code);
+    if let Some(after) = retry_after {
+        response.headers_mut().insert(RETRY_AFTER, after);
+    }
     record.res_headers.clone_from(response.headers());
     response
 }
@@ -508,6 +517,7 @@ struct Flow {
     stripped: Option<Bytes>,
     edited: Option<EditedBody>,
     body_states: BodyStates,
+    private: BodyCache,
     /// 上游不认自动缓存的顶层字段，重试和之后的尝试都不写。
     uncached: bool,
     /// 本次转换实际添加了自动缓存标记。
@@ -535,6 +545,7 @@ impl Flow {
         self.empty = self.empty.filter(|answer| answer.sse);
         let record = self.log.record();
         record.status = 200;
+        record.early_headers = true;
         let ping = relay::ping(self.protocol, record.req.agent, false);
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
@@ -645,10 +656,15 @@ impl Flow {
         let seq = record.tries.len() as u32 + 1;
         let req = &record.req;
         let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
+        let privacy = Privacy::new(self.protocol, target, &pick.prefix, account.kind, first != account.id);
         let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
-        if target != self.protocol {
+        let losses = if target != self.protocol {
+            let removed = privacy.headers(&mut headers);
             translate_headers(&mut headers, target);
-        }
+            removed
+        } else {
+            Vec::new()
+        };
         let attempt =
             AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
         let carried = headers.contains_key(TURN_STATE);
@@ -673,11 +689,13 @@ impl Flow {
             body_bytes: req.body_bytes,
             // 凭据加上以后、发送之前才抄下来。
             req_headers: HeaderMap::new(),
+            head_send: HeaderSend::NotSent,
+            ws_head: None,
             res_headers: HeaderMap::new(),
             events: Vec::new(),
             partial: false,
             turnstate_removed,
-            losses: Vec::new(),
+            losses,
             upstream_ws: false,
             ws_conn: 0,
             ws_fallback: 0,
@@ -712,6 +730,24 @@ impl Flow {
         } else {
             None
         };
+        let edited = if self.method == Method::POST && privacy.needs_body(&self.upload.scan, edited.is_some()) {
+            let input = edited.clone().unwrap_or_else(|| self.latest());
+            match apart(input.len(), || privacy.body(input, &mut self.private)) {
+                Ok(Some((body, fields))) => {
+                    self.log.this().losses.extend(fields.into_iter().map(Box::<str>::from));
+                    self.log.private_body = true;
+                    Some(body)
+                }
+                Ok(None) => edited,
+                Err(message) => {
+                    self.log.private_body = true;
+                    self.log.end(outcome::ERROR, 1);
+                    return Step::Reject(StatusCode::BAD_REQUEST, message);
+                }
+            }
+        } else {
+            edited
+        };
         let prepared = apart(self.upload.size() as usize, || {
             self.outgoing_body(&channel, target, &model_sent, forced, edited)
         });
@@ -745,6 +781,8 @@ impl Flow {
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
         }
+        let removed = privacy.headers(&mut headers);
+        self.log.this().losses.extend(removed);
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
         let request = upstream_uri(&url, why == REPLAY, &mut headers).map(|uri| {
@@ -867,7 +905,10 @@ impl Flow {
         let (mut headers, live) = loop {
             let reused = idle.is_some();
             let (headers, conn) = match idle.take() {
-                Some(conn) => (HeaderMap::new(), conn),
+                Some(conn) => {
+                    self.log.this().head_send = HeaderSend::ReusedWebsocket;
+                    (HeaderMap::new(), conn)
+                }
                 None => {
                     let mut hand = Request::new(SendBody::from(Bytes::new()));
                     *hand.uri_mut() = parts.uri.clone();
@@ -875,7 +916,13 @@ impl Flow {
                     for name in [CONTENT_LENGTH, CONTENT_TYPE, CONTENT_ENCODING, ACCEPT] {
                         hand.headers_mut().remove(name);
                     }
-                    match ws::open(client, hand).await {
+                    let this = self.log.this();
+                    this.head_send = HeaderSend::Unknown;
+                    let opened = ws::open(client, hand, &mut this.ws_head).await;
+                    if this.ws_head.is_some() {
+                        this.head_send = HeaderSend::Websocket;
+                    }
+                    match opened {
                         Ok((headers, io)) => (headers, pool.opened(io)),
                         Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status()) => {
                             return Ok(Sent::Answered(*response));
@@ -987,17 +1034,25 @@ impl Flow {
     ) -> Result<Response<Incoming>, (Lost, Said)> {
         let sent = self.sent_at;
         let capture = capture_connection(&mut request);
+        self.log.this().head_send = HeaderSend::Unknown;
         match before(deadline(sent, self.log.first_timeout()), client.request(request)).await {
-            Ok(Ok(response)) => Ok(response),
+            Ok(Ok(response)) => {
+                self.log.this().head_send = HeaderSend::Http;
+                Ok(response)
+            }
             Err(_) => {
                 let lost = if self.streaming() { Lost::FirstEvent } else { Lost::Timeout };
                 Err((lost, Said::new("attempt.no_reply").with("seconds", sent.elapsed().as_secs())))
             }
             Ok(Err(e)) => {
+                let not_written = unwritten(&capture);
+                if e.is_connect() || not_written == Some(true) {
+                    self.log.this().head_send = HeaderSend::NotSent;
+                }
                 let lost = if e.is_connect() {
                     Lost::Connect
                 } else {
-                    match unwritten(&capture) {
+                    match not_written {
                         Some(true) if !self.reconnected => Lost::Reused,
                         Some(_) => Lost::Connect,
                         None => Lost::Timeout,
@@ -1040,7 +1095,7 @@ impl Flow {
                 .with("status", status);
                 return self.fail(seen, None, message).await;
             }
-            let message = told(&body, Said::new("attempt.status").with("status", status));
+            let message = told(&body, Said::new("attempt.status").with("status", status), self.log.private_body);
             return self.fail(seen, Some(answer), message).await;
         }
 
@@ -1071,7 +1126,7 @@ impl Flow {
                 if let Err(message) = answer.convert_body() {
                     return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
                 }
-                self.log.this().losses = answer.take_losses();
+                self.log.this().losses.extend(answer.take_losses());
                 self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
             }
             Held::Unreadable => {
@@ -1365,7 +1420,7 @@ impl Flow {
             return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::rule(60)).await;
         };
         self.log.succeed(&answer.head.headers);
-        self.log.this().losses = answer.take_losses();
+        self.log.this().losses.extend(answer.take_losses());
         plain(&mut answer, body.into());
         self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
     }
@@ -1588,13 +1643,13 @@ impl Flow {
                         {
                             body = scan::with_thinking(&body).ok_or(Unsendable::NoThinkingChange)?.into();
                         }
-                        let session = scan::session_header(&self.log.record().req.headers);
                         let mut reread = same;
-                        if let Some(forced) = forced
-                            && let Some(fixed) = forced.apply(&body, session)
-                        {
-                            body = fixed.into();
-                            reread |= forced.touches_effort();
+                        if let Some(forced) = forced {
+                            let session = scan::cache_session(&self.log.record().req);
+                            if let Some(fixed) = forced.apply(&body, session.as_deref()) {
+                                body = fixed.into();
+                                reread |= forced.touches_effort();
+                            }
                         }
                         // 转换时插件报了强度，不用再扫一遍正文。
                         let effort = if reread { scan::effort(&body) } else { conversion.effort.take() };
@@ -1619,13 +1674,14 @@ impl Flow {
         }
         let edited = if self.rewritten {
             path.truncate(path.trim_end_matches("/compact").len());
-            let body = compact::request(&self.latest(), self.log.kind() != AccountKind::ApiKey);
+            let whole = adapted.unwrap_or_else(|| self.latest());
+            let body = compact::request(&whole, self.log.kind() != AccountKind::ApiKey);
             let unfit = || Unsendable::Convert(Said::new("attempt.compact_input"));
             Some(body.map(Bytes::from).ok_or_else(unfit)?)
         } else if let Some(forced) = forced {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            let session = scan::session_header(&self.log.record().req.headers);
-            let fixed = forced.apply(&whole, session).map(Bytes::from);
+            let session = scan::cache_session(&self.log.record().req);
+            let fixed = forced.apply(&whole, session.as_deref()).map(Bytes::from);
             if let Some(body) = &fixed
                 && forced.touches_effort()
             {
@@ -1689,11 +1745,7 @@ impl Flow {
             }
             _ => message,
         };
-        let mut response = reject(self.log, status, message);
-        if let Some(after) = retry_after {
-            response.headers_mut().insert(RETRY_AFTER, after);
-        }
-        response
+        refused(self.log, status, message, None, None, retry_after)
     }
 
     /// 把一个响应交给客户端。之后不再换上游。
@@ -1701,7 +1753,7 @@ impl Flow {
         let failed = outcome == outcome::ERROR;
         if self.log.early && failed {
             let status = answer.head.status;
-            let reason = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()));
+            let reason = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()), self.log.private_body);
             self.log.record().error_body = answer.error;
             return reject(self.log, status, reason);
         }
@@ -1711,7 +1763,7 @@ impl Flow {
                 true => StatusCode::from_u16(rules::normalize(&answer.error)).unwrap_or(StatusCode::BAD_GATEWAY),
                 false => answer.head.status,
             };
-            let message = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()));
+            let message = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()), self.log.private_body);
             // 客户端靠错误码决定压缩还是重试。时间和空间 O(错误正文)，上限 MAX_ERROR_BODY。
             // 不是 JSON 的正文没有错误码，原文仍记在请求记录里。
             let code = serde_json::from_slice::<serde_json::Value>(&answer.error).ok().and_then(|body| {
@@ -1726,11 +1778,7 @@ impl Flow {
                 Some("prompt_too_long") => Some("context_length_exceeded".to_owned()),
                 _ => code,
             };
-            let mut response = refused(self.log, status, message, code, marker);
-            if let Some(after) = answer.head.headers.remove(RETRY_AFTER) {
-                response.headers_mut().insert(RETRY_AFTER, after);
-            }
-            return response;
+            return refused(self.log, status, message, code, marker, answer.head.headers.remove(RETRY_AFTER));
         }
         if failed {
             self.log.keep_request();
@@ -1787,7 +1835,10 @@ impl Flow {
 }
 
 /// 上游的原话。它什么都没说时用 `silent`。
-fn told(body: &[u8], silent: Said) -> Said {
+fn told(body: &[u8], silent: Said, private: bool) -> Said {
+    if private {
+        return silent;
+    }
     rules::message(body).map_or(silent, |detail| Said::new("error.detail").with("detail", detail))
 }
 

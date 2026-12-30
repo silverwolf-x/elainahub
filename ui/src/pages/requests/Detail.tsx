@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Bill, type Detail as Full, getRequest, inputOf, rateOf, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Button, type Change, Changes, Client, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, type Protocol, protocolPill, SearchField, Section, Segments, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
+import { Amount, Brand, Button, Client, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, protocolPill, SearchField, Section, Segments, Select, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
 import { converted, errorText, RESULT, short, speedOf, Status, tierOf, transportOf, used, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, rows } from "./state";
@@ -22,22 +22,87 @@ function doubts(full: Full, bill: Bill): string[] {
   if (bill.state === "off") out.push(t("requests.bill_off"));
   return [...out, ...told];
 }
-/** 两边合成一份，名字不分大小写；改过的在前，一样的在后。 */
-function compare(before: [string, string][], after: [string, string][]): Change[] {
-  // 按小写对齐，显示用第一次出现的写法。
-  const names = new Map<string, string>();
-  const join = (list: [string, string][]) => { const map = new Map<string, string>(); for (const [name, value] of list) { const key = name.toLowerCase(); if (!names.has(key)) names.set(key, name); map.set(key, map.has(key) ? map.get(key) + ", " + value : value); } return map; };
-  const a = join(before), b = join(after);
-  const list = [...new Set([...a.keys(), ...b.keys()])].map((key) => ({ name: names.get(key)!, before: a.get(key) ?? null, after: b.get(key) ?? null }));
-  return [...list.filter((one) => one.before !== one.after), ...list.filter((one) => one.before === one.after)];
+type Pair = [name: string, value: string];
+type HeaderBlock = { id: string; title: string; note?: string; list: Pair[] };
+
+function headerGroups(full: Full, selected: string | null): HeaderBlock[] {
+  const attempt = full.tries.find(({ seq }) => String(seq) === selected) ?? full.tries.at(-1);
+  const trace = attempt?.header_trace;
+  const group = (id: string, title: string, pairs: Pair[] = [], note?: string): HeaderBlock => {
+    const entries = new Map<string, string[]>();
+    let truncated = false;
+    for (const [name, value] of pairs) {
+      const values = entries.get(name);
+      if (values) values.push(value);
+      else entries.set(name, [value]);
+      truncated ||= name.startsWith("[超过 16 KiB") || value.endsWith(" (truncated)");
+    }
+    const list = Array.from(entries, ([name, values]): Pair => [name, values.join(", ")]);
+    return { id, title, note: [note, truncated && t("requests.headers_truncated")].filter(Boolean).join(" · "), list };
+  };
+  const blocks = [group("from_client", t("requests.headers_from_client"), full.req_headers)];
+  if (attempt) {
+    const sent = trace?.send;
+    blocks.push(group("prepared", t("requests.headers_prepared"), attempt.req_headers));
+    if (sent === "http") {
+      blocks.push(group("wire_request", t("requests.headers_on_wire"), attempt.req_headers));
+    } else if (sent !== "websocket" || !trace?.ws_request.length) {
+      const status = sent === "not_sent" ? "requests.headers_not_sent"
+        : sent === "reused_websocket" ? "requests.headers_ws_reused"
+        : "requests.headers_unknown";
+      blocks.push(group("wire_request", t(trace?.ws_request.length ? "requests.headers_http_delivery" : "requests.headers_on_wire"), [], t(status)));
+    }
+    if (trace?.ws_request.length) {
+      blocks.push(group("ws_request", t("requests.headers_ws_request"), trace.ws_request));
+    }
+    if (trace?.ws_response.length) {
+      blocks.push(group("ws_response", t("requests.headers_ws_response"), trace.ws_response));
+    }
+    if (!attempt.upstream_ws && (sent !== "websocket" || !trace?.ws_response.length)) {
+      blocks.push(group("upstream_http", t("requests.headers_upstream_http"), attempt.res_headers));
+    }
+    if (attempt.stream_headers.length) {
+      blocks.push(group("stream", t(attempt.upstream_ws ? "requests.headers_ws_event" : "requests.headers_stream_event"), attempt.stream_headers));
+    }
+    const efforts: Pair[] = [];
+    if (full.effort) efforts.push([t("requests.effort_inbound"), full.effort]);
+    if (attempt.effort_sent) {
+      const confirmed = attempt.upstream_ws;
+      efforts.push([t(confirmed ? "requests.effort_outbound" : "requests.effort_prepared"), attempt.effort_sent]);
+    }
+    if (attempt.effort_reported) efforts.push([t("requests.effort_reported"), attempt.effort_reported]);
+    if (efforts.length) blocks.push(group("effort", t("requests.effort"), efforts));
+  }
+  const early = full.early_headers === true ? "requests.headers_early"
+    : full.early_headers === false ? "requests.headers_regular" : "requests.headers_early_unknown";
+  blocks.push(group("to_client", t("requests.headers_to_client"), full.sent_headers, t(early)));
+  return blocks;
 }
-const facts = (model: string | null, effort: string | null, protocol: string | null) => [[t("common.model"), model], [t("requests.effort"), effort], [t("common.api"), protocol && protocolPill(protocol as Protocol).text]].filter((one): one is [string, string] => !!one[1]);
-function changes(full: Full) {
-  const last = full.tries.at(-1);
-  const request = last && (full.req_headers.length || last.req_headers.length) ? compare([...facts(full.model, full.effort, full.protocol), ...full.req_headers], [...facts(last.model_sent || full.upstream_model, full.effort_sent, last.protocol ?? full.upstream_protocol), ...last.req_headers]) : [];
-  return [{ get title() { return t("requests.request"); }, get note() { return t("requests.to_upstream"); }, list: request }, { get title() { return t("requests.response"); }, get note() { return t("requests.to_client"); }, list: compare([...(last?.res_headers ?? []), ...(last?.stream_headers ?? [])], full.sent_headers) }];
+
+function HeaderGroup(props: { block: HeaderBlock; search: string }) {
+  const shown = () => props.block.list.filter(([name, value]) => (name + " " + value).toLowerCase().includes(props.search));
+  return (
+    <View class="overflow-hidden rounded-lg border border-border">
+      <View class="min-h-8 flex-row items-center gap-2 border-b border-line bg-head px-2.5">
+        <Label text={props.block.title} size="xs" strong />
+        <Label text={props.block.note ?? ""} size="xs" tone="muted" wrap grow />
+      </View>
+      <Each of={shown()} key={([name]) => name}>{(entry) => (
+        <View class="flex-row items-start gap-2 px-2.5 py-1">
+          <View class="w-40"><Label text={entry()[0]} size="xs" mono tone="muted" tip={entry()[0]} /></View>
+          <Label text={entry()[1]} size="xs" mono wrap grow />
+        </View>
+      )}</Each>
+      <If when={!shown().length && (props.block.list.length || !props.block.note)}>
+        <View class="p-2.5"><Label text={t(props.block.list.length ? "common.no_match" : "requests.no_record")} size="xs" tone="muted" /></View>
+      </If>
+    </View>
+  );
 }
-const asText = (blocks: ReturnType<typeof changes>) => blocks.map((block) => `# ${block.title} ${block.note}\n` + block.list.map((one) => (one.before === one.after ? `  ${one.name}: ${one.after}` : `${one.name}: ${one.before ?? ""} → ${one.after ?? ""}`)).join("\n")).join("\n\n");
+
+const asText = (blocks: HeaderBlock[]) => blocks.map(({ title, note, list }) =>
+  [title, note, ...list.map(([name, value]) => value ? name + ": " + value : name)].filter(Boolean).join("\n"),
+).join("\n\n");
 
 /** 点了关抽屉，只看和它一样的请求。 */
 const See = (props: { kind: Kind; value: string; name: string; children?: JSX.Element }) => <Tap label={t("requests.filter", { name: props.name })} onPress={() => { opened.set(null); change({ [props.kind]: props.value }); }}>{props.children}</Tap>;
@@ -53,6 +118,11 @@ export function Detail() {
   const full = signal<Full | null>(null);
   const failed = signal("");
   const find = signal("");
+  const headerAttempt = signal<string | null>(null);
+  const blocks = computed(() => {
+    const record = full();
+    return record ? headerGroups(record, headerAttempt()) : [];
+  });
   const places: Partial<Record<Part, ViewRef>> = {};
   const show = (part: Part) => setTimeout(() => places[part]?.reveal({ vertical: "start", animated: false }), 0);
   /** 进行中的库里还没有，只有在途表里这一行；编号结束前后不变。 */
@@ -74,7 +144,7 @@ export function Detail() {
     }
   };
   // 只跟 opened 走：load 里同步读到的别的信号不该让它重跑。
-  effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); if (now && !busy) void load(now.id, now.part, inflight() ? 6 : 0); }); });
+  effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); headerAttempt.set(null); if (now && !busy) void load(now.id, now.part, inflight() ? 6 : 0); }); });
   const row = (): Row | null => full() ?? merged().find((one) => one.id === opened()?.id) ?? inflight()?.row ?? null;
   const beside = (by: number) => { const at = rows().findIndex((one) => one.id === opened()?.id); return at < 0 ? undefined : rows()[at + by]; };
   const step = (by: number) => { const next = beside(by); if (next) open(next.id); };
@@ -106,8 +176,15 @@ export function Detail() {
       <If when={!full() && !failed() && !live()}><Label tone="muted" text={t("requests.detail_loading")} /></If>
       <If when={full()}>{(full) => (
         <>
-          <Section title={t("requests.headers")} ref={(view) => (places.head = view)} actions={<><SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class="w-44" /><CopyButton label={t("requests.copy_masked")} text={() => asText(changes(full()))} /></>}>
-            <Each of={changes(full())} key={(one) => one.title}>{(one) => <Changes title={one().title} note={one().note} list={one().list.filter((item) => `${item.name} ${item.before} ${item.after}`.toLowerCase().includes(find().toLowerCase()))} empty={one().list.length ? t("common.no_match") : t("requests.no_record")} />}</Each>
+          <Section title={t("requests.headers")} ref={(view) => (places.head = view)} actions={<>
+            <If when={full().tries.length > 1}>
+              <Select label={t("requests.header_attempt")} value={headerAttempt() ?? String(full().tries.at(-1)?.seq)} onChange={headerAttempt.set}
+                class="w-28" options={full().tries.map(({ seq }) => ({ value: String(seq), text: t("requests.attempt_n", { n: seq }) }))} />
+            </If>
+            <SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class="w-44" />
+            <CopyButton label={t("requests.copy_masked")} text={() => asText(blocks())} />
+          </>}>
+            <Each of={blocks()} key={(one) => one.id}>{(one) => <HeaderGroup block={one()} search={find().toLowerCase()} />}</Each>
           </Section>
           <Section title={t("requests.tries")} note={full().tries.length > 1 ? t("requests.tried_n", { n: full().tries.length }) : full().result === "ok" ? t("requests.first_try") : ""} ref={(view) => (places.tries = view)}>
             <Each of={full().tries} key={(one) => one.seq}>{(one) => {

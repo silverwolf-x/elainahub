@@ -93,6 +93,8 @@ struct Part<'a> {
     signature: Raw<'a>,
     #[serde(borrow, rename = "cache_control")]
     cache: Raw<'a>,
+    #[serde(borrow)]
+    content: Raw<'a>,
 }
 
 pub struct Span {
@@ -160,6 +162,7 @@ impl<'a> Reader<'a> {
             let line = line.trim_start();
             let begins = |prefix: &str| line.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix));
             begins("x-anthropic-billing-header:") || begins("You are Claude Code, Anthropic's official CLI")
+                || begins("You are Codex,") || begins("You are Codex.")
         });
         let start = raw.get().as_ptr() as usize - self.raw.as_ptr() as usize;
         let end = start + raw.get().len();
@@ -206,20 +209,34 @@ impl<'a> Reader<'a> {
     ) -> Result<(), serde_json::Error> {
         for (index, raw) in array(raw)?.into_iter().enumerate() {
             let part: Part<'a> = serde_json::from_str(raw.get())?;
+            let kind = if protocol == protocol::GEMINI { None } else { string(part.kind)? };
             let plain = match protocol {
                 protocol::GEMINI => part.signature.is_none() && part.thought.is_none_or(|value| value.get() != "true"),
-                protocol::RESPONSES => string(part.kind)?.as_deref() == Some("input_text"),
-                _ => string(part.kind)?.as_deref() == Some("text"),
+                protocol::RESPONSES => kind.as_deref() == Some("input_text"),
+                _ => kind.as_deref() == Some("text"),
             };
             if writable && plain {
                 self.add(at(index), part.text)?;
             }
-            if protocol == protocol::MESSAGES && part.cache.is_some() {
+            if protocol == protocol::MESSAGES
+                && (part.cache.is_some()
+                    || kind.as_deref() == Some("tool_result") && has_cache(part.content)?)
+            {
                 self.cached = self.fields.len();
             }
         }
         Ok(())
     }
+}
+
+fn has_cache(raw: Raw<'_>) -> Result<bool, serde_json::Error> {
+    for value in array(raw)? {
+        let part: Part<'_> = serde_json::from_str(value.get())?;
+        if part.cache.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn array<'a>(raw: Raw<'a>) -> Result<Vec<&'a RawValue>, serde_json::Error> {

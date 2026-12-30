@@ -1,0 +1,264 @@
+use bytes::Bytes;
+use hyper::HeaderMap;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use super::scan::{Scan, omit_member};
+use crate::accounts::oauth;
+use crate::said::Said;
+use crate::types::{AccountKind, Protocol};
+
+const TURN_METADATA: &str = "x-codex-turn-metadata";
+const INSTALLATION: &str = "x-codex-installation-id";
+const CLIENT_METADATA: &str = "client_metadata";
+const BILLING: &str = "x-anthropic-billing-header:";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Privacy {
+    strip_codex: bool,
+    strip_billing: bool,
+    strip_user: bool,
+    source: Protocol,
+}
+
+#[derive(Default)]
+pub(super) struct BodyCache(Option<Projection>);
+
+type Adapted = Option<(Bytes, Vec<&'static str>)>;
+
+struct Projection {
+    policy: Privacy,
+    input: Bytes,
+    output: Adapted,
+}
+
+impl Privacy {
+    pub(super) fn new(source: Protocol, target: Protocol, prefix: &str, account: AccountKind, moved: bool) -> Self {
+        let official = |kind| oauth::official(kind, target).is_some_and(|url| &*url == prefix);
+        let strip_codex = moved || !official(AccountKind::Codex)
+            || !matches!(account, AccountKind::Codex | AccountKind::ClientLogin);
+        let claude = official(AccountKind::Claude);
+        let strip_billing = !claude || !matches!(account, AccountKind::Claude | AccountKind::ClientLogin);
+        Self { source, strip_codex, strip_billing, strip_user: !claude }
+    }
+
+    pub(super) fn headers(self, headers: &mut HeaderMap) -> Vec<Box<str>> {
+        if !self.strip_codex {
+            return Vec::new();
+        }
+        [TURN_METADATA, INSTALLATION].into_iter()
+            .filter(|name| headers.remove(*name).is_some())
+            .map(Into::into)
+            .collect()
+    }
+
+    pub(super) fn needs_body(self, scan: &Scan, edited: bool) -> bool {
+        match self.source {
+            Protocol::Responses => self.strip_codex && (edited || scan.codex_metadata()),
+            Protocol::Messages => self.strip_billing && (edited || scan.billing_candidate())
+                || self.strip_user && (edited || scan.messages_user()),
+            _ => false,
+        }
+    }
+
+    pub(super) fn body(self, input: Bytes, cache: &mut BodyCache) -> Result<Adapted, Said> {
+        if let Some(saved) = &cache.0
+            && saved.policy == self && saved.input.as_ptr() == input.as_ptr() && saved.input.len() == input.len()
+        {
+            return Ok(saved.output.clone());
+        }
+        let output = self.project(&input)?;
+        cache.0 = Some(Projection { policy: self, input, output: output.clone() });
+        Ok(output)
+    }
+
+    fn project(self, raw: &[u8]) -> Result<Adapted, Said> {
+        match self.source {
+            Protocol::Responses if might_have(raw, CLIENT_METADATA) => {
+                let value: &RawValue = serde_json::from_slice(raw).map_err(|_| bad(CLIENT_METADATA))?;
+                omit_member(value.get().as_bytes(), CLIENT_METADATA)
+                    .map_err(|_| bad(CLIENT_METADATA))
+                    .map(|edit| edit.map(|bytes| (bytes.into(), vec![CLIENT_METADATA])))
+            }
+            Protocol::Messages => project_messages(raw, self.strip_billing, self.strip_user),
+            _ => Ok(None),
+        }
+    }
+}
+
+fn bad(field: &str) -> Said {
+    Said::new("error.private_metadata").with("field", field)
+}
+
+/// ASCII 键名和计费标记也可能用 JSON Unicode 转义。
+pub(super) fn might_have_billing(raw: &[u8]) -> bool {
+    memchr::memmem::find(raw, b"\\u").is_some()
+        || memchr::memchr2_iter(b'x', b'X', raw).any(|at| {
+            raw.get(at..at + BILLING.len()).is_some_and(|name| name.eq_ignore_ascii_case(BILLING.as_bytes()))
+        })
+}
+
+fn might_have(raw: &[u8], field: &str) -> bool {
+    memchr::memmem::find(raw, field.as_bytes()).is_some()
+        || memchr::memmem::find(raw, b"\\u").is_some()
+}
+
+#[derive(Deserialize)]
+struct Messages<'a> {
+    #[serde(borrow)]
+    system: Option<&'a RawValue>,
+    #[serde(borrow)]
+    metadata: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Metadata<'a> {
+    #[serde(borrow)]
+    user_id: Option<&'a RawValue>,
+}
+
+fn project_messages(raw: &[u8], strip_billing: bool, strip_user: bool) -> Result<Adapted, Said> {
+    let request: Messages<'_> = serde_json::from_slice(raw).map_err(|_| bad("system/metadata"))?;
+    let mut patches = Vec::new();
+    let mut losses = Vec::new();
+    if strip_billing
+        && let Some(system) = request.system.filter(|system| might_have_billing(system.get().as_bytes()))
+        && let Some((patch, cache_removed)) = without_billing(system)?
+    {
+        patches.push((system, patch));
+        losses.push("system.x-anthropic-billing-header");
+        if cache_removed {
+            losses.push("system[].cache_control");
+        }
+    }
+    if strip_user && let Some(metadata) = request.metadata
+        && let Some(patch) = without_private_user(metadata)?
+    {
+        patches.push((metadata, patch));
+        losses.push("metadata.user_id");
+    }
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    patches.sort_unstable_by_key(|(value, _)| value.get().as_ptr() as usize);
+    let mut body = Vec::with_capacity(raw.len());
+    let mut from = 0;
+    for (value, patch) in patches {
+        let at = value.get().as_ptr() as usize - raw.as_ptr() as usize;
+        body.extend_from_slice(&raw[from..at]);
+        body.extend_from_slice(&patch);
+        from = at + value.get().len();
+    }
+    body.extend_from_slice(&raw[from..]);
+    Ok(Some((body.into(), losses)))
+}
+
+fn without_private_user(metadata: &RawValue) -> Result<Option<Vec<u8>>, Said> {
+    let invalid = || bad("metadata.user_id");
+    let fields: Metadata<'_> = serde_json::from_str(metadata.get()).map_err(|_| invalid())?;
+    let Some(user) = fields.user_id else { return Ok(None) };
+    let text: String = serde_json::from_str(user.get()).map_err(|_| invalid())?;
+    let identifiers = ["device_id", "account_uuid", "account_id"];
+    let private = if text.trim_start().starts_with('{')
+        && (identifiers.iter().any(|key| text.contains(*key)) || text.contains("\\u"))
+    {
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+        identifiers.iter().any(|key| value.get(*key).is_some())
+    } else {
+        text.starts_with("user_") && (text.contains("_account_") || text.contains("_session_"))
+    };
+    if !private {
+        return Ok(None);
+    }
+    omit_member(metadata.get().as_bytes(), "user_id").map_err(|_| invalid())
+}
+
+#[derive(Deserialize)]
+struct TextBlock<'a> {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(borrow)]
+    text: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cache_control: Option<&'a RawValue>,
+}
+
+fn without_billing(system: &RawValue) -> Result<Option<(Vec<u8>, bool)>, Said> {
+    let invalid = || bad("system");
+    let mut cache_removed = false;
+    let patch = match system.get().as_bytes().first() {
+        Some(b'"') => {
+            let text: String = serde_json::from_str(system.get()).map_err(|_| invalid())?;
+            let Some(rest) = strip_billing(&text) else { return Ok(None) };
+            serde_json::to_vec(rest).map_err(|_| invalid())?
+        }
+        Some(b'[') => {
+            let blocks: Vec<&RawValue> = serde_json::from_str(system.get()).map_err(|_| invalid())?;
+            let mut kept = Vec::<&RawValue>::with_capacity(blocks.len());
+            let mut changed = false;
+            let mut replaced = Vec::new();
+            for block in blocks {
+                if !might_have_billing(block.get().as_bytes()) {
+                    kept.push(block);
+                    continue;
+                }
+                let fields: TextBlock<'_> = serde_json::from_str(block.get()).map_err(|_| invalid())?;
+                if fields.kind != "text" {
+                    kept.push(block);
+                    continue;
+                }
+                let Some(value) = fields.text else {
+                    kept.push(block);
+                    continue;
+                };
+                let text: String = serde_json::from_str(value.get()).map_err(|_| invalid())?;
+                let Some(rest) = strip_billing(&text) else {
+                    kept.push(block);
+                    continue;
+                };
+                changed = true;
+                if !rest.is_empty() {
+                    replaced.push((kept.len(), replace(block.get().as_bytes(), value, &serde_json::to_vec(rest).map_err(|_| invalid())?)));
+                } else {
+                    cache_removed |= fields.cache_control.is_some();
+                    continue;
+                }
+                kept.push(block);
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let mut array = vec![b'['];
+            let mut replaced = replaced.into_iter().peekable();
+            for (at, block) in kept.into_iter().enumerate() {
+                if at != 0 {
+                    array.push(b',');
+                }
+                if let Some((_, text)) = replaced.next_if(|(index, _)| *index == at) {
+                    array.extend(text);
+                } else {
+                    array.extend_from_slice(block.get().as_bytes());
+                }
+            }
+            array.push(b']');
+            array
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((patch, cache_removed)))
+}
+
+fn strip_billing(text: &str) -> Option<&str> {
+    let mut rest = text;
+    while let Some(line) = rest.trim_start().get(..BILLING.len())
+        && line.eq_ignore_ascii_case(BILLING)
+    {
+        rest = rest.trim_start().split_once('\n').map_or("", |(_, next)| next);
+    }
+    (rest.len() != text.len()).then_some(rest)
+}
+
+fn replace(input: &[u8], old: &RawValue, replacement: &[u8]) -> Vec<u8> {
+    let at = old.get().as_ptr() as usize - input.as_ptr() as usize;
+    [&input[..at], replacement, &input[at + old.get().len()..]].concat()
+}

@@ -1,4 +1,5 @@
 //! 请求正文和响应事件的扫描。只找需要的字段，不建 JSON 树。
+use std::borrow::Cow;
 use std::ops::Range;
 
 use elaina_plugin::{class, operation};
@@ -74,8 +75,8 @@ pub(crate) fn items(array: &[u8]) -> Vec<&[u8]> {
 
 /// 文字类字段最多看这么多字节。算会话和前缀都只用开头。
 const CAP: usize = 4096;
-/// 比它长的键不是我们要找的。
-const LONGEST_KEY: usize = 64;
+/// 隐私字段可能把每个字母都写成 \uNNNN。
+const LONGEST_KEY: usize = 6 * b"client_metadata".len();
 const MAX_DEPTH: usize = 8;
 
 /// 压缩请求里，最后一条用户消息或系统提示词的一段用它开头。只比开头：用户贴的日志里也可能有这句话。
@@ -177,6 +178,7 @@ enum Slot {
     UserId,
     Role,
     Metadata,
+    ClientMetadata,
     /// `previous_response_id`，只记有没有。
     Previous,
     /// 装着强度的对象。
@@ -203,6 +205,7 @@ impl Slot {
             (Slot::Root, b"top_p") => Slot::TopP,
             (Slot::Root, b"prompt_cache_key") => Slot::CacheKey,
             (Slot::Root, b"metadata") => Slot::Metadata,
+            (Slot::Root, b"client_metadata") => Slot::ClientMetadata,
             (Slot::Root, b"reasoning" | b"output_config") => Slot::Reasoning,
             (Slot::Root, b"generationConfig" | b"generation_config") => Slot::Generation,
             (Slot::Root, b"system" | b"instructions" | b"systemInstruction" | b"system_instruction") => Slot::System,
@@ -274,6 +277,9 @@ pub struct Scan {
     stream: bool,
     /// 正文续接上一次回复。
     continues: bool,
+    codex_metadata: bool,
+    billing_candidate: bool,
+    messages_user: bool,
     effort: Option<Box<str>>,
     tier: Option<Box<str>>,
     top_p: Option<f64>,
@@ -329,6 +335,18 @@ impl Scan {
     /// 最外层有不是 `null` 的 `previous_response_id`。
     pub fn continues(&self) -> bool {
         self.continues
+    }
+
+    pub(super) fn codex_metadata(&self) -> bool {
+        self.codex_metadata
+    }
+
+    pub(super) fn billing_candidate(&self) -> bool {
+        self.billing_candidate
+    }
+
+    pub(super) fn messages_user(&self) -> bool {
+        self.messages_user
     }
 
     /// 出错表示这个请求不能转发，返回给人看的原因。JSON 有别的毛病时静静停下，交给上游去说。
@@ -502,6 +520,8 @@ impl Scan {
         } else {
             parent.child(&self.text)
         };
+        self.codex_metadata |= self.slot == Slot::ClientMetadata;
+        self.messages_user |= self.slot == Slot::UserId;
         // 重复的强度或外层对象以最后一次为准，包括 null 和不含强度的对象。
         if matches!(self.slot, Slot::Effort | Slot::Reasoning | Slot::Generation) {
             self.effort = None;
@@ -540,6 +560,7 @@ impl Scan {
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
             Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
             Slot::System => {
+                self.billing_candidate |= self.text.len() == CAP || super::privacy::might_have_billing(&self.text);
                 self.told |= compacting(&self.text);
                 push_capped(&mut self.system, &self.text);
             }
@@ -633,6 +654,24 @@ pub fn session_header(headers: &HeaderMap) -> Option<&[u8]> {
     FIRST.iter().find_map(get).or_else(codex).or_else(|| OPENCODE.iter().find_map(get))
 }
 
+pub(super) fn cache_session(req: &RequestState) -> Option<Cow<'_, [u8]>> {
+    if req.class != class::SUBAGENT {
+        return session_header(&req.headers).map(Cow::Borrowed);
+    }
+    let headers = &req.headers;
+    let codex_thread = || {
+        headers.get("x-openai-subagent")?;
+        let metadata = headers.get("x-codex-turn-metadata")?.as_bytes();
+        member(metadata, "thread_id")?.strip_prefix(b"\"")?.strip_suffix(b"\"")
+    };
+    let child = headers.get("x-claude-code-agent-id").map(|value| value.as_bytes().trim_ascii())
+        .or_else(codex_thread)?;
+    let prefix = b"subagent:";
+    (!child.is_empty() && child.len() <= 64 - prefix.len()
+        && child.iter().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(byte)))
+        .then(|| Cow::Owned([prefix.as_slice(), child].concat()))
+}
+
 /// 正文还没收时就知道的事实。
 pub fn header_facts(headers: &HeaderMap, secrets: &Secrets) -> ReqFacts {
     match session_header(headers) {
@@ -674,6 +713,57 @@ pub fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
             return None;
         }
     }
+}
+
+/// 在已经验证过的 JSON 对象里删除指定成员，包括重复或转义的键。
+pub(super) fn omit_member(raw: &[u8], key: &str) -> Result<Option<Vec<u8>>, ()> {
+    let open = skip_ws(raw, 0);
+    if raw.get(open) != Some(&b'{') {
+        return Err(());
+    }
+    let mut at = skip_ws(raw, open + 1);
+    let mut removed = false;
+    let mut kept = Vec::new();
+    while raw.get(at) != Some(&b'}') {
+        if raw.get(at) != Some(&b'"') {
+            return Err(());
+        }
+        let end = string_end(raw, at).ok_or(())?;
+        let name = &raw[at + 1..end];
+        let matches = if name.contains(&b'\\') {
+            serde_json::from_slice::<String>(&raw[at..=end]).map_err(|_| ())? == key
+        } else {
+            name == key.as_bytes()
+        };
+        let colon = skip_ws(raw, end + 1);
+        if raw.get(colon) != Some(&b':') {
+            return Err(());
+        }
+        let stop = value_end(raw, skip_ws(raw, colon + 1)).ok_or(())?;
+        if matches {
+            removed = true;
+        } else {
+            kept.push(raw[at..stop].trim_ascii_end());
+        }
+        at = skip_ws(raw, stop);
+        match raw.get(at) {
+            Some(b',') => at = skip_ws(raw, at + 1),
+            Some(b'}') => break,
+            _ => return Err(()),
+        }
+    }
+    Ok(removed.then(|| {
+        let mut body = Vec::with_capacity(raw.len());
+        body.extend_from_slice(&raw[..=open]);
+        for (index, member) in kept.into_iter().enumerate() {
+            if index != 0 {
+                body.push(b',');
+            }
+            body.extend_from_slice(member);
+        }
+        body.extend_from_slice(&raw[at..]);
+        body
+    }))
 }
 
 /// 去掉 Responses 请求里带加密内容的推理条目，其余字节不动。没有可去的返回 `None`。

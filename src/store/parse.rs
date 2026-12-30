@@ -57,6 +57,7 @@ pub struct ParsedTry {
     pub res_headers: HeaderList,
     /// 流内事件带来的头。
     pub stream_headers: HeaderList,
+    pub header_trace: Option<crate::types::HeaderTrace>,
     pub turnstate_removed: bool,
     pub losses: Vec<Box<str>>,
 }
@@ -84,6 +85,7 @@ pub struct Parsed {
     pub req_headers: HeaderList,
     /// 发给客户端的头。
     pub res_headers: HeaderList,
+    pub early_headers: bool,
     /// 正文收完了。这时 `facts` 里没有的，就是客户端没有写。
     pub complete: bool,
     /// 客户端程序，取自 `user-agent`，去掉版本。
@@ -784,6 +786,11 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         req_headers: redact(&t.req_headers, &ctx.known),
         res_headers: redact(&t.res_headers, &ctx.known),
         stream_headers: redact_pairs(stream_headers, &ctx.known),
+        header_trace: Some(crate::types::HeaderTrace {
+            send: t.head_send,
+            ws_request: t.ws_head.as_ref().map_or_else(Vec::new, |(sent, _)| redact(sent, &ctx.known)),
+            ws_response: t.ws_head.as_ref().map_or_else(Vec::new, |(_, got)| redact(got, &ctx.known)),
+        }),
         turnstate_removed: t.turnstate_removed,
         losses: t.losses,
     };
@@ -891,6 +898,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
             known,
         ),
         res_headers: redact(&r.res_headers, known),
+        early_headers: r.early_headers,
         body_rules: r.body_rules.into_iter().map(|(seq, name)| (seq, short(&name))).collect(),
         skipped: r.skipped,
         error: error.map_or_else(String::new, |error| error.to_string()),
