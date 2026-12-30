@@ -107,7 +107,7 @@ pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> HeaderMap {
         if HOP_BY_HOP.contains(&n) || NOT_FORWARDED.contains(&n) || listed.iter().any(|l| l.eq_ignore_ascii_case(n)) {
             continue;
         }
-        if moved && matches!(n, TURN_STATE | "cookie") {
+        if moved && n == TURN_STATE {
             continue;
         }
         out.append(name.clone(), value.clone());

@@ -13,8 +13,8 @@ use elaina_plugin::{agent, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue,
-    LOCATION, RETRY_AFTER, SET_COOKIE,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+    LOCATION, RETRY_AFTER,
 };
 use hyper_util::client::legacy::connect::capture_connection;
 use hyper::http::response::Parts;
@@ -44,7 +44,6 @@ use crate::forward::{compact, ws};
 use crate::plugins::{BodyEdit, BodyStates, Opening};
 use crate::routing::route::{CLOSED, Pick, Queue, Route, Tried, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
-use crate::routing::sticky::Ownership;
 use crate::said::Said;
 use crate::server::{Body, coded_reply, json_reply};
 use crate::types::{
@@ -164,11 +163,7 @@ pub(crate) async fn forward(
     let mut clock = Clock { mark: start, spent: Duration::ZERO };
     let app = &engine.app;
     let plugins = &snapshot.plugins;
-    let Call { id, client, protocol, agent, method, path, query, mut headers, mut credentials, login, .. } = call;
-    for value in credentials.get_all(COOKIE) {
-        headers.append(COOKIE, value.clone());
-    }
-    credentials.remove(COOKIE);
+    let Call { id, client, protocol, agent, method, path, query, headers, credentials, login, .. } = call;
 
     let in_path = (protocol == Protocol::Gemini)
         .then(|| "/models/".len()..path.rfind(':').unwrap_or(path.len()))
@@ -993,7 +988,6 @@ impl Flow {
             req.login.hash(&mut route);
         }
         let route = route.finish().max(1);
-        let session = (req.facts.session_known && req.facts.session != 0).then_some(req.facts.session);
         if target != self.protocol {
             entry.losses = privacy::headers(&mut headers);
             translate_headers(&mut headers, target);
@@ -1101,19 +1095,15 @@ impl Flow {
         let sticky = app.pool.sticky();
         let bound_expiry = self.bound.as_ref().and_then(|bound| bound.until.map(|until| (until, bound.kind)));
         let send_by = self.progress_by.into_iter().chain(retry_by).chain(bound_expiry.map(|(until, _)| until)).min();
-        let other_session_owner = match before(send_by, app.pool.auth(&account)).await {
+        match before(send_by, app.pool.auth(&account)).await {
             Ok(Ok(auth)) => {
-                let other = session.is_some_and(|session| {
-                    sticky.claim(self.header_scope, Ownership::Session(session), route) != route
-                });
-                if moved || other {
+                if moved {
                     for name in WORKSPACE_HEADERS {
                         headers.remove(name);
                     }
                 }
                 self.version = auth.version;
                 auth.apply(target, &mut headers);
-                other
             }
             Ok(Err(e)) => {
                 let message: Said = e.into();
@@ -1140,7 +1130,7 @@ impl Flow {
                 self.log.end(outcome::ERROR, 12);
                 return Step::Reject(StatusCode::GATEWAY_TIMEOUT, Said::rule(12));
             }
-        };
+        }
         if self.progress_expired() {
             self.log.this().error = Some(Said::rule(12));
             self.log.end(outcome::ERROR, 12);
@@ -1155,7 +1145,6 @@ impl Flow {
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
         }
-        let req = &self.log.record().req;
         let mut identity = DefaultHasher::new();
         route.hash(&mut identity);
         if account.kind == AccountKind::ApiKey {
@@ -1170,21 +1159,8 @@ impl Flow {
             return Step::MissingReference(bound.kind);
         }
         self.identity = identity;
-        let client_cookie = req.headers.get_all(COOKIE);
-        let sent_cookie = headers.get_all(COOKIE);
-        if client_cookie.iter().next().is_some() && client_cookie.iter().eq(sent_cookie.iter())
-            && !sent_cookie.iter().flat_map(|value| {
-                value.as_bytes().split(|byte| *byte == b';').map(<[u8]>::trim_ascii)
-            }).all(|part| if other_session_owner {
-                sticky.owner(self.header_scope, Ownership::Cookie(part)) == Some(identity)
-            } else {
-                sticky.claim(self.header_scope, Ownership::Cookie(part), identity) == identity
-            })
-        {
-            headers.remove(COOKIE);
-        }
         if headers.get_all(TURN_STATE).iter().any(|value| {
-            moved || sticky.owner(self.header_scope, Ownership::Turn(value.as_bytes())) != Some(identity)
+            moved || sticky.owner(self.header_scope, value.as_bytes()) != Some(identity)
         }) {
             headers.remove(TURN_STATE);
         }
@@ -1315,7 +1291,7 @@ impl Flow {
             (url, proxy, &*req.client, session, self.identity).hash(&mut hasher);
             self.scope.hash(&mut hasher);
             let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
-                .chain(["chatgpt-account-id", "cookie", "openai-beta", "user-agent"]);
+                .chain(["chatgpt-account-id", "openai-beta", "user-agent"]);
             hash_headers(&parts.headers, names, &mut hasher);
             req.headers.get("session_id").hash(&mut hasher);
             req.headers.get("thread_id").hash(&mut hasher);
@@ -1564,14 +1540,7 @@ impl Flow {
         this.res_headers.clone_from(&head.headers);
         let sticky = self.engine.app.pool.sticky();
         for value in head.headers.get_all(TURN_STATE) {
-            sticky.issued(self.header_scope, Ownership::Turn(value.as_bytes()), self.identity);
-        }
-        for value in head.headers.get_all(SET_COOKIE) {
-            if let Some(cookie) = value.as_bytes().split(|byte| *byte == b';').next().map(<[u8]>::trim_ascii)
-                && cookie.contains(&b'=')
-            {
-                sticky.issued(self.header_scope, Ownership::Cookie(cookie), self.identity);
-            }
+            sticky.issued(self.header_scope, value.as_bytes(), self.identity);
         }
         if let Err(message) = self.log.upstream_headers(&head.headers, false) {
             return self.refuse(message);

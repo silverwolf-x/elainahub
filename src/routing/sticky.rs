@@ -1,6 +1,6 @@
 //! 粘性会话：记住每个会话上次成功用的账号，下次先用它。规则见 docs/plans/08-affinity.md。
 //!
-//! 粘性选路、会话及敏感请求头共用固定容量的表，每次查和记只看 8 格。
+//! 粘性选路和轮次状态归属共用固定容量的表，每次查和记只看 8 格。
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -11,8 +11,6 @@ use crate::types::RequestState;
 const SLOTS: usize = 16_384;
 /// 一个会话只会放在这么多个相邻的格子里。
 const REACH: usize = 8;
-const OWNERSHIP: u64 = 1 << 32;
-const FORGOTTEN: u64 = 1 << 33;
 
 #[derive(Default)]
 struct Slot {
@@ -28,26 +26,12 @@ impl Slot {
         (self.check.load(Relaxed) ^ owner ^ used, owner, used as u32)
     }
 
-    fn write(&self, key: u64, owner: u64, used: u32, ownership: bool) {
-        let previous = self.used.load(Relaxed);
-        let mut used = u64::from(used) | (previous & FORGOTTEN);
-        if previous & OWNERSHIP != 0 && self.read().0 != key {
-            used |= FORGOTTEN;
-        }
-        if ownership {
-            used |= OWNERSHIP;
-        }
+    fn write(&self, key: u64, owner: u64, used: u32) {
+        let used = u64::from(used);
         self.owner.store(owner, Relaxed);
         self.used.store(used, Relaxed);
         self.check.store(key ^ owner ^ used, Relaxed);
     }
-}
-
-#[derive(Hash)]
-pub(crate) enum Ownership<'a> {
-    Session(u64),
-    Cookie(&'a [u8]),
-    Turn(&'a [u8]),
 }
 
 pub(crate) struct Sticky {
@@ -92,11 +76,11 @@ impl Sticky {
         let Some(key) = self.key(req) else { return };
         let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = self.slot(key);
-        let (owner, old, used) = slot.read();
+        let (stored, old, used) = slot.read();
         let now = self.now();
         let account = u64::from(account);
-        if used == 0 || owner != key || old == account || used <= now.saturating_sub(took_ms / 1000) {
-            slot.write(key, account, now, false);
+        if used == 0 || stored != key || old == account || used <= now.saturating_sub(took_ms / 1000) {
+            slot.write(key, account, now);
         }
     }
 
@@ -114,37 +98,18 @@ impl Sticky {
         near(table, key).min_by_key(rank).expect("a nonempty probe range")
     }
 
-    pub(crate) fn owner(&self, scope: u64, value: Ownership<'_>) -> Option<u64> {
+    pub(crate) fn owner(&self, scope: u64, value: &[u8]) -> Option<u64> {
         let key = self.hasher.hash_one((1u8, scope, value));
         let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         self.get(key).map(|(owner, _)| owner)
     }
 
-    pub(crate) fn claim(&self, scope: u64, value: Ownership<'_>, owner: u64) -> u64 {
-        let key = self.hasher.hash_one((1u8, scope, value));
-        let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = self.slot(key);
-        let (stored, previous, used) = slot.read();
-        if stored == key && used != 0 {
-            if previous != owner {
-                return previous;
-            }
-        } else if near(self.table.get().expect("the probe table is initialized"), key)
-            .any(|slot| slot.used.load(Relaxed) & FORGOTTEN != 0)
-        {
-            // 这个值以前可能有归属，不能把它登记给新账号。
-            return 0;
-        }
-        slot.write(key, owner, self.now(), true);
-        owner
-    }
-
-    pub(crate) fn issued(&self, scope: u64, value: Ownership<'_>, owner: u64) {
+    pub(crate) fn issued(&self, scope: u64, value: &[u8], owner: u64) {
         let key = self.hasher.hash_one((1u8, scope, value));
         let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = self.slot(key);
         let (stored, previous, used) = slot.read();
         let owner = if stored == key && used != 0 && previous != owner { 0 } else { owner };
-        slot.write(key, owner, self.now(), true);
+        slot.write(key, owner, self.now());
     }
 }

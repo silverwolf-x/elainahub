@@ -350,8 +350,7 @@ fn failover_stream_usage_and_restart() {
         // 来历不明的状态第一次就不带。
         assert!(!seen[0].headers.contains("x-codex-turn-state"));
         assert!(!good.headers.contains("x-codex-turn-state"));
-        assert!(seen[..3].iter().all(|s| s.headers.contains("\"cookie\"")));
-        assert!(!good.headers.contains("\"cookie\""));
+        assert!(seen.iter().all(|s| !s.headers.contains("\"cookie\"")));
         assert!(good.headers.contains("context-1m"));
     }
 
@@ -501,7 +500,7 @@ fn failover_stream_usage_and_restart() {
         assert!(Instant::now() < deadline, "没有入账：{tried}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // 上游说了歇多久的账号，期间不再选它。换号时旧账号的状态和 Cookie 都不能转交。
+    // 限流期间绕开原账号，旧轮次状态只回给签发方。客户端 Cookie 从不发给上游。
     for name in ["limited", "spare"] {
         let mut one = channel(format!("{mock}/{name}/v1"));
         one["key"] = json!(format!("sk-{name}-fixture"));
@@ -514,7 +513,7 @@ fn failover_stream_usage_and_restart() {
     let isolation_key = isolation["key"].as_str().expect("second key");
     assert!(key != isolation_key, "两把下游密钥必须不同");
     let isolation_bearer = format!("Bearer {isolation_key}");
-    let send_limit = |authorization, input, state, expected: &[(&str, bool, bool)]| {
+    let send_limit = |authorization, input, state, expected: &[(&str, bool)]| {
         let before = seen.lock().expect("lock").len();
         let headers = [
             ("authorization", authorization),
@@ -528,24 +527,24 @@ fn failover_stream_usage_and_restart() {
         assert!(body.windows(b"response.completed".len()).any(|w| w == b"response.completed"), "{input}");
         let seen = seen.lock().expect("lock");
         assert_eq!(seen.len() - before, expected.len(), "{input}");
-        for (got, &(account, state, cookie)) in seen[before..].iter().zip(expected) {
+        for (got, &(account, state)) in seen[before..].iter().zip(expected) {
             assert_eq!(got.path, format!("/{account}/v1/responses"));
             assert!(got.headers.contains(&format!("sk-{account}-fixture")), "{input}: {account}");
             assert_eq!(got.headers.contains("x-codex-turn-state"), state, "{input}: {account}");
             assert_eq!(got.headers.contains(LIMITED_STATE), state, "{input}: {account}");
-            assert_eq!(got.headers.contains("\"cookie\""), cookie, "{input}: {account}");
-            assert_eq!(got.headers.contains(LIMITED_COOKIE), cookie, "{input}: {account}");
+            assert!(!got.headers.contains("\"cookie\""), "{input}: {account}");
+            assert!(!got.headers.contains(LIMITED_COOKIE), "{input}: {account}");
         }
     };
     // 两把下游密钥各自用同一个会话在 limited 上完成一轮。未知的 turn-state 仍要清除。
     for auth in [bearer.as_str(), isolation_bearer.as_str()] {
-        send_limit(auth, "seed", "unknown-turn-fixture", &[("limited", false, true)]);
-        send_limit(auth, "same-account", LIMITED_STATE, &[("limited", true, true)]);
+        send_limit(auth, "seed", "unknown-turn-fixture", &[("limited", false)]);
+        send_limit(auth, "same-account", LIMITED_STATE, &[("limited", true)]);
     }
-    send_limit(bearer.as_str(), "rate-limit", LIMITED_STATE, &[("limited", true, true), ("spare", false, false)]);
+    send_limit(bearer.as_str(), "rate-limit", LIMITED_STATE, &[("limited", true), ("spare", false)]);
     // 第二把密钥的上一轮仍在 limited，这次首选 spare，没有请求内重试可帮它删头。
-    send_limit(isolation_bearer.as_str(), "next-request", LIMITED_STATE, &[("spare", false, false)]);
-    send_limit(isolation_bearer.as_str(), "replay-after-switch", LIMITED_STATE, &[("spare", false, false)]);
+    send_limit(isolation_bearer.as_str(), "next-request", LIMITED_STATE, &[("spare", false)]);
+    send_limit(isolation_bearer.as_str(), "replay-after-switch", LIMITED_STATE, &[("spare", false)]);
     // 官方渠道没有模型列表时什么名字都接，别家的除外。
     let mut official = channel(format!("{mock}/official/v1"));
     official["channel"] = json!("anthropic");
