@@ -210,6 +210,7 @@ async function runDemo() {
       else { res.writeHead(400); res.end(); }
     });
   });
+  upstream.keepAliveTimeout = 120_000; // 让假上游晚于网关的 90 秒空闲连接回收，避免复用时遇到 504。
   let gateway;
   let draft;
   let exited;
