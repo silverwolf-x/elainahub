@@ -371,6 +371,7 @@ impl Interaction {
             "incomplete" => Some("incomplete"),
             _ => None,
         }
+    }
 
     /// 后台任务已经结束并且报了用量。返回要补给创建请求的用量；还在跑或没有用量时是 `None`。
     /// 等客户端动手的任务不算结束，它之后还会接着报。

@@ -1225,6 +1225,7 @@ impl Upstream {
                 Some(url) => flow.image(url, "")?,
                 None if flow.is_complete_body() => return Err("Chat image entry has no URL".to_owned()),
                 None => {}
+            }
         }
         for (at, call) in (0..).zip(message.list("tool_calls")) {
             let index = call.get("index").and_then(Node::as_u64).unwrap_or(at);
