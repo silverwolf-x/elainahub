@@ -1043,6 +1043,33 @@ fn carry_on_every_target(kit: &Kit) -> Check {
     let turn = kit.open((CHAT, CHAT), "gpt-5", false, &plain)?;
     same!(turn.raw.as_str(), plain.as_str());
 
+    let call = json!({"type":"tool_use","id":"c1","name":"run","input":{}});
+    let calls = next_turn(std::slice::from_ref(&call));
+    for model in ["deepseek-v4", "kimi-k3", "glm-5", "MiMo-V2", "MiniMax-M3"] {
+        let direct = kit.open((CHAT, CHAT), model, false, &plain)?;
+        same!(direct.sent["messages"][1]["reasoning_content"], json!(""));
+        let direct = kit.open((MESSAGES, MESSAGES), model, true, &calls)?;
+        same!(direct.sent["messages"][1]["content"][0], json!({"type":"thinking","thinking":""}));
+        let converted = kit.open((CHAT, MESSAGES), model, false, &plain)?;
+        same!(converted.sent["messages"][1]["content"][0], json!({"type":"thinking","thinking":""}));
+        let converted = kit.open((CHAT, RESPONSES), model, false, &plain)?;
+        same!(converted.sent["input"][1], json!({"type":"reasoning","summary":[]}));
+        let mut muted: Value = serde_json::from_str(&calls).unwrap();
+        muted["thinking"] = json!({"type":"disabled"});
+        let turn = kit.open((MESSAGES, CHAT), model, true, &muted.to_string())?;
+        holds!(!turn.raw.contains("reasoning_content"), "{}", turn.raw);
+        let turn = kit.open((MESSAGES, RESPONSES), model, true, &muted.to_string())?;
+        holds!(!turn.raw.contains("summary_text") && !turn.raw.contains(r#""type":"reasoning""#), "{}", turn.raw);
+        for seal in ["elaina:carry:", "elaina:gemini:secret"] {
+            let input = next_turn(&[json!({"type":"thinking","thinking":"original","signature":seal}),call.clone()]);
+            for target in [CHAT, MESSAGES, RESPONSES] {
+                let turn = kit.open((MESSAGES, target), model, true, &input)?;
+                same!(turn.raw.contains("original"), seal == "elaina:carry:");
+                holds!(!turn.raw.contains("secret"), "{}", turn.raw);
+            }
+        }
+    }
+
     // 转到 Responses：没有签名的历史思考按摘要发过去，不加密文。
     let history = json!({"model": "deepseek-v4", "messages": [
         {"role": "user", "content": "问"},
@@ -1069,6 +1096,12 @@ fn carry_on_every_target(kit: &Kit) -> Check {
     let sent = kit.open((RESPONSES, RESPONSES), "deepseek-v4", false, &marker)?.sent.clone();
     same!(sent["input"][1]["summary"][0]["text"], json!("想"));
     holds!(sent["input"][1].get("encrypted_content").is_none(), "{}", sent);
+    let mut off: Value = serde_json::from_str(&marker).unwrap();
+    off["reasoning"] = json!({"effort":"none"});
+    for (model, input) in [("gpt-5", marker), ("deepseek-v4", off.to_string())] {
+        let turn = kit.open((RESPONSES, RESPONSES), model, false, &input)?;
+        holds!(!turn.raw.contains("想") && !turn.raw.contains("elaina:carry:"), "{}", turn.raw);
+    }
     Ok(())
 }
 

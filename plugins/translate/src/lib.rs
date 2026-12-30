@@ -70,6 +70,7 @@ impl Settings {
 
 /// 一次请求转换要知道的事。
 struct Context<'c> {
+    history: carry::Policy,
     client: u8,
     /// 上游的模型名。
     model: &'c str,
@@ -608,6 +609,8 @@ impl Plugin for Translate {
         let model = view.model.text().unwrap_or_default();
         let model_lower = if client == upstream { String::new() } else { model.to_ascii_lowercase() };
         let mut context = Context {
+            history: carry::Policy::new(settings.reasoning_carry, &body, &quirks, model,
+                upstream == protocol::CHAT && quirks.str("vendor") == Some("mistral")),
             client,
             model,
             model_lower: &model_lower,
@@ -630,8 +633,8 @@ impl Plugin for Translate {
                 }
                 return Ok(Convert::Same(client));
             }
-            let Context { model, vendor, mut losses, .. } = context;
-            let clean = signature::scrub(body.raw, &body, client, model, &vendor, &mut losses);
+            let Context { model, vendor, history, mut losses, .. } = context;
+            let clean = signature::scrub(body.raw, &body, client, model, &vendor, history, &mut losses);
             out.bytes(clean.as_bytes());
             report(&mut losses, settings.loss_report, out);
             return Ok(Convert::Same(client));
@@ -653,6 +656,9 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
+        if request.reasoning.is_some_and(|r| r.off()) {
+            context.history = Default::default();
+        }
         if request.logprobs.is_some() && (context.stream || !logprobs::supported(client, upstream)) {
             return Err(logprobs::UNSUPPORTED.to_owned());
         }

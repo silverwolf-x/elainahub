@@ -363,10 +363,15 @@ fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
     }
 }
 
-fn write_message(list: &mut List<'_>, message: &Message<'_>, carries: bool, context: &mut Context<'_>) {
+fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
     let role = message.role.name();
     let kind = if message.role == Role::Assistant { "output_text" } else { "input_text" };
     let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Refusal(_) | Part::Media(_));
+    let calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
+    let pad = message.role == Role::Assistant && context.history.pad(calls);
+    if pad && !message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
+        list.item().push_str(r#"{"type":"reasoning","summary":[]}"#);
+    }
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
         match &group[0] {
@@ -392,9 +397,9 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, carries: bool, cont
                     }),
                     // 厂商要求回传历史思考，又没有本厂签名的推理：文字放回摘要，不加密文。
                     // 只有摘要的历史再转过去就不会丢；别的厂商没有密文照样丢。
-                    None if carries && context.settings.reasoning_carry => {
+                    None if context.history.plain => {
                         let text = carry::restored(group, &mut context.losses, Field::Thinking.path(context.client));
-                        if !text.is_empty() || message.parts.iter().any(|p| matches!(p, Part::Call(_))) {
+                        if !text.is_empty() || pad {
                             list.object(|o| {
                                 o.str("type", "reasoning");
                                 o.list("summary", |l| {
@@ -445,7 +450,6 @@ const MIN_OUTPUT: u64 = 16;
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let plain = models::openai_plain(context.model);
     let reasoner = models::openai_reasoner(context.model);
-    let carries = carry::wanted(context.quirks, context.model);
     json::object(out, |o| {
         o.str("model", context.model);
         if !request.system.is_empty() {
@@ -470,7 +474,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     });
                 });
             }
-            request.messages.iter().for_each(|m| write_message(l, m, carries, context));
+            request.messages.iter().for_each(|m| write_message(l, m, context));
         });
         if !request.tools.is_empty() || request.search.is_some() {
             if let Some(limit) = request.search.as_ref().and_then(|s| s.max_uses) {

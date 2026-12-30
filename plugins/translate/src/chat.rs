@@ -171,13 +171,10 @@ pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<Stri
     let drop_stream_options = mistral && context.quirk("stream_options") == Some(false);
     let messages = body.list("messages");
     let changed: Vec<Option<String>> = if mistral {
-        messages.iter().map(|item| mistral_message(item, context.settings.reasoning_carry)).collect()
-    } else if context.settings.reasoning_carry
-        && carry::wanted(context.quirks, context.model)
-        && !carry::muted(body)
-    {
+        messages.iter().map(|item| mistral_message(item, context.history.plain)).collect()
+    } else if context.history.plain {
         // 要求回传历史思考的厂商，同协议直通也按转发的写法补：带工具调用的回复要带，DeepSeek 每条回复都带。
-        let deepseek = context.model.to_ascii_lowercase().contains("deepseek");
+        let deepseek = context.history.pad(false);
         messages.iter().map(|message| reasoning_pad(message, deepseek)).collect()
     } else {
         Vec::new()
@@ -617,7 +614,7 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
     });
 }
 
-fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pad: bool, google: Option<bool>, context: &mut Context<'_>) {
+fn write_assistant(list: &mut List<'_>, message: &Message<'_>, google: Option<bool>, context: &mut Context<'_>) {
     let path = Field::Thinking.path(context.client);
     let keep = context.settings.signature;
     let has_calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
@@ -640,10 +637,10 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
     let details = (!kept.is_empty()).then(|| format!("[{}]", kept.join(",")));
     let mistral = context.vendor == "mistral";
     let mut reasoning = None;
-    if details.is_none() && (carries || mistral) && context.settings.reasoning_carry {
+    if details.is_none() && context.history.plain {
         let text = carry::restored(&message.parts, &mut context.losses, path);
         // Mistral 没有 reasoning_content，只有真有一段推理才写 thinking 块。
-        reasoning = (if mistral { !text.is_empty() } else { has_calls || !text.is_empty() }).then_some(text);
+        reasoning = (context.history.pad(has_calls) || !text.is_empty()).then_some(text);
     } else if details.is_none() && message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
         context.losses.add(path);
     }
@@ -659,9 +656,6 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
     });
     if text.is_empty() && refusal.is_none() && !has_calls && reasoning.is_none() && details.is_none() {
         return;
-    }
-    if reasoning.is_none() && details.is_none() && pad {
-        reasoning = Some(Default::default());
     }
     list.object(|o| {
         o.str("role", "assistant");
@@ -769,11 +763,6 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     let google = (context.vendor == signature::vendor_of(protocol::GEMINI) || name.contains("gemini"))
         .then(|| !context.gemini_budget());
     let reasoner = context.quirk("max_completion_tokens").unwrap_or(false) || models::openai_reasoner(context.model);
-    let carries = carry::wanted(context.quirks, context.model);
-    let pad = carries
-        && context.settings.reasoning_carry
-        && name.contains("deepseek")
-        && !request.reasoning.is_some_and(|r| r.off());
     json::object(out, |o| {
         o.str("model", context.model);
         o.list("messages", |l| {
@@ -786,7 +775,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             for message in &request.messages {
                 match message.role {
                     Role::User | Role::System | Role::Developer => write_user(l, message, context),
-                    Role::Assistant => write_assistant(l, message, carries, pad, google, context),
+                    Role::Assistant => write_assistant(l, message, google, context),
                 }
             }
         });
@@ -879,7 +868,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             } else {
                 context.lose(Field::Reasoning);
             }
-        } else if carries && !forced && !name.contains("minimax") && effort == Some(Effort::None) {
+        } else if effort == Some(Effort::None) && !forced && !name.contains("minimax") && carry::wanted(context.quirks, context.model) {
             // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {

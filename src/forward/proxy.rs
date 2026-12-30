@@ -2323,7 +2323,8 @@ impl Flow {
         let chat_adapter = same && target == Protocol::Chat && converter.as_ref().is_some_and(|c| c.id() == "translate");
         let chat_request = chat_adapter && op == operation::GENERATE && matches!(provider_id(channel), "bailian" | "mistral");
         // 同协议直通也要过插件：要求回传历史思考的厂商，缺思考字段的助手消息要补占位。
-        let carry_request = chat_adapter
+        let carry_request = same && matches!(target, Protocol::Chat | Protocol::Messages | Protocol::Responses)
+            && converter.as_ref().is_some_and(|c| c.id() == "translate")
             && forced.is_none()
             && op == operation::GENERATE
             && carries_reasoning(channel, model);
@@ -2354,7 +2355,7 @@ impl Flow {
                             return Err(Unsendable::Reject(StatusCode::PAYLOAD_TOO_LARGE,
                                 Said::new("attempt.body_too_large").with("mib", limit >> 20)));
                         }
-                        if chat_request || carry_request {
+                        if chat_request || chat_adapter && carry_request {
                             if let Some(effort) = conversion.effort.take() {
                                 let seq = self.log.this().seq;
                                 self.log.record().efforts.push((seq, Some(effort)));
