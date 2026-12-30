@@ -270,6 +270,9 @@ impl Writer {
                 Some(Ok(all)) => {
                     self.shared.report_plugins(all.errors);
                     if all.done > 0 {
+                        for account in all.accounts {
+                            self.shared.refresh_quota(db, account);
+                        }
                         // 发送失败只会是没有人订阅。
                         let _ = self.shared.live.send(None);
                     }

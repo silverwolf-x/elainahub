@@ -86,3 +86,10 @@ try {
 | `atlas-flex-billing` → `gpt-4.1` | `cost_state: "partial"` 显示费用不完整图标。 |
 
 长上下文和 DeepSeek 分时计价样例也会在实时请求中随机出现。点击列表或手机卡片上的计价标记可打开费用详情。
+
+| 账号窗口字段 | 账号表、抽屉和看板 |
+| --- | --- |
+| `quota_source: "estimate"`、`total_usd: 164` | 约 $164，悬停提示同时在别处使用会低估 |
+| `quota_source: "lower"`、`total_usd: 82` | ≥ $82 |
+| `quota_source: "borrowed"`、`total_usd: 164` | 约 $164，悬停说明参考同套餐账号 |
+| `quota_source: "pending"`，无金额 | 待估，窄格子里只写在悬停中 |

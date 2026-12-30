@@ -312,10 +312,12 @@ function Movable(props: { row: string; name: string; label: string; open?: boole
 }
 function Quota(props: { account?: Account; accounts?: Account[]; balance: JSX.Element; card?: boolean }) {
   const accounts = () => props.accounts ?? [];
+  /** 账号行，或只有一个能估额度的账号的渠道，用同一种写法。 */
+  const single = () => props.account ?? (accounts().length === 1 && accounts()[0].windows.some((w) => w.quota_source != null) ? accounts()[0] : undefined);
   const available = computed(() => windowsOf(accounts()));
   const visible = () => available().slice(0, props.card ? 3 : labels().length);
   return <View class="min-w-0 gap-0.5">
-    <If when={props.account} else={
+    <If when={single()} else={
       <If when={visible().length}>
         <View class="flex-row items-end" style={{ gap: span().gap }}>
           <Each of={visible()} key={(label) => label}>{(label) => <View class="min-w-0 flex-1"><Gauge accounts={accounts()} label={label()} named /></View>}</Each>

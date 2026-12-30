@@ -568,6 +568,7 @@ impl Gateway {
             notices.raise("warn", "last_used", Said::new("notice.last_used").with("detail", e.to_string()));
             Vec::new()
         }));
+        pool.attach_quota(store.clone());
         pool.keep_health(saved, {
             let store = store.clone();
             move |row| store.put_health(row)

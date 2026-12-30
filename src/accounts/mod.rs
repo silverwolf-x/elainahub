@@ -551,13 +551,22 @@ impl Account {
         (used, reset_ms)
     }
 
-    fn windows(&self, seen: Vec<QuotaWindow>, bad: u32, now_ms: i64) {
+    fn windows(&self, store: Option<&crate::store::Store>, seen: Vec<QuotaWindow>, bad: u32, now_ms: i64) {
         if seen.is_empty() && bad == 0 {
             return;
         }
+        let group = match &read(&self.live).secret {
+            Some(Secret::OAuth(t)) => Some(format!("{:?}:{}", self.kind, t.plan)),
+            _ => None,
+        };
         let mut state = self.state();
         state.bad_quota = state.bad_quota.saturating_add(bad);
         for window in seen {
+            if let (Some(store), Some(group)) = (store, &group)
+                && matches!(self.kind, AccountKind::Claude | AccountKind::Codex)
+            {
+                store.quota_reading(self.id, group, &window);
+            }
             match state.windows.iter_mut().find(|w| w.label == window.label) {
                 Some(old) => *old = window,
                 None => {
@@ -750,6 +759,7 @@ struct Core {
     wake: Notify,
     queues: Arc<Queues>,
     sticky: Arc<Sticky>,
+    quota_store: OnceLock<crate::store::Store>,
     /// 存一条要跨重启的冷却。
     save: OnceLock<Box<dyn Fn(HealthRow) + Send + Sync>>,
 }
@@ -788,6 +798,7 @@ impl Pool {
             wake: Notify::new(),
             queues: Arc::default(),
             sticky: Arc::default(),
+            quota_store: OnceLock::new(),
             save: OnceLock::new(),
         }))
     }
@@ -1118,7 +1129,7 @@ impl Pool {
             }
             match result {
                 Ok(windows) => {
-                    a.windows(windows, 0, now_ms());
+                    a.windows(self.0.quota_store.get(), windows, 0, now_ms());
                     if a.kind == AccountKind::Codex {
                         self.codex_extras(a, &client).await;
                     }
@@ -1192,7 +1203,7 @@ impl Pool {
             let (windows, bad) = quota::read(&reply.headers, now_ms());
             let accepted = reply.ok() || reply.status == 429;
             if accepted && !windows.is_empty() {
-                a.windows(windows, bad, now_ms());
+                a.windows(self.0.quota_store.get(), windows, bad, now_ms());
                 return Ok(None);
             }
             let refused = || {
@@ -1417,7 +1428,11 @@ impl Pool {
         }
         let now_ms = now_ms();
         let (windows, bad) = quota::read(headers, now_ms);
-        a.windows(windows, bad, now_ms);
+        a.windows(self.0.quota_store.get(), windows, bad, now_ms);
+    }
+
+    pub(crate) fn attach_quota(&self, store: crate::store::Store) {
+        self.0.quota_store.get_or_init(|| store);
     }
 
     /// 按编号直接取，O(这个渠道的账号数)。
@@ -1427,6 +1442,9 @@ impl Pool {
         let now_ms = now_ms();
         let mine = channel.accounts.iter().filter_map(|a| accounts.get(&a.id));
         let mut views: Vec<AccountView> = mine.map(|a| a.view(&gates, now_ms)).collect();
+        if let Some(store) = self.0.quota_store.get() {
+            store.quota_totals(&mut views);
+        }
         // 稳定排序，同优先级照配置里的先后。
         views.sort_by_key(|v| v.priority);
         views

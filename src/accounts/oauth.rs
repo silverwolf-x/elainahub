@@ -509,9 +509,13 @@ fn codex_windows(body: &Value) -> Vec<QuotaWindow> {
         let w = body.pointer(&format!("/rate_limit/{name}_window"))?;
         let reset = w["reset_at"].as_i64().and_then(quota::reset_ms);
         let reset = reset.or_else(|| Some(now_ms + w["reset_after_seconds"].as_i64()? * 1000));
+        let (used_percent, used_permille) = quota::usage(w["used_percent"].as_f64()?)?;
         Some(QuotaWindow {
+            total_usd: None,
             label: w["limit_window_seconds"].as_i64().and_then(|s| quota::label(s / 60)).unwrap_or_else(|| name.into()),
-            used_permille: quota::permille(w["used_percent"].as_f64()? / 100.0)?,
+            quota_source: None,
+            used_percent,
+            used_permille,
             reset_at_ms: reset.unwrap_or(0),
             seen_at_ms: now_ms,
         })
@@ -521,9 +525,13 @@ fn codex_windows(body: &Value) -> Vec<QuotaWindow> {
 
 fn claude_windows(body: &Value) -> Vec<QuotaWindow> {
     let window = |label: String, used: &Value, reset: &Value| {
+        let (used_percent, used_permille) = quota::usage(used.as_f64()?)?;
         Some(QuotaWindow {
+            total_usd: None,
             label,
-            used_permille: quota::permille(used.as_f64()? / 100.0)?,
+            quota_source: None,
+            used_percent,
+            used_permille,
             reset_at_ms: reset.as_str().and_then(crate::routing::rules::date_ms).unwrap_or(0),
             seen_at_ms: now_ms(),
         })

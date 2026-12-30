@@ -4,6 +4,7 @@
 
 mod clean;
 pub mod cost;
+mod estimate;
 pub(crate) mod ledger;
 pub(crate) mod mask;
 mod owed;
@@ -370,6 +371,7 @@ impl Drop for PausedReaders<'_> {
 }
 
 struct Shared {
+    estimates: Mutex<estimate::Totals>,
     dir: PathBuf,
     path: PathBuf,
     secrets: Arc<Secrets>,
@@ -463,6 +465,7 @@ impl Store {
     /// 只有起不了线程才失败。数据库打不开时照样返回，原因在 `storage()` 里，之后自动重试。
     pub fn open(dir: &Path, secrets: Arc<Secrets>) -> io::Result<Store> {
         let shared = Arc::new(Shared {
+            estimates: Mutex::default(),
             dir: dir.to_owned(),
             path: dir.join(FILE),
             secrets,
