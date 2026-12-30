@@ -212,7 +212,7 @@ impl Turn {
                     return Err("Protocol conversion exceeds 32 MiB of stream events".into());
                 }
                 let ai_sdk = self.client == aisdk::CLIENT;
-                if ai_sdk && name == "error" {
+                if self.upstream == protocol::CHAT && name == "error" {
                     let parsed = json::parse(data.trim_ascii());
                     let message = match &parsed {
                         Ok(node) => Cow::Borrowed(

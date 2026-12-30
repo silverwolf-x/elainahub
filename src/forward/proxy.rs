@@ -1717,6 +1717,10 @@ impl Flow {
                 let headers = answer.head.headers.clone();
                 let op = self.log.record().req.operation;
                 let status = rules::normalize(&error);
+                // 明确的 Chat 错误没有可分类的状态码，不按断流或未知路由换号重发。
+                if status == 0 && self.log.this().protocol == Protocol::Chat {
+                    self.no_replay = true;
+                }
                 let message = told(&mut self.log, &error, Said::new("attempt.stream_error"));
                 if self.rewritten || self.collect {
                     // 客户端等的是一段 JSON，不能给它事件流。

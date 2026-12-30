@@ -146,7 +146,17 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     if parts.method != Method::POST {
                         return Ok::<_, Infallible>(response);
                     }
-                    if path.starts_with("/slow/") {
+                    if path == "/errors/v1/chat/completions" {
+                        let ask: Value = serde_json::from_slice(&body).unwrap();
+                        let (mime, payload) = match ask["messages"][0]["content"].as_str().unwrap() {
+                            "object" => ("text/event-stream", "data: {\"object\":\"error\",\"message\":\"object rejected\"}\n\n"),
+                            "named" => ("text/event-stream", "event: error\ndata: {\"message\":\"named rejected\"}\n\n"),
+                            "detail" => ("application/json", r#"{"detail":[{"msg":"detail rejected"}]}"#),
+                            _ => ("application/json", r#"{"detail":"note","choices":[{"message":{"role":"assistant","content":"valid"},"finish_reason":"stop"}]}"#),
+                        };
+                        *response.body_mut() = Full::new(Bytes::from_static(payload.as_bytes()));
+                        response.headers_mut().insert("content-type", mime.parse().unwrap());
+                    } else if path.starts_with("/slow/") {
                         // 等测试把密钥换掉，再回显旧密钥（原样和转义过的）和客户端凭据。
                         gate[0].notify_one();
                         gate[1].notified().await;
@@ -976,6 +986,27 @@ fn failover_stream_usage_and_restart() {
     assert_eq!(failed_bill["seq"], 1);
     assert_eq!(failed_bill["state"], "unknown", "{detail}");
     assert_eq!(failed_bill.get("usd"), Some(&Value::Null), "{detail}");
+
+    // 第一帧就是明确错误，随后 EOF。直通与跨协议都不能误判成断流或空答重发。
+    let mut errors = channel(format!("{mock}/errors/v1"));
+    errors["key"] = json!("sk-errors-fixture");
+    errors["discovery"]["models"] = json!(["chat-error-model"]);
+    errors["discovery"]["endpoints"][0]["protocol"] = json!("chat");
+    api.admin(&gateway, "POST", "/api/upstreams", errors);
+    let chat = messages.replace("/messages", "/chat/completions");
+    for (kind, stream, url) in [("object", true, &chat), ("named", true, &chat), ("detail", false, &messages), ("valid", false, &chat)] {
+        let ask = json!({"model":"chat-error-model", "stream":stream, "max_tokens":32,
+            "messages":[{"role":"user","content":kind}]});
+        let (status, bytes) = api.send("POST", url, &[("authorization", bearer.as_str())], ask.to_string());
+        let text = String::from_utf8_lossy(&bytes);
+        if kind == "valid" {
+            assert_eq!(status, 200, "{text}");
+            assert!(text.contains("valid"), "{text}");
+        } else {
+            assert!(text.contains(&format!("{kind} rejected")), "{status}: {text}");
+        }
+    }
+    assert_eq!(seen.lock().unwrap().iter().filter(|s| s.path == "/errors/v1/chat/completions").count(), 4);
 
     gateway.shutdown();
     for secret in [CANARY, UNSEEN, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {

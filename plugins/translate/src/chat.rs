@@ -1040,11 +1040,13 @@ fn stop_text(stop: Stop) -> &'static str {
 pub const NO_ERROR_REASON: &str = "The upstream reported an error without a reason";
 
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
-    if let Some(error) = data.get("error") {
+    if let Some(error) = data.get("error").filter(|e| matches!(e.kind, Kind::Text(_) | Kind::Object(_))) {
         return Some(error_reason(data, error).unwrap_or(NO_ERROR_REASON));
     }
     // Mistral 和 FastAPI 的错误没有 `error` 键：object/type 写着 error，或者只有 detail。
-    let explicit = data.str("object") == Some("error") || data.str("type") == Some("error") || data.get("detail").is_some();
+    let detail_only = matches!(&data.kind, Kind::Object(fields) if fields.0.len() == 1)
+        && data.get("detail").is_some_and(|d| matches!(d.kind, Kind::Text(_) | Kind::List(_)));
+    let explicit = data.str("object") == Some("error") || data.str("type") == Some("error") || detail_only;
     if !explicit {
         return None;
     }

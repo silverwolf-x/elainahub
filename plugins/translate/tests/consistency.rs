@@ -76,6 +76,7 @@ extern "C" fn image_header(_: *const c_void, name: Str<'_>) -> Str<'static> {
 extern "C" fn no_headers(_: *const c_void, _: Visit, _: *mut c_void) {}
 
 struct Kit {
+    settings: Value,
     table: &'static VTable,
     plugin: This,
     about: About,
@@ -117,10 +118,14 @@ impl Kit {
         let mut sink = Sink::default();
         let plugin = (table.create)(&host, settings.to_string().as_str().into(), &out(&mut sink));
         assert!(!plugin.is_null(), "{}", sink.error);
-        Kit { table, plugin, about: About::default(), quirks: json!({}) }
+        Kit { settings: settings.clone(), table, plugin, about: About::default(), quirks: json!({}) }
     }
 
-    fn open(&self, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
+    fn open(&self, pair: (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
+        self.open_with(&self.quirks, pair, model, stream, body)
+    }
+
+    fn open_with(&self, quirks: &Value, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
         let request = RequestView {
             protocol: from,
             operation: 0,
@@ -138,7 +143,7 @@ impl Kit {
             headers: Headers { ctx: std::ptr::null(), get: image_header, each: no_headers },
             models: List::new(&[]),
         };
-        let quirks = self.quirks.to_string();
+        let quirks = quirks.to_string();
         let view = ConvertView {
             from,
             to,
@@ -1429,9 +1434,11 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
 }
 
 /// 22. Mistral：请求字段清理、思考块、停止原因、工具编号和 FastAPI 错误形状。
-fn mistral_channel(_kit: &Kit) -> Check {
-    let mut mistral = Kit::new(&json!({}));
-    mistral.quirks = json!({"vendor": "mistral", "stream_options": false});
+fn mistral_channel(kit: &Kit) -> Check {
+    let quirks = json!({"vendor": "mistral", "stream_options": false});
+    let mistral = |pair, model: &str, stream, body: &str| kit.open_with(&quirks, pair, model, stream, body);
+    let carry = kit.settings["reasoning_carry"] != false;
+    let report = kit.settings["loss_report"] != false;
 
     // 同协议：改名、删不认的键、贪心采样补 top_p，metadata 只留非空字符串。
     let body = json!({
@@ -1452,7 +1459,7 @@ fn mistral_channel(_kit: &Kit) -> Check {
         "stream_options": {"include_usage": true},
         "metadata": {"empty": "", "num": 1, "keep": "v"},
     });
-    let turn = mistral.open((CHAT, CHAT), "m", true, &body.to_string())?;
+    let turn = mistral((CHAT, CHAT), "m", true, &body.to_string())?;
     for gone in ["user", "store", "seed", "max_completion_tokens", "service_tier", "stream_options"] {
         holds!(turn.sent.get(gone).is_none(), "{gone} 还在：{}", turn.raw);
     }
@@ -1469,7 +1476,7 @@ fn mistral_channel(_kit: &Kit) -> Check {
         {"type": "thinking", "closed": true, "thinking": [{"type": "text", "text": "from text"}]},
         {"type": "text", "text": "plain"},
     ]);
-    same!(turn.sent["messages"][3]["content"], same_expected);
+    same!(turn.sent["messages"][3]["content"], if carry { same_expected } else { json!("plain") });
     holds!(turn.sent["messages"][3].get("reasoning_content").is_none(), "不带 reasoning_content");
 
     // 跨协议：developer 改 system，user 记入损失，贪心采样补 top_p，不发 service_tier。
@@ -1485,7 +1492,7 @@ fn mistral_channel(_kit: &Kit) -> Check {
             {"role": "user", "content": "hi"},
         ],
     });
-    let turn = mistral.open((MESSAGES, CHAT), "magistral-small-latest", true, &body.to_string())?;
+    let turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &body.to_string())?;
     same!(turn.sent["messages"][0]["role"], json!("system"));
     same!(turn.sent["max_tokens"], json!(64));
     same!(turn.sent["temperature"], json!(0));
@@ -1494,11 +1501,11 @@ fn mistral_channel(_kit: &Kit) -> Check {
         holds!(turn.sent.get(gone).is_none(), "{gone} 还在：{}", turn.raw);
     }
     for lost in ["metadata.user_id", "service_tier"] {
-        holds!(turn.losses.iter().any(|path| path.as_str() == lost), "{lost} 没记损失：{:?}", turn.losses);
+        same!(turn.losses.iter().any(|path| path.as_str() == lost), report);
     }
 
     // 上游的思考块几种写法都认，model_length 是截断。
-    let mut turn = mistral.open((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
+    let mut turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
     let seen = turn.play(&[
         chunk(&json!({"content": [
             {"type": "thinking", "thinking": ["raw ", {"text": "step"}, {"type": "text", "text": " typed"}]},
@@ -1523,26 +1530,24 @@ fn mistral_channel(_kit: &Kit) -> Check {
             {"role": "user", "content": "再答"},
         ],
     });
-    let next = mistral.open((MESSAGES, CHAT), "magistral-small-latest", true, &body.to_string())?;
+    let next = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &body.to_string())?;
     let round_expected = json!([
         {"type": "thinking", "closed": true, "thinking": [{"type": "text", "text": "raw step typed"}]},
         {"type": "text", "text": "答"},
     ]);
-    same!(next.sent["messages"][1]["content"], round_expected);
+    same!(next.sent["messages"][1]["content"], if carry { round_expected } else { json!("答") });
     holds!(next.sent["messages"][1].get("reasoning_content").is_none(), "不带 reasoning_content");
 
-    // 关掉推理回传时，思考只记损失，不写成块。
-    let mut without = Kit::new(&json!({"reasoning_carry": false}));
-    without.quirks = json!({"vendor": "mistral"});
-    let lost_turn = without.open((MESSAGES, CHAT), "magistral-small-latest", true, &body.to_string())?;
-    same!(lost_turn.sent["messages"][1]["content"], json!("答"));
-    holds!(
-        lost_turn.losses.iter().any(|path| path.as_str() == "messages[].content[].thinking"),
-        "{:?}", lost_turn.losses
-    );
+    if !carry {
+        same!(next.losses.iter().any(|path| path == "messages[].content[].thinking"), report);
+    }
+    let mut normal = mistral((MESSAGES, CHAT), "magistral-small-latest", false, &ask(MESSAGES))?;
+    let answer = normal.whole(&json!({"detail":"note", "choices":[{"finish_reason":"stop",
+        "message":{"role":"assistant","content":"valid"}}]}))?;
+    same!(answer["content"][0]["text"], json!("valid"));
 
     // 工具调用编号字符串 "null" 当缺失，两个调用各自生成编号不撞号。
-    let mut turn = mistral.open((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
+    let mut turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
     let seen = turn.play(&[
         chunk(&json!({"tool_calls": [{"index": 0, "id": "null", "type": "function",
             "function": {"name": "run", "arguments": "{}"}}]})),
@@ -1569,11 +1574,11 @@ fn mistral_channel(_kit: &Kit) -> Check {
         (json!({"detail": "Invalid API Key"}), "Invalid API Key"),
         (json!({"detail": [{"type": "value_error", "msg": "unknown model"}]}), "unknown model"),
     ] {
-        let mut turn = mistral.open((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
+        let mut turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
         let text = turn.event(event::SSE, "", &frame.to_string())?;
         holds!(text.contains(why), "{why} 没传给客户端：{text}");
     }
-    let mut turn = mistral.open((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
+    let mut turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
     let text = turn.event(event::SSE, "error", &json!({"message": "stray event"}).to_string())?;
     holds!(text.contains("stray event"), "名为 error 的事件要报原因：{text}");
     Ok(())
