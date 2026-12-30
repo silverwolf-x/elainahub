@@ -18,6 +18,7 @@ use crate::forward::proxy::generates;
 use crate::forward::scan::session_header;
 use crate::forward::session::jobs::ROLLBACK_WHY;
 use crate::plugins::Plugins;
+use crate::routing::rules;
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::{add_usage, cost};
@@ -1074,8 +1075,12 @@ pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
         .map(|values| Known::new(secrets, [&r.req.headers, &r.credentials]).with_values(values));
     let error_known = private_errors.as_ref().unwrap_or(known);
     let error_body = body(std::slice::from_ref(&r.error_body), error_known, MAX_ERROR_BODY);
-    let told = (!error_body.is_empty()).then(|| Said::new("error.detail").with("detail", error_body.as_str()));
-    let mut error = r.error.or(told).map(Value::from);
+    let told = || match rules::page(error_body.as_bytes()) {
+        // 网页读不懂，换成一句话。原文由“失败请求留存”插件留着，详情里能看。
+        true => rules::unsaid(r.status, error_body.as_bytes()),
+        false => Said::new("error.detail").with("detail", error_body.as_str()),
+    };
+    let mut error = r.error.or_else(|| (!error_body.is_empty()).then(told)).map(Value::from);
     if let Some(error) = &mut error {
         hide(error, error_known);
     }

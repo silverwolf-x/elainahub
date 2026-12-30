@@ -160,7 +160,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
-| 同请求重试 | 流式和非流式在交付有效内容前可重试。R10、R11、R17 确认未发出时最多恢复 60 秒。R18 永久跳过该地址，保留手上的空回复。可能已执行的暂态失败按单渠道次数限制，重发可能重复收费。HTTP 和完整 WebSocket 请求遵守同一规则。带绑定引用只试原账号并保留所需连接，遇到 R18 直接结束。跨协议付费联网搜索和原生扩展接口仅在确认未发出时可重试 | 本 PR 只读过代码 | #208，routing/rules.rs R10–18、R32、R50–52，forward/proxy.rs run、hold、fail |
+| 同请求重试 | 流式和非流式在交付有效内容前可重试。R10、R11、R17 确认未发出，或上游回 R50、502、503、520–523、529 时，最多恢复 5 分钟。R18 永久跳过该地址，保留手上的空回复。可能已执行的暂态失败按单渠道次数限制，重发可能重复收费。HTTP 和完整 WebSocket 请求遵守同一规则。带绑定引用只试原账号并保留所需连接，遇到 R18 直接结束。跨协议付费联网搜索和原生扩展接口仅在确认未发出时可重试 | 本 PR 只读过代码 | #208，routing/rules.rs R10–18、R32、R50–52，forward/proxy.rs run、hold、fail |
 | 跨协议付费联网搜索 | 转换器实际写入搜索工具时标记请求。发送前的 R14、建连失败和确认零写入仍可换路或重连。可能已发送后保留本次回复或错误，HTTP 状态、空回复、首事件超时及 WebSocket 关闭均不触发重发。例外是上游嫌正文不合规矩而拒绝（R41、R46、R47、R48），这时没有开始回答，改好正文再发或换候选。此类 WebSocket 请求发送全量。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)，convert_open、forward/proxy.rs、forward/upstream.rs Writes |
 | 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
@@ -337,12 +337,12 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 接收连接 | 与 sub2api 交给 HTTP 服务监听不同，Windows 传 -4096，其他系统传 4096，给突发握手留队列。客户端中止就接下一个，其他接受错误提示后等 50 ms，避免空转。拒收正文后最多同时续读 64 条，每条限 2 秒、64 MiB，让客户端读到错误 | 部分实测 | #116、#162，lib.rs bind、server.rs serve、forward/upload.rs drain。未注入句柄不足。对照 sub2api backend/internal/server/http.go:121 |
 | 线程和插件 | 用 Tokio 可用并行度，允许 TOKIO_WORKER_THREADS 指定；超过 256 KiB 的同步正文处理用 block_in_place，让其他任务继续运行。与 new-api 分任务读写流不同，不给每条流再建处理队列。插件钩子不统一加锁，SDK 要求 Plugin 可跨线程共享，每份转换状态只由独占引用修改 | 只读过代码 | #162，lib.rs Gateway::start、forward/proxy.rs apart、plugins/instance.rs call、plugins/mod.rs Conversion::event、sdk/src/lib.rs Plugin。未用测试版定线程数，手写 ABI 的 DLL 须遵守同一契约。对照 new-api relay/helper/stream_scanner.go:298 |
 | 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
-| 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，纯冷却最多等 60 秒。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
+| 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，限流冷却最多等 60 秒，地址故障和令牌刷新失败最多等 5 分钟。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
 | 登录直通额度 | 上游账号标识参与登录指纹，账号冷却按登录区分。客户端登录的额度窗口只供当前响应处理，网关不写入共享账号的额度 | 源码核对 | #193，`accounts/client_login.rs`、`accounts/mod.rs`、`forward/relay.rs` |
 | 账号限额查询 | 全局最多 4 个。定时任务跳过已排队或正在查询的账号，同一账号等待期间查到的结果直接复用。更换凭据后旧查询不能覆盖新状态和横幅 | 只读过代码 | src/accounts/mod.rs usage_due、limits、checked，src/tasks.rs watch_usage |
 | 账号排队保活 | 提前回应保留原排位和请求任务，客户端断开时随响应体释放。等上游头、等内容及重试期间沿用同一条保活路径。生成请求的正文规则按所选渠道、协议与模型执行，改写后的正文可能被本地校验拒绝。绑定引用也可能在排队或鉴权时失效。这两类请求保留最终 HTTP 错误状态，等候期间不提前提交响应头。带元数据且可提前回应的请求先校验外层正文 | 源码核对 | #190、#208，forward/proxy.rs forward、run、choose、attempt、edit_body、missing_reference，server.rs Body::Waiting |
 | 连上游 | 按代理和访问权限分池，按目标去重预热；HTTP/1 每主机空闲位从 16 增至 64，覆盖 50 并发，跟随 AxonHub 在 90 秒回收。按物理连接识别复用，结束后限量读尾部，减少新建 TCP 和临时端口耗尽 | 部分实测 | #157，lib.rs warm、forward/upstream.rs pooled、pick、reused。5503 次请求的业务 TCP 从 129 条降至 50 条；第 7 节两版日志中上游 10048 从 433 次降至 0 次，未单独验证各措施的贡献。对照 AxonHub llm/httpclient/client.go:76 |
-| 重试和冷却 | 暂态失败后原候选默认再发 2 次，默认等 1000 毫秒，设为 0 时通常等 1 毫秒。确认未发出时，恢复轮选及超出单渠道次数的原候选重试每轮至少等 1000 毫秒，恢复最多 60 秒。R18 沿用 R10 的地址冷却，当前请求的后续轮次跳过该地址。首内容绝对期限、开始发送次数、取消和关机仍可终止重试 | 本 PR 只读过代码 | #208，forward/proxy.rs run、fail，routing/route.rs Tried、Route::pick。单渠道默认值和固定延迟取自 AxonHub |
+| 重试和冷却 | 暂态失败后原候选默认再发 2 次，默认等 1000 毫秒，设为 0 时通常等 1 毫秒。确认未发出时，恢复轮选及超出单渠道次数的原候选重试每轮至少等 1000 毫秒，恢复最多 5 分钟。出故障的地址没有别家可换时每 5 秒只放一个请求试探，成功后全部放行。5xx 的 `Retry-After` 不作冷却依据。R18 沿用 R10 的地址冷却，当前请求的后续轮次跳过该地址。首内容绝对期限、开始发送次数、取消和关机仍可终止重试 | 本 PR 只读过代码 | #208，forward/proxy.rs run、fail，routing/route.rs Tried、Route::pick。单渠道默认值和固定延迟取自 AxonHub |
 | 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |
 | 日志和费用落盘 | 队列限 4096 条、32 MiB，SQLite 写线程每批最多 256 条，正常写完非满批后等 10 ms。为避免转发等待磁盘，超字节预算先去正文再去头，明细放不下就折入小时汇总。与 sub2api 默认满队列后同步执行不同 | 只读过代码 | #46，store/mod.rs Queue::push、fold、store/writer.rs run、flush、leave。退出时仍未写入的明细和汇总可能丢失，未保存条数不能还原内容。对照 sub2api backend/internal/service/usage_record_worker_pool.go:178 |
 | 日志查询连接 | 两条只读连接共用等待，先空出的连接可被借用。等待和执行共用 5 秒截止时间，排队超时和 SQLite 中断均返回 `timeout`。合计超过 1 秒只记录等待和执行耗时。同步磁盘调用返回后才能补判是否超时 | 只读过代码 | #201，store/mod.rs Store::read、Store::close，store/sqlite.rs Db::bounded_until，store/writer.rs close_idle、Writer::connect |
