@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{hidden, sites};
+use super::{hidden, sites, upstreams};
 use crate::accounts::{key_tail, official_anthropic};
 use crate::channels::discover;
 use crate::config::{Channel, Role};
