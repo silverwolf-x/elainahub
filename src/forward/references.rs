@@ -59,6 +59,7 @@ pub(crate) struct Owner {
     prefix: Arc<str>,
     protocol: Protocol,
     login: u64,
+    pub(super) identity: u64,
     pub(super) socket: Option<ws::Binding>,
     pub(super) session: Option<Arc<Session>>,
 }
@@ -84,6 +85,7 @@ impl Owner {
             prefix: prefix.clone(),
             protocol,
             login: if account.kind == AccountKind::ClientLogin { login } else { 0 },
+            identity: 0,
             socket: None,
             session: None,
         }
@@ -102,7 +104,7 @@ impl Owner {
 
     fn same_route(&self, other: &Self) -> bool {
         self.account.ptr_eq(&other.account) && self.prefix == other.prefix && self.protocol == other.protocol
-            && self.login == other.login
+            && self.login == other.login && self.identity == other.identity
     }
 
     fn same_binding(&self, other: &Self) -> bool {

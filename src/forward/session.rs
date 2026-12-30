@@ -159,7 +159,7 @@ async fn prepare(
         None if previous.is_some() => previous.expect("known session").prefix.clone(),
         _ => pick.prefix.clone(),
     };
-    let (mut headers, _) = outgoing_headers(&log.record().req.headers, true);
+    let mut headers = outgoing_headers(&log.record().req.headers, true);
     auth.apply(call.protocol, &mut headers);
     let losses = privacy::headers(&mut headers);
     let authorization = authorization_scope(&headers);
@@ -222,7 +222,6 @@ async fn prepare(
         events: Vec::new(),
         interaction: None,
         partial: false,
-        turnstate_removed: false,
         losses,
         upstream_ws: false,
         ws_conn: 0,

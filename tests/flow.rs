@@ -52,6 +52,8 @@ const KEEPALIVE: &str = "data: {\"type\":\"keepalive\"}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
 const NOTE: &str = "plain-note";
+const LIMITED_STATE: &str = "turn-limited-fixture";
+const LIMITED_COOKIE: &str = "sid=limited-fixture";
 const SECRET_NAMES: [&str; 30] = [
     "authorization",
     "proxy-authorization",
@@ -134,13 +136,23 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     } else if path.starts_with("/moved/") {
                         *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
-                    } else if path.starts_with("/limited/") {
+                    } else if path.starts_with("/limited/") && body.windows(12).any(|w| w == br#""rate-limit""#) {
                         *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
                         response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
                     } else if path.ends_with("/responses/compact") {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                     } else if path == "/early-answer/v1/responses" {
                         *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if matches!(path.as_str(), "/limited/v1/responses" | "/spare/v1/responses") {
+                        let id = if path.starts_with("/limited/") {
+                            response.headers_mut().insert("x-codex-turn-state", LIMITED_STATE.parse().expect("header"));
+                            response.headers_mut().insert("set-cookie", LIMITED_COOKIE.parse().expect("header"));
+                            "resp_limited"
+                        } else {
+                            "resp_spare"
+                        };
+                        *response.body_mut() = Full::new(Bytes::from(ANSWER.replace("resp_answer", id)));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.ends_with("/responses") {
                         // 不会压缩的上游当成普通对话回答。
@@ -335,9 +347,10 @@ fn failover_stream_usage_and_restart() {
         for login in ["chatgpt-account-id", "oauth-"] {
             assert!(!seen.iter().any(|s| s.headers.contains(login)), "{login}");
         }
-        // 编译进了 turnstate，来历不明的状态第一次就不带。
-        assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "turnstate")));
+        // 来历不明的状态第一次就不带。
+        assert!(!seen[0].headers.contains("x-codex-turn-state"));
         assert!(!good.headers.contains("x-codex-turn-state"));
+        assert!(seen.iter().all(|s| !s.headers.contains("\"cookie\"")));
         assert!(good.headers.contains("context-1m"));
     }
 
@@ -487,19 +500,51 @@ fn failover_stream_usage_and_restart() {
         assert!(Instant::now() < deadline, "没有入账：{tried}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // 上游说了歇多久的账号，期间不再选它。
+    // 限流期间绕开原账号，旧轮次状态只回给签发方。客户端 Cookie 从不发给上游。
     for name in ["limited", "spare"] {
         let mut one = channel(format!("{mock}/{name}/v1"));
+        one["key"] = json!(format!("sk-{name}-fixture"));
         one["discovery"]["models"] = json!(["limit-model"]);
+        one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
         api.admin(&gateway, "POST", "/api/upstreams", one);
     }
-    let before = seen.lock().expect("lock").len();
-    for _ in 0..2 {
-        let ask = r#"{"model":"limit-model","stream":true}"#;
-        assert_eq!(api.send("POST", &messages, &headers, ask.into()).0, 200);
+    api.admin(&gateway, "POST", "/api/clients", json!({"id": "isolation", "models": ["limit-model"]}));
+    let isolation = api.admin(&gateway, "GET", "/api/clients/isolation/key", json!(null));
+    let isolation_key = isolation["key"].as_str().expect("second key");
+    assert!(key != isolation_key, "两把下游密钥必须不同");
+    let isolation_bearer = format!("Bearer {isolation_key}");
+    let send_limit = |authorization, input, state, expected: &[(&str, bool)]| {
+        let before = seen.lock().expect("lock").len();
+        let headers = [
+            ("authorization", authorization),
+            ("session_id", "account-isolation"),
+            ("x-codex-turn-state", state),
+            ("cookie", LIMITED_COOKIE),
+        ];
+        let ask = json!({"model": "limit-model", "input": input, "stream": true});
+        let (status, body) = api.send("POST", &responses, &headers, ask.to_string());
+        assert_eq!(status, 200, "{input}");
+        assert!(body.windows(b"response.completed".len()).any(|w| w == b"response.completed"), "{input}");
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, expected.len(), "{input}");
+        for (got, &(account, state)) in seen[before..].iter().zip(expected) {
+            assert_eq!(got.path, format!("/{account}/v1/responses"));
+            assert!(got.headers.contains(&format!("sk-{account}-fixture")), "{input}: {account}");
+            assert_eq!(got.headers.contains("x-codex-turn-state"), state, "{input}: {account}");
+            assert_eq!(got.headers.contains(LIMITED_STATE), state, "{input}: {account}");
+            assert!(!got.headers.contains("\"cookie\""), "{input}: {account}");
+            assert!(!got.headers.contains(LIMITED_COOKIE), "{input}: {account}");
+        }
+    };
+    // 两把下游密钥各自用同一个会话在 limited 上完成一轮。未知的 turn-state 仍要清除。
+    for auth in [bearer.as_str(), isolation_bearer.as_str()] {
+        send_limit(auth, "seed", "unknown-turn-fixture", &[("limited", false)]);
+        send_limit(auth, "same-account", LIMITED_STATE, &[("limited", true)]);
     }
-    let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
-    assert_eq!(paths, ["/limited/v1/messages", "/spare/v1/messages", "/spare/v1/messages"]);
+    send_limit(bearer.as_str(), "rate-limit", LIMITED_STATE, &[("limited", true), ("spare", false)]);
+    // 第二把密钥的上一轮仍在 limited，这次首选 spare，没有请求内重试可帮它删头。
+    send_limit(isolation_bearer.as_str(), "next-request", LIMITED_STATE, &[("spare", false)]);
+    send_limit(isolation_bearer.as_str(), "replay-after-switch", LIMITED_STATE, &[("spare", false)]);
     // 官方渠道没有模型列表时什么名字都接，别家的除外。
     let mut official = channel(format!("{mock}/official/v1"));
     official["channel"] = json!("anthropic");

@@ -55,6 +55,18 @@ use crate::{App, Snapshot, admin, now_ms};
 const BLOCKING_BODY: usize = 256 * 1024;
 const UNSENT_RETRY_WINDOW: Duration = Duration::from_secs(60);
 const MIN_RECOVERY_DELAY: Duration = Duration::from_secs(1);
+const AUTH_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
+const WORKSPACE_HEADERS: [&str; 3] = ["openai-organization", "openai-project", "x-goog-user-project"];
+fn hash_headers(headers: &HeaderMap, names: impl IntoIterator<Item = &'static str>, hasher: &mut impl Hasher) {
+    for name in names {
+        let values = headers.get_all(name);
+        values.iter().count().hash(hasher);
+        for value in values {
+            value.as_bytes().hash(hasher);
+        }
+    }
+}
+
 fn deadline(start: Instant, timeout: Duration) -> Option<Instant> {
     (!timeout.is_zero()).then(|| start + timeout)
 }
@@ -419,6 +431,8 @@ pub(crate) async fn forward(
         sent_at: start,
         progress_by,
         first: None,
+        header_scope: app.secrets.fingerprint(client.key.as_bytes()),
+        identity: 0,
         renewed: false,
         version: 0,
         left,
@@ -701,6 +715,8 @@ struct Flow {
     sent_at: Instant,
     progress_by: Option<Instant>,
     first: Option<u32>,
+    header_scope: u64,
+    identity: u64,
     renewed: bool,
     version: u32,
     left: Option<Duration>,
@@ -948,7 +964,6 @@ impl Flow {
             events: Vec::new(),
             interaction: None,
             partial: false,
-            turnstate_removed: false,
             losses: Vec::new(),
             upstream_ws: false,
             ws_conn: 0,
@@ -965,17 +980,21 @@ impl Flow {
             && (target != self.protocol || req.agent != agent::CODEX))
             .then(|| discover::preset("codex").map(|p| &p.forced))
             .flatten();
-        let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
+        let moved = first != account.id;
+        let mut headers = outgoing_headers(&req.headers, moved);
+        let mut route = DefaultHasher::new();
+        (account.generation, &pick.prefix, target).hash(&mut route);
+        if account.kind == AccountKind::ClientLogin {
+            req.login.hash(&mut route);
+        }
+        let route = route.finish().max(1);
         if target != self.protocol {
             entry.losses = privacy::headers(&mut headers);
             translate_headers(&mut headers, target);
         }
         let attempt =
             AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
-        let carried = headers.contains_key(TURN_STATE);
         let allowed = plugins.outbound(&attempt, &mut headers);
-        // 第一次尝试时由插件删：客户端带来的状态不是这个账号签发的。
-        entry.turnstate_removed = turnstate_removed || carried && !headers.contains_key(TURN_STATE);
         let prefix = pick.prefix.clone();
         self.log.begin(pick, entry);
         if let Err(message) = allowed {
@@ -1073,10 +1092,16 @@ impl Flow {
         }
 
         let app = &self.engine.app;
+        let sticky = app.pool.sticky();
         let bound_expiry = self.bound.as_ref().and_then(|bound| bound.until.map(|until| (until, bound.kind)));
         let send_by = self.progress_by.into_iter().chain(retry_by).chain(bound_expiry.map(|(until, _)| until)).min();
         match before(send_by, app.pool.auth(&account)).await {
             Ok(Ok(auth)) => {
+                if moved {
+                    for name in WORKSPACE_HEADERS {
+                        headers.remove(name);
+                    }
+                }
                 self.version = auth.version;
                 auth.apply(target, &mut headers);
             }
@@ -1119,6 +1144,25 @@ impl Flow {
         }
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
+        }
+        let mut identity = DefaultHasher::new();
+        route.hash(&mut identity);
+        if account.kind == AccountKind::ApiKey {
+            hash_headers(&headers, AUTH_HEADERS, &mut identity);
+        }
+        hash_headers(&headers, ["chatgpt-account-id"].into_iter().chain(WORKSPACE_HEADERS), &mut identity);
+        let identity = identity.finish().max(1);
+        if let Some(bound) = &self.bound
+            && bound.owner.identity != 0 && bound.owner.identity != identity
+        {
+            self.log.end(outcome::ERROR, 1);
+            return Step::MissingReference(bound.kind);
+        }
+        self.identity = identity;
+        if headers.get_all(TURN_STATE).iter().any(|value| {
+            moved || sticky.owner(self.header_scope, value.as_bytes()) != Some(identity)
+        }) {
+            headers.remove(TURN_STATE);
         }
         let removed = privacy::headers(&mut headers);
         self.log.this().losses.extend(removed);
@@ -1244,20 +1288,17 @@ impl Flow {
         // 每轮都变的头不进键，否则永远复用不上。换凭据、改代理会换键，旧连接空闲到期关掉。
         let key = (session != 0).then(|| {
             let mut hasher = DefaultHasher::new();
-            (url, proxy, &*req.client, session).hash(&mut hasher);
+            (url, proxy, &*req.client, session, self.identity).hash(&mut hasher);
             self.scope.hash(&mut hasher);
-            let names = [
-                "authorization",
-                "chatgpt-account-id",
-                "openai-organization",
-                "openai-project",
-                "openai-beta",
-                "user-agent",
-            ];
-            for name in names {
-                parts.headers.get(name).hash(&mut hasher);
-            }
+            let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
+                .chain(["chatgpt-account-id", "openai-beta", "user-agent"]);
+            hash_headers(&parts.headers, names, &mut hasher);
             req.headers.get("session_id").hash(&mut hasher);
+            req.headers.get("thread_id").hash(&mut hasher);
+            req.headers.get("thread-id").hash(&mut hasher);
+            req.headers.get("x-codex-turn-metadata")
+                .and_then(|metadata| scan::member(metadata.as_bytes(), "thread_id"))
+                .hash(&mut hasher);
             (account, hasher.finish())
         });
         // 101 的头属于整条连接，复用时是旧的，不带。
@@ -1497,6 +1538,10 @@ impl Flow {
         let this = self.log.this();
         this.status = status;
         this.res_headers.clone_from(&head.headers);
+        let sticky = self.engine.app.pool.sticky();
+        for value in head.headers.get_all(TURN_STATE) {
+            sticky.issued(self.header_scope, value.as_bytes(), self.identity);
+        }
         if let Err(message) = self.log.upstream_headers(&head.headers, false) {
             return self.refuse(message);
         }
@@ -1545,6 +1590,9 @@ impl Flow {
 
         if let Some(scope) = self.scope {
             answer.publish = self.log.publisher(self.engine.references.clone(), scope, binding);
+            if let Some(publish) = &mut answer.publish {
+                publish.owner.identity = self.identity;
+            }
         }
         self.clock.pause();
         let held = self.hold(&mut answer).await;
