@@ -540,7 +540,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     moved.tries.push(Try { seq: 3, ..last });
     records.push(moved);
     let store = Store::open(&dir, secrets.clone()).expect("store");
-    store.configure(StorageConfig::default(), rules, plugins.clone());
+    store.configure(StorageConfig::default(), Default::default(), plugins.clone());
     let count = records.len();
     let held = records.remove(4);
     let id = held.req.id;
