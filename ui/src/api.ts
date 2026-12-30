@@ -62,8 +62,8 @@ export async function redeem(ticket: string) {
   await keep((await call<{ token: string }>("POST", "session", { ticket })).token);
 }
 /** 登录前问网关：能不能由它打开浏览器，是不是本机，界面用什么语言。 */
-export interface Session { tray: boolean; local: boolean; language: string; version: string }
-export const getSession = () => call<Session>("GET", "session", undefined, "").then((got) => (sawVersion(got.version), got));
+export interface Session { tray: boolean; local: boolean; language: string; version: string; ui_digest: string | null }
+export const getSession = () => call<Session>("GET", "session", undefined, "").then((got) => (sawBuild(got.version, got.ui_digest), got));
 /** 让网关在默认浏览器里打开一页并登录。 */
 export const openSignIn = (open: string) => call<{}>("POST", "session/open", { open }, "");
 /** 别的标签页登录后把口令存进了浏览器，读到新的就用。 */
@@ -288,19 +288,52 @@ async function run() {
 
 /** 网关的版本，登录页或连上以后才有。断线不清空。 */
 export const version = signal("");
-/** 网关换了版本，页面还是旧的。界面代码跑在页面里的一个隐藏 iframe 里，要重新加载的是最外层；托盘面板没有 top。 */
-function sawVersion(now?: string) {
-  if (!now) return;
-  if (version() && now !== version()) (globalThis as { top?: { location: { reload(): void } } }).top?.location.reload();
-  version.set(now);
+const RELOADED = "elainahub-reloaded-build";
+const page = (globalThis as { top?: {
+  document?: { querySelector(selector: string): { content: string } | null };
+  sessionStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
+  location: { reload(): void };
+} }).top;
+let loadedDigest: string | undefined;
+let seenDigest: string | null = null;
+let reloaded = "";
+/** 浏览器重新加载最外层页面。托盘没有 top。 */
+function sawBuild(now?: string, digest?: string | null) {
+  if (loadedDigest === undefined) {
+    loadedDigest = "";
+    try {
+      loadedDigest = page?.document?.querySelector('meta[name="elainahub-ui-digest"]')?.content ?? "";
+    } catch (error) {
+      console.warn("UI digest", error);
+    }
+  }
+  const before = loadedDigest || seenDigest;
+  const changedUi = before && digest !== before ? digest : "";
+  const changedVersion = now && version() && now !== version();
+  if (now) version.set(now);
+  if (digest) seenDigest = digest;
+  if (!page) return;
+  const target = changedUi || (changedVersion ? now : "");
+  try {
+    const stored = page.sessionStorage;
+    const last = stored?.getItem(RELOADED);
+    if (loadedDigest && loadedDigest === digest && last === loadedDigest) stored?.removeItem(RELOADED);
+    if (target && last === target) return;
+    if (target && reloaded !== target) stored?.setItem(RELOADED, target);
+  } catch (error) {
+    console.warn("reload marker", error);
+  }
+  if (!target || reloaded === target) return;
+  reloaded = target;
+  page.location.reload();
 }
 /** 跟着网关的界面语言走，别处改的也跟上。返回停止函数。 */
 export function followHello() {
   let seen = "";
   return listen((event, data) => {
     if (event !== "hello" && event !== "config") return;
-    const { language, version: now } = data as { language: string; version?: string };
-    sawVersion(now);
+    const { language, version: now, ui_digest } = data as { language: string; version?: string; ui_digest?: string | null };
+    sawBuild(now, ui_digest);
     if (language !== seen) useLanguage(seen = language);
   });
 }
