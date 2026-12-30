@@ -19,6 +19,7 @@ use super::{Core, Reply};
 use crate::now_ms;
 use crate::said::Said;
 use crate::store::Store;
+use crate::store::redact::is_secret;
 use crate::store::sqlite::Db;
 use crate::types::Finding;
 
