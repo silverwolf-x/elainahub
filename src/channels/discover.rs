@@ -21,7 +21,9 @@ use crate::routing::rules;
 use crate::said::{self, Said};
 use crate::store::ledger::{self, Payer};
 use crate::store::parse::usage_of;
-use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState};
+use crate::types::{
+    AccountKind, Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState, WebSearchModels,
+};
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/presets.rs"));
@@ -391,17 +393,23 @@ fn ends_with_version(base: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn parse_models(value: &Value) -> Option<Vec<String>> {
+fn parse_models(value: &Value, prefix: &str) -> Option<(Vec<String>, Option<WebSearchModels>)> {
     let list = value.get("data").or_else(|| value.get("models")).unwrap_or(value).as_array()?;
-    Some(
-        list.iter()
-            .filter_map(|item| {
-                item.as_str()
-                    .or_else(|| ["id", "name", "slug"].iter().find_map(|k| item.get(k).and_then(Value::as_str)))
-            })
-            .map(|id| id.strip_prefix("models/").unwrap_or(id).to_owned())
-            .collect(),
-    )
+    let mut models = Vec::new();
+    let mut search: BTreeMap<String, bool> = BTreeMap::new();
+    for item in list {
+        let id = item.as_str().or_else(|| ["id", "name", "slug"].iter().find_map(|k| item.get(k).and_then(Value::as_str)));
+        let Some(id) = id else { continue };
+        if item.get("type").and_then(Value::as_str) == Some("model")
+            && item.get("id").and_then(Value::as_str) == Some(id)
+            && let Some(supported) = item.pointer("/capabilities/server_tools/web_search/supported").and_then(Value::as_bool)
+        {
+            search.entry(id.to_owned()).and_modify(|known| *known &= supported).or_insert(supported);
+        }
+        models.push(id.strip_prefix("models/").unwrap_or(id).to_owned());
+    }
+    let search = (!search.is_empty()).then(|| WebSearchModels { prefix: prefix.to_owned(), models: search });
+    Some((models, search))
 }
 
 /// 没检测成的原因。
@@ -443,6 +451,7 @@ fn add(all: &mut Vec<Said>, one: Said) {
 
 struct ModelList {
     models: Vec<String>,
+    messages_web_search: Option<WebSearchModels>,
     versioned: bool,
     problem: Option<Said>,
     /// 列表没拿到，但只是暂时的：超时、限流或上游出错。
@@ -453,8 +462,9 @@ struct ModelList {
     responded: bool,
 }
 
-fn listed(sent: &Sent) -> Option<Vec<String>> {
-    sent.as_ref().ok().filter(|reply| reply.ok())?.json().as_ref().and_then(parse_models)
+fn listed(sent: &Sent, url: &str) -> Option<(Vec<String>, Option<WebSearchModels>)> {
+    let value = sent.as_ref().ok().filter(|reply| reply.ok())?.json()?;
+    parse_models(&value, url.strip_suffix("/models")?)
 }
 
 /// 优先问 Chat 模型列表。Bedrock Mantle 只使用官方模型列表地址。
@@ -472,6 +482,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     let urls = [v1, format!("{base}/models"), format!("{base}/v1beta/models")];
     let mut out = ModelList {
         models: Vec::new(),
+        messages_web_search: None,
         versioned: ends_with_version(base),
         problem: None,
         flaky: None,
@@ -507,8 +518,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
             }
         },
     };
-    if let Some(models) = listed(&v1) {
+    if let Some((models, web_search)) = listed(&v1, &urls[0]) {
         out.models = models;
+        out.messages_web_search = web_search;
         out.versioned = false;
         out.responded = true;
         return Ok(out);
@@ -519,11 +531,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     };
     let mut unreachable = None;
     let mut forbidden = false;
-    for (sent, versioned) in std::iter::once((v1, false))
-        .chain(bare.map(|sent| (sent, true)))
-        .chain(v1beta.map(|sent| (sent, false)))
-    {
-        let parsed = listed(&sent);
+    for (sent, versioned, url) in [(Some(v1), false, &urls[0]), (bare, true, &urls[1]), (v1beta, false, &urls[2])] {
+        let Some(sent) = sent else { continue };
+        let parsed = listed(&sent, url);
         let flaky;
         let problem = match sent {
             Ok(reply) => {
@@ -533,8 +543,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
                 }
                 forbidden |= reply.status == 403;
                 flaky = matches!(reply.status, 408 | 429 | 500 | 502..=599);
-                if let Some(models) = parsed {
+                if let Some((models, web_search)) = parsed {
                     out.models = models;
+                    out.messages_web_search = web_search;
                     out.versioned = versioned;
                     out.problem = None;
                     out.flaky = None;
@@ -1128,6 +1139,7 @@ pub(crate) async fn discover(
             vendor: vendor(&host, models).to_owned(),
             endpoints: resolved.iter().map(|r| r.endpoint.clone()).collect(),
             models: models.clone(),
+            messages_web_search: list.messages_web_search.clone(),
             quota: Vec::new(),
             latency_ms: None,
             checked_at_ms: now_ms(),
@@ -1183,6 +1195,7 @@ pub(crate) async fn discover(
         vendor,
         endpoints: resolved.into_iter().map(|r| r.endpoint).collect(),
         models: list.models,
+        messages_web_search: list.messages_web_search,
         quota,
         latency_ms,
         checked_at_ms: now_ms(),

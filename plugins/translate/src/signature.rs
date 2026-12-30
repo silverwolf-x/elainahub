@@ -243,7 +243,7 @@ fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
         let mut text = String::new();
         json::object(&mut text, |o| {
             o.str("role", "assistant");
-            o.str("content", &search::call_history(item.get("action")));
+            o.str("content", &search::call_history(item.get("action"), item.str("status")));
         });
         return Cleaned::Changed(text);
     }

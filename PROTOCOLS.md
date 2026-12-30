@@ -32,7 +32,7 @@
 | 中途 system / developer | Chat、Responses 原位保留。Claude Opus 4.8、5 系列在 user 后且下一轮是 assistant 或已到末尾时用 system。其余 Claude 位置和 Gemini 原位降为 user。角色变化记入损失 | 已实测（假上游） | #154，559b7eb 只测 Chat 与 Responses 双向及 Claude 4.8 的合法位置。27a37e7 另测 Gemini 和 Claude 4.5 原位降级。损失字段只读代码。lib.rs fit_input，[Claude 位置限制](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
 | 只有系统提示 | Messages 和 Gemini 只收到开头指令时拒绝转换 | 只读过代码 | lib.rs fit_input |
 | 图片和文件 | 仅末条 user 直接上传且无法表达时拒绝。旧附件、助手图片和工具结果无法表达时，原位注明类型并记损失。Gemini 可接收助手图片，仅有 file_id 时不跨厂商读取 | 部分实测 | #154，lib.rs fit_media、responses.rs read_item。假上游验证旧文件和助手图片替换、末条 file_id 返回 400。工具结果附件只读代码 |
-| 音视频 | Chat 和 Gemini 可传内嵌音频和视频。Chat 不接收音频网址，Messages 和 Responses 不接收音视频。无法表达时同上 | 已实测（假上游） | #154，559b7eb 只测本轮 Chat 音频转 Messages 被拒且假上游未收到请求。其余只读代码。ir.rs kind_av |
+| 音视频 | Chat 和 Gemini 可传内嵌音频和视频。转 Chat 的内嵌音频只接受 WAV 或 MP3。Chat 不接收音频网址，Messages 和 Responses 不接收音视频。无法表达时按附件所在轮次处理。音频输出请求只支持同协议。 | 源码核对 | [Chat 输入音频](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_content_part_input_audio_param.py)、[Gemini 音频输入](https://ai.google.dev/gemini-api/docs/audio)，#154 假上游实测的范围是本轮 Chat 音频转 Messages 被拒 |
 | 文件发给 Claude | PDF 保留。内嵌文本、JSON 和 XML 解码为 UTF-8，无法解码或不支持的类型按上传轮次处理 | 只读过代码 | #154，messages.rs decoded |
 | 工具定义 | 函数工具四向互转。没有参数的工具补空的参数表 | 已实测（真实上游） | DeepSeek，251a238（带工具、无参数工具）；补空参数表另经 95c3bc8 假上游 |
 | 严格工具到 Gemini | 校验方式写 VALIDATED | 已实测（假上游） | #144 |
@@ -43,6 +43,7 @@
 | 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs（正常顺序的两轮经 DeepSeek，251a238 通过；重排和补缺没测） |
 | 思考强度 | 优先用价表，其次用渠道档位，取最近的非关闭档。官方 Anthropic 的 Chat 请求转 Messages，中转站保留 Chat | 部分实测 | #159，lib.rs fit_effort、discover.rs prefixes。假上游验证 Haiku 4.5 改走 Messages；[官方 Chat 忽略 reasoning_effort](https://platform.claude.com/docs/en/api/openai-sdk) |
 | 关掉思考 | 完整档位表和明确的 false 优先。缺少标注时 DeepSeek Responses 写 none，其他未知型号不猜。无法关闭时降档或省略并记损失 | 部分实测 | #159，litellm.rs about、lib.rs fit_effort。假上游验证 Gemini 预算 0 转 [DeepSeek Responses](https://api-docs.deepseek.com/api/create-response/) 为 none |
+| MiniMax 关闭思考 | 转到 MiniMax-M3 的 Chat 或 Messages 时用 `thinking.type: disabled`，价表声明强制思考时记有损。M4、M4-Highspeed 和 M3.1-Flash 要求思考，省略关闭字段并记有损。 | 源码核对 | [MiniMax Chat](https://platform.minimax.io/docs/api-reference/text-openai-api#thinking-control)、[MiniMax Messages](https://platform.minimax.io/docs/api-reference/text-anthropic-api#thinking-control) |
 | 输出上限 | Claude 手动思考不提高客户端上限。预算触顶时尽量给回答留 4096，思考至少 1024，上限 ≤1024 时关闭思考。压低或取消预算均记损失 | 部分实测 | #159，messages.rs write。Haiku 4.5 假上游验证未指定上限和 2000、1025、1024 三个边界值。[Claude 预算约束](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) |
 | 预算与档位 | 0 关闭，正预算依次按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | 已实测（假上游） | #154，559b7eb 只测 5000、5001、15000、15001、30000、30001 到 Responses 的映射。其余只读代码。ir.rs Reasoning，AxonHub anthropic/thinking.go |
 | 不要显示思考 | 传给 Gemini、Claude 上游，回给这两种客户端时滤掉思考文字 | 已实测（假上游） | #144，flow.rs Flow::thinking（假上游只核对了发给 Gemini 的内容） |
@@ -51,13 +52,16 @@
 | 结构化输出 | JSON 模式和 JSON Schema 互转。发给 Responses 上游时补一句含 json 的提醒 | 已实测（真实上游） | DeepSeek，251a238（JSON 模式；JSON Schema 没测）；不写严格模式另经 95c3bc8 假上游 |
 | 采样参数 | 型号不收时去掉并记丢失；Claude 的 temperature 超过 1 截到 1 | 只读过代码 | messages.rs sampling；chat.rs write_sampling |
 | seed 和两个惩罚项 | 带到 Chat、Gemini 上游，其余记丢失 | 已实测（假上游） | #144（假上游只核对了 Gemini） |
+| Logprobs 请求 | 同协议直通。Chat 和 Responses 的非流式转换把开关、`top_logprobs` 和 `include` 对应到目标格式，范围为 0 至 20。跨协议流式和涉及 Messages 或 Gemini 的 logprobs 请求拒绝。 | 源码核对 | [Chat 请求](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/completion_create_params.py)、[Responses 请求](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_create_params.py) |
+| 历史助理拒答 | Chat 的 `refusal` 和 Responses 的拒答块双向保留。目标为 Chat 时合并多个拒答块并记有损。Messages 和 Gemini 无历史拒答字段，转换拒绝。 | 源码核对 | [Chat 助理消息](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_assistant_message_param.py)、[Responses 输入项](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_input_item_param.py) |
+| 严格转换 | 转换插件的 `strict` 默认关闭。开启后，请求写好后及 HTTP 完整回复交给客户端前，发现损失报告里的字段即返回带字段名的错误。 | 源码核对 | translate 的 convert_open 与 Turn::event |
 | Gemini 兼容写法里的思考预算 | 读 extra_body.google.thinking_config | 已实测（假上游） | #144 |
 | 工具编号和结果 | Gemini 按编号取结果，缺编号按同名先后取。转入 Gemini 按调用顺序发结果，不写历史 id。Claude 非法编号两端统一改写，带 64 位哈希 | 已实测（假上游） | #154，559b7eb 只测转入 Gemini 的同名调用逆序结果。27a37e7 另测 Gemini 同轮混用编号与名字，以及 a.b 和 a:b 改写后各自匹配。gemini.rs Calls、pairs.rs、signature.rs plain_id，[Vertex v1 声明](https://github.com/googleapis/googleapis/blob/master/google/cloud/aiplatform/v1/tool.proto) |
 | GLM、豆包的用户标识 | 少于 6 个字符不发，超过 128 换成会话编号或哈希 | 只读过代码 | #154，chat.rs |
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
 | 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
-| 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
-| 联网搜索的转换 | 接收 Chat web_search_options、Responses web_search、Messages web_search_*、Gemini googleSearch。价表支持且未标厂商时，仅强制或唯一工具为搜索才尝试。无法遵守域名限制、无法执行纯搜索 Messages 时换候选。OpenAI API 写 max_tool_calls，Codex 登录、未知中转和 Gemini 记次数损失。Gemini 用 googleSearch，强制选择记损失 | 部分实测 | #153 7d5cbd4 假上游验证四种客户端流式、非流式和回放。评审后次数、强制选择及中转策略的验证记录见 PR。search.rs settle |
+| 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数。包含已发送的跨协议付费搜索工具时停止重试 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
+| 联网搜索的转换 | 跨协议仅转换本轮声明并允许的搜索。禁用工具、点名普通函数或从允许列表排除搜索时省略搜索。Responses 可以和普通函数并列声明。按已选渠道、协议、端点前缀及最终上游模型查能力，区分支持、明确不支持和未知。Messages 读取同前缀模型列表的公开声明，也可按渠道配置实测结果。`claude_search`（Messages）和 `paid_search`（Responses、Gemini）默认关闭。缺能力、缺许可或无法保留工具选择及限制时按 R14 换候选，耗尽后返回原因。Messages 的 `max_uses` 与官方 API Key Responses 的 `max_tool_calls` 保留正整数上限。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[渠道配置](docs/architecture.md#12-协议转换)、[Messages 模型搜索能力](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/server_tools_capability.py) |
 
 ## 3. 回复怎么转
 
@@ -69,13 +73,20 @@
 | 工具调用 | 名字或参数晚到时扣住再发；参数只在结束事件里时也能取到 | 已实测（真实上游） | DeepSeek，251a238（带工具两轮）；名字和参数晚到另经假上游，#144 |
 | Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
-| 图片给 Claude 客户端 | 只记丢失 | 没做 | 另有人在做 |
+| 完整回复的图片 | Responses 的 PNG、JPEG、WebP 结果转成有类型的内嵌图。Gemini 的内嵌图可转 Chat 和 Responses，Gemini 的 HTTP(S) 图片网址可转 Chat。目标放不下图片、原厂图片任务失败或缺少结果时返回错误。 | 源码核对 | [Responses 图片项](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_item.py)、[Gemini Part](https://ai.google.dev/api/caching#Part) |
+| 图片给 Claude 客户端 | 转换 HTTP 完整回复时拒绝图片。流式仍记丢失。 | 源码核对 | [Messages 输出块](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/content_block.py)、[Claude 收图草稿 #152](https://github.com/silverwolf-x/elainahub/pull/152) |
 | 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。混合路由下带 elaina: 标记的历史才进入清洗，未知厂商保留原生 Claude 搜索密文 | 部分实测 | #154 559b7eb 验证同网址跨块独立标题，#153 7d5cbd4 验证四种客户端单块引用。直通策略变更见 PR。flow.rs、signature.rs |
+| Messages 联网搜索结果转 Responses | 流式和完整回复按工具调用编号配对。同一调用只交付一次，网址按收到顺序去重。工具错误转 `failed`，只有调用却没有结果转 `incomplete`。原厂错误码写进转换丢失记录，来源写进 `web_search_call.action.sources`。已经返回的搜索换成带状态和来源的历史文字。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[Messages 工具错误与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)、[Responses 搜索结果](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_web_search.py) |
+| 联网搜索结果转 Gemini | 只有已完成的搜索项为 `groundingMetadata` 提供查询和搜索来源。 | 源码核对 | gemini.rs、search.rs |
 | Responses 流式正文去重 | 增量缺编号时沿用 added 的位置，content_part.done 只补引用，output_item.done 不重发已有正文。已有增量或输出项时，末帧只补引用和搜索来源 | 已实测（假上游） | #153，b89f83f，responses.rs Upstream::event。测过标准流、缺编号、仅末帧引用；已有推理项且正文仅在末帧出现时仍返回空正文 |
 | Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 已实测（假上游） | #154，559b7eb 只测停止原因和用量同到后仍收到迟到正文。其余只读代码。lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
-| Responses 客户端收到空回复 | 非流式给一条空消息 | 只读过代码 | #154，responses.rs answer |
+| Responses 客户端收到空回复 | 普通非流式空回复给一条空消息。内容过滤且没有输出时保留空输出列表 | 源码核对 | #154，responses.rs answer |
 | 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |
+| 完整回复的拒答 | 同协议保真。Chat 与 Responses 保留独立拒答，普通模型拒答可以正常结束，内容过滤仍保留过滤状态。Messages 用 `stop_reason: refusal` 和 `stop_details.explanation`，Gemini 候选用 `finishReason: SAFETY` 和 `finishMessage`。目标只有单个说明字段时合并拒答块，原厂分类及不同停止原因的归一化有损。坏的 OpenAI 拒答字段报错。 | 源码核对 | [Chat 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_message.py)、[Responses 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_refusal.py)、[Messages 字段](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/refusal_stop_details.py)、[Gemini 字段](https://ai.google.dev/api/generate-content) |
+| 完整回复的 logprobs | Chat 与 Responses 保留文本 token、字节、概率和候选顺序。Responses 转 Chat 按正文顺序拼接各块。正文缺少已请求的分数、Responses 所需的字节缺失、拒答 token 分数和目标无法表达的概率结构均报错。 | 源码核对 | [Chat token 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_token_logprob.py)、[Responses token 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_text.py) |
+| 完整回复的音频 | 同协议保留原厂音频字段。Chat 的音频对象和 Gemini 的内嵌音频跨协议时拒绝，目标协议无法完整表示各自的音频格式和转写字段。 | 源码核对 | [Chat 音频对象](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_audio.py)、[Gemini Part](https://ai.google.dev/api/caching#Part) |
 | 用量 | 输入、输出、缓存读写、思考 Token 互转 | 只读过代码 | 各协议的 usage_of、write_usage |
+| 完整回复的分类用量 | Chat 与 Gemini 保留目标能表示的输入和输出文本、图片、音频分类。缺省分类省略，显式 0 保留，已知分类和超过原厂总量时拒绝。Chat 输出图片、Gemini 的缓存与工具提示词细分，以及目标为 Responses 或 Messages 的多模态分类记有损。 | 源码核对 | [Chat 细分字段](https://github.com/openai/openai-python/blob/main/src/openai/types/completion_usage.py)、[Gemini UsageMetadata](https://ai.google.dev/api/generate-content#UsageMetadata) |
 | 费用统计 | Chat、Messages、Responses、Gemini 分开保留流式累计用量和停止原因，重复快照不累加。Gemini 两者任一先到都能确认完整用量 | 已实测（假上游） | #148、#158，src/forward/tap.rs Watch::see、src/store/parse.rs Found::merge、plugins/cost/src/lib.rs record。四协议直通均记为输入 1000、输出 50，未测真实扣费 |
 | 尝试计费 | HTTP 非 2xx 或规则判失败时，未出字且无用量才免计。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算。出字后中断没报用量仍记未知 | 只读过代码 | sdk/src/lib.rs billed、forward/relay.rs Log::observe、forward/proxy.rs judge。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |
 
@@ -101,6 +112,7 @@
 |---|---|---|---|
 | 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
 | 结果不明时重放 | 默认关闭，结果不明直接报错，开启后整个请求最多再发一次，可能重复扣费。建连失败和确认零写入的复用连接故障不消耗重放次数。提交后停止 | 源码核对 | routing/rules.rs R10–16、forward/upstream.rs Writes、forward/proxy.rs fail |
+| 跨协议付费联网搜索 | 转换器实际写入搜索工具时标记请求。发送前的 R14、建连失败和确认零写入仍可换路或重连。可能已发送后保留本次回复或错误，HTTP 状态、空回复、首事件超时及 WebSocket 关闭均不触发重发。此类 WebSocket 请求发送全量。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)，convert_open、forward/proxy.rs、forward/upstream.rs Writes |
 | 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
 | 思考签名被拒 | 去掉历史思考在同一账号重试一次 | 已实测（假上游） | #147，src/routing/rules.rs |
@@ -239,10 +251,9 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 ## 9. 没做的和没验证的
 
 没做：
-- Chat 客户端只能收 annotations，不向 Chat 上游推测搜索专用型号。Gemini 不混用函数和搜索。没有价表能力、仅缓存搜索或未知渠道混用可选搜索时，按原厂工具策略处理。打开网页、页内查找不转成搜索。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，无法写上限的渠道可能多次搜索。
-- Claude 搜索单独收费，[官方价格](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)为每千次 10 美元，另计 Token。跨协议转 Claude 默认关闭。费用插件只收到 Token，未计搜索次数。跨协议遇到 pause_turn 保留正文并按未完成收尾，记录停止原因损失，不自动续跑。未验证真实厂商、计费或客户端对无密文引用的处理。
+- Chat 客户端通过 annotations 接收网址引用。跨协议转 Chat 不提供搜索工具。转 Gemini 仅支持单独声明的搜索及自动选择。仅缓存搜索、打开网页和页内查找没有对应转换。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，转换只映射可保留的搜索工具。
+- Claude 搜索按次收费，另计 Token。费用插件目前只计 Token。`pause_turn` 保留正文并按未完成收尾，记停止原因损失。与普通工具并列时，等待后续请求的搜索以未完成返回，跨协议历史只保留文字。真实厂商扣费、Pi Desktop 的请求和回包及客户端对无密文引用的处理尚未实测。[Claude 搜索计费与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)
 - Claude 客户端收图（另有人在做）。
-- MiniMax 关思考：没找到官方写法。
 - 切换中转站后旧思考签名让官方 Claude 回 400：现在靠去掉思考重试和固定标记，没专门实测。
 - 大请求在没有分片的路径上的发送、客户端侧长时间空闲的关闭时间。
 

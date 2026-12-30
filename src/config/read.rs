@@ -20,7 +20,7 @@ use crate::channels::discover;
 use crate::channels::names;
 use crate::said::Said;
 use crate::store::redact::HeaderRules;
-use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig};
+use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig, WebSearchModels};
 
 /// 配置哪里不对。
 #[derive(Clone, Debug)]
@@ -304,6 +304,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "strategy",
         "sticky",
         "websocket",
+        "web_search",
         "stream_timeout",
         "first_timeout",
         "proxy",
@@ -372,6 +373,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         vendor: "other".into(),
         endpoints: Vec::new(),
         models: Vec::new(),
+        messages_web_search: None,
         quota: Vec::new(),
         latency_ms: None,
         checked_at_ms: 0,
@@ -483,8 +485,27 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         spend,
         base_url,
         discovery,
+        web_search: web_search(node)?,
         hidden: found.hidden,
     })
+}
+
+fn web_search(node: &Node<'_>) -> Result<BTreeMap<Protocol, WebSearchModels>, Problem> {
+    let Some(search) = node.child("web_search")? else { return Ok(BTreeMap::new()) };
+    let mut protocols = BTreeMap::new();
+    for (name, _) in search.table.iter() {
+        let protocol: Protocol = serde_json::from_value(name.into())
+            .map_err(|_| search.wrong(name, Said::new("config.protocol_unknown").with("name", name)))?;
+        let Some(entry) = search.child(name)? else { continue };
+        entry.known(&["prefix", "models"]);
+        let address = entry.required("prefix")?;
+        let prefix = discover::normalize_endpoint(&address).map_err(|why| entry.wrong("prefix", why))?.0;
+        let models = entry.get("models", Said::new("config.need_map"), |item| {
+            item.as_table_like()?.iter().map(|(name, value)| Some((name.to_owned(), value.as_bool()?))).collect()
+        })?.unwrap_or_default();
+        protocols.insert(protocol, WebSearchModels { prefix, models });
+    }
+    Ok(protocols)
 }
 
 fn client(node: &Node<'_>) -> Result<ClientConfig, Problem> {
