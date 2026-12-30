@@ -7,8 +7,9 @@ use hyper::HeaderMap;
 use memchr::{memchr2, memmem};
 use serde_json::Value;
 
+use crate::forward::references::{Kind, MAX_ID_BYTES, MAX_IDS, Reference};
 use crate::secrets::Secrets;
-use crate::types::{CompactKind, ReqFacts, RequestState};
+use crate::types::{CompactKind, Protocol, ReqFacts, RequestState};
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
@@ -75,8 +76,8 @@ pub(crate) fn items(array: &[u8]) -> Vec<&[u8]> {
 
 /// 文字类字段最多看这么多字节。算会话和前缀都只用开头。
 const CAP: usize = 4096;
-/// 隐私字段可能把每个字母都写成 \uNNNN。
-const LONGEST_KEY: usize = 6 * b"client_metadata".len();
+/// 引用和隐私字段的键可能把每个字母都写成 \uNNNN。
+const LONGEST_KEY: usize = 6 * b"previous_response_id".len();
 const MAX_DEPTH: usize = 8;
 
 /// 压缩请求里，最后一条用户消息或系统提示词的一段用它开头。只比开头：用户贴的日志里也可能有这句话。
@@ -179,8 +180,13 @@ enum Slot {
     Role,
     Metadata,
     ClientMetadata,
-    /// `previous_response_id`，只记有没有。
     Previous,
+    File,
+    Cache,
+    Tools,
+    Tool,
+    Container,
+    Files,
     /// 装着强度的对象。
     Reasoning,
     Generation,
@@ -199,6 +205,8 @@ impl Slot {
             (Slot::Root, key) if key.eq_ignore_ascii_case(b"model") => Slot::Model,
             (Slot::Root, b"stream") => Slot::Stream,
             (Slot::Root, b"previous_response_id") => Slot::Previous,
+            (Slot::Root, b"cachedContent" | b"cached_content") => Slot::Cache,
+            (Slot::Root, b"tools") => Slot::Tools,
             (Slot::Root, b"reasoning_effort") => Slot::Effort,
             // Anthropic 的快速模式写在 `speed` 里。
             (Slot::Root, b"service_tier" | b"speed") => Slot::Tier,
@@ -217,6 +225,9 @@ impl Slot {
             (Slot::System, b"text" | b"content" | b"parts") => Slot::System,
             (Slot::Message, b"role") => Slot::Role,
             (Slot::Message, b"type") => Slot::ItemType,
+            (Slot::Message | Slot::Text, b"file_id") => Slot::File,
+            (Slot::Tool, b"container") => Slot::Container,
+            (Slot::Container, b"file_ids") => Slot::Files,
             (Slot::Message, b"text" | b"content" | b"parts") | (Slot::Text, b"text") => Slot::Text,
             _ => Slot::Skip,
         }
@@ -225,6 +236,8 @@ impl Slot {
     fn element(self) -> Slot {
         match self {
             Slot::Messages => Slot::Message,
+            Slot::Tools => Slot::Tool,
+            Slot::Files => Slot::File,
             Slot::System | Slot::Text => self,
             _ => Slot::Skip,
         }
@@ -232,8 +245,9 @@ impl Slot {
 
     fn opens(self, object: bool) -> bool {
         match self {
-            Slot::Root | Slot::Metadata | Slot::Reasoning | Slot::Generation | Slot::Message => object,
-            Slot::Messages => !object,
+            Slot::Root | Slot::Metadata | Slot::Reasoning | Slot::Generation | Slot::Message | Slot::Tool
+            | Slot::Container => object,
+            Slot::Messages | Slot::Tools | Slot::Files => !object,
             Slot::System | Slot::Text => true,
             _ => false,
         }
@@ -275,8 +289,8 @@ pub struct Scan {
     ignore_model: bool,
     model: Option<(String, Range<usize>)>,
     stream: bool,
-    /// 正文续接上一次回复。
-    continues: bool,
+    reference_protocol: Option<Protocol>,
+    references: Vec<Reference>,
     codex_metadata: bool,
     billing_candidate: bool,
     messages_user: bool,
@@ -323,6 +337,11 @@ impl Scan {
         Scan { slot: Slot::Root, ignore_model, ..Scan::default() }
     }
 
+    pub(super) fn with_references(mut self, protocol: Protocol) -> Self {
+        self.reference_protocol = Some(protocol);
+        self
+    }
+
     /// 模型名，以及它在正文里的字节范围（不含引号）。
     pub fn model(&self) -> Option<&(String, Range<usize>)> {
         self.model.as_ref()
@@ -332,9 +351,8 @@ impl Scan {
         self.stream
     }
 
-    /// 最外层有不是 `null` 的 `previous_response_id`。
-    pub fn continues(&self) -> bool {
-        self.continues
+    pub(super) fn references(&self) -> &[Reference] {
+        &self.references
     }
 
     pub(super) fn codex_metadata(&self) -> bool {
@@ -460,7 +478,9 @@ impl Scan {
 
     fn open(&mut self, object: bool) -> Result<(), &'static str> {
         self.model_is_text()?;
-        self.continues |= self.slot == Slot::Previous;
+        if self.reference_kind().is_some() || object && self.slot == Slot::Files {
+            return Err("attempt.bad_reference");
+        }
         if self.slot == Slot::Message {
             self.trigger = false;
         }
@@ -520,6 +540,9 @@ impl Scan {
         } else {
             parent.child(&self.text)
         };
+        if self.slot == Slot::Tools && self.reference_protocol != Some(Protocol::Responses) {
+            self.slot = Slot::Skip;
+        }
         self.codex_metadata |= self.slot == Slot::ClientMetadata;
         self.messages_user |= self.slot == Slot::UserId;
         // 重复的强度或外层对象以最后一次为准，包括 null 和不含强度的对象。
@@ -544,14 +567,31 @@ impl Scan {
         serde_json::from_slice(&[b"\"", &self.text[..], b"\""].concat()).ok()
     }
 
+    fn reference_kind(&self) -> Option<Kind> {
+        match (self.reference_protocol, self.slot) {
+            (Some(Protocol::Responses), Slot::Previous) => Some(Kind::Response),
+            (Some(Protocol::Responses), Slot::File) => Some(Kind::File),
+            (Some(Protocol::Gemini), Slot::Cache) => Some(Kind::GeminiCache),
+            _ => None,
+        }
+    }
+
     /// `end` 是闭引号的位置。
     fn string(&mut self, end: usize) -> Result<(), &'static str> {
+        if let Some(kind) = self.reference_kind() {
+            let id = self.decoded().filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES)
+                .ok_or("attempt.bad_reference")?;
+            if self.references.len() == MAX_IDS || kind != Kind::File && self.references.iter().any(|(k, _)| *k == kind) {
+                return Err("attempt.bad_reference");
+            }
+            self.references.push((kind, id.into()));
+            return Ok(());
+        }
         match self.slot {
             Slot::Model => {
                 let name = self.decoded().ok_or("attempt.model_bad_text")?;
                 self.model = Some((name, self.start..end));
             }
-            Slot::Previous => self.continues = true,
             Slot::Effort => self.effort = self.decoded().map(String::into_boxed_str),
             // 两个都写时，要了快速的算数。
             Slot::Tier if self.tier.as_deref() != Some("fast") => self.tier = self.decoded().map(String::into_boxed_str),
@@ -584,9 +624,11 @@ impl Scan {
 
     fn scalar(&mut self) -> Result<(), &'static str> {
         self.model_is_text()?;
+        if self.reference_kind().is_some() && self.text != b"null" {
+            return Err("attempt.bad_reference");
+        }
         match self.slot {
             Slot::Stream => self.stream = self.text == b"true",
-            Slot::Previous => self.continues = self.text != b"null",
             Slot::TopP => self.top_p = std::str::from_utf8(&self.text).ok().and_then(|t| t.parse().ok()),
             _ => {}
         }

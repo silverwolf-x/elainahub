@@ -301,12 +301,6 @@ impl Flow {
         self.begun
     }
 
-    /// 这个槽位正在写的参数是不是还没写完。
-    pub fn partial(&self, slot: u64) -> bool {
-        self.open.as_ref().is_some_and(|o| o.slot == slot && o.shape.started && !o.shape.whole())
-    }
-
-
     /// 上游说过它为什么停。
     pub fn stopped(&self) -> bool {
         self.stop.is_some()
@@ -454,7 +448,7 @@ impl Flow {
 
     /// 时间均摊 O(参数总长度 + 事件数)，空间 O(并行排队的内容)。单调用直接写出。
     pub fn signed_call(&mut self, slot: u64, id: &str, name: &str, seal: &str) {
-        while self.open.as_ref().is_some_and(|o| o.shape.whole()) {
+        while self.upstream != protocol::RESPONSES && self.open.as_ref().is_some_and(|o| o.shape.whole()) {
             self.close();
             self.drain();
         }
@@ -502,7 +496,7 @@ impl Flow {
         }
         if let Some(open) = self.open.as_ref().filter(|o| o.slot == slot) {
             // 百炼在参数写完后再发一个 `{}`，接上去就不是 JSON 了。
-            if !(open.shape.whole() && text.trim() == "{}") {
+            if !(self.upstream == protocol::CHAT && open.shape.whole() && text.trim() == "{}") {
                 self.write_args(text);
             }
             return Ok(());
@@ -564,7 +558,7 @@ impl Flow {
 
     /// 工具调用还没写完时，后来的内容先排队。参数已经完整的可以先关上。
     fn queued(&mut self, item: impl FnOnce() -> Waiting) -> bool {
-        while self.open.as_ref().is_some_and(|o| o.empty || o.shape.whole()) {
+        while self.upstream != protocol::RESPONSES && self.open.as_ref().is_some_and(|o| o.empty || o.shape.whole()) {
             self.close();
             self.drain();
         }
@@ -594,7 +588,9 @@ impl Flow {
                     self.positions.remove(&slot);
                     self.signed_call(slot, &id, &name, &seal);
                     self.write_args(&args);
-                    if ended || !self.waiting.is_empty() && self.open.as_ref().is_some_and(|o| o.shape.whole()) {
+                    if ended || self.upstream != protocol::RESPONSES && !self.waiting.is_empty()
+                        && self.open.as_ref().is_some_and(|o| o.shape.whole())
+                    {
                         self.close();
                     }
                 }

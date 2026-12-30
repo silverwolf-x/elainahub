@@ -34,7 +34,7 @@
 | `/v1/completions` | 保留 `prompt`、`suffix`、流事件和用量。流的内容从 `choices[].text` 识别 | 源码核对 |
 | `/v1/moderations` | 保留输入和输出数组顺序。缺省模型为 `omni-moderation-latest`。不计 Token 费用 | 源码核对 |
 | `/v1/rerank`、`/jina/v1/rerank` | 共用选路，保留文档和结果下标 | 源码核对 |
-| `/ai-sdk`、`/v1/ai-sdk` | 转换插件将 UI 消息发给 Chat API 密钥渠道，并返回 [AI SDK UI Message Stream v1](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)。请求体须提供 `model`。启用丢失记录时，记录转换省略的 `source-url`、`source-document`、`data-*` 部件。Chat 的停止原因或 `[DONE]` 表示结束。断流及错误只返回 `error` 事件。上游错误原因经凭据遮罩后放入 `errorText`，缺少原因时使用固定文案。`strict` 和 logprobs 的完整回复校验用于四协议转换 | 源码核对 |
+| `/ai-sdk`、`/v1/ai-sdk` | 转换插件将 UI 消息发给 Chat API 密钥渠道，并返回 [AI SDK UI Message Stream v1](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)。请求体须提供 `model`。启用丢失记录时，记录转换省略的 `source-url`、`source-document`、`data-*` 部件。收到有效的 Chat `[DONE]`，或正常读完且已收到停止原因，都可以收尾。提前断流及错误只返回 `error` 事件。上游错误原因经凭据遮罩后放入 `errorText`，缺少原因时使用固定文案。`strict` 和 logprobs 的完整回复校验用于四协议转换 | 源码核对 |
 | `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code`。成功按次计费，失败免费。单价取费用插件的 `alpha_search_prices`，缺价记未定价 | 源码核对 |
 | `/v1/decisions` | 要求 `input` 和非空 `questions` 数组，拒绝 `stream: true` | 源码核对 |
 | `/v1/systemone`、`/typesafe/v1/systemone` | JSON 请求使用 `state` 和非空 `questions` 对象。可在请求体或 URL 查询参数中指定模型，两处同时指定时须一致。保留答案的键 | 源码核对 |
@@ -45,6 +45,7 @@
 multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB 文件块读写临时文件，收完正文并检查单一 `model` 后才发给上游。临时磁盘空间为 O(上传字节)，容量限制沿用 `max_body_mb` 和 `max_total_body_mb`。本地文件读写失败返回 HTTP 507。
 
 原生 JSON 接口和 AI SDK 共用 Codex 正文元数据过滤。multipart 请求应用同一套出站头过滤，正文继续按块读取。
+`Api::of` 识别的请求级接口跳过引用扫描、解析和登记。唯一引用归属与普通选路共用原生接口和厂商的候选过滤条件。
 
 ## 2. 请求怎么转
 
@@ -94,9 +95,10 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 文字 | 四向互转；上游把思考写在正文 think 标签里时拆出来 | 已实测（真实上游） | DeepSeek，251a238（think 标签拆分没测） |
-| 思考和签名 | Claude、GPT 的签名打标记带给客户端。上游交错发多项思考时分开配对 | 已实测（假上游） | #144，responses.rs thought（真实的交错流没见过） |
+| 思考和签名 | Claude、GPT 的签名打标记带给客户端。Responses 为交错到达的每项思考保存独立的摘要和签名 | 部分实测 | #144 验证原有顺序。本次按输出项收尾的行为为源码核对。responses.rs thought、sealed_off |
 | Gemini 签名 | 思考、正文、图片、调用的签名分开。Chat 用 extra_content，Messages 和 Responses 用带来源及调用编号的标记。Chat 目标预设为 gemini 或型号名含 gemini 时回放调用签名，未标厂商不回放 reasoning_details | 部分实测 | #154，flow.rs signed_call、signature.rs bind。假上游核对同名调用、分段正文和无厂商 gemini-3-pro 的 Chat 回放。目标没有承载字段时有损 |
 | 工具调用 | 名字或参数晚到时扣住再发；参数只在结束事件里时也能取到 | 已实测（真实上游） | DeepSeek，251a238（带工具两轮）；名字和参数晚到另经假上游，#144 |
+| Responses 流式工具参数 | 按调用保存已收到的增量，结束快照逐字节核对前缀，只补缺少的尾部。错配、未完成的调用和参数累计超过 1 MiB 时终止转换 | 源码核对 | responses.rs Upstream，沿用 [new-api 的前缀校验](https://github.com/QuantumNous/new-api/blob/06d1b71/relaykit/relayconvert/internal/oai_responses/to_claude_messages_stream_resp.go) 并将错配显式报错。#183 |
 | Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
 | 完整回复的图片 | Responses 的 PNG、JPEG、WebP 结果转成有类型的内嵌图。Gemini 的内嵌图可转 Chat 和 Responses，Gemini 的 HTTP(S) 图片网址可转 Chat。目标放不下图片、原厂图片任务失败或缺少结果时返回错误。 | 源码核对 | [Responses 图片项](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_item.py)、[Gemini Part](https://ai.google.dev/api/caching#Part) |
@@ -104,7 +106,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。混合路由下带 elaina: 标记的历史才进入清洗，未知厂商保留原生 Claude 搜索密文 | 部分实测 | #154 559b7eb 验证同网址跨块独立标题，#153 7d5cbd4 验证四种客户端单块引用。直通策略变更见 PR。flow.rs、signature.rs |
 | Messages 联网搜索结果转 Responses | 流式和完整回复按工具调用编号配对。同一调用只交付一次，网址按收到顺序去重。工具错误转 `failed`，只有调用却没有结果转 `incomplete`。原厂错误码写进转换丢失记录，来源写进 `web_search_call.action.sources`。已经返回的搜索换成带状态和来源的历史文字。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[Messages 工具错误与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)、[Responses 搜索结果](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_web_search.py) |
 | 联网搜索结果转 Gemini | 只有已完成的搜索项为 `groundingMetadata` 提供查询和搜索来源。 | 源码核对 | gemini.rs、search.rs |
-| Responses 流式正文去重 | 增量缺编号时沿用 added 的位置，content_part.done 只补引用，output_item.done 不重发已有正文。已有增量或输出项时，末帧只补引用和搜索来源 | 已实测（假上游） | #153，b89f83f，responses.rs Upstream::event。测过标准流、缺编号、仅末帧引用；已有推理项且正文仅在末帧出现时仍返回空正文 |
+| Responses 流式正文去重 | 按输出项与正文块编号核对结束快照，只补缺少的尾部及引用。完整正文只随末帧到达时照常输出。缺编号时沿用最近的 added 位置。末帧的联网搜索调用也算有效输出 | 部分实测 | #153 验证原有去重。快照补齐和末帧搜索项判定为源码核对。responses.rs Upstream::event、forward/tap.rs output_filled |
 | Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 已实测（假上游） | #154，559b7eb 只测停止原因和用量同到后仍收到迟到正文。其余只读代码。lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
 | Responses 客户端收到空回复 | 普通非流式空回复给一条空消息。内容过滤且没有输出时保留空输出列表 | 源码核对 | #154，responses.rs answer |
 | 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |
@@ -124,14 +126,17 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 保活 | 转换中的流 30 秒没字时发一次。Claude 发 ping，Responses 发 keepalive 事件，其余发注释行 | 已实测（假上游） | #148，src/forward/relay.rs Relay::wait |
 | 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。无排队总期限，首字和空闲超时按各自阶段生效。账号排队已提交时不再另计 60 秒。启用提示词规则的生成请求先裁决，通过后照常处理上游排队 | 部分实测 | #156、#163，forward/proxy.rs hold、relay.rs Relay::wait。提示词裁决顺序只读过代码 |
 | 长时间无数据 | 超过渠道的流超时（默认 180 秒）就断开并报错 | 只读过代码 | src/forward/relay.rs |
-| 中途断流 | 用客户端格式的错误事件收尾，不补假的结束。已转发上游错误事件后关机或断开，按原错误记为未完成，不再补第二个错误 | 部分实测 | 压测 911717f 直通和转换各 20 次都收到错误事件。关机和断开时的错误优先级只读过代码，forward/relay.rs failed_inside、interrupt、drop |
+| 中途断流 | Messages 需要 `message_stop`，Responses 需要协议终止事件。终止事件必须包含完整的 JSON 对象。首条终止或错误事件截住后续输出。直通流的末帧只有空行缺失时补齐空行。缺少有效终止事件时发客户端格式的错误，保留已收到的用量。已转发上游错误时按原错误记为未完成 | 部分实测 | 压测 911717f 验证原有直通与转换断流。终止事件、补空行和错误优先级为源码核对。forward/tap.rs、forward/relay.rs |
+| SSE 缓冲上限 | 单事件数据最多 8 MiB。合成完整回复、收集压缩结果以及跨协议转换各限 32 MiB。超限报错，直通和转换共用 SSE 分帧 | 源码核对 | forward/tap.rs、forward/relay.rs、forward/proxy.rs、translate/src/lib.rs |
 | 上游头的传输记录 | 拟发送头独立记录。有 HTTP 响应才确认 HTTP 请求头已发送。WS 有握手响应才记录握手两端的头。复用只发帧时显示本轮无握手。流内事件和提前回包各自显示 | 只读过代码 | `forward/proxy.rs`、`forward/ws.rs`、`store/query.rs` |
 | Responses 功能响应头 | 同协议回传上游的模型表标识、轮次状态及安全缓冲声明。换号时清除旧轮次状态。提前回包时记录随后收到的上游头，客户端响应头已在此前提交 | 只读过代码 | `forward/proxy.rs`、`forward/outgoing.rs`、`plugins/turnstate` |
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
-| 上游走 WebSocket | 请求超过 1 MiB 分片发，期间照常回心跳；空闲连接 50 分钟才关 | 已实测（假上游） | #147，src/forward/ws.rs |
-| WebSocket 只发新增内容 | Codex 同一条上游连接、参数相同且新 input 前缀匹配上一轮输入和输出时，只发 previous_response_id 和新增 input。否则发全量 | 已实测（假上游） | #150 历史记录，匹配条件本轮只读 src/forward/ws.rs |
+| 上游走 WebSocket | 发送仍按 1 MiB 分片。按 RFC 7692 协商 `permessage-deflate`，整条消息解压并检查 UTF-8 后再交给 SSE。单消息压缩前后各限 8 MiB | 部分实测 | #147 验证原有发送分片。本次接收、解压及超限路径为源码核对。forward/ws.rs |
+| WebSocket 只发新增内容 | Codex 同一连接、参数和历史前缀吻合时只发 `previous_response_id` 和新增 `input`。自动续接的首条消息明确回 `previous_response_not_found` 时可用原完整历史再发一次 | 部分实测 | #150 验证自动续接。新改动为源码核对。forward/proxy.rs socket、forward/ws.rs |
+| Responses 引用 | 仅原生 `/responses` 的已完成回复登记响应 ID 和文件引用。流式以 `response.completed` 为完成证据，非流式要求 `status: completed`。`incomplete` 不登记。登记失败写日志，回复照常交付。绑定使用原下游密钥、渠道、账号、地址及适用的 WebSocket 连接。引用冲突在本地拒绝。混合引用沿用已知绑定。全未知或过期时，仅有一个符合请求条件的原生协议账号才交给上游判断。冷却账号仍计入，转发后不换号重试。Codex 续接仍须原 WebSocket 连接 | 源码核对 | R12、R24、H28、R92、C4、C9、T45、T46、GT49。文件引用来自 `file_citation` 和 `file_path`。HTTP 用 `Accept-Encoding: identity`，直通回复整体压缩或完整 JSON 超过 32 MiB 时跳过登记。[OpenAI Responses 状态](https://developers.openai.com/api/reference/resources/responses/methods/create) |
+| Gemini 缓存引用 | 识别 `cachedContent` 和 `cached_content`。没有有效绑定时，仅有一个符合请求条件的原生 Gemini 账号才原样交给它判断。冷却账号仍计入。无法确定归属时回 400 | 源码核对 | G12。当前基线没有创建 Gemini 缓存的入口 |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
 ## 5. 出错
@@ -139,7 +144,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
-| 结果不明时重放 | 默认关闭，结果不明直接报错，开启后整个请求最多再发一次，可能重复扣费。建连失败和确认零写入的复用连接故障不消耗重放次数。提交后停止 | 源码核对 | routing/rules.rs R10–16、forward/upstream.rs Writes、forward/proxy.rs fail |
+| 结果不明时重放 | HTTP 默认关闭，开启后整个请求最多再发一次，可能重复扣费。建连失败和确认零写入的复用连接故障不消耗重放次数。提交后停止。已发送的 WebSocket 轮次和带绑定引用的请求停在原尝试。旧 WebSocket 连接在发送前失效时，仅有完整请求的轮次重连 | 源码核对 | routing/rules.rs R10–16、forward/upstream.rs Writes、forward/proxy.rs socket、fail，R92、C9、T45 |
 | 跨协议付费联网搜索 | 转换器实际写入搜索工具时标记请求。发送前的 R14、建连失败和确认零写入仍可换路或重连。可能已发送后保留本次回复或错误，HTTP 状态、空回复、首事件超时及 WebSocket 关闭均不触发重发。此类 WebSocket 请求发送全量。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)，convert_open、forward/proxy.rs、forward/upstream.rs Writes |
 | 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
@@ -208,7 +213,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 ### Codex
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
-| 原厂登录渠道 | 按它的要求改写请求；HTTP 上带 previous_response_id 回 400 让客户端重发全部 | 已实测（假上游） | #145 |
+| 原厂登录渠道 | 按它的要求改写请求。Codex 的 `previous_response_id` 只能走原 WebSocket 连接。连接不可用时回 400 `previous_response_not_found` | 部分实测 | #145 验证原 HTTP 拒绝。新绑定路径为源码核对。forward/proxy.rs |
 | 启动时自带的无编号内容 | 名单内的按用户文字传 | 只读过代码 | #144，responses.rs |
 | 只有原厂支持的压缩和引用 | 回错误说明原因 | 只读过代码 | plugin.toml 的提示语，responses.rs read |
 
@@ -221,7 +226,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 
 ## 7. 速度
 
-请求先校验 UTF-8，再边检查语法边建树，平均时间和空间 O(正文长度)。流式每个事件 O(事件长度)，写给 Responses 客户端时保留整份输出。工具配对 O(消息块数)。
+请求先校验 UTF-8，再边检查语法边建树，平均时间和空间 O(正文长度)。流式时间按输入和写出的字节线性，跨协议转换最多读 32 MiB 事件，写给 Responses 客户端时保留整份输出。工具配对 O(消息块数)。引用索引在内存最多存 16,384 条，每条 30 分钟到期，每分钟回收到期记录。满时按最早到期淘汰，网关重启清空。单项查写及淘汰为 O(log N)，空间 O(N)。每份正文最多提取 64 个引用，每个 ID 最多 512 字节。
 
 | 项目 | 行为 | 状态 | 依据 |
 |---|---|---|---|

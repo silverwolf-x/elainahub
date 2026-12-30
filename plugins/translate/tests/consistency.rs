@@ -617,6 +617,34 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(output[2]["arguments"], deltas("response.function_call_arguments.delta"));
     same!(output[2]["arguments"], json!("{\"n\":1}"));
 
+    let added = json!({"type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "function_call", "name": "run", "call_id": "c", "id": "fc_1"}});
+    let delta = json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1",
+        "delta": "{\"字\":"});
+    let done = |arguments: &str| json!({"type": "response.function_call_arguments.done", "output_index": 0,
+        "arguments": arguments});
+    let args = "{\"字\":1}";
+    let completed = json!({"type": "response.completed", "response": {"output": [
+        {"type": "function_call", "name": "run", "call_id": "c", "arguments": args}
+    ]}});
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[added.clone(), delta.clone(), done(args), completed])?;
+    same!(texts(&seen, "content_block_delta", "/delta/partial_json"), args);
+    for wrong in ["", "{\"另\":1}", "{\"𠮷\":1}"] {
+        let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+        turn.sse(&added)?;
+        turn.sse(&delta)?;
+        holds!(turn.sse(&done(wrong)).is_err(), "参数快照应拒绝错配：{wrong}");
+    }
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[
+        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "前"}),
+        json!({"type": "response.completed", "response": {"output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "前后"}, {"type": "output_text", "text": "末"}
+        ]}]}}),
+    ])?;
+    same!(texts(&seen, "content_block_delta", "/delta/text"), "前后末");
+
     let search = |id: &str, input: Value| json!({"type": "server_tool_use", "id": id, "name": "web_search", "input": input});
     let sources = json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_a", "content": [
         {"type": "web_search_result", "title": "主页", "url": "https://example.test/page"},
@@ -790,6 +818,14 @@ fn cut_is_an_error(kit: &Kit) -> Check {
             }
         }
     }
+    let mut turn = kit.open((CHAT, MESSAGES), "m", true, &ask(CHAT))?;
+    turn.sse(&json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}))?;
+    let end = turn.event(event::END, "", "")?;
+    holds!(end.contains("error") && !end.contains("[DONE]"), "缺少 message_stop：{end}");
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+    turn.event(event::SSE, "", "[DONE]")?;
+    let end = turn.event(event::END, "", "")?;
+    holds!(end.contains("error") && !end.contains("message_stop"), "缺少 response.completed：{end}");
     Ok(())
 }
 

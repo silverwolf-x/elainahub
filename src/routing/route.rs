@@ -14,8 +14,10 @@ use hyper::StatusCode;
 use crate::accounts::queue::Ticket;
 
 use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit, op_of};
+use crate::channels::cloud::{Cloud, cloudflare_response_model};
 use crate::channels::names::{Names, is_marked};
 use crate::config::{Channel, Config, ModelConfig};
+use crate::forward::references::Owner;
 use crate::plugins::{Advice, Plugins};
 use crate::routing::sticky::Sticky;
 use crate::said::Said;
@@ -175,6 +177,39 @@ fn official_model(from: Protocol, model: &str) -> bool {
     official_preset(from).is_some_and(|p| p.login_models.iter().any(|start| model.starts_with(start.as_str())))
 }
 
+fn request_block(
+    req: &RequestState, lane: &Lane, seat: &Seat, model: &str, native_from: Option<Protocol>, has_unbound_reference: bool,
+) -> Option<&'static str> {
+    if native_from.is_some_and(|from| seat.protocol != from || seat.account.kind != AccountKind::ApiKey) {
+        return Some("attempt.not_convertible");
+    }
+    if seat.protocol != Protocol::Chat && let Some(cloud) = Cloud::of(&lane.channel.preset) {
+        if has_unbound_reference {
+            return Some("attempt.cloud_reference");
+        }
+        let generate = match seat.protocol {
+            Protocol::Responses => req.path == "/responses",
+            Protocol::Messages => req.path == "/messages",
+            Protocol::Gemini => req.path.starts_with("/models/")
+                && (req.path.ends_with(":generateContent") || req.path.ends_with(":streamGenerateContent"))
+                && !matches!(model, "" | "." | "..")
+                && model.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')),
+            Protocol::Chat => false,
+        };
+        if !generate {
+            return Some("attempt.cloud_native_operation");
+        }
+        if cloud == Cloud::Cloudflare && (req.stream || !cloudflare_response_model(model)) {
+            return Some("attempt.cloudflare_responses");
+        }
+    }
+    if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
+        return Some("attempt.login_missing");
+    }
+    (seat.account.kind != AccountKind::ApiKey && !lane.listed && !official_model(seat.protocol, model))
+        .then_some("attempt.login_model")
+}
+
 impl Lane {
     /// 发给上游的名字：客户端要的强度有带后缀的写法就用它，否则是 `rename`。
     fn upstream(&self, req: &RequestState) -> Option<&Arc<str>> {
@@ -257,6 +292,7 @@ struct Ask<'a, C> {
     req: &'a RequestState,
     native_api: bool,
     tried: &'a Tried,
+    owner: Option<&'a Owner>,
     ticket: u64,
     now_ms: i64,
     /// 能不能把请求转成这个协议。
@@ -296,11 +332,32 @@ impl Route {
         self.lanes.iter().flat_map(|lane| lane.seats.iter()).any(|seat| seat.protocol != self.from)
     }
 
+    pub(crate) fn sole_reference_owner(&self, req: &RequestState) -> Option<Owner> {
+        let native_from = native_api(req).then_some(self.from);
+        let mut sole: Option<&Seat> = None;
+        for lane in &self.lanes {
+            let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
+            for seat in &*lane.seats {
+                if seat.protocol != self.from || seat.account.is_stopped()
+                    || request_block(req, lane, seat, model, native_from, true).is_some()
+                {
+                    continue;
+                }
+                if sole.is_some_and(|other| !Arc::ptr_eq(&other.account, &seat.account)) {
+                    return None;
+                }
+                sole = sole.or(Some(seat));
+            }
+        }
+        sole.map(|seat| Owner::route(&seat.account, &seat.prefix, seat.protocol, req.login))
+    }
+
     /// 只在选不到时登记。仅队首为 RPM 定时，其余等待交接或状态变化。
     pub(crate) async fn pick(
         &self,
         req: &RequestState,
         tried: &Tried,
+        owner: Option<&Owner>,
         plugins: &Plugins,
         skipped: &mut Vec<(u32, Said)>,
         left: Option<Duration>,
@@ -312,7 +369,7 @@ impl Route {
         loop {
             let now = now_ms();
             let ask = Ask {
-                req, native_api, tried, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
+                req, native_api, tried, owner, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
                 converts: |to| plugins.converter(self.from, to).is_some(),
             };
             let mut scratch = SCRATCH.take();
@@ -399,39 +456,13 @@ impl Route {
     /// 现在能不能用它。`guess` 时只越过 R31 以外的推算冷却。
     fn skip<C: Fn(Protocol) -> bool>(&self, ask: &Ask<'_, C>, lane: &Lane, seat: &Seat, guess: bool) -> Option<Skip> {
         let (req, now_ms) = (ask.req, ask.now_ms);
+        if ask.owner.is_some_and(|owner| !owner.matches(&seat.account, &seat.prefix, seat.protocol, req.login)) {
+            return Some(Skip::Never("attempt.reference_account"));
+        }
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
-        if ask.native_api && (seat.protocol != self.from || seat.account.kind != AccountKind::ApiKey) {
-            return Some(Skip::Never("attempt.not_convertible"));
-        }
-        if seat.protocol != Protocol::Chat
-            && let Some(cloud) = crate::channels::cloud::Cloud::of(&lane.channel.preset)
-        {
-            use crate::channels::cloud::{Cloud, cloudflare_response_model};
-            let generate = match seat.protocol {
-                Protocol::Responses => req.path == "/responses",
-                Protocol::Messages => req.path == "/messages",
-                Protocol::Gemini => req.path.starts_with("/models/")
-                    && (req.path.ends_with(":generateContent") || req.path.ends_with(":streamGenerateContent"))
-                    && !matches!(model, "" | "." | "..")
-                    && model.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')),
-                Protocol::Chat => false,
-            };
-            if !generate {
-                return Some(Skip::Never("attempt.cloud_native_operation"));
-            }
-            if cloud == Cloud::Cloudflare && (req.stream || !cloudflare_response_model(model)) {
-                return Some(Skip::Never("attempt.cloudflare_responses"));
-            }
-        }
-        if seat.account.kind != AccountKind::ApiKey {
-            // 存着的登录给任何客户端用；客户端自带的登录只能用请求里带来的。
-            if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
-                return Some(Skip::Never("attempt.login_missing"));
-            }
-            if !lane.listed && !official_model(seat.protocol, model) {
-                return Some(Skip::Never("attempt.login_model"));
-            }
+        if let Some(reason) = request_block(req, lane, seat, model, ask.native_api.then_some(self.from), false) {
+            return Some(Skip::Never(reason));
         }
         if seat.protocol != self.from {
             if req.operation != operation::GENERATE {
@@ -456,7 +487,7 @@ impl Route {
     /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的渠道里只剩名单上的账号。
     fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
         let ask = Ask {
-            req, native_api: native_api(req), tried: &Tried::default(), ticket: 0, now_ms,
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, now_ms,
             converts: |to| plugins.converter(self.from, to).is_some(),
         };
         for lane in &self.lanes {
@@ -479,7 +510,7 @@ impl Route {
     /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
         let ask = Ask {
-            req, native_api: native_api(req), tried: &Tried::default(), ticket: 0, now_ms,
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, now_ms,
             converts: |to| plugins.converter(self.from, to).is_some(),
         };
         let (mut limited, mut login, mut other) = (false, false, false);
@@ -734,7 +765,7 @@ impl Source {
             Chat => &[Responses, Messages, Gemini],
             Gemini => &[Responses, Messages, Chat],
         };
-        let cloud = crate::channels::cloud::Cloud::of(&self.channel.preset).is_some();
+        let cloud = Cloud::of(&self.channel.preset).is_some();
         let mut all = std::iter::once(&from).chain(others)
             .filter(|p| !cloud || **p == from || **p == Chat);
         let target = all.find_map(|protocol| Some((*protocol, self.prefix(*protocol)?)));
