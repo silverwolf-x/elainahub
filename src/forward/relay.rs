@@ -265,6 +265,10 @@ impl Log {
                 timing.first_content_ms.get_or_insert(now);
                 timing.last_output_ms = Some(now);
                 timing.blocks = (timing.blocks + progress.blocks).min(2);
+                timing.answers = (timing.answers + progress.answers).min(2);
+                if progress.answers != 0 {
+                    timing.first_answer_ms.get_or_insert(now);
+                }
                 if progress.text {
                     timing.first_text_ms.get_or_insert(now);
                 }
@@ -281,9 +285,7 @@ impl Log {
 
     fn keep_stream(&mut self) {
         if let Some(tap) = self.tap.take() {
-            let timing = &mut self.this().timing;
-            timing.unknown_event = tap.unknown().map(Into::into);
-            timing.uncertain |= tap.incomplete();
+            self.this().timing.unknown_event = tap.unknown().map(Into::into);
             self.keep(tap.into_events());
         }
     }

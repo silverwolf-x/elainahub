@@ -593,8 +593,14 @@ pub struct AttemptTiming {
     pub last_output_ms: Option<u32>,
     pub upstream_end_ms: Option<u32>,
     pub cleanup_ms: Option<u32>,
+    /// 首个推理之外的输出：文字、工具参数或媒体。只用来算速率，不落盘。
+    #[serde(skip)]
+    pub first_answer_ms: Option<u32>,
     #[serde(skip)]
     pub blocks: u8,
+    /// 推理之外的输出到了几次，最多记到 2。
+    #[serde(skip)]
+    pub answers: u8,
     #[serde(skip)]
     pub uncertain: bool,
     #[serde(skip)]
