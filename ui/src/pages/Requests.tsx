@@ -4,14 +4,13 @@ import { firstOf, getState, getValues, inputOf, listen, online, paceOf, rateOf }
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
-import { Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, Label, Mini, Offset, type Option, Pager, Popup, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, Shown, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
-import { Cached, card, columns, RESULT, short } from "./requests/cells";
+import { Button, ColumnPicker, complain, DataTable, Empty, FilterTag, IconButton, Label, Mini, Offset, type Option, Pager, Popup, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, Shown, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
+import { Cached, card, columns, layout, RESULT, short } from "./requests/cells";
 import { CostBreakdown, COST_FILTERS, costName } from "./requests/Cost";
 import { Detail } from "./requests/Detail";
-import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, refreshCosts, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, topRevision, totals, totalsProblem, turnTo, waiting } from "./requests/state";
+import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, refreshCosts, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, topRevision, totals, totalsProblem, turnTo, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
-const layout = createLayout("requests");
 const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get cost_state() { return t("common.cost"); }, get session() { return t("requests.session"); } };
 /** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。 */
 const PICKS = ["channel", "model", "account", "result", "class", "protocol", "transport", "effort", "key", "client", "cost_state"] as const;

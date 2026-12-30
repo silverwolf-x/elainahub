@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { View, windowSize } from "nsh";
 import { inputOf, paceOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, protocolTone, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
+import { Amount, Brand, Client, type Column, createLayout, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, protocolTone, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
 import { type Kind, open, opened, query, toggle } from "./state";
 import { CostValue, costName, COST_FILTERS } from "./Cost";
 
@@ -107,17 +107,22 @@ const channelOf = (row: Row) => row.channel || t("requests.no_channel");
 const wire = (id: Row["protocol"], ws: boolean): PillSpec & { tip: string } => ({ ...protocolPill(id), tone: protocolTone(id, ws), tip: [protocolPill(id).tip, ws && t("ui.over_ws")].filter(Boolean).join("\n") });
 const direct = (row: Row) => wire(row.protocol, row.upstream_ws && !converted(row));
 
+export const layout = createLayout("requests");
+const session: Column<Row> = {
+  key: "session", get title() { return t("requests.session"); }, width: 80, get hidden() { return windowSize().width < 1232; },
+  hint: (row) => [row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id"), row.class === "subagent" && t("requests.subagent_request")].filter(Boolean).join("\n"),
+  press: (row) => (row.session ? toggle("session", row.session) : open(row.id)),
+  cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />,
+  second: (row) => <If when={row().class === "subagent"}><Subagent /></If>,
+};
+
 /** 一列只放一件事，列名就是它的名字；相关的小字在第二行。平常宽度加起来 938 以内（会话另算），窗口 1180 宽时不用横着滚，中英文都是。改宽度前先加一遍。 */
 export const columns: Column<Row>[] = [
   { key: "time", get title() { return t("requests.time"); }, get width() { return T.wide(100, 104); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
       <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
-  { key: "session", get title() { return t("requests.session"); }, width: 80, get hidden() { return windowSize().width < 1232; },
-    hint: (row) => [row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id"), row.class === "subagent" && t("requests.subagent_request")].filter(Boolean).join("\n"),
-    press: (row) => (row.session ? toggle("session", row.session) : open(row.id)),
-    cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />,
-    second: (row) => <If when={row().class === "subagent"}><Subagent /></If> },
+  session,
   { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(95, 100); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
   { key: "model", get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, get width() { return T.wide(159, 148); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
@@ -168,7 +173,8 @@ export const columns: Column<Row>[] = [
   { key: "cost", get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, get width() { return T.wide(70, 75); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: (row) => t(row.cost_state === "partial" ? "requests.see_partial" : "requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <Partial row={row()} /> },
   { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, width: 76, align: "end", sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
     // 流式的没等到首字就失败了、还在进行的，仍写“–”。
-    cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={2} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label size="xs" tone="muted" text={t("ui.sync")} /></If> },
+    cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={2} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label size="xs" tone="muted" text={t("ui.sync")} /></If>,
+    second: (row) => <If when={row().class === "subagent" && !layout.isShown(session)}><Subagent /></If> },
   { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get width() { return T.wide(80, 86); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => row.flying || speedOf(row) != null ? t("requests.see_tries") : speedNote(row.gen_reason),
     amount: { kind: "time", digits: 2, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
