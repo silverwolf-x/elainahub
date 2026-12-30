@@ -12,6 +12,7 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::forward::scan::{filled, member};
+use crate::forward::native::Api;
 use crate::types::Protocol;
 
 /// 日志里一个事件或正文最多留这么多。更长的留头尾两段。
@@ -370,7 +371,7 @@ fn output_filled(data: &[u8]) -> bool {
     member(response, "output").is_some_and(|output| any_filled(output, &RESPONSES_TEXT))
 }
 
-fn chat(data: &[u8], hold: bool, first: bool) -> Look {
+fn chat(data: &[u8], hold: bool, first: bool, completion: bool) -> Look {
     if data == b"[DONE]" {
         return Look { finished: true, ended: true, ..QUIET };
     }
@@ -384,7 +385,9 @@ fn chat(data: &[u8], hold: bool, first: bool) -> Look {
     let finished = filled(data, b"\"finish_reason\"") == Some(true);
     let keep = if (first && choices) || finished { Keep::Yes } else { Keep::Usage };
     let blocked = finished && moderated(Protocol::Chat, data);
-    Look { content: !choices || hold && (blocked || any_filled(data, &CHAT_TEXT)), finished, keep, ..QUIET }
+    const COMPLETION_TEXT: [&[u8]; 1] = [b"\"text\""];
+    let fields: &[&[u8]] = if completion { &COMPLETION_TEXT } else { &CHAT_TEXT };
+    Look { content: !choices || hold && (blocked || any_filled(data, fields)), finished, keep, ..QUIET }
 }
 
 fn gemini(data: &[u8], hold: bool, first: bool) -> Look {
@@ -411,6 +414,7 @@ pub enum Gate {
 struct Watch {
     created: bool,
     protocol: Protocol,
+    api: Option<Api>,
     events: usize,
     bytes: usize,
     content: bool,
@@ -458,7 +462,7 @@ impl Watch {
                 };
                 responses(kind, event.data, hold, !event.cut.is_empty())
             }
-            Protocol::Chat => chat(event.data, hold, first),
+            Protocol::Chat => chat(event.data, hold, first, self.api == Some(Api::Completion)),
             Protocol::Gemini => gemini(event.data, hold, first),
         };
         self.content |= look.content;
@@ -538,11 +542,16 @@ pub struct Tap {
 
 impl Tap {
     pub fn new(protocol: Protocol) -> Tap {
+        Self::for_api(protocol, None)
+    }
+
+    pub(crate) fn for_api(protocol: Protocol, api: Option<Api>) -> Tap {
         Tap {
             frames: Frames::new(MAX_EVENT),
             watch: Watch {
                 created: false,
                 protocol,
+                api,
                 events: 0,
                 bytes: 0,
                 content: false,

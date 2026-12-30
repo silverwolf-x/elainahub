@@ -395,6 +395,11 @@ impl Route {
         let (req, now_ms) = (ask.req, ask.now_ms);
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
+        if req.protocol == Protocol::Chat && crate::forward::native::Api::of(&req.path).is_some()
+            && (seat.protocol != self.from || seat.account.kind != AccountKind::ApiKey)
+        {
+            return Some(Skip::Never("attempt.not_convertible"));
+        }
         if seat.account.kind != AccountKind::ApiKey {
             // 存着的登录给任何客户端用；客户端自带的登录只能用请求里带来的。
             if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {

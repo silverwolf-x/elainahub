@@ -25,6 +25,20 @@
 - 转换只管生成回复的请求。数 Token、图片生成、语音、向量等接口不转换。
 - 客户端要整段回复、上游只给流时，网关收齐后拼成一份。
 
+### 单次请求接口
+
+这些接口沿用鉴权、模型选路、账号名额和费用记录。它们使用 Chat 渠道的 API 密钥和对应的原生端点。
+
+| 接口 | 转发约定 | 状态 |
+|---|---|---|
+| `/v1/completions` | 保留 `prompt`、`suffix`、流事件和用量。流的内容从 `choices[].text` 识别 | 源码核对 |
+| `/v1/moderations` | 保留输入和输出数组顺序。缺省模型为 `omni-moderation-latest` | 源码核对 |
+| `/v1/rerank`、`/jina/v1/rerank` | 共用选路，保留文档和结果下标 | 源码核对 |
+| `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code` | 源码核对 |
+| `/v1/decisions` | 要求 `input` 和非空 `questions` 数组，拒绝 `stream: true` | 源码核对 |
+| `/v1/systemone`、`/typesafe/v1/systemone` | 要求 `state` 和非空 `questions` 对象，保留答案的键 | 源码核对 |
+| `/v1/audio/speech` | 响应头到达后按块读写音频，保留内容类型 | 源码核对 |
+
 ## 2. 请求怎么转
 
 | 功能 | 我们怎么做 | 状态 | 依据 |

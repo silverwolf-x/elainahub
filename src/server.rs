@@ -12,7 +12,7 @@ use elaina_plugin::{agent, operation};
 use http_body_util::Full;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{
-    AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
+    ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
 };
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, watch};
 use crate::accounts::client_login::Login;
 use crate::admin::webui::Site;
 use crate::config::Role;
+use crate::forward::native::Api;
 use crate::forward::proxy::{Call, Engine};
 use crate::forward::relay::{KEEPALIVE, Relay};
 use crate::said::Said;
@@ -173,10 +174,14 @@ fn protocol_of(path: &str) -> Option<(Protocol, &str)> {
         let target = rest.strip_prefix("/models/")?;
         return target.contains(':').then_some((Protocol::Gemini, rest));
     }
-    let rest = path.strip_prefix("/v1").filter(|r| r.starts_with('/')).unwrap_or(path);
+    let rest = match path {
+        "/jina/v1/rerank" => "/rerank",
+        "/typesafe/v1/systemone" => "/systemone",
+        _ => path.strip_prefix("/v1").filter(|r| r.starts_with('/')).unwrap_or(path),
+    };
     let under = |base: &str| rest.strip_prefix(base).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'));
     // 向量和图片没有自己的协议，走 Chat 的地址，原样转发。
-    if matches!(rest, "/chat/completions" | "/embeddings" | "/images/generations") {
+    if matches!(rest, "/chat/completions" | "/embeddings" | "/images/generations") || Api::of(rest).is_some() {
         Some((Protocol::Chat, rest))
     } else if under("/responses") {
         Some((Protocol::Responses, rest))
@@ -376,6 +381,11 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     };
     if client.config.role != Role::Inference {
         return refuse(StatusCode::FORBIDDEN, "error.detector_infer");
+    }
+    if method != Method::POST && target.is_some_and(|(_, path)| Api::of(path).is_some()) {
+        let mut response = refuse(StatusCode::METHOD_NOT_ALLOWED, "error.native_method");
+        response.headers_mut().insert(ALLOW, HeaderValue::from_static("POST"));
+        return response;
     }
     let (credentials, login) = take_credentials(&mut headers, &snapshot);
     let agent = agent_of(&headers);

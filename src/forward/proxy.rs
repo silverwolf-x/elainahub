@@ -31,6 +31,7 @@ use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
 use crate::forward::upload::{SendBody, Unread, Upload};
 use crate::forward::upstream::{HttpClient, explain, first_proxy, unwritten};
+use crate::forward::native::Api;
 use crate::forward::{compact, ws};
 use crate::plugins::Opening;
 use crate::routing::route::{CLOSED, Pick, Queue, Route, Tried, bare};
@@ -142,6 +143,7 @@ pub(crate) async fn forward(
     let in_path = (protocol == Protocol::Gemini)
         .then(|| "/models/".len()..path.rfind(':').unwrap_or(path.len()))
         .filter(|range| path.get(range.clone()).is_some());
+    let api = (protocol == Protocol::Chat).then(|| Api::of(&path)).flatten();
     let compressed = headers.get(CONTENT_ENCODING).is_some_and(|v| v != "identity");
     let req = RequestState {
         id,
@@ -182,12 +184,40 @@ pub(crate) async fn forward(
         return cut_short(log, unread);
     }
 
+    if let Some(api @ (Api::Decisions | Api::SystemOne)) = api {
+        let result = apart(upload.size() as usize, || api.validate(&upload.whole()));
+        if let Err(key) = result {
+            return reject(log, StatusCode::BAD_REQUEST, Said::new(key));
+        }
+    }
+    if matches!(api, Some(Api::Moderation | Api::Rerank | Api::AlphaSearch)) && upload.scan.stream() {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.native_stream"));
+    }
     let found = match &in_path {
         Some(range) => log.record().req.path.get(range.clone()).map(|name| (name.to_owned(), range.clone())),
         None => upload.scan.model().cloned(),
     };
+    let found = if api == Some(Api::Moderation) && found.is_none() {
+        let body = upload.whole();
+        let Some(object) = body.trim_ascii_start().strip_prefix(b"{") else {
+            return reject(log, StatusCode::BAD_REQUEST, Said::new("error.native_json"));
+        };
+        if scan::member(&body, "input").is_none() {
+            return reject(log, StatusCode::BAD_REQUEST, Said::new("error.moderation_input"));
+        }
+        let insert = body.len() - object.len();
+        Some(("omni-moderation-latest".into(), insert..insert))
+    } else {
+        found
+    };
+    if api.is_some() && found.as_ref().is_some_and(|(name, _)| name.trim().is_empty()) {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field"));
+    }
     let req = &mut log.record().req;
     note(req, &upload, app);
+    if api.is_some() {
+        req.facts.compact = None;
+    }
     let allowed = match &found {
         Some((name, _)) => {
             req.model.clone_from(name);
@@ -235,7 +265,7 @@ pub(crate) async fn forward(
     };
     let generates = generates(&req.path);
     let mut queue = Queue::default();
-    if req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
+    if api.is_none() && req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
         && !req.headers.contains_key(hyper::header::UPGRADE)
         && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"))
     {
@@ -252,13 +282,14 @@ pub(crate) async fn forward(
         login,
         found,
         generates,
+        api,
         log,
         clock,
         tried: Tried::default(),
         sent: 0,
         sent_at: start,
         first: None,
-        unknown: !snapshot.config.replay_unknown,
+        unknown: api.is_some() || !snapshot.config.replay_unknown,
         reconnected: false,
         renewed: false,
         version: 0,
@@ -480,6 +511,7 @@ struct Flow {
     /// 客户端写的模型名，和它在正文（Gemini 是路径）里的位置。
     found: Option<(String, Range<usize>)>,
     generates: bool,
+    api: Option<Api>,
     log: Log,
     clock: Clock,
     /// 这一轮不再选的账号。
@@ -1114,7 +1146,11 @@ impl Flow {
             };
         }
         let target = self.log.this().protocol;
-        if header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream")) {
+        let event_stream = header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream"));
+        if self.api == Some(Api::Speech) && !event_stream {
+            return Held::Commit;
+        }
+        if event_stream {
             self.open_stream(answer, target);
         }
         // 要了整段回复、上游却给流：转换插件是攒到最后才写的，同样要收完。
@@ -1267,7 +1303,7 @@ impl Flow {
 
     fn open_stream(&mut self, answer: &mut Answer, protocol: Protocol) {
         answer.sse = true;
-        answer.tap = Some(Tap::new(protocol));
+        answer.tap = Some(Tap::for_api(protocol, self.api));
         self.log.this().transport = Transport::Sse;
     }
 
@@ -1357,7 +1393,7 @@ impl Flow {
 
     /// 这次尝试没有成。定下编号、冷却和下一步。
     async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, mut message: Said) -> Step {
-        let mut decision = classify(&seen);
+        let mut decision = classify(&Seen { stripped: seen.stripped || self.api.is_some(), ..seen });
         if decision.next == Next::UnknownOnce && self.unknown {
             self.empty = None;
             self.error = None;
@@ -1496,6 +1532,13 @@ impl Flow {
         let op = self.log.record().req.operation;
         let converter = plugins.converter(self.protocol, target);
         let renamed = self.found.clone().filter(|(name, _)| name != model);
+        if let Some(Api::Moderation) = self.api
+            && let Some((_, range)) = self.found.as_ref().filter(|(_, range)| range.is_empty())
+        {
+            let field = format!(r#""model":{},"#, serde_json::Value::from(model));
+            let body = self.upload.body(Some((range, field.into())));
+            return Ok((self.log.record().req.path.clone(), body, Pipe::Direct));
+        }
         let mut path = self.log.record().req.path.clone();
         if self.protocol == Protocol::Gemini
             && let Some((_, range)) = &renamed
