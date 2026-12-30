@@ -354,6 +354,7 @@ fn first(p: &Parsed) -> Option<u32> {
     p.tries.last().filter(|_| p.stream).and_then(|t| t.timing.first_content_ms)
 }
 
+/// 输出速率的分子和分母。有推理用量时两边都不算推理：推理多半在首字之前或没有发出来，算进去会虚高。O(1)。
 fn generation(p: &Parsed, t: &ParsedTry) -> Generation {
     let missing = |reason: &str| Generation { gen_reason: Some(reason.to_owned()), ..Generation::default() };
     if !p.stream {
@@ -368,22 +369,28 @@ fn generation(p: &Parsed, t: &ParsedTry) -> Generation {
         outcome::INCOMPLETE => return missing("incomplete"),
         _ => return missing("failed"),
     }
-    if t.usage.reasoning != 0 || t.timing.hidden {
+    let (timing, reasoning) = (&t.timing, t.usage.reasoning);
+    if timing.hidden && reasoning == 0 {
         return missing("reasoning");
     }
-    if t.timing.uncertain {
+    if timing.uncertain {
         return missing("unknown_window");
     }
-    let Some((first, last)) = t.timing.first_content_ms.zip(t.timing.last_output_ms) else {
+    let (first, blocks) =
+        if reasoning == 0 { (timing.first_content_ms, timing.blocks) } else { (timing.first_answer_ms, timing.answers) };
+    let Some((first, last)) = first.zip(timing.last_output_ms) else {
         return missing("unknown_window");
     };
-    if t.timing.blocks < 2 {
+    if blocks < 2 {
         return missing("single_chunk");
     }
     let Some(gen_ms) = last.checked_sub(first).filter(|ms| *ms >= 100) else {
         return missing("short_window");
     };
-    let Some(gen_tokens) = t.final_output.filter(|tokens| *tokens != 0 && *tokens == t.usage.output) else {
+    // 各协议的输出都已含推理。推理比输出还多，说明这个上游没有算在一起，输出原样用。
+    let answer = |output: u64| if reasoning > output { output } else { output - reasoning };
+    let gen_tokens = t.final_output.filter(|tokens| *tokens == t.usage.output).map(answer);
+    let Some(gen_tokens) = gen_tokens.filter(|tokens| *tokens != 0) else {
         return missing("usage_unknown");
     };
     if t.usage_state != UsageState::Complete || t.compacted.is_some() {

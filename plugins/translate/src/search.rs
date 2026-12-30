@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use elaina_plugin::protocol;
 
 use crate::flow::{Flow, SearchStatus, Searched};
-use crate::ir::{Choice, Losses, Request, Text};
+use crate::ir::{Block, Choice, Losses, Request, Text};
 use crate::json::{self, Fields, Kind, List, Node, Object};
 use crate::Context;
 
@@ -13,6 +13,9 @@ use crate::Context;
 pub const CLAUDE: [&str; 2] = ["web_search_20250305", "web_search_20260209"];
 /// 我们造的搜索块的编号开头。带 `elaina:`：主程序看到它，同协议直通时才交给本插件清洗。
 pub const OURS: &str = "srvtoolu_elaina:";
+/// 去掉可选的搜索时加在系统提示词最后。
+const NOTE: &str = "Web search is unavailable for this request. Do not claim or imply that you searched the web; \
+                    if the answer needs a search, say that you could not search.";
 pub fn responses_kind(kind: &str) -> bool {
     matches!(kind, "web_search" | "web_search_2025_08_26" | "web_search_preview" | "web_search_preview_2025_03_11")
 }
@@ -118,7 +121,8 @@ pub fn limit(node: &Node<'_>) -> Result<u64, String> {
         .ok_or_else(|| elaina_plugin::said!("search_limits").to_string())
 }
 
-/// 校验请求意图、收费许可、端点能力和限制。时间 O(工具数)，额外空间 O(1)。
+/// 必须搜索却搜不了就报错换候选。可选的搜索不能挡请求：去掉它，告诉模型，照常发送。
+/// 不看“原厂专属工具处理方式”，联网搜索单独校验。时间 O(工具数)，额外空间 O(1)。
 pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) -> Result<(), String> {
     if matches!(request.tool_choice, Some(Choice::None | Choice::Tool(_))) {
         request.search = None;
@@ -130,35 +134,51 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
             Ok(())
         };
     };
+    let forced = match request.tool_choice {
+        Some(Choice::Search) => true,
+        Some(Choice::Required) => request.tools.is_empty(),
+        _ => false,
+    };
+    let Err(reason) = searchable(request, search, context, upstream, forced) else { return Ok(()) };
+    if forced {
+        return Err(reason);
+    }
+    context.losses.add("tools[].web_search");
+    request.search = None;
+    request.system.push(Block::new(NOTE));
+    Ok(())
+}
+
+/// 依次看限制和选择能否保留、收费许可、端点能力，不能搜时给出原因。
+fn searchable(
+    request: &Request<'_>, search: &Search<'_>, context: &Context<'_>, upstream: u8, forced: bool,
+) -> Result<(), String> {
+    let messages = upstream == protocol::MESSAGES;
     let preserves = !search.cached_only && match upstream {
         protocol::RESPONSES => search.blocked.is_none(),
         protocol::MESSAGES => !(search.allowed.is_some() && search.blocked.is_some())
             && !request.tools.iter().any(|tool| tool.name == "web_search"),
-        protocol::GEMINI => request.tools.is_empty() && search.allowed.is_none() && search.blocked.is_none()
-            && !matches!(request.tool_choice, Some(Choice::Search | Choice::Required)),
+        protocol::GEMINI => request.tools.is_empty() && search.allowed.is_none() && search.blocked.is_none() && !forced,
         _ => false,
     };
     if !preserves {
         return Err(elaina_plugin::said!("search_limits").to_string());
     }
-    let (paid, setting) = if upstream == protocol::MESSAGES {
-        (context.settings.claude_search, "claude_search")
-    } else {
-        (context.settings.paid_search, "paid_search")
-    };
-    if !paid {
-        return Err(elaina_plugin::said!("search_payment", setting = setting).to_string());
+    if messages && !context.settings.claude_search {
+        return Err(elaina_plugin::said!("search_off_messages").to_string());
+    }
+    if !messages && !context.settings.paid_search {
+        return Err(elaina_plugin::said!("search_off_native").to_string());
     }
     let capability = context.quirks.get("web_search");
-    match capability.and_then(|value| value.get("supported")).and_then(Node::as_bool) {
-        None => return Err(elaina_plugin::said!("search_unknown").to_string()),
-        Some(false) => {
-            let source = capability.and_then(|value| value.str("source")).unwrap_or_default();
-            return Err(elaina_plugin::said!("search_denied", source = source).to_string());
-        }
-        Some(true) => {}
+    let flag = |key: &str| capability.and_then(|value| value.get(key)).and_then(Node::as_bool);
+    // 渠道没说就看价表的 `supports_web_search`。都没说时，必须搜索的照发，由上游决定。
+    if !flag("supported").unwrap_or(forced || context.about.can & (1 << 10) != 0) {
+        let source = capability.and_then(|value| value.str("source")).unwrap_or_default();
+        return Err(elaina_plugin::said!("search_denied", source = source).to_string());
     }
-    if search.max_uses.is_some() && capability.and_then(|v| v.get("max_uses")).and_then(Node::as_bool) != Some(true) {
+    // `max_uses` 是 Messages 的标准字段，别的上游要确认能限制次数。
+    if search.max_uses.is_some() && !flag("max_uses").unwrap_or(messages) {
         return Err(elaina_plugin::said!("search_limits").to_string());
     }
     Ok(())
