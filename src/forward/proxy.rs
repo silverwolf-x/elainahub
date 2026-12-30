@@ -290,7 +290,6 @@ pub(crate) async fn forward(
         }
         None => client.allows_all(),
     };
-    log.named();
     if !allowed {
         let message = match model {
             Some((name, _)) => Said::new("error.model_denied").with("model", name.as_str()),
@@ -351,17 +350,10 @@ pub(crate) async fn forward(
         if let Some(kind) = bound.as_ref().map(|bound| bound.kind).or(reference) {
             return missing_reference(log, kind);
         }
-        let message = if snapshot.routes.is_off(&req.model) {
-            Said::new("error.model_off").with("model", req.model.as_str())
-        } else if only_off(&snapshot, &req.model) {
-            Said::new("error.model_channels_off").with("model", req.model.as_str())
-        } else {
-            let reasons = unready(app, &snapshot.config);
-            let key = if reasons.is_empty() { "error.model_unserved" } else { "attempt.unserved" };
-            Said::new(key).with("model", req.model.as_str()).with("reasons", reasons)
-        };
-        return reject(log, StatusCode::NOT_FOUND, message);
+        return reject_missing_model(log, app, &snapshot, true);
     };
+    log.named();
+    let req = &log.record().req;
     if let Some(kind) = reference {
         let selected = match bound {
             Some(bound) => bound,
@@ -545,6 +537,22 @@ fn only_off(snapshot: &Snapshot, model: &str) -> bool {
     holders.peek().is_some() && holders.all(|c| !c.enabled)
 }
 
+pub(super) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot, detailed: bool) -> Response<Body> {
+    let model = log.record().req.model.as_str();
+    let detail = if snapshot.routes.is_off(model) {
+        Some(Said::new("error.model_off").with("model", model))
+    } else if only_off(snapshot, model) {
+        Some(Said::new("error.model_channels_off").with("model", model))
+    } else {
+        let reasons = unready(app, &snapshot.config);
+        (!reasons.is_empty()).then(|| Said::new("attempt.unserved").with("model", model).with("reasons", reasons))
+    };
+    let skip_record = detail.is_none() && !model.is_empty();
+    let reason = detail.filter(|_| detailed).unwrap_or_else(|| Said::new("error.model_unserved").with("model", model));
+    log.skip_record = skip_record;
+    reject(log, StatusCode::NOT_FOUND, reason)
+}
+
 fn shutting_down(log: Log) -> Response<Body> {
     reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down"))
 }
@@ -562,11 +570,16 @@ fn refused(
     marker: Option<&str>,
     retry_after: Option<HeaderValue>,
 ) -> Response<Body> {
-    log.keep_request();
+    if !log.skip_record {
+        log.keep_request();
+    }
     let code = code.map(|c| log.masked(c));
     let say = say.into();
     let message = say.text(&log.language());
     let mut message = log.masked(message);
+    if log.skip_record {
+        log::info!(target: "elainahub::forward::unserved", "{}", message.replace(['\r', '\n'], " "));
+    }
     let early = log.early();
     let record = log.record();
     if let Some(marker) = marker.filter(|_| record.req.protocol == Protocol::Messages) {

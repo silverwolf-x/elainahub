@@ -151,7 +151,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | Gemini Interactions 续接 | 创建回复及 SSE 的 `interaction.created` 在交付编号前登记。首包和后续块共用事件边界，事件和等待编号的暂存各限 1 MiB。允许 `interaction.completed` 省略状态，`requires_continuation` 结束当前 HTTP 请求并交付续写所需字段。显式取消、失败和不完整结果照常转发。未到终态的断流发原生错误，并保留此前已读到的累计用量 | 源码核对 | [Gemini Interactions API](https://aistudio.google.com/api-reference/interactions-api)、[Long Decode](https://aistudio.google.com/docs/long-decode)，forward/session/jobs.rs、forward/relay.rs |
 | 视频任务 | 先登记再交付编号，查询、下载和删除按绑定选路。multipart 复用单次媒体接口的扫描和暂存，每次读 64 KiB，每份至多 64 MiB，同时至多 8 份。模型缺省 `sora-2`，表单填写上游模型原名 | 源码核对 | OpenAI 视频接口历史文档，forward/session/jobs.rs、forward/multipart.rs、forward/upload.rs |
 | 会话与任务引用 | 共用客户端密钥作用域的 16,384 条索引及定时清扫。交互和视频绑定保留 24 小时，Realtime 随连接释放。已有引用冲突在本地拒绝，未知引用仅交给唯一符合条件的原生账号。登记失败显示上游编号，在可以区分任务归属时尝试取消 Gemini 任务 | 源码核对 | forward/references.rs、forward/session.rs、routing/route.rs |
-| 会话与任务失败和费用 | HTTP 4xx/5xx 走共用规则，记录编号和冷却或停用。创建和续接走单次发送，按共用规则确认未发送。记录计划发送头及 HTTP 或 WebSocket 握手确认状态。查询、取消、删除、下载及登记失败后的回滚取消均免费。可能计费的创建、续接和 Realtime 缺少用量时记费用未知。后台 Interactions 创建缺用量时仍记未知，后续查询暂未回填创建账单 | 源码核对 | forward/session.rs、forward/session/jobs.rs、sdk/src/lib.rs |
+| 会话与任务失败和费用 | 确认没有渠道提供模型时，沿用普通转发的判断，回 404，仅在运行日志写入脱敏原因。上游 HTTP 4xx/5xx 走共用规则，记录编号和冷却或停用。创建和续接走单次发送，按共用规则确认未发送。记录计划发送头及 HTTP 或 WebSocket 握手确认状态。查询、取消、删除、下载及登记失败后的回滚取消均免费。可能计费的创建、续接和 Realtime 缺少用量时记费用未知。后台 Interactions 创建缺用量时仍记未知，后续查询暂未回填创建账单 | 源码核对 | forward/proxy.rs、forward/session.rs、forward/session/jobs.rs、sdk/src/lib.rs |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
 ## 5. 出错

@@ -1,6 +1,6 @@
 //! `GET /api/live`：把变化推给界面。没有人连着时完全不花时间。
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
@@ -51,6 +51,7 @@ pub(crate) struct Flight {
     /// `u32::MAX` 表示首字还没到。
     ttft_ms: AtomicU32,
     bytes: AtomicU64,
+    visible: AtomicBool,
     /// 上次推送之后变过。
     dirty: AtomicBool,
 }
@@ -98,6 +99,7 @@ impl Flights {
             route: Mutex::new(route),
             ttft_ms: AtomicU32::new(u32::MAX),
             bytes: AtomicU64::new(0),
+            visible: AtomicBool::new(tried.is_some()),
             dirty: AtomicBool::new(true),
         });
         lock(&self.0).insert(id, flight.clone());
@@ -113,7 +115,7 @@ impl Flights {
     }
 
     fn all(&self) -> Vec<Arc<Flight>> {
-        lock(&self.0).values().cloned().collect()
+        lock(&self.0).values().filter(|f| f.visible.load(Acquire)).cloned().collect()
     }
 }
 
@@ -132,6 +134,7 @@ impl Flight {
         route.session = session;
         drop(route);
         self.dirty.store(true, Relaxed);
+        self.visible.store(true, Release);
     }
 
     /// 选定了渠道和账号，每次尝试一次。

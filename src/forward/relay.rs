@@ -82,6 +82,7 @@ pub(crate) struct Log {
     committed: bool,
     pub(crate) early: Option<Arc<AtomicBool>>,
     pub(crate) skip_request_body: bool,
+    pub(super) skip_record: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -95,7 +96,7 @@ impl Log {
         let record = Some(Box::new(record));
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None,
-            committed: false, early: None, skip_request_body: false, guesses: 0,
+            committed: false, early: None, skip_request_body: false, skip_record: false, guesses: 0,
         }
     }
 
@@ -396,6 +397,9 @@ impl Drop for Log {
     fn drop(&mut self) {
         self.end(outcome::CANCELED, 0);
         self.app.flights.end(self.flight.id);
+        if self.skip_record {
+            return;
+        }
         let Some(mut record) = self.record.take() else { return };
         record.duration_ms = self.complete.unwrap_or_else(|| millis(self.start));
         if self.early() {
