@@ -953,6 +953,11 @@ pub struct TryView {
     pub res_headers: Vec<(String, String)>,
     pub effort_sent: Option<String>,
     pub effort_reported: Option<String>,
+    pub model_last: Option<String>,
+    pub tier_sent: Option<String>,
+    pub tier_reported: Option<String>,
+    pub top_p_sent: Option<f64>,
+    pub top_p_reported: Option<f64>,
     /// 流内事件带来的头。
     pub stream_headers: Vec<(String, String)>,
     /// 发往上游的协议。和请求的不同就是经过了转换。旧记录没有。

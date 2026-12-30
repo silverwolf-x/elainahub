@@ -519,7 +519,8 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
          a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error,
          t.seq, t.sent_ms, t.first_byte_ms, t.first_content_ms, t.first_text_ms, t.last_output_ms,
-         t.upstream_end_ms, t.cleanup_ms, t.unknown_event, t.gen_reason, x.started_ms, x.error, a.effort_sent, a.effort_reported
+         t.upstream_end_ms, t.cleanup_ms, t.unknown_event, t.gen_reason, x.started_ms, x.error, a.effort_sent, a.effort_reported,
+         a.model_last, a.tier_sent, a.tier_reported, a.top_p_sent, a.top_p_reported
          FROM attempt a
          LEFT JOIN attempt_timing t ON t.request_id = a.request_id AND t.seq = a.seq
          LEFT JOIN attempt_result x ON x.request_id = a.request_id AND x.seq = a.seq
@@ -576,6 +577,11 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
             ws_error: maybe_text(r, 23),
             effort_sent: maybe_text(r, 36),
             effort_reported: maybe_text(r, 37),
+            model_last: maybe_text(r, 38),
+            tier_sent: maybe_text(r, 39),
+            tier_reported: maybe_text(r, 40),
+            top_p_sent: (!r.is_null(41)).then(|| cost::real(r, 41)),
+            top_p_reported: (!r.is_null(42)).then(|| cost::real(r, 42)),
         }
     })?;
     let client = all.remove(&0).unwrap_or_default();

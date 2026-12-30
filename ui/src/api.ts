@@ -207,6 +207,11 @@ export interface Try {
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
   effort_sent: string | null;
   effort_reported: string | null;
+  model_last: string | null;
+  tier_sent: string | null;
+  tier_reported: string | null;
+  top_p_sent: number | null;
+  top_p_reported: number | null;
   header_trace?: {
     send: "not_sent" | "unknown" | "http" | "websocket" | "reused_websocket";
     ws_request: Pairs;

@@ -44,8 +44,7 @@ function doubts(full: Full, bill: Bill): string[] {
 type Pair = [name: string, value: string];
 type HeaderBlock = { id: string; title: string; note?: string; list: Pair[] };
 
-function headerGroups(full: Full, selected: string | null): HeaderBlock[] {
-  const attempt = full.tries.find(({ seq }) => String(seq) === selected) ?? full.tries.at(-1);
+function headerGroups(full: Full, attempt: Try | undefined): HeaderBlock[] {
   const trace = attempt?.header_trace;
   const group = (id: string, title: string, pairs: Pair[] = [], note?: string): HeaderBlock => {
     const entries = new Map<string, string[]>();
@@ -111,6 +110,76 @@ function HeaderGroup(props: { block: HeaderBlock; search: string }) {
   );
 }
 
+type ComparedValues = [client: string | null, sent: string | null, returned: string | null];
+
+function comparisons(full: Full, attempt?: Try) {
+  const sent = attempt?.header_trace?.send === "not_sent" ? undefined : attempt;
+  const effort = (value?: string | null) => value ? effortPill(value).text : null;
+  const protocol = (value?: Row["protocol"] | null) => value ? protocolPill(value).text : null;
+  const askedTier = full.tier || null;
+  const sentTier = sent?.tier_sent || null;
+  const returnedTier = attempt?.tier_reported || null;
+  const downgraded = (askedTier === "fast" || askedTier === "priority" || sentTier === "fast" || sentTier === "priority")
+    && (returnedTier === "default" || returnedTier === "standard");
+  const rows: { name: string; values: ComparedValues; downgraded?: boolean }[] = [
+    { name: t("common.model"), values: [full.model || null, sent?.model_sent || null, attempt?.model_last || null] },
+    { name: t("requests.effort"), values: [effort(full.effort), effort(sent?.effort_sent), effort(attempt?.effort_reported)] },
+    { name: t("requests.tier"), values: [askedTier, sentTier, returnedTier], downgraded },
+    { name: "top_p", values: [null, sent?.top_p_sent == null ? null : String(sent.top_p_sent), attempt?.top_p_reported == null ? null : String(attempt.top_p_reported)] },
+    { name: t("requests.compare_protocol"), values: [protocol(full.protocol), protocol(sent?.protocol), null] },
+  ];
+  return rows.map((row) => {
+    const [client, sent, returned] = row.values;
+    const differs = (left: string | null, right: string | null) => left !== null && right !== null && left !== right;
+    const changes = [differs(client, sent ?? returned), differs(client, sent), differs(sent ?? client, returned)];
+    const sentChangedAgain = differs(sent, returned);
+    const tones: Tone[] = [
+      changes[0] ? "red" : "muted",
+      changes[1] ? "green" : sentChangedAgain ? "red" : "muted",
+      row.downgraded ? "yellow" : changes[2] ? "green" : "muted",
+    ];
+    return { ...row, tones, changed: changes.some(Boolean) || sentChangedAgain || !!row.downgraded };
+  });
+}
+
+const COMPARE_COLUMNS = ["requests.compare_client", "requests.compare_sent", "requests.compare_returned"] as const;
+const COMPARE_CELL = "min-w-0 flex-1";
+const COMPARE_NAME = "w-28 shrink-0";
+
+function Comparison(props: { full: Full; attempt?: Try }) {
+  const narrow = () => windowSize().width < 520;
+  const rows = computed(() => comparisons(props.full, props.attempt));
+  return (
+    <If when={rows().length > 0}>
+      <View class="min-w-0 overflow-hidden rounded-lg border border-border">
+        <View class="flex-row items-start gap-2 bg-head px-2 py-1">
+          <If when={!narrow()}><View class={COMPARE_NAME} /></If>
+          <Each of={COMPARE_COLUMNS} key={(key) => key}>{(key) => (
+            <View class={COMPARE_CELL}><Label text={t(key())} size="xs" tone="muted" wrap strong /></View>
+          )}</Each>
+        </View>
+        <Each of={rows()} key={(row) => row.name}>{(row) => (
+          <View class={`gap-1 border-t border-line px-2 py-1.5 ${narrow() ? "" : "flex-row items-start gap-2"} ${row().downgraded ? "bg-notice-soft" : row().changed ? "bg-success-soft" : ""}`}>
+            <View class={narrow() ? "flex-row flex-wrap items-center gap-2" : COMPARE_NAME}>
+              <Label text={row().name} size="xs" tone={row().changed ? "default" : "muted"} wrap strong />
+              <If when={row().downgraded}><Pill text={t("requests.compare_downgraded")} tone="yellow" /></If>
+            </View>
+            <View class={narrow() ? "min-w-0 flex-row items-start gap-2" : "min-w-0 flex-1 flex-row items-start gap-2"}>
+              <Each of={COMPARE_COLUMNS} key={(key) => key}>{(key) => {
+                const index = () => COMPARE_COLUMNS.indexOf(key());
+                const value = () => row().values[index()];
+                const tone = () => row().tones[index()];
+                const prefix = () => tone() === "red" ? "− " : tone() === "green" || tone() === "yellow" ? "+ " : "";
+                return <View class={COMPARE_CELL}><Label text={value() === null ? "–" : prefix() + value()} size="xs" tone={tone()} wrap tip={value() ?? undefined} /></View>;
+              }}</Each>
+            </View>
+          </View>
+        )}</Each>
+      </View>
+    </If>
+  );
+}
+
 const asText = (blocks: HeaderBlock[]) => blocks.map(({ title, note, list }) =>
   [title, note, ...list.map(([name, value]) => value ? name + ": " + value : name)].filter(Boolean).join("\n"),
 ).join("\n\n");
@@ -130,11 +199,22 @@ export function Detail() {
   const repricing = signal(new Set<number>());
   const failed = signal("");
   const find = signal("");
-  const headerAttempt = signal<string | null>(null);
+  const attemptId = signal<string | null>(null);
+  const selectedAttempt = computed(() => {
+    const tries = full()?.tries;
+    const selected = attemptId();
+    return (selected === null ? undefined : tries?.find(({ seq }) => String(seq) === selected)) ?? tries?.at(-1);
+  });
   const blocks = computed(() => {
     const record = full();
-    return record ? headerGroups(record, headerAttempt()) : [];
+    return record ? headerGroups(record, selectedAttempt()) : [];
   });
+  const attemptSelect = () => (
+    <If when={(full()?.tries.length ?? 0) > 1}>
+      <Select label={t("requests.header_attempt")} value={String(selectedAttempt()?.seq ?? "")} onChange={attemptId.set}
+        class="w-28" options={full()?.tries.map(({ seq }) => ({ value: String(seq), text: t("requests.attempt_n", { n: seq }) })) ?? []} />
+    </If>
+  );
   const places: Partial<Record<Part, ViewRef>> = {};
   const show = (part: Part) => setTimeout(() => places[part]?.reveal({ vertical: "start", animated: false }), 0);
   async function reprice(id: number) {
@@ -172,7 +252,7 @@ export function Detail() {
     }
   };
   // 切换记录或实时行结束时读取详情，加载过程中的信号不触发重取。
-  effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); headerAttempt.set(null); if (now && !busy) void load(now.id, now.part, inflight() ? 6 : 0); }); });
+  effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); attemptId.set(null); if (now && !busy) void load(now.id, now.part, inflight() ? 6 : 0); }); });
   const row = (): Row | null => full() ?? merged().find((one) => one.id === opened()?.id) ?? inflight()?.row ?? null;
   const beside = (by: number) => { const at = rows().findIndex((one) => one.id === opened()?.id); return at < 0 ? undefined : rows()[at + by]; };
   const step = (by: number) => { const next = beside(by); if (next) open(next.id); };
@@ -194,6 +274,14 @@ export function Detail() {
           </If>
         </Section>
       )}</If>
+      <If when={full()}>{(full) => (
+        <>
+          <Section title={t("requests.compare")} actions={attemptSelect()}>
+            <Comparison full={full()} attempt={selectedAttempt()} />
+          </Section>
+          <PluginViews slot="request" subject={full().id} />
+        </>
+      )}</If>
       <If when={row()?.compact}>
         <Section title={t("requests.compaction_title")} note={COMPACTED[row()!.compact!.kind]}>
           <Label wrap text={row()!.result === "ok" ? t("requests.compact_ok") : t("requests.compact_failed")} />
@@ -205,14 +293,11 @@ export function Detail() {
       <If when={!full() && !failed() && !live()}><Label tone="muted" text={t("requests.detail_loading")} /></If>
       <If when={full()}>{(full) => (
         <>
-          <Section title={t("requests.headers")} ref={(view) => (places.head = view)} actions={<>
-            <If when={full().tries.length > 1}>
-              <Select label={t("requests.header_attempt")} value={headerAttempt() ?? String(full().tries.at(-1)?.seq)} onChange={headerAttempt.set}
-                class="w-28" options={full().tries.map(({ seq }) => ({ value: String(seq), text: t("requests.attempt_n", { n: seq }) }))} />
-            </If>
-            <SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class="w-44" />
+          <Section title={t("requests.headers")} ref={(view) => (places.head = view)} actions={<View class="min-w-0 shrink flex-row flex-wrap items-center gap-2">
+            {attemptSelect()}
+            <SearchField value={find()} onChange={find.set} label={t("requests.search_headers")} class={windowSize().width < 520 ? "w-24" : "w-44"} />
             <CopyButton label={t("requests.copy_masked")} text={() => asText(blocks())} />
-          </>}>
+          </View>}>
             <Each of={blocks()} key={(one) => one.id}>{(one) => <HeaderGroup block={one()} search={find().toLowerCase()} />}</Each>
           </Section>
           <Section title={t("requests.tries")} note={full().tries.length > 1 ? t("requests.tried_n", { n: full().tries.length }) : full().result === "ok" ? t("requests.first_try") : ""} ref={(view) => (places.tries = view)}>
@@ -227,14 +312,12 @@ export function Detail() {
                 <If when={one().started_ms}>{(ms) => <Label size="xs" tone="muted" text={t("common.pair", { name: t("requests.attempt_started"), value: `${T.date(ms())} ${T.clock(ms())}` })} />}</If>
                 <Label size="xs" tone="muted" wrap text={one().usage_state === "missing" ? t("requests.no_usage") : t("requests.attempt_usage", { input: T.count(inputOf(one().usage)), output: T.count(one().usage.output) })} />
                 <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If>
-                <If when={full().effort || one().effort_sent || one().effort_reported}>
-                  <View class="flex-row flex-wrap items-center gap-x-2">
-                    <Label size="xs" strong text={t("requests.effort")} />
-                    <If when={full().effort}>{(value) => <Label size="xs" tone="muted" wrap text={t("common.pair", { name: t("requests.effort_inbound"), value: value() })} />}</If>
-                    <If when={one().effort_sent}>{(value) => <Label size="xs" tone="muted" wrap text={t("common.pair", { name: t(one().upstream_ws ? "requests.effort_outbound" : "requests.effort_prepared"), value: value() })} />}</If>
-                    <If when={one().effort_reported}>{(value) => <Label size="xs" tone="muted" wrap text={t("common.pair", { name: t("requests.effort_reported"), value: value() })} />}</If>
-                  </View>
-                </If>
+                <View class="flex-row flex-wrap items-center gap-1">
+                  <Each of={comparisons(full(), one()).filter(({ changed }) => changed)} key={(row) => row.name}>{(row) => (
+                    <Pill text={row().downgraded ? t("common.pair", { name: row().name, value: t("requests.compare_downgraded") }) : row().name}
+                      tone={row().downgraded ? "yellow" : "default"} />
+                  )}</Each>
+                </View>
                 <If when={one().ttft_ms != null}><Label size="xs" tone="muted" text={t("requests.upstream_ttft", { time: T.duration(one().ttft_ms!) })} /></If>
                 <Label size="xs" tone="muted" wrap text={attemptTimes(one())} />
                 <If when={one().timing?.unknown_event}><Label size="xs" tone="muted" wrap text={t("requests.timing_unknown_event", { name: one().timing!.unknown_event! })} /></If>
@@ -250,7 +333,6 @@ export function Detail() {
               <Label size="xs" tone="muted" text={t("requests.wait_out", { wait: T.duration(full().ttft_ms ?? 0), out: T.duration(full().gen_ms) })} />
             </If>
           </Section>
-          <PluginViews slot="request" subject={full().id} />
           <Section title={t("common.cost")} note={t("common.cost_note")} tall={windowSize().height - 150} ref={(view) => (places.cost = view)}
             actions={<If when={full().can_reprice}><Button size="sm" variant="ghost" icon="refresh" text={t("requests.reprice")} busy={repricing().has(full().id)} onPress={() => void reprice(full().id)} /></If>}>
             <If when={used(full()) || full().bill.length} else={<Label tone="muted" text={t("requests.no_usage")} />}>
