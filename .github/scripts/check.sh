@@ -28,7 +28,7 @@ export_version() {
 }
 
 # tests/ 编成一个测试程序（见 tests/main.rs），主库只编一遍。
-# 线上只编译。编好的东西放进 dist/build，由 .github/scripts/test-local.mjs 在本机下载来测。
+# 线上只编译。dist/build 是组包器使用的 Rust 组件。
 job_build() {
   local root
   export_version
@@ -36,12 +36,14 @@ job_build() {
   if git grep -nE '#\[(cfg\(test|(tokio::)?test)' -- 'plugins/*/src/*' 'sdk/src/*' src/main.rs; then
     echo "::error::上面的单元测试不会跑。先删掉它的 Cargo.toml 里的 test = false，再删掉这条检查里的路径"
     return 1
+  elif [ "$?" -ne 1 ]; then
+    return 1
   fi
   mkdir -p dist/build
   # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
-  cargo build --workspace --tests --keep-going --features sample,notify --message-format=json-render-diagnostics > dist/build.json
+  cargo build --locked --workspace --tests --keep-going --features sample,notify --message-format=json-render-diagnostics > dist/build.json
   # tests/plugin.rs 要用这个 DLL。
-  cargo rustc -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
+  cargo rustc --locked -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
   root=$(cygpath -m "$PWD")
   # 每个测试程序和它的包目录（测试时的工作目录）。
   jq -s --arg root "$root" '[.[] | select(.profile.test and .executable)
@@ -51,8 +53,7 @@ job_build() {
   jq -e 'length > 0' dist/build/tests.json > /dev/null || { echo "::error::没有编出测试程序"; return 1; }
   jq -r 'select(.profile.test and .executable) | .executable | gsub("\\\\"; "/")' dist/build.json | tr -d '\r' |
     xargs -d '\n' cp -t dist/build
-  cp target/debug/sample.dll target/debug/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/build/
-  touch dist/build/portable.txt
+  cp target/debug/sample.dll target/debug/elainahub.exe dist/build/
 }
 
 # 发布用的主程序只有这一种编法。
