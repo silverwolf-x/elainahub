@@ -151,8 +151,8 @@ fn attempt(owed: &Owed) -> ParsedTry {
     }
 }
 
-fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<bool, DbError> {
-    let Some(before) = cost::of(tx, request as u64)? else { return Ok(false) };
+fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<Option<Vec<PluginError>>, DbError> {
+    let Some(before) = cost::of(tx, request as u64)? else { return Ok(None) };
     let sql = "SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
         i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms
@@ -181,26 +181,23 @@ fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<bool, Db
             },
         }
     })?;
-    let Some(first) = rows.first() else { return Ok(false) };
+    let Some(first) = rows.first() else { return Ok(None) };
     let got = plugins.price(&restore_request(request, first, &rows[1..], plugins), tx);
     if got.unbilled {
         let why = got.errors.into_iter().next()
             .map_or_else(|| Said::new("error.db.no_plugin"), |e| crate::plugins::said(&e.plugin, &e.reason));
         return Err(DbError::new(1, why));
     }
-    tx.run("DELETE FROM unbilled WHERE request_id = ?1", &[Value::Int(request)])?;
-    let now = cost::settled(tx, request, true, true)?;
-    cost::replace(tx, request, &first.cell, request_hour(request), 1, 1, before, now)?;
-    Ok(true)
+    paid(tx, request, first, Some(before))?;
+    Ok(Some(got.errors))
 }
 
 impl Store {
     pub(crate) fn reprice(&self, plugins: Arc<Plugins>, id: u64) -> Result<bool, DbError> {
-        let changed = self.write(move |tx| reprice(tx, &plugins, id as i64))?;
-        if changed {
-            let _ = self.shared.live.send(None);
-        }
-        Ok(changed)
+        let Some(errors) = self.write(move |tx| reprice(tx, &plugins, id as i64))? else { return Ok(false) };
+        self.shared.report_plugins(errors);
+        let _ = self.shared.live.send(None);
+        Ok(true)
     }
 }
 
@@ -220,14 +217,25 @@ fn restore_request(request: i64, first: &Owed, rest: &[Owed], plugins: &Arc<Plug
     parsed
 }
 
-fn paid(tx: &Tx<'_>, request: i64, owed: &Owed, before: cost::Cost) -> Result<(), DbError> {
+fn paid(tx: &Tx<'_>, request: i64, owed: &Owed, saved: Option<cost::Cost>) -> Result<(), DbError> {
+    if !tx.in_transaction() {
+        return Err(DbError::new(13, Said::new("error.db.rolled_back")));
+    }
+    let listed = i64::from(saved.is_some());
+    let before = saved.unwrap_or_else(|| {
+        let state = if owed.classified { cost::CostState::Pending } else { cost::CostState::Unclassified };
+        cost::Cost { state, pending: true, nano: None }
+    });
     tx.cached("DELETE FROM unbilled WHERE request_id = ?1")?.run(&[Value::Int(request)])?;
     let mut now = cost::settled(tx, request, true, true)?;
+    if now.state == cost::CostState::Off {
+        return Err(DbError::new(1, Said::new("error.feed.nothing")));
+    }
     if owed.lost > 0 && now.nano.is_some() {
         now.state = cost::CostState::Partial;
     }
     let hour = if owed.lost > 0 || !owed.classified { owed.time_ms.div_euclid(HOUR_MS) } else { request_hour(request) };
-    cost::replace(tx, request, &owed.cell, hour, owed.lost.max(1).into(), i64::from(owed.lost == 0), before, now)
+    cost::replace(tx, request, &owed.cell, hour, owed.lost.max(1).into(), listed, before, now)
 }
 
 /// 同一请求的欠账一次补齐，失败的请求排到队尾。
@@ -248,26 +256,23 @@ pub(super) fn settle(db: &Db, plugins: &Arc<Plugins>) -> Result<Settled, DbError
                 Ok(rows) => {
                     let Some(first) = rows.first() else { continue };
                     let saved = cost::of(tx, request as u64)?;
-                    if saved.is_none() && first.lost == 0 {
-                        tx.cached("DELETE FROM unbilled WHERE request_id = ?1")?.run(&key)?;
-                        continue;
+                    if saved.is_none() && first.lost == 0 && !first.classified {
+                        // 旧版会逐次补算。明细已删后，无法确认这个请求已经汇总了多少钱。
+                        Said::new("bill.reprice_missing")
+                    } else {
+                        let mut got = plugins.price(&restore_request(request, first, &rows[1..], plugins), tx);
+                        if !got.unbilled {
+                            paid(tx, request, first, saved)?;
+                            all.errors.append(&mut got.errors);
+                            all.done += rows.len();
+                            continue;
+                        }
+                        if !tx.in_transaction() {
+                            return Err(DbError::new(13, Said::new("error.db.rolled_back")));
+                        }
+                        got.errors.iter().find(|e| e.plugin == PRICES)
+                            .map_or_else(|| Said::new("error.db.no_plugin"), |e| crate::plugins::said(&e.plugin, &e.reason))
                     }
-                    let mut got = plugins.price(&restore_request(request, first, &rows[1..], plugins), tx);
-                    if !tx.in_transaction() {
-                        return Err(DbError::new(13, Said::new("error.db.rolled_back")));
-                    }
-                    if !got.unbilled {
-                        let before = saved.unwrap_or_else(|| {
-                            let state = if first.classified { cost::CostState::Pending } else { cost::CostState::Unclassified };
-                            cost::Cost { state, pending: true, nano: None }
-                        });
-                        paid(tx, request, first, before)?;
-                        all.errors.append(&mut got.errors);
-                        all.done += rows.len();
-                        continue;
-                    }
-                    got.errors.iter().find(|e| e.plugin == PRICES)
-                        .map_or_else(|| Said::new("error.db.no_plugin"), |e| crate::plugins::said(&e.plugin, &e.reason))
                 }
                 Err(e) => Said::new("error.db.usage_read").with("detail", e.to_string()),
             };

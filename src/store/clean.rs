@@ -266,7 +266,7 @@ impl Writer {
             Step::Unbilled => match self.plugins.as_ref().filter(|p| p.prices_running()).map(|p| owed::settle(db, p)) {
                 None => Step::Pairs,
                 Some(Ok(all)) => {
-                    self.report(all.errors);
+                    self.shared.report_plugins(all.errors);
                     if all.done > 0 {
                         // 发送失败只会是没有人订阅。
                         let _ = self.shared.live.send(None);

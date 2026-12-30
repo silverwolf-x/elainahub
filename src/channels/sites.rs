@@ -11,7 +11,7 @@ use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
 use crate::accounts::balance::{self, Balance};
-use crate::channels::discover::{exchange, key_models};
+use crate::channels::discover::{Reply, exchange, key_models};
 use crate::config::SiteKind;
 use crate::forward::upstream::HttpClient;
 use crate::said::Said;
@@ -86,10 +86,10 @@ async fn call(
     path: &str,
     headers: &HeaderMap,
     body: Option<Value>,
-) -> Result<(u16, Option<Value>), Said> {
+) -> Result<Reply, Said> {
     let url = format!("{base}{path}");
     let body = body.map_or_else(Bytes::new, |body| Bytes::from(body.to_string()));
-    let reply = exchange(client, method, &url, headers.clone(), body, LIMIT, None)
+    exchange(client, method, &url, headers.clone(), body, LIMIT, None)
         .await
         .map_err(|failure| {
             if failure.status == 0 {
@@ -99,16 +99,23 @@ async fn call(
             } else {
                 Said::new("site.http_status").with("path", path).with("status", failure.status)
             }
-        })?;
-    Ok((reply.status, (200..300).contains(&reply.status).then(|| reply.json()).flatten()))
+        })
 }
 
 /// 两家的外壳：new-api 是 `success`，sub2api 是 `code == 0`，内容都在 `data`。
-fn unwrap(kind: SiteKind, path: &str, (status, body): (u16, Option<Value>), show_message: bool) -> Result<Value, Said> {
+fn unwrap(kind: SiteKind, path: &str, reply: Reply, show_message: bool) -> Result<Value, Said> {
+    let status = reply.status;
+    let refused = |detail: &str| Said::new("site.refused").with("path", path).with("status", status).with("detail", detail);
     if !(200..300).contains(&status) {
+        if show_message && path.ends_with("/login")
+            && let Some(body) = reply.json()
+            && let Some(detail) = body["message"].as_str().filter(|detail| !detail.is_empty())
+        {
+            return Err(refused(detail));
+        }
         return Err(Said::new("site.http_status").with("path", path).with("status", status));
     }
-    let Some(mut body) = body else {
+    let Some(mut body) = reply.json() else {
         return Err(Said::new("site.bad_answer").with("path", path).with("status", status));
     };
     let ok = match kind {
@@ -119,8 +126,7 @@ fn unwrap(kind: SiteKind, path: &str, (status, body): (u16, Option<Value>), show
         if !show_message {
             return Err(Said::new("site.business_error").with("path", path).with("status", status));
         }
-        let detail = body["message"].as_str().unwrap_or_default();
-        return Err(Said::new("site.refused").with("path", path).with("status", status).with("detail", detail));
+        return Err(refused(body["message"].as_str().unwrap_or_default()));
     }
     Ok(body["data"].take())
 }
@@ -140,7 +146,7 @@ async fn recognize(client: &HttpClient, base: &str) -> Result<(SiteKind, Value),
         }
     };
     let new_why = match status.and_then(|answer| {
-        let status = answer.0;
+        let status = answer.status;
         let data = unwrap(SiteKind::NewApi, new_path, answer, false)?;
         if data["quota_per_unit"].as_f64().is_some_and(|unit| unit > 0.0) {
             Ok(data)
@@ -157,7 +163,7 @@ async fn recognize(client: &HttpClient, base: &str) -> Result<(SiteKind, Value),
     };
     settings
         .and_then(|answer| {
-            let status = answer.0;
+            let status = answer.status;
             let data = unwrap(SiteKind::Sub2api, sub_path, answer, false)?;
             if data.is_object() {
                 Ok((SiteKind::Sub2api, data))
@@ -350,7 +356,7 @@ impl Site {
     /// 读明文。失败只写路径和状态码：站点的原话里可能带着明文，这时还不知道该遮哪几个字。
     async fn reveal<T>(&self, path: &str, body: Option<Value>, take: impl Fn(&Value) -> Option<T>) -> Result<T, Said> {
         let answer = call(&self.client, &self.base, Method::POST, path, &self.headers, body).await?;
-        let status = answer.0;
+        let status = answer.status;
         if status == 429 {
             return Err(Said::new("site.key_limited"));
         }

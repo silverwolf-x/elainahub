@@ -26,7 +26,7 @@ use tokio::sync::broadcast;
 use tokio::task::block_in_place;
 
 use crate::now_ms;
-use crate::plugins::Plugins;
+use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::Cost;
@@ -309,6 +309,14 @@ struct Shared {
 }
 
 impl Shared {
+    fn report_plugins(&self, errors: Vec<PluginError>) {
+        for e in errors {
+            self.plugin_errors.fetch_add(1, Relaxed);
+            let why = crate::plugins::said(&e.plugin, &e.reason);
+            self.note(Said::new("error.db.plugin").with("plugin", e.plugin).with("why", why));
+        }
+    }
+
     fn note(&self, message: Said) {
         let mut status = lock(&self.status);
         status.last_error = Some(message);

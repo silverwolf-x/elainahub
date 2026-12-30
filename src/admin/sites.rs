@@ -290,11 +290,10 @@ where
 /// 站点的回答里重新登录就能好的，`why` 是序列化的 `Said`。缺权限的 403 不算，那是令牌没勾权限。
 fn needs_login(why: &Value) -> bool {
     match why["key"].as_str().unwrap_or_default() {
-        "site.http_status" => why["args"]["status"].as_u64() == Some(401),
         // 401 是令牌或密码不认了；new-api 密码错是 200，所以登录接口被拒也算，限流和站点自己出错不算。
-        "site.refused" => {
+        "site.refused" | "site.http_status" => {
             let login = why["args"]["path"].as_str().is_some_and(|path| path.ends_with("/login"));
-            why["args"]["status"].as_u64().is_some_and(|status| status == 401 || (login && status < 429))
+            why["args"]["status"].as_u64().is_some_and(|status| status == 401 || (login && matches!(status, 200..=299 | 400..=428)))
         }
         "site.captcha" | "site.two_factor" | "site.no_token" | "site.token_invalid" | "error.key_lost" => true,
         _ => false,

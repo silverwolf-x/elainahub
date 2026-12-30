@@ -1073,7 +1073,7 @@ impl Writer {
                 self.migrated.retain(|old| old.strong_count() > 0);
                 self.migrated.push(Arc::downgrade(&plugins));
                 let errors = plugins.migrate(db);
-                self.report(errors);
+                self.shared.report_plugins(errors);
             }
         }
         if !self.careful {
@@ -1129,7 +1129,7 @@ impl Writer {
         let (extra, cache, keep) = (&self.extra, &mut self.cache, self.headers.enabled);
         match db.transaction(|tx| save(tx, records, extra, cache, keep)) {
             Ok(errors) => {
-                self.report(errors);
+                self.shared.report_plugins(errors);
                 self.extra = Extra::default();
                 for p in self.batch.drain(..n).collect::<Vec<_>>() {
                     self.written(db, &p, Vec::new());
@@ -1145,7 +1145,7 @@ impl Writer {
 
     /// 提交之后才叫它：花费和请求在同一个事务里写，这时已经查得到。
     fn written(&self, db: &Db, p: &Parsed, errors: Vec<PluginError>) {
-        self.report(errors);
+        self.shared.report_plugins(errors);
         if self.shared.live.receiver_count() > 0 {
             let cost = cost::of(db, p.id).unwrap_or_else(|e| {
                 self.shared.note(Said::new("error.db.cost").with("detail", e.to_string()));
@@ -1153,14 +1153,6 @@ impl Writer {
             });
             // 发送失败只会是最后一个订阅者刚走。
             let _ = self.shared.live.send(Some(Arc::new(summary(p, cost.unwrap_or_default()))));
-        }
-    }
-
-    pub(super) fn report(&self, errors: Vec<PluginError>) {
-        for e in errors {
-            self.shared.plugin_errors.fetch_add(1, Relaxed);
-            let why = crate::plugins::said(&e.plugin, &e.reason);
-            self.shared.note(Said::new("error.db.plugin").with("plugin", e.plugin).with("why", why));
         }
     }
 
