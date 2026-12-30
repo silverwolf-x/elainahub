@@ -21,7 +21,7 @@ pub(crate) const HOP_BY_HOP: [&str; 8] = [
     "transfer-encoding",
     "upgrade",
 ];
-const NOT_FORWARDED: [&str; 4] = ["host", "content-length", "accept-encoding", "expect"];
+const NOT_FORWARDED: [&str; 5] = ["x-elaina-image-base", "host", "content-length", "accept-encoding", "expect"];
 /// 属于签发它的那个账号，换了账号就不能带过去。
 pub(crate) const TURN_STATE: &str = "x-codex-turn-state";
 /// 换协议时不能带过去的头。
@@ -53,8 +53,21 @@ pub(crate) fn provider_id(channel: &Channel) -> &str {
     if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset }
 }
 
+/// 上游要不要把历史思考放回去：渠道预设写了 `carry_reasoning` 就听它的，没写按模型名认，
+/// 中转站上的同款模型也要能用。和转换插件 `carry.rs` 的 `wanted` 是同一套规则，改一处得改两处。
+/// 时间 O(型号长度)。
+pub(crate) fn carries_reasoning(channel: &Channel, model: &str) -> bool {
+    let told = discover::preset(provider_id(channel))
+        .and_then(|preset| preset.quirks.get("carry_reasoning"))
+        .and_then(Value::as_bool);
+    told.unwrap_or_else(|| {
+        let model = model.to_ascii_lowercase();
+        ["deepseek", "kimi", "glm-", "mimo", "minimax"].iter().any(|name| model.contains(name))
+    })
+}
+
 /// 转换用的预设兼容规则及本次候选的联网搜索能力。O(规则数)。
-pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>) -> String {
+pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>, image_budget: usize) -> String {
     let id = provider_id(channel);
     let mut all = match discover::preset(id) {
         Some(preset) => {
@@ -66,6 +79,8 @@ pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web
         }
         None => Default::default(),
     };
+    all.insert("image_budget".into(), image_budget.into());
+    all.insert("image_channel".into(), channel.id.into());
     if codex_login {
         all.insert("codex_login".into(), true.into());
     }
@@ -140,15 +155,21 @@ pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> HeaderMap {
 }
 
 /// 换协议时，只留下和协议无关的头。
-pub(crate) fn translate_headers(headers: &mut HeaderMap, target: Protocol) {
-    let native = |name: &&HeaderName| NATIVE_PREFIXES.iter().any(|p| name.as_str().starts_with(p));
+pub(crate) fn translate_headers(headers: &mut HeaderMap, target: Protocol, claude: bool, codex: bool) {
+    let native = |name: &&HeaderName| {
+        let key = name.as_str();
+        let feature = claude && (matches!(key, "anthropic-beta" | "anthropic-version" | "anthropic-dangerous-direct-browser-access")
+            || key.starts_with("x-stainless-"))
+            || codex && matches!(key, "x-codex-beta-features" | "x-openai-internal-codex-responses-lite");
+        !feature && NATIVE_PREFIXES.iter().any(|p| key.starts_with(p))
+    };
     let names: Vec<HeaderName> = headers.keys().filter(native).cloned().collect();
     for name in names {
         headers.remove(name);
     }
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if target == Protocol::Messages {
-        headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
+        headers.entry("anthropic-version").or_insert(HeaderValue::from_static("2023-06-01"));
     }
 }
 

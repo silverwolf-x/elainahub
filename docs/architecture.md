@@ -38,7 +38,7 @@
 
 ```text
 src/            main、shell（托盘）、lib、server、secrets、said（多语言文案）、types、notice、tasks、update
-src/forward/    转发：proxy、relay、upload、scan、tap、outgoing、upstream、compact、ws
+src/forward/    转发：proxy、relay、upload、scan、tap、outgoing、upstream、compact、ws、adapt
 src/routing/    route（选账号）、rules（失败判定）、sticky（会话粘性）
 src/accounts/   账号状态、冷却、额度、余额、登录、令牌刷新、导入、登录直通
 src/channels/   渠道探测、模型名归类、new-api 和 sub2api 站点导入
@@ -68,7 +68,7 @@ tests/          公开接口测试
 | 编进主程序 | 根 `Cargo.toml` 的 `default` 特性列表 |
 | 外部 DLL | 同一份源码编成 DLL，由 `src/plugins/dll.rs` 加载；同名时用 `use = "dll"` 选外部的。DLL 要用户点启用 |
 
-内置和外部走同一张 C 函数表（`sdk/src/lib.rs` 的 `VTable`）。现有 13 个插件，`notify` 和 `sample` 默认不编进主程序。
+内置和外部走同一张 C 函数表（`sdk/src/lib.rs` 的 `VTable`）。现有 13 个插件，`notify` 和 `sample` 默认不编进主程序。插件通过 `Host` 用主程序的能力：日志、查库、渠道列表，以及存取模型画的图的 `keep_image`、`load_image`。主机和插件的接口版本是 `sdk/src/lib.rs` 的 `ABI`，现在是 8（#152 加了图片两个函数，从 7 升到 8），主程序只加载版本和函数表大小都相同的插件，外部 DLL 要按新 SDK 重编。
 
 ### 6.2 钩子
 
@@ -119,11 +119,11 @@ tests/          公开接口测试
 1. `server.rs` 查路径、`Host`、`Origin` 和客户端密钥，把全部凭据从请求头里移出。
 2. `upload.rs` 边收边扫描正文，收完才选路。连续 120 秒没有数据回 408，等待额度不计时。
 3. 插件 `request`，然后 `route.rs` 选账号，调用 `pick`、`outbound`。已启用的 [提示词规则](plans/114-p0-4-prompt-rules.md) 在协议转换前使用 `body` 钩子。
-4. 同协议只替换要改的字段；否则调用转换插件。
+4. 同协议只替换要改的字段；否则调用转换插件。发往上游前先过出站隐私过滤，客户端特征适配（默认关闭，见 14.4）在过滤之后补网关自己的头、正文和标识。
 5. 失败按 10.5 判定，决定换谁或停止。
 6. 出现内容就提交，`relay.rs` 逐块转发，记录入队。
 
-支持的入口：`/v1/chat/completions`、`/v1/embeddings`、`/v1/images/generations`、`/v1/responses`（含子路径）、`/v1/messages`（含子路径）、`/v1/models`、`/v1beta/models/{模型}:…`。`/v1` 前缀可省。
+支持的入口：`/v1/chat/completions`、`/v1/embeddings`、`/v1/images/generations`、`/v1/responses`（含子路径）、`/v1/messages`（含子路径）、`/v1/models`、`/v1beta/models/{模型}:…`。`/v1` 前缀可省。另有 `GET /images/<名字>` 取模型画出来的图，查 `Host`、不要密钥（名字是内容的哈希，猜不到），只认 64 位十六进制加 png、jpg、webp、gif，见 17 节。
 
 ### 9.1 请求体
 
@@ -234,7 +234,7 @@ R31 的账号提示按凭据类型区分。API 密钥显示密钥已失效，Cod
 | R44 | 3xx | 无 | 换地址或模型 | 无 |
 | R34 | 其余 403 | 账号 | 换账号 | 5 min / 1 h / 1 |
 | R41 | 加密推理内容被拒，或思考块和这段对话对不上 | 无 | 剥掉后同账号重试一次 | 无 |
-| R47 | 上游要求历史回复带回 thinking（DeepSeek 思考模式） | 无 | 补空的 thinking 块，同账号重试一次 | 无 |
+| R47 | 上游要求历史回复带回 thinking（DeepSeek 思考模式） | 无 | 补空的历史思考，同账号重试一次：Messages 补 thinking 块，Chat 补 reasoning_content，跨协议等转成目标协议再补 | 无 |
 | R46 | 剥掉后仍被拒，对话里有压缩密文 | 无 | 换账号 | 无 |
 | R50 | 503、529，或 5xx 且写明过载 | 地址加模型 | 原候选重试，耗尽后换地址或模型 | 10 s / 5 min / 3，不看 `Retry-After` |
 | R52 | 408，上游可能已执行 | 无 | 原候选重试，耗尽后换候选 | 无 |
@@ -295,11 +295,13 @@ API 密钥；Codex 和 Claude 账号登录（`src/accounts/oauth.rs`，自动刷
 
 ### 11.3 客户端识别
 
-插件 `agent-claude-code` 和 `agent-codex` 识别客户端并给出它要的模型列表。其余客户端按通用格式处理。网关不写客户端配置。
+插件 `agent-claude-code` 和 `agent-codex` 识别客户端并给出它要的模型列表。识别结果也用于客户端特征适配：官方客户端原样透传，只有非官方客户端才补特征（见 14.4）。其余客户端按通用格式处理。网关不写客户端配置。
 
 ## 12. 协议转换
 
 插件 `translate`。清单的 `converts` 列出支持的方向，每对只能有一个插件管。渠道有客户端用的接口就原样转发，没有才挑一个转换；渠道的 `endpoints` 写 `off` 可以关掉一个接口。转不了按 R14 换账号。签名、推理回传、自定义工具、缓存断点和丢失报告见 [plans/12](plans/12-translate-parts.md)。
+
+要求回传历史思考的厂商（DeepSeek、Kimi、GLM、MiMo、MiniMax，渠道 `carry_reasoning` 优先，没写按模型名认）由转换插件补齐历史里的思考字段：同协议 Chat 直通也补 `reasoning_content`，DeepSeek 每条助手消息都补，其余厂商只补带工具调用的回复，正文明确关掉思考时不补；转到 Responses 时，没有本厂签名的历史思考写成 `reasoning.summary`，不带密文。同协议 Messages 缺思考块仍靠 R47 重试时补空块。细节见 [PROTOCOLS.md](../PROTOCOLS.md)。
 
 跨协议使用原生联网搜索时，选路确定渠道、端点前缀、协议和最终上游模型。Messages API Key 候选可以使用同前缀 `/models` 中该模型的 `capabilities.server_tools.web_search.supported`。探测只读已有模型列表的能力字段。管理员也可在对应的 `[[upstream]]` 下填入已确认的能力。`prefix` 使用实际端点前缀，`models` 的键使用别名改写后的上游模型名。
 
@@ -318,6 +320,8 @@ models = { "upstream-model" = true, "other-model" = false }
 详情按尝试查看上游头，默认显示最后一次。拟发送头、HTTP 响应头、WebSocket 握手头、流内事件及网关交给客户端的响应头各有自己的记录。收到 HTTP 响应才确认 HTTP 请求头已发送。客户端响应头取网关交给 HTTP 库时的值，库随后生成的传输头没有记录。旧记录的传输和提前回包状态显示为未知。`header_trace` 随 `headers` 一起清理，`header_pair` 继续用于压缩头记录。
 
 网关用原始会话信息选路和复用连接。在每次尝试中，所有上游共用 Codex 隐私规则。协议转换前移除输入中的敏感元数据，定稿时再过滤出站头和正文。HTTP 请求与 WebSocket 握手共用过滤后的头，WebSocket 消息及 HTTP 回退共用过滤后的正文。登录模型目录也使用同一头过滤。被修改或删除的元数据按尝试记录，畸形元数据只记字段名和无效标记。Messages 的计费和用户标识处理仍按对应的协议规则执行。
+
+客户端特征适配（`server/claude_adaptation`、`server/codex_adaptation`，默认关闭）在这之后补网关自己的头和正文：新标识由本机密钥和账号编号派生，同一账号同一会话稳定，换账号换一组，重启不变；被删除的客户端原值不搬运，Codex 会话种子只用过滤后保留的会话头或客户端密钥编号。
 
 未改写的正文复用入口扫描。候选正文触发过滤时，额外时间和空间为 O(n)，n 是正文字节数。
 
@@ -354,9 +358,11 @@ JSON 和网址转义过的值先解开再认。没有固定开头、头名也看
 
 网关在出站前执行账号隔离。客户端 Cookie 从不发给上游。Codex 轮次状态只回给签发它的出站身份，来源未知时删除。同一请求内换号时清除轮次状态和客户端工作区头。关闭插件后这些规则仍然生效。WebSocket 按会话和线程区分连接，线程标识经过出站隐私过滤。网关在发送已登记的 Responses 引用前核对实际账号与工作区。
 
+客户端特征适配（`server/claude_adaptation`、`server/codex_adaptation`）是默认关闭的开关，只对网关里的官方 Claude、Codex 登录账号发往对应官方地址的生成请求生效，真实官方客户端和第三方渠道原样透传。它在隐私过滤和账号隔离之后补网关按本机密钥和账号编号派生的标识，换账号换一组，绝不搬运被删掉的客户端原值；细节见 [plans/191](plans/191-client-adaptation.md)。
+
 ### 14.5 不做
 
-采集注入 turn-state、伪装指纹、命中就重试、折叠续写。
+采集注入 turn-state、指纹伪装（#191 的官方登录账号客户端特征适配除外，默认关闭）、命中就重试、折叠续写。
 
 ## 15. 快速读写
 
@@ -377,7 +383,7 @@ JSON 和网址转义过的值先解开再认。没有固定开头、头名也看
 
 ### 15.3 流式转发
 
-通用流式直通按块分帧，时间 O(块长)，在写线程提取用量和脱敏。Gemini Interactions 在已有的事件解码中保留最新一份累计用量和终态。非流式创建复用编号登记时的 JSON 解码。`store: false` 的直通正文最多留 256 KiB，交写线程解码。流事件超过 1 MiB 时沿用转发上限，已读到的累计用量仍可记为部分。读取不到可计价字段时费用为未知。
+通用流式直通按块分帧，时间 O(块长)，在写线程提取用量和脱敏。Gemini Interactions 在已有的事件解码中保留最新一份累计用量和终态。非流式创建复用编号登记时的 JSON 解码。`store: false` 的直通正文最多留 256 KiB，交写线程解码。流事件超过 1 MiB 时沿用转发上限，已读到的累计用量仍可记为部分。读取不到可计价字段时费用为未知。客户端查询后台 Interactions 读到终态和用量时，用量和费用补回创建它的请求，见第 18 节。
 
 ### 15.4 写线程
 
@@ -392,10 +398,11 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 ## 17. 存储
 
 `telemetry.db` 用系统的 SQLite。主要的表：`request`（筛选、排序和合计要用的列）、`request_info`（显示时才读的）、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `src/store/writer.rs`。版本记在 `PRAGMA user_version`，版本不同或损坏的库改名后另建，不迁移。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
+数据目录下除数据库外还有 `images/`：模型画出来的图，文件名是内容的 SHA-256 加扩展名，Gemini 的思考签名存在同名 `.sig`。保留 7 天、总量最多 500 MB，随每小时一次的清理先删过期的，再从最旧的删到上限以内；这一步只记一笔错误，不影响其他清理。“存储”页能看到占用，也能清掉。
 
 ## 18. 价格与费用
 
-插件 `cost` 在写线程以美元计价。模型有自定义价格时优先使用自定义价格，否则查价格表。内嵌 `plugins/cost/prices.json`，并定时下载新价表，异常变动等用户确认。缺价和缺用量分别显示为未定价和未知。后台 Interactions 查询免费，创建时缺用量的账单暂未从查询补录。见 [plans/58](plans/58-cost.md)。
+插件 `cost` 在写线程以美元计价。模型有自定义价格时优先使用自定义价格，否则查价格表。内嵌 `plugins/cost/prices.json`，并定时下载新价表，异常变动等用户确认。缺价和缺用量分别显示为未定价和未知。后台 Interactions 查询免费，网关不主动问上游任务状态。创建时缺用量先记未知；客户端之后查到终态并带用量时，用量和费用补回创建它的请求，请求、最后一次尝试和小时汇总在同一事务更新，只补用量仍未知的创建请求一次，创建请求还没写进库时短暂重试，重启后对不上编号不补。见 [plans/58](plans/58-cost.md)。
 
 请求金额和分类在写线程同一事务提交。`request_cost` 按请求编号保存分类和待补算标记，`attempt_cost_input` 保存重算原尝试需要的上下文用量，`usage_cost_hourly` 保存各类总数和可展开的明细数。清理请求时只从可展开的数里扣掉对应明细。明细和时段内的汇总对缺价、缺用量、计价关闭、估算和待补算使用相同分类。旧库的小时汇总保留原金额，只用尚存的请求明细和计价记录恢复分类。每批最多还原 256 条请求。补算或重算时按新旧金额差和分类差更新原来的小时桶。
 

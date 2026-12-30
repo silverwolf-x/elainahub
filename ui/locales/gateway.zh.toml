@@ -867,6 +867,7 @@ no_plugin = "插件未运行"
 owed_retry = "费用补算失败，下次清理时重试：%{why}"
 plugin_clean = "插件表清理失败：%{detail}"
 owed = "费用补算失败：%{detail}"
+images = "清理模型画的图失败：%{detail}"
 
 [tray.start]
 loop = "消息循环错误：%{detail}"

@@ -54,6 +54,8 @@ tool_names = { zh = "两个工具拼出来的名字相同：%{name}", en = "Two 
 no_contents = { zh = "缺少 contents", en = "contents is missing" }
 gemini_blocked = { zh = "Gemini 拒绝了该输入：%{reason}", en = "Gemini rejected this input: %{reason}" }
 gemini_bad_call = { zh = "Gemini 返回的工具调用格式错误：%{reason}", en = "Gemini returned a malformed tool call: %{reason}" }
+image_lost = { zh = "图片没能保存：%{detail}", en = "The image could not be saved: %{detail}" }
+convert_image_gone = { zh = "图片已过期", en = "Image expired" }
 no_candidates = { zh = "上游响应缺少 candidates", en = "The upstream response has no candidates" }
 n_above_one = { zh = "格式转换不支持 n 大于 1", en = "n above 1 cannot be converted" }
 old_functions = { zh = "不支持转换旧版 functions 字段，请改用 tools", en = "The old functions field cannot be converted; use tools" }
@@ -126,7 +128,7 @@ label = { zh = "推理签名按来源厂商回传（禁用后转换时丢弃签�
 key = "reasoning_carry"
 type = "bool"
 default = true
-label = { zh = "向 DeepSeek、Kimi、GLM 回传历史推理内容（禁用后其工具调用对话将报错）", en = "Send earlier reasoning back to DeepSeek, Kimi and GLM. Off: their tool conversations fail" }
+label = { zh = "把历史推理回传给要求它的厂商（DeepSeek、Kimi、GLM、MiMo、MiniMax），直通和转换都算（禁用后其工具调用对话将报错）", en = "Send earlier reasoning back to the vendors that require it (DeepSeek, Kimi, GLM, MiMo, MiniMax), both direct and converted. Off: their tool conversations fail" }
 
 [[setting]]
 key = "custom_tools"

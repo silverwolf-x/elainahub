@@ -14,7 +14,7 @@ use crate::ir::{
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::{Name, qualified};
 use crate::search::{self, Search};
-use crate::{Context, chat, custom_tools, logprobs, messages, models, signature};
+use crate::{Context, carry, chat, custom_tools, logprobs, messages, models, signature};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -367,6 +367,11 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Conte
     let role = message.role.name();
     let kind = if message.role == Role::Assistant { "output_text" } else { "input_text" };
     let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Refusal(_) | Part::Media(_));
+    let calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
+    let pad = message.role == Role::Assistant && context.history.pad(calls);
+    if pad && !message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
+        list.item().push_str(r#"{"type":"reasoning","summary":[]}"#);
+    }
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
         match &group[0] {
@@ -390,6 +395,24 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Conte
                         });
                         o.str("encrypted_content", &seal.value);
                     }),
+                    // 厂商要求回传历史思考，又没有本厂签名的推理：文字放回摘要，不加密文。
+                    // 只有摘要的历史再转过去就不会丢；别的厂商没有密文照样丢。
+                    None if context.history.plain => {
+                        let text = carry::restored(group, &mut context.losses, Field::Thinking.path(context.client));
+                        if !text.is_empty() || pad {
+                            list.object(|o| {
+                                o.str("type", "reasoning");
+                                o.list("summary", |l| {
+                                    if !text.is_empty() {
+                                        l.object(|o| {
+                                            o.str("type", "summary_text");
+                                            o.str("text", &text);
+                                        });
+                                    }
+                                });
+                            });
+                        }
+                    }
                     None => context.lose(Field::Thinking),
                 }
             }
@@ -778,7 +801,7 @@ impl Upstream {
                     .ok_or_else(|| item.at(&["error", "message"]).and_then(Node::text)
                         .unwrap_or("Responses did not return a completed image").to_owned())?;
                 let mime = image_mime(data).ok_or("Responses returned an unknown image format")?;
-                flow.image(&format!("data:{mime};base64,{data}"))?;
+                flow.image(&format!("data:{mime};base64,{data}"), "")?;
             }
             "reasoning" => {
                 let thought = self.thoughts.entry(index).or_default();

@@ -194,7 +194,7 @@ const CODES: [&str; 8] = [
     "/code",
     "/type",
 ];
-const MESSAGES: [&str; 9] = [
+const MESSAGES: [&str; 12] = [
     "/error/message",
     "/error/error/message",
     "/errors/message",
@@ -203,6 +203,9 @@ const MESSAGES: [&str; 9] = [
     "/message",
     "/error",
     "/detail",
+    "/detail/0/msg",
+    "/message/detail",
+    "/message/detail/0/msg",
     "/msg",
 ];
 

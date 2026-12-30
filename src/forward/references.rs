@@ -62,6 +62,8 @@ pub(crate) struct Owner {
     pub(super) identity: u64,
     pub(super) socket: Option<ws::Binding>,
     pub(super) session: Option<Arc<Session>>,
+    /// 建出这个引用的请求。后台任务的账补回给它。
+    pub(super) request_id: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -88,6 +90,7 @@ impl Owner {
             identity: 0,
             socket: None,
             session: None,
+            request_id: 0,
         }
     }
 

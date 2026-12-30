@@ -154,6 +154,7 @@ pub(super) fn state(app: &App) -> Value {
             "keep_days": config.headers.keep_days,
         },
         "retry_empty": config.retry_empty,
+        "image_base_url": config.image_base_url,
         "max_body_mb": config.max_body_mb,
         "max_total_body_mb": config.max_total_body_mb,
         "wait_timeout": config.wait_timeout,

@@ -5,6 +5,7 @@
 mod clean;
 pub mod cost;
 mod estimate;
+pub(crate) mod interaction;
 pub(crate) mod ledger;
 pub(crate) mod mask;
 mod owed;

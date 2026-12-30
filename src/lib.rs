@@ -3,6 +3,7 @@ pub mod admin;
 pub mod channels;
 pub mod config;
 pub mod forward;
+pub mod images;
 pub mod notice;
 pub mod plugins;
 pub mod routing;

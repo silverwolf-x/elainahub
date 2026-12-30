@@ -107,7 +107,7 @@ pub(super) fn usage(row: &Stmt<'_>, at: i32) -> Usage {
     }
 }
 
-fn protocol(row: &Stmt<'_>, at: i32) -> Option<Protocol> {
+pub(super) fn protocol(row: &Stmt<'_>, at: i32) -> Option<Protocol> {
     let known = Protocol::ALL.into_iter().find(|p| *p as i64 == row.int(at));
     known.filter(|_| !row.is_null(at))
 }
@@ -837,6 +837,16 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(io_failed(e)),
         }
+        let mut images = 0;
+        match fs::read_dir(dir.join(crate::images::DIR)) {
+            Ok(all) => {
+                for entry in all {
+                    images += entry.and_then(|e| e.metadata()).map_err(io_failed)?.len();
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(io_failed(e)),
+        }
         let all = [
             ("requests", rest),
             ("headers", headers),
@@ -845,6 +855,7 @@ impl Store {
             ("backups", backups),
             ("config_backups", configs),
             ("prices", prices),
+            ("images", images),
             ("free", free),
         ];
         Ok(all.into_iter().map(|(kind, bytes)| StoragePart { kind, bytes }).collect())
@@ -880,6 +891,7 @@ impl Store {
             // 正在写的 elainahub.log 不删。
             "logs" => gone(fs::remove_file(dir.join("elainahub.log.1")))?,
             "prices" => gone(fs::remove_dir_all(dir.join("feeds")))?,
+            "images" => gone(fs::remove_dir_all(dir.join(crate::images::DIR)))?,
             "backups" => {
                 for entry in fs::read_dir(dir).map_err(io_failed)? {
                     let entry = entry.map_err(io_failed)?;

@@ -194,6 +194,7 @@ enum Slot {
     Message,
     /// Responses 的 `input` 里每一项的类型。
     ItemType,
+    Seal,
     Text,
 }
 
@@ -224,6 +225,7 @@ impl Slot {
             (Slot::System, b"text" | b"content" | b"parts") => Slot::System,
             (Slot::Message, b"role") => Slot::Role,
             (Slot::Message, b"type") => Slot::ItemType,
+            (Slot::Message, b"encrypted_content") | (Slot::Text, b"signature") => Slot::Seal,
             (Slot::Message | Slot::Text, b"file_id") => Slot::File,
             (Slot::Tool, b"container") => Slot::Container,
             (Slot::Container, b"file_ids") => Slot::Files,
@@ -291,6 +293,7 @@ pub struct Scan {
     reference_protocol: Option<Protocol>,
     references: Vec<Reference>,
     codex_metadata: bool,
+    pub(super) tagged_seal: bool,
     billing_candidate: bool,
     messages_user: bool,
     effort: Option<Box<str>>,
@@ -598,6 +601,10 @@ impl Scan {
             Slot::CacheKey => self.cache_key.clone_from(&self.text),
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
             Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
+            Slot::Seal => {
+                self.tagged_seal |= self.text.starts_with(b"elaina:")
+                    || self.text.first() == Some(&b'\\') && self.decoded().is_some_and(|v| v.starts_with("elaina:"));
+            }
             Slot::System => {
                 self.billing_candidate |= self.text.len() == CAP || super::privacy::might_have_billing(&self.text);
                 self.told |= compacting(&self.text);
@@ -920,6 +927,37 @@ pub fn with_thinking(body: &[u8]) -> Option<Vec<u8>> {
                 };
                 Some(replaced(message, content, &new))
             });
+            changed |= added.is_some();
+            added.unwrap_or_else(|| message.to_vec())
+        })
+        .collect();
+    changed.then(|| replaced(body, messages, &[&b"["[..], &kept.join(&b","[..]), b"]"].concat()))
+}
+
+/// 给 Chat 请求里没带 reasoning_content 的历史回复补一个空的，DeepSeek 的思考模式要求带工具时每条都带；
+/// 其余字节不动。没有可补的返回 `None`。时间 O(正文)。
+pub fn with_reasoning_content(body: &[u8]) -> Option<Vec<u8>> {
+    const EMPTY: &[u8] = br#""reasoning_content":"""#;
+    let messages = member(body, "messages")?;
+    let mut changed = false;
+    let kept: Vec<Vec<u8>> = items(messages)
+        .into_iter()
+        .map(|message| {
+            let reply = member(message, "role").is_some_and(|role| role == b"\"assistant\"");
+            let added = if !reply {
+                None
+            } else {
+                match member(message, "reasoning_content") {
+                    Some(value) if value == &b"null"[..] => Some(replaced(message, value, b"\"\"")),
+                    Some(_) => None,
+                    None => {
+                        let head = skip_ws(message, 0);
+                        let inside = &message[head + 1..message.len().saturating_sub(1)];
+                        let comma: &[u8] = if inside.iter().all(|b| b.is_ascii_whitespace()) { b"" } else { b"," };
+                        Some([&message[..=head], EMPTY, comma, &message[head + 1..]].concat())
+                    }
+                }
+            };
             changed |= added.is_some();
             added.unwrap_or_else(|| message.to_vec())
         })

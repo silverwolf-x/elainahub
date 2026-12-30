@@ -13,7 +13,7 @@ use crate::ir::{
 use crate::json::{self, Kind, List, Node, Object, sse};
 use crate::names::Name;
 use crate::search::{self, Search};
-use crate::{Context, cache_marks, chat, custom_tools, models, signature};
+use crate::{Context, cache_marks, carry, chat, custom_tools, models, signature};
 
 /// Claude Code 放在 system 开头的计费标记，每个请求都变，会让别家的前缀缓存失效。
 const BILLING: &str = "x-anthropic-billing-header:";
@@ -400,6 +400,10 @@ fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
                 o.str("thinking", &thinking.text);
                 o.str("signature", &seal.value);
             }),
+            None if context.history.plain && carry::plain(thinking) => list.object(|o| {
+                o.str("type", "thinking");
+                o.str("thinking", &thinking.text);
+            }),
             None => context.lose(Field::Thinking),
         },
         Part::Call(call) => list.object(|o| {
@@ -470,7 +474,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());
     let too_small = request.max_tokens.is_some_and(|limit| limit <= MIN_BUDGET);
-    if thinks.is_some() && !adaptive && (too_small || forced || bare_tools(request, context)) {
+    if thinks.is_some() && !adaptive && (too_small || forced || !context.history.plain && bare_tools(request, context)) {
         // 旧款不许同时强制工具，也要求带工具的那一轮以自己签名的推理开头。
         thinks = None;
         context.lose(Field::Reasoning);
@@ -523,16 +527,15 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if !request.system.is_empty() {
             o.list("system", |l| request.system.iter().for_each(|b| write_text(l, b)));
         }
-        // DeepSeek 开着思考时，历史助手消息要有 thinking 块；客户端没带回来的补空块。
-        let pad = context.model_lower.contains("deepseek")
-            && !request.reasoning.is_some_and(|r| r.off());
         o.list("messages", |l| {
             for message in &request.messages {
                 let mut blocks = String::new();
                 json::list(&mut blocks, |l| message.parts.iter().for_each(|p| write_part(l, p, context)));
                 let thought = |p: &Part<'_>| {
-                    matches!(p, Part::Thinking(t) if context.settings.signature && t.own(&context.vendor).is_some())
+                    matches!(p, Part::Thinking(t) if context.settings.signature && t.own(&context.vendor).is_some()
+                        || context.history.plain && carry::plain(t))
                 };
+                let pad = context.history.pad(message.parts.iter().any(|p| matches!(p, Part::Call(_))));
                 if pad && message.role == Role::Assistant && blocks != "[]" && !message.parts.iter().any(thought) {
                     blocks.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
                 }
@@ -983,6 +986,13 @@ impl Write for Client {
         });
     }
 
+    /// 链接单独一个正文块，见 `images`。
+    fn image(&mut self, link: &str, out: &mut String) {
+        self.close(out);
+        self.text(link, out);
+        self.close(out);
+    }
+
     fn text(&mut self, text: &str, out: &mut String) {
         if self.open != Some(Opened::Text) {
             self.open(Opened::Text, out, |o| {
@@ -1125,8 +1135,12 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                             });
                         }
                     }
-                    // `Flow::image` 不把图交给 Messages，记在丢失报告里。
-                    Piece::Image(_) | Piece::Search(_) | Piece::Refusal(_) => {}
+                    // 图已经变成链接文字，单独一块：下一轮靠整块认出它。
+                    Piece::Image(link) => {
+                        o.str("type", "text");
+                        o.str("text", link);
+                    }
+                    Piece::Search(_) | Piece::Refusal(_) => {}
                     Piece::Thinking { text, seal } => {
                         o.str("type", "thinking");
                         o.str("thinking", text);

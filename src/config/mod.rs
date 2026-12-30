@@ -281,6 +281,7 @@ pub struct Config {
     pub listen: String,
     /// 除本机名字以外，管理接口还接受哪些 Host。反向代理和局域网访问用。
     pub allowed_hosts: Vec<String>,
+    pub image_base_url: String,
     /// 全局代理。渠道和账号没有写自己的代理时用它。
     pub proxy: String,
     /// 没写开关的模型名算启用。关掉后只对外提供模型页里打开的和自定义的。
@@ -292,6 +293,10 @@ pub struct Config {
     /// 回复是空的就换一家重试，会再收一次费。
     pub retry_empty: bool,
     pub max_body_mb: u32,
+    /// 给官方 Claude 登录账号补 Claude Code 客户端特征。默认关，规则见 docs/plans/191-client-adaptation.md。
+    pub claude_adaptation: bool,
+    /// 给官方 Codex 登录账号补 Codex 客户端特征。默认关，规则见 docs/plans/191-client-adaptation.md。
+    pub codex_adaptation: bool,
     pub max_total_body_mb: u32,
     pub wait_timeout: u32,
     /// 仅计开始发送的尝试，包含首次。0 不限。
@@ -333,11 +338,14 @@ impl Default for Config {
             language: crate::said::DEFAULT.into(),
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
+            image_base_url: String::new(),
             proxy: String::new(),
             auto_enable_models: true,
             sticky_minutes: 60,
             quota_percent: 95,
             retry_empty: false,
+            claude_adaptation: false,
+            codex_adaptation: false,
             max_body_mb: 0,
             max_total_body_mb: 0,
             wait_timeout: 0,

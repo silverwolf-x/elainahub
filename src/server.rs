@@ -1,7 +1,7 @@
 //! 监听、鉴权、拆凭据和分派。
 use std::convert::Infallible;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
@@ -13,6 +13,7 @@ use http_body_util::Full;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{
     ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
@@ -300,14 +301,14 @@ fn agent_of(headers: &HeaderMap) -> u8 {
 
 /// 只认 IP 地址、本机名、Docker 里指回宿主机的名字，以及用户允许的名字。
 /// 恶意网页能把自己的域名解析到本机，但改不了 Host。
-fn host_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
+fn host_allowed(headers: &HeaderMap, allowed: &[String], local: SocketAddr) -> bool {
     static MACHINE: LazyLock<String> =
         LazyLock::new(|| std::env::var("COMPUTERNAME").unwrap_or_default().to_ascii_lowercase());
     let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else { return false };
     let Ok(authority) = host.parse::<Authority>() else { return false };
     let name = authority.host().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     let machine = MACHINE.as_str();
-    name.parse::<IpAddr>().is_ok()
+    name.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical() == local.ip().to_canonical())
         || name == "localhost"
         || name == "host.docker.internal"
         || !machine.is_empty() && name.strip_suffix(".local").unwrap_or(&name) == machine
@@ -368,7 +369,7 @@ pub(crate) fn plugin_reply(plugin: crate::plugins::Reply) -> Response<Body> {
     response
 }
 
-async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, alive: mpsc::Sender<()>) -> Response<Body> {
+async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, local: SocketAddr, loopback: bool, alive: mpsc::Sender<()>) -> Response<Body> {
     let start = tokio::time::Instant::now();
     let live = matches!(request.uri().path(), "/v1/realtime" | "/realtime")
         .then(|| hyper::upgrade::on(&mut request));
@@ -383,7 +384,7 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
     if !lists_models && target.is_none() {
         return refuse(StatusCode::NOT_FOUND, "error.path_unknown");
     }
-    if !host_allowed(&headers, &snapshot.config.allowed_hosts) {
+    if !host_allowed(&headers, &snapshot.config.allowed_hosts, local) {
         return refuse(StatusCode::FORBIDDEN, HOST_REFUSED);
     }
     if headers.contains_key(ORIGIN) {
@@ -401,6 +402,16 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
         return response;
     }
     let (credentials, login) = take_credentials(&mut headers, &snapshot);
+    // 只信真实连接或管理员配置的外部地址，覆盖客户端伪造的值，出站时删除。
+    let base = if snapshot.config.image_base_url.is_empty() {
+        format!("{}http://{local}", if loopback { "local " } else { "" })
+    } else {
+        snapshot.config.image_base_url.clone()
+    };
+    headers.remove("x-elaina-image-base");
+    if let Ok(value) = HeaderValue::from_str(&base) {
+        headers.insert("x-elaina-image-base", value);
+    }
     let agent = agent_of(&headers);
     let query = uri.query().unwrap_or_default().split('&').filter(|p| !p.starts_with("key="));
     let call = Call {
@@ -428,22 +439,47 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
     proxy::forward(engine, &snapshot, call, body).await
 }
 
-async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, loopback: bool, alive: mpsc::Sender<()>) -> Response<Body> {
+/// 本机链接只对真实回环连接开放；网络链接使用带有效期的随机授权名。
+async fn image(app: &App, headers: &HeaderMap, name: &str, local: SocketAddr, loopback: bool) -> Response<Body> {
+    let config = app.config();
+    let refuse = |status, message: &str| error_reply(Protocol::Chat, status, message);
+    if !host_allowed(headers, &config.allowed_hosts, local) {
+        return refuse(StatusCode::FORBIDDEN, &Said::new(HOST_REFUSED).text(&config.language));
+    }
+    let Some(kind) = crate::images::mime_of(name) else { return refuse(StatusCode::NOT_FOUND, "no such image") };
+    let path = app.data_dir.join(crate::images::DIR).join(name);
+    match tokio::task::spawn_blocking(move || crate::images::read(&path, Some(loopback))).await {
+        Ok(Ok((bytes, _))) => {
+            let mut response = reply(StatusCode::OK, kind, bytes.into());
+            response.headers_mut().insert("cache-control", HeaderValue::from_static("private, no-store"));
+            response.headers_mut().insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+            response.headers_mut().insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            response
+        }
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => refuse(StatusCode::NOT_FOUND, "no such image"),
+        _ => refuse(StatusCode::INTERNAL_SERVER_ERROR, "image unavailable"),
+    }
+}
+
+async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, local: SocketAddr, loopback: bool, alive: mpsc::Sender<()>) -> Response<Body> {
     let path = request.uri().path();
     if path.starts_with("/api/") {
         return admin::handle(engine.app.clone(), request, loopback, site.digest.as_deref()).await;
     }
     if request.method() == Method::GET {
+        if let Some(name) = path.strip_prefix("/images/") {
+            return image(&engine.app, request.headers(), name, local, loopback).await;
+        }
         let config = engine.app.config();
         if let Some(page) = site.get(path, request.headers(), &config.language).await {
-            if !host_allowed(request.headers(), &config.allowed_hosts) {
+            if !host_allowed(request.headers(), &config.allowed_hosts, local) {
                 let message = Said::new(HOST_REFUSED).text(&config.language);
                 return error_reply(Protocol::Chat, StatusCode::FORBIDDEN, &message);
             }
             return page;
         }
     }
-    infer(engine, next_id(), request, alive).await
+    infer(engine, next_id(), request, local, loopback, alive).await
 }
 
 pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: watch::Receiver<bool>) {
@@ -476,6 +512,7 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
         if std::mem::take(&mut failing) {
             engine.app.notices.clear("accept");
         }
+        let Ok(local) = stream.local_addr() else { continue };
         let loopback = peer.ip().to_canonical().is_loopback();
         // 只有连接已经断了才会失败，后面读的时候自然会发现。
         let _ = stream.set_nodelay(true);
@@ -489,7 +526,7 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
                 let engine = engine.clone();
                 let site = site.clone();
                 let alive = serving.clone();
-                async move { Ok::<_, Infallible>(route(&engine, &site, request, loopback, alive).await) }
+                async move { Ok::<_, Infallible>(route(&engine, &site, request, local, loopback, alive).await) }
             });
             // 不给 hyper 定时器：它会在空闲 30 秒后关掉客户端的长连接。
             let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades();

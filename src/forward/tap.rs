@@ -17,7 +17,7 @@ use crate::types::Protocol;
 
 /// 日志里一个事件或正文最多留这么多。更长的留头尾两段。
 pub(super) const MAX_EVENT: usize = 256 * 1024;
-const MAX_WIRE_EVENT: usize = 8 * 1024 * 1024;
+pub(super) const MAX_WIRE_EVENT: usize = 8 * 1024 * 1024;
 const LONG_HEAD: usize = 32 * 1024;
 const LONG_TAIL: usize = 64 * 1024;
 const MAX_KEPT: usize = 8;
@@ -323,6 +323,13 @@ fn is_error(data: &[u8]) -> bool {
     member(data, "error").is_some_and(|e| e.starts_with(b"{") || e.starts_with(b"\""))
 }
 
+/// Chat 的显式错误与插件 chat::message_of 对齐。不能把正常 choices 的附带 detail 当错误。
+fn chat_error(data: &[u8]) -> bool {
+    is_error(data) || text_of(data, "object") == b"error" || text_of(data, "type") == b"error"
+        || member(data, "detail").is_some_and(|detail| matches!(detail.first(), Some(b'"' | b'[')))
+            && serde_json::from_slice::<Value>(data).is_ok_and(|v| v.as_object().is_some_and(|obj| obj.len() == 1))
+}
+
 fn invalid_object(data: &[u8]) -> bool {
     !data.trim_ascii_start().starts_with(b"{") || serde_json::from_slice::<IgnoredAny>(data).is_err()
 }
@@ -460,7 +467,7 @@ fn chat(data: &[u8], first: bool, completion: bool) -> Look {
     if data == b"[DONE]" {
         return Look { finished: true, ended: true, ..QUIET };
     }
-    if is_error(data) {
+    if chat_error(data) {
         return Look { failed: true, ..QUIET };
     }
     let Some(choices) = member(data, "choices") else {
@@ -606,10 +613,10 @@ impl Watch {
                 };
                 responses(kind, event.data, hold)
             }
+            Protocol::Chat if event.name == b"error" => Look { failed: true, ..QUIET },
             Protocol::Chat if matches!(kind, b"ping" | b"keepalive") => QUIET,
             Protocol::Chat => match self.api {
-                Some(Api::AiSdk) if event.name == b"error"
-                    || member(event.data, "error").is_some_and(|error| error != b"null") => {
+                Some(Api::AiSdk) if member(event.data, "error").is_some_and(|error| error != b"null") => {
                     Look { failed: true, ..QUIET }
                 }
                 Some(Api::AiSdk) => chat(event.data.trim_ascii(), first, false),
@@ -1026,6 +1033,9 @@ const GEMINI_TEXT: [&[u8]; 5] =
 
 /// 看一段完整的非流式回复。有内容时只搜几个字段；没有内容才解析 JSON。
 pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
+    if protocol == Protocol::Chat && chat_error(body.trim_ascii_start()) {
+        return Reply::Failed;
+    }
     if protocol == Protocol::Responses
         && (matches!(text_of(body, "status"), b"failed" | b"cancelled" | b"canceled") || is_error(body))
     {

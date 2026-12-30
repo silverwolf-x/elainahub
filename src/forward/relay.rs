@@ -23,13 +23,14 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
+use crate::forward::adapt::Restore;
 use crate::forward::encoding::{self, Decoded};
 use crate::forward::native::Api;
 use crate::forward::proxy::generates;
 use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::session::jobs::{Events, Terminal};
-use crate::forward::tap::{Event, MAX_EVENT, Tap, type_of};
+use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Tap, type_of};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -594,6 +595,8 @@ pub(crate) struct Answer {
     pub(super) publish: Option<Publish>,
     pub(crate) preamble: bool,
     in_comment: bool,
+    /// 回给客户端前要还原工具名前缀时这里有状态。
+    pub(super) restore: Option<Restore>,
 }
 
 impl Answer {
@@ -615,6 +618,7 @@ impl Answer {
             publish: None,
             preamble: true,
             in_comment: false,
+            restore: None,
         }
     }
 
@@ -691,6 +695,7 @@ impl Answer {
         }
         let mut pieces = Vec::new();
         let mut result = Ok(());
+        let restore = &self.restore;
         let pipe = &mut self.pipe;
         let publish = &mut self.publish;
         let Some(whole) = log.observe(chunk, |frame| {
@@ -702,9 +707,10 @@ impl Answer {
             if result.is_ok() && let Pipe::Convert(convert) = &mut *pipe {
                 let name = std::str::from_utf8(frame.name)
                     .map_err(|error| Said::new("error.detail").with("detail", error.to_string()));
+                let restored = restore.as_ref().and_then(|names| names.json(frame.data));
                 result = name.and_then(|name| {
                     translate(&mut convert.conversion, &mut convert.broken, &convert.fallback,
-                        (event::SSE, name, frame.data), &mut pieces)
+                        (event::SSE, name, restored.as_deref().unwrap_or(frame.data)), &mut pieces)
                 });
             }
         }) else {
@@ -733,23 +739,41 @@ impl Answer {
         } else {
             self.ready.extend(pieces);
         }
+        if self.restore.is_some() && matches!(self.pipe, Pipe::Direct)
+            && (if whole == 0 { self.tail_bytes + chunk.len() } else { chunk.len() - whole }) > MAX_WIRE_EVENT
+        {
+            return Err(Said::new("attempt.whole_reply_large"));
+        }
         self.bad_frame |= result.is_err();
         result.map(|()| whole)
     }
 
-    /// 交出前 `whole` 个字节，剩下的等收完整个事件。不复制。
+    /// 交出前 `whole` 个字节，剩下的等收完整个事件。无需改名时不复制。
     fn pass(&mut self, mut chunk: Bytes, whole: usize) {
         if whole > 0 {
-            self.flush();
             self.torn = false;
-            self.ready.push_back(chunk.split_to(whole));
+            let mut complete = chunk.split_to(whole);
+            if let Some(restore) = &self.restore {
+                if self.tail_bytes != 0 {
+                    self.tail.push(complete);
+                    complete = self.tail.concat().into();
+                    self.tail.clear();
+                    self.tail_bytes = 0;
+                }
+                if let Some(new) = restore.events(&complete) {
+                    complete = new.into();
+                }
+            } else {
+                self.flush();
+            }
+            self.ready.push_back(complete);
         }
         if chunk.is_empty() {
             return;
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.interactions.is_none() && (self.torn || self.tail_bytes > MAX_TAIL) {
+        if self.interactions.is_none() && self.restore.is_none() && (self.torn || self.tail_bytes > MAX_TAIL) {
             self.flush();
             self.torn = true;
         }
@@ -803,9 +827,19 @@ impl Answer {
 
     /// 非流式正文收完了，整个交给转换器。
     pub(crate) fn convert_body(&mut self) -> Result<(), Said> {
-        let Pipe::Convert(convert) = &mut self.pipe else { return Ok(()) };
-        let body: Vec<Bytes> = self.ready.drain(..).collect();
-        convert.event(event::BODY, &body.concat(), &mut self.ready)
+        if self.restore.is_none() && matches!(self.pipe, Pipe::Direct) {
+            return Ok(());
+        }
+        let mut body = self.ready.make_contiguous().concat();
+        if let Some(new) = self.restore.take().and_then(|names| names.json(&body)) {
+            body = new;
+        }
+        self.ready.clear();
+        if let Pipe::Convert(convert) = &mut self.pipe {
+            return convert.event(event::BODY, &body, &mut self.ready);
+        }
+        self.ready.push_back(body.into());
+        Ok(())
     }
 
     pub(super) fn publish_body(&mut self) {

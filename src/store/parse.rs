@@ -372,18 +372,25 @@ impl Interaction {
             _ => None,
         }
     }
+
+
 }
 
 #[derive(Deserialize)]
 pub(crate) struct InteractionEvent {
     pub(crate) event_type: Option<String>,
     pub(crate) interaction: Option<Interaction>,
+    pub(crate) interaction_id: Option<String>,
+    service_tier: Option<Lax<String>>,
     usage: Option<Lax<InteractionCounts>>,
     metadata: Option<Lax<InteractionMetadata>>,
 }
 
 impl InteractionEvent {
     pub(crate) fn observe(self, report: &mut InteractionUsage, delta: bool, finish: Option<&'static str>) {
+        if let Some(Lax(Some(tier))) = self.service_tier {
+            report.tier = Some(tier);
+        }
         let counts = if delta {
             self.metadata.and_then(|m| m.0?.total)
         } else {
@@ -404,6 +411,13 @@ pub struct InteractionUsage {
 }
 
 impl InteractionUsage {
+    /// 等客户端操作的任务还会继续累计；没有终态用量时也不能拿中间值结算。
+    pub(crate) fn finished(self) -> Option<(Usage, Option<String>)> {
+        (matches!(self.finish, Some("completed" | "failed" | "cancelled" | "incomplete"))
+            && self.state == UsageState::Complete && self.usage != Usage::default())
+            .then_some((self.usage, self.tier))
+    }
+
     fn observe(&mut self, counts: Option<InteractionCounts>, finish: Option<&'static str>) {
         self.finish = finish.or(self.finish);
         let Some(InteractionCounts { input, cached, tool, output, thoughts }) = counts else { return };

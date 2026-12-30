@@ -159,10 +159,10 @@
 
 | 什么 | 为什么不做 | 附录 |
 |---|---|---|
-| 冒充官方客户端 | AxonHub 会补出官方客户端的 User-Agent、来源名、版本号、安装编号、固定系统提示词、计费标记，还会给思考块配随机签名；Antigravity、Grok 命令行、Cline 渠道也一样（openai/codex/outbound.go:306-396、headers.go:122-139、models.go:44-52）。这里只记事实，不挪用：项目规则是不加自己的头、不补造。 | R87 T43 M46 M67 MT28 H83 CT15 CT38 G68 G69 G70 G71 G73 GT12 GT45 |
-| 客户端没给会话号或请求号时，编一个 | 规则是会话只认下游带来的头，不补造。 | H82 CT17 CT35 R86 |
+| 冒充官方客户端 | AxonHub 会补出官方客户端的 User-Agent、来源名、版本号、安装编号、固定系统提示词、计费标记，还会给思考块配随机签名；Antigravity、Grok 命令行、Cline 渠道也一样（openai/codex/outbound.go:306-396、headers.go:122-139、models.go:44-52）。#191 已获准只对官方 Claude、Codex 登录账号的生成请求补客户端特征（见 docs/plans/191-client-adaptation.md），默认关；其它渠道、伪造思考签名和 guardian 头仍不做。 | R87 T43 M46 M67 MT28 H83 CT15 CT38 G68 G69 G70 G71 G73 GT12 GT45 |
+| 客户端没给会话号或请求号时，编一个 | 规则是会话只认下游带来的头，不补造（#191 官方登录账号的客户端特征适配除外，见 docs/plans/191-client-adaptation.md）。 | H82 CT17 CT35 R86 |
 | Codex 后端删长度上限、补空 instructions、改默认值 | 实测后端收长度上限，也不要求 instructions。 | R1 R3 R5 T39 T40 |
-| 我们没有的渠道的专门处理 | Mistral、LongCat、Copilot、Cline、OpenCode、NanoGPT、Bedrock、Vertex 现在都没有，等加渠道时再做。 | H24 H43 H45 H51 H54 H81 CT10 CT14 CT16 CT28 CT29 CT31 CT34 M53 MT29 G39 G62 GT40 C19 |
+| 我们没有的渠道的专门处理 | LongCat、Copilot、Cline、OpenCode、NanoGPT、Bedrock、Vertex 现在都没有，等加渠道时再做。Mistral 的字段清理、思考块写回和错误形状本分支已做（只读过代码，没打真实上游）。 | H24 H45 H51 CT10 CT14 CT16 CT31 CT34 M53 MT29 G39 G62 GT40 C19 |
 | 用上一条回复的编号续聊、用文件编号引用文件 | 我们不存对话，编号换了账号也无效。 | R12 R13 R24 H28 R78 |
 | 系统消息、同角色消息、工具编号、工具结果的另一种排法 | 结果等价，我们的写法没有出错的例子。 | R7 M22 M23 H19 G17 R20 M20 M28 M39 G32 G35 GT16 GT20 CT2 T6 |
 | 签名、思考文字和交错分片的另一种排法 | 我们按来源标记签名，按顺序发，客户端能用。 | R81 T14 M45 H39 H78 GT4 GT24 G43 H50 M41 |
@@ -297,7 +297,7 @@
 | R84 | 新2 | 非流式:上游回 SSE 要聚合成整段 | 聚合器,内容下标上限 1024 防恶意(aggregator.go:17) | aggregator_test.go | src/forward/compact.rs 的 whole 只收 output_item.done | 缺 | 终态 output 为空又只有 delta 时给空回复，照扣钱 | 做 |
 | R85 | 已有 | 兼容中转对非流式请求直接回 JSON | 按 Content-Type 分派,不重发(openai/codex/outbound.go:491-500) | 避免重复扣费 | responses.rs:597 body() 读整段 JSON | 一样 | - | 不做 |
 | R86 | 不做 | Codex 头:Session-Id、turn-state、window-id 等透传 | 白名单透传;Session_id 归一成 Session-Id(headers.go:40-53) | PassthroughModernCodexHeaders | outgoing.rs:24-27 按 x-codex- 等前缀透传,不改名(项目规则) | 做法不同 | - | 不做 |
-| R87 | 不做 | Codex 伪造身份:假 User-Agent、Originator=自家、假 installation_id/turn-metadata/thread/window/beta 头、假时间戳、Conversation_id、guardian 头 | openai/codex/outbound.go:306-396;headers.go:122-139 | 让上游看起来像官方客户端 | 没有(不加自己的头) | 有意不做 | - | 不做 |
+| R87 | 已做 | Codex 伪造身份:假 User-Agent、Originator=自家、假 installation_id/turn-metadata/thread/window/beta 头、假时间戳、Conversation_id、guardian 头 | openai/codex/outbound.go:306-396;headers.go:122-139 | 让上游看起来像官方客户端 | 只对官方 Codex 登录账号的生成请求补；真实 Codex 客户端透传、API 密钥和第三方不参与、默认关；标识按账号派生，不做 guardian 头 | 部分做到客户端特征适配，见 docs/plans/191-client-adaptation.md（src/forward/adapt.rs） | 未接真实账号验证 | 已做（feat/axonhub-client-adaptation，默认关闭；不做 guardian 头） |
 | R88 | 定2 | 删客户端归属头(X-Title、Http-Referer、X-Zcode-* 等) | 发 Codex 前删(headers.go:64-107) | #2635 | 客户端带来的头原样透传 | 做法不同 | 上游看到第三方客户端指纹 | 待定:先查 outgoing.rs |
 | R89 | 丢13 | Responses Lite 头 | 只在客户端自带且官方后端时保留 | ResponsesLiteIsExplicitAndOfficialOnly | x- 头原样透传;未按后端区分 | 做法不同 | 中转站收到私有头 | 不做 |
 | R90 | 定6 | alpha/search(Codex 独立搜索端点) | 单独请求类型,改 model,走非流式(alpha_search.go) | alpha_search_test.go | server.rs 不认 /alpha/search | 缺 | Codex 用它会 404 | 不做（定6） |
@@ -377,7 +377,7 @@
 | T40 | 不做 | Codex 后端:instructions 字段必须在(可为空串) | openai/codex/outbound_executor_test.go:792-813 | AX 经验 | 实测 instructions 可以没有 | 一样 | - | 不做 |
 | T41 | 不做 | 非官方中转时去掉 Responses Lite 头、不改客户端的 reasoning.context;官方保留 | openai/codex/outbound_executor_test.go:902-985 | 中转不认私有头 | 同协议原样过 | 做法不同 | 缺证据：拿中转试它认不认 Lite 头 | 不做 |
 | T42 | 定2 | 客户端私有归属头 Http-Referer、X-Title、X-Platform、X-Zcode-*、X-Os-Name 不许到 Codex,X-Custom 照转(issue #2635) | openai/codex/outbound_test.go:74-117 | 上游看到第三方客户端指纹 | outgoing_headers 只删逐跳头和 host、content-length、accept-encoding、expect(outgoing.rs:21,72-100);换协议时另删 anthropic-/openai-/x-codex- 等前缀(translate_headers)。Http-Referer、X-Title、X-Zcode-* 不在任何名单里,会原样发给 chatgpt.com | 缺(R88 可定) | 第三方客户端指纹发给官方后端 | 做:只对登录账号渠道删这几个头,约 8 行(删头不违反"不加自己的头";和"原样透传"的取舍请用户定) |
-| T43 | 不做 | 伪造身份类断言:假 UA/Originator/Version/installation_id/turn 时间戳/beta 头/guardian 头/Conversation_id | openai/codex/codex_simulator_test.go:48-295;openai/codex/outbound_test.go:18-71 | 冒充官方客户端 | 不做这些 | 有意不做 | - | 不做 |
+| T43 | 已做 | 伪造身份类断言:假 UA/Originator/Version/installation_id/turn 时间戳/beta 头/guardian 头/Conversation_id | openai/codex/codex_simulator_test.go:48-295;openai/codex/outbound_test.go:18-71 | 冒充官方客户端 | 只对官方 Codex 登录账号的生成请求补，真实 Codex 客户端和第三方不动，默认关；不做 guardian 头 | 部分做到客户端特征适配，见 docs/plans/191-client-adaptation.md（src/forward/adapt.rs） | 未接真实账号验证 | 已做（feat/axonhub-client-adaptation，默认关闭；不做 guardian 头） |
 | T44 | 已有 | response.create 里不带 stream、background | websocket_executor_test.go:91-148 | WS 上没有这两个字段 | ws::create 删掉两者(ws.rs:103-110) | 一样 | - | 不做 |
 | T45 | 不做 | 已发出后读失败:不许重发;发送前发现连接已关:无 previous_response_id 的整轮换新连接发一次,带的报"续接不可用" | websocket_executor_test.go:2095-2384 | 防重复执行和扣费 | 只有 send 失败且是复用连接才换新连接(proxy.rs:745-750);带 previous_response_id 时不特判,照样重发 | 做法不同(R92 核实:不重放) | 换新连接后上游回 previous_response_not_found | 不做(错误原样给客户端) |
 | T46 | 已有 | 上游回 previous_response_not_found → 标记为不可重试的续接错误,不换账号乱试 | websocket_recovery_test.go:15-41;shared/responses_session_test.go:11-41;continuation_lease_test.go:19-45 | 换账号也找不到历史 | 4xx 停下，不换号 | 一样 | - | 不做 |
@@ -461,7 +461,7 @@
 | M64 | 已有 | 非 200 上游错误换成客户端协议格式 | TransformError（outbound.go:429-463） | — | proxy.rs:1466-1476 换格式并带 Retry-After | 一样 | 无 | 不做 |
 | M65 | 已有 | 整段回复聚合（上游只给流） | 按块拼 text/thinking/signature/citations/input；message_delta 用量覆盖（aggregator.go:17-262） | aggregator_test.go | flow.rs:399-465 同一套读取端加 Collector | 一样 | citations 见 M6 | 不做 |
 | M66 | 定3 | anthropic-beta：老版搜索加 web-search-2025-03-05；多个值合并 | （outbound.go:23,258-271；claudecode/utils.go） | 新版不需要 | 同协议头原样透传；转换时不发服务端工具 | 做法不同 | 随第 4 条一起看 | 待定 |
-| M67 | 不做 | Claude Code 渠道：假 User-Agent 和 X-Stainless 头、假系统提示词、假 user_id、工具名加 proxy_ 前缀、?beta=true | claudecode/outbound.go:21-48,97-206；constants.go；utils.go | 冒充官方客户端 | 核心按“不加自己的头”处理；本次只记录事实 | — | — | 不做 |
+| M67 | 已做 | Claude Code 渠道：假 User-Agent 和 X-Stainless 头、假系统提示词、假 user_id、工具名加 proxy_ 前缀、?beta=true | claudecode/outbound.go:21-48,97-206；constants.go；utils.go | 冒充官方客户端 | 只对官方 Claude 登录账号的生成请求做，真实 Claude Code 客户端透传、API 密钥和第三方不参与，默认关 | 做到客户端特征适配，见 docs/plans/191-client-adaptation.md（src/forward/adapt.rs） | 未接真实账号验证 | 已做（feat/axonhub-client-adaptation，默认关闭） |
 
 **测试（30 条）**
 
@@ -494,7 +494,7 @@
 | MT25 | 错1 | DeepSeek 上游、客户端给原生预算 | 只发 output_config.effort，不发 thinking（thinking_test.go:320-335） |  | 按模型名选 adaptive 或预算，没有 DeepSeek 分支 | 缺 |  | 待定，和 M48 一起 |
 | MT26 | 已有 | 流没有 message_stop；或 message_stop 之后才报错 | 前者用量算不可用，后者用量保留（aggregator_test.go:153-215） |  | 有 stop_reason 就算说完，照记用量 | 做法不同（只影响账本） | - | 不做 |
 | MT27 | 不做 | Ollama/OpenCode 的 Messages 渠道 | 用 Bearer；没有密钥就不发认证头（outbound_test.go:1847-1920；config_test.go:82-112） |  | 两个认证头都给，渠道要有密钥 | 做法不同 | 缺证据：空密钥渠道能不能建 | 不做 |
-| MT28 | 不做 | Claude Code 渠道 | 非 CLI 客户端的工具名加 proxy_，回程不看有没有加过一律剥；user_id 认旧串和 JSON 两种；客户端的头盖过默认值；计费头按是否官方渠道决定删留（claudecode/*_test.go；outbound.go:227-357） |  | — | 只记录 |  | 不做（冒充客户端） |
+| MT28 | 已做 | Claude Code 渠道 | 非 CLI 客户端的工具名加 proxy_，回程不看有没有加过一律剥；user_id 认旧串和 JSON 两种；客户端的头盖过默认值；计费头按是否官方渠道决定删留（claudecode/*_test.go；outbound.go:227-357） |  | 只对官方 Claude 登录账号的生成请求做，非官方客户端才加前缀，回程只剥加过的 | 做法不同：按客户端协议在响应里还原，计费头保留官方登录渠道原有的 | 未接真实账号验证 | 已做（feat/axonhub-client-adaptation，默认关闭） |
 | MT29 | 不做 | Bedrock 事件流里的 exception/error 帧 | 报错并带原文（llm/bedrock/stream_test.go） |  | 没有 Bedrock 渠道 | 缺 |  | 不做（随 M53） |
 | MT30 | 已有 | tool_use 的参数只放在 content_block_start、没有增量 | 它的流式路径也忽略（outbound_stream.go:186-189）（aggregator_test.go:263 起） |  | call_end 补 {} | 一样 |  | 不做 |
 
@@ -546,7 +546,7 @@
 | H40 | 错20 | 百炼工具参数后又补一个 {} | bailian/stream_filter.go:133-153 丢掉多余的 {} | IgnoresRedundantEmptyToolArgs | flow.rs:240-242 同一调用直接接上 | 缺 | 参数变成非法 JSON，工具执行失败 | 待定。chat.rs:634 丢掉完整对象后的 "{}"，3 行 |
 | H41 | 已有 | 百炼工具调用后还吐正文 | stream_filter.go:85-130 缓存到结束再发 | DropsTextAfterToolCalls | flow.rs:299-309 参数完整后才放后面的文字 | 一样 | - | 不做 |
 | H42 | 已有 | 参数是对象不是字符串（Mistral） | mistral/response.go:87-101 压成字符串 | NormalizesModelLengthObjectToolArgs | chat.rs:636 对象原样接上 | 一样 | - | 不做 |
-| H43 | 不做 | 工具 id 是字符串 "null"（Mistral） | mistral/response.go:81-85 删掉 | DropsLiteralNullToolCallID | chat.rs:621 当真编号用 | 缺 | 多个调用编号撞在一起 | 不做，除非加 Mistral 渠道 |
+| H43 | 已做 | 工具 id 是字符串 "null"（Mistral） | mistral/response.go:81-85 删掉 | DropsLiteralNullToolCallID | chat.rs:621 当真编号用 | 缺 | 多个调用编号撞在一起 | 已做（feat/axonhub-parity，只读过代码）：只对 vendor=mistral 把字符串 "null" 当缺失，按 index 重新生成编号，不撞号。consistency.rs 第 22 条 |
 | H44 | 已有 | 调用没结果、结果没调用、编号为空 | openai 目录没有配对处理 | - | pairs.rs:15-70 补齐、丢孤儿、补编号 | 我们更好 | - | 不做 |
 | H45 | 不做 | 正文里的 XML 工具调用（NanoGPT） | nanogpt/xml_parser.go 解析并容错 | xml_parser_test 13 个 | 没有 | 做法不同 | 接 NanoGPT 时工具调不动 | 不做（靠猜，会把正常文字当调用） |
 | H46 | 不做 | 历史思考回传的字段名 | outbound.go:30-42 按厂商选 reasoning_content / reasoning / 不带；OpenRouter、NanoGPT 用 reasoning | 各 ReasoningField 测试 | 只写 reasoning_content | 做法不同 | 有的上游可能收不到历史推理；缺证据：各家文档 | 不做 |
@@ -557,9 +557,9 @@
 | H51 | 不做 | Copilot reasoning_text/opaque | inbound_convert.go:168-171、aggregator.go:230-233 | KeepsLatestReasoningOpaque | 没有 | 缺 | 只影响 Copilot | 不做（没有该渠道） |
 | H52 | 已有 | &lt;think> 标签混在正文 | openai 目录没有处理 | - | chat.rs:571-608 拆成思考 | 我们更好 | - | 不做 |
 | H53 | 已有 | reasoning_details | openrouter/model.go:113-129 优先于 reasoning；summary 类取 summary | Message_ToOpenAIMessage | chat.rs:611-618 优先 reasoning_content/reasoning，再取 text/summary | 一样 | - | 不做 |
-| H54 | 不做 | Mistral 思考块数组 | mistral/response.go:125-188、request.go:274-317 拆出和装回 thinking 块 | PreservesThinkingTextAndUsage | chat.rs:645 text_of 只取 text，thinking 块静默丢 | 缺 | Mistral 推理模型看不到思考 | 待定。chat.rs 约 10 行 |
+| H54 | 已做 | Mistral 思考块数组 | mistral/response.go:125-188、request.go:274-317 拆出和装回 thinking 块 | PreservesThinkingTextAndUsage | chat.rs:645 text_of 只取 text，thinking 块静默丢 | 缺 | Mistral 推理模型看不到思考 | 已做（feat/axonhub-parity，只读过代码）：上游思考块认三种写法（纯字符串、只有 text 字段的块、type 是 text 的块）；写回助手消息换成 thinking 块加正文块，不写 reasoning_content；关掉回传时只记丢失。见 CT28 |
 | H55 | 丢3 | 停止原因 sensitive（智谱） | outbound_convert.go:524-535 改 content_filter | NormalizesSensitiveFinishReason | chat.rs:525-532 落到 End | 缺 | 审核拦截看起来像正常答完，内容为空或半截 | 做。chat.rs 1 行 |
-| H56 | 丢3 | 停止原因 model_length（Mistral） | mistral/response.go:45-50 改 length | 同上测试 | chat.rs:530 落到 End | 缺 | 截断当成答完 | 做。chat.rs 1 行 |
+| H56 | 丢3 | 停止原因 model_length（Mistral） | mistral/response.go:45-50 改 length | 同上测试 | chat.rs:530 落到 End | 缺 | 截断当成答完 | 已做（feat/axonhub-parity，只读过代码）：model_length 归成截断（Stop::MaxTokens），chat.rs stop_text，consistency.rs 第 22 条 |
 | H57 | 已有 | finish_reason 是空串（Sensenova） | outbound.go:354-363 当 null | 注释 | json.rs:75-77 空串本来就当没有 | 一样 | - | 不做 |
 | H58 | 已有 | 用量：缓存读三种写法 | usage.go:108-114 嵌套值和 Kimi 顶层 cached_tokens | 注释 Moonshot | chat.rs:506-509 另加 DeepSeek prompt_cache_hit_tokens；506 行也读 choice.usage | 我们更好 | - | 不做 |
 | H59 | 小2 | 用量：顶层 reasoning_tokens（SGLang） | usage.go:94-97 | AggregateStreamChunks_TopLevelReasoningTokens | chat.rs:511 只读嵌套 | 缺 | 推理词元记 0 | 做。chat.rs 1 行 |
@@ -574,7 +574,7 @@
 | H68 | 缺6 | OpenRouter 图像输出 delta.images | openrouter/model.go:131-146 并进内容 | image_test | chat.rs:641-655 不读，不记 | 缺 | 画图模型只剩文字 | 不做（编码客户端用不到），建议记损耗 |
 | H69 | 不做 | audio、logprobs 输出 | aggregator.go:240-257,304-307 | PreservesAudio/Logprobs | 不转换 | 缺 | 跨协议拿不到 | 不做 |
 | H70 | 丢9 | 流里的错误事件 | outbound.go:380-459 认 error 字段、event:error、data.error，带 type/code/request_id | TransformStreamChunk_StreamErrorEvent | chat.rs:543-546,665-668 只认 error 字段，只取 message | 做法不同 | event:error 但没有顶层 error 时只报“断流” | 待定。chat.rs 认事件名，3 行 |
-| H71 | 丢9 | Mistral/FastAPI 错误形状（object=error、detail） | mistral/error.go:63-101,104-161 | SurfacesMistralAndFastAPIStreamErrors | chat.rs:544 认不出 | 缺 | 错误原因丢失 | 待定。3 行 |
+| H71 | 丢9 | Mistral/FastAPI 错误形状（object=error、detail） | mistral/error.go:63-101,104-161 | SurfacesMistralAndFastAPIStreamErrors | chat.rs:544 认不出 | 缺 | 错误原因丢失 | 已做（feat/axonhub-parity，只读过代码）：没有 error 键时认 object 或 type 是 error、或只有 detail 的正文，detail 支持字符串和数组里的 msg，名为 error 的事件也报原因（H70 的事件名部分），flow.rs code_from 认数字型错误码。见 CT30 |
 | H72 | 丢9 | OpenRouter 错误的 metadata.raw | openrouter/outbound.go:498-513 优先用它 | ToLLMError | chat.rs:545 只取 error.message | 缺 | 只看到 Provider returned error | 做。chat.rs（及 rules/told 路径）约 5 行 |
 | H73 | 丢2 | 错误的 type、code（如 context_length_exceeded） | inbound.go:256-270 保留并定状态码 | StatuslessContextLengthExceededReturnsBadRequest | chat.rs:823-832 一律 server_error/upstream_error；proxy.rs:1466-1477 只留状态和文字 | 缺 | 客户端靠 code 做的自动压缩、重试判断失效 | 做。chat.rs、flow.fail、proxy.rs，约 20 行 |
 | H74 | 已有 | 错误里 code 是数字 | outbound.go:543、mistral/error.go:178 | NVIDIA 返回数字 | 只取 message，不受影响 | 一样 | - | 不做 |
@@ -584,7 +584,7 @@
 | H78 | 不做 | 空 reasoning_content 保留 | aggregator.go:204-211,431-434 | PreservesEmptyReasoningContent | flow.rs:175 空的不输出；回传时 chat.rs:306 对工具消息补 "" | 做法不同 | - | 不做 |
 | H79 | 已有 | Cerebras 不收 store | cerebras/outbound.go:72-74 | 注释 | 跨协议本来不写 store | 一样 | - | 不做 |
 | H80 | 已有 | ModelScope 不收 metadata | modelscope/outbound.go:82-84 | 注释 | 跨协议不写 metadata | 一样 | - | 不做 |
-| H81 | 不做 | Mistral 字段清理 | mistral/request.go:29-93,171-183,531-563 改 max_tokens、random_seed，删不认的键，temperature=0 时 top_p=1 | request_test 16 个 | 没有 Mistral 渠道；通用兼容会发 user、stream_options | 缺 | 接 Mistral 可能 422 | 待定（加渠道时做，约 30 行） |
+| H81 | 已做 | Mistral 字段清理 | mistral/request.go:29-93,171-183,531-563 改 max_tokens、random_seed，删不认的键，temperature=0 时 top_p=1 | request_test 16 个 | 没有 Mistral 渠道；通用兼容会发 user、stream_options | 缺 | 接 Mistral 可能 422 | 已做（feat/axonhub-parity，只读过代码）：同协议直通和跨协议都做，删 user、logit_bias、store、safety_identifier、verbosity、thinking、reasoning_budget、reasoning_summary，max_completion_tokens 改 max_tokens、seed 改 random_seed（已有原名时不重复），temperature=0 时 top_p 写 1，metadata 只留非空字符串、一条不剩去掉，service_tier 只放行 auto、standard_only、priority、fast，渠道可以关掉 stream_options。和 AxonHub 不同：用黑名单删已知不收的键，没有做白名单放行，未知字段仍可能 422；未打真实上游 |
 | H82 | 不做 | 豆包 request_id 用时间戳补造 | doubao/outbound.go:190-194 | 没查到 | 没有 | 它做错了 | - | 不做（项目规则：不补造） |
 | H83 | 不做 | Vibe 计费标记剥除、伪装官方客户端的部分 | mistral/request.go:565-578；mistral/vibe 模拟器 | 改变计费归属 | 没有 Mistral/Vibe 代码，正文原样过 | 不适用 | - | 不做 |
 
@@ -619,9 +619,9 @@
 | CT25 | 丢2 | 流里 event: error，正文 {"error":{"code":"1311","message":..},"request_id":..}（StreamErrorEvent） | 保留 code、request_id | 智谱套餐错误 | 只取 message 再写 server_error/upstream_error | 缺 | 客户端看不到错误码 | 并入 H73 |
 | CT26 | 已有 | HTTP 错误 code 是数字（NVIDIA 400 超词元） | 转字符串 | — | 只取 message | 一样 | — | 不做 |
 | CT27 | 定6 | /v1/completions 旧补全接口（completion_*.go；DeepSeek 走 /beta 做补全） | 单独一套出入站 | 代码补全(FIM)客户端 | server.rs:146 和 proxy.rs:127 的路径表里没有 /completions | 缺 | FIM 补全插件用不了 | 待定（先看 features.md 要不要） |
-| CT28 | 不做 | Mistral：历史助手带 thinking 块数组+closed:true，或只有 reasoning_content；出站换成 thinking 块，不带 reasoning 字段（ThinkingFromInboundNativeBlocks） | 按原始正文还原 | Mistral 只认块 | 写 reasoning_content（仅 carry 模型）；读入时 thinking 类型块进损耗 | 缺 | 多轮思考丢，可能 422（没验证） | 待定（加渠道时，并入 H54） |
-| CT29 | 不做 | Mistral：name 只留在 tool 消息；developer→system；只放行 safe_prompt、prediction、guardrails、repetition_penalty 等原生字段；metadata 空值删掉（request_test） | 白名单 | 多余字段 422 | 跨协议本来不带这些；同协议原样（部分一样） | 缺 | 接 Mistral 可能 422 | 并入 H81 |
-| CT30 | 丢9 | Mistral/FastAPI 错误：{"object":"error","message":{"detail":[{msg}]}}、{"detail":"Invalid API Key"}、数组 detail（TransformError_Bodies 7 例） | 逐层取 msg/type/code/param | 形状多样 | message_of 认不出（HTTP 错误的正文由主程序按原样处理，未验证呈现） | 缺 | 流内错误原因丢 | 并入 H71 |
+| CT28 | 已做 | Mistral：历史助手带 thinking 块数组+closed:true，或只有 reasoning_content；出站换成 thinking 块，不带 reasoning 字段（ThinkingFromInboundNativeBlocks） | 按原始正文还原 | Mistral 只认块 | 写 reasoning_content（仅 carry 模型）；读入时 thinking 类型块进损耗 | 缺 | 多轮思考丢，可能 422（没验证） | 已做（feat/axonhub-parity，只读过代码）：直通和跨协议都写 thinking 块（closed:true）加正文块，不再写 reasoning_content；带原生 thinking 块的整段保留；读入的 thinking 块不再记丢失 |
+| CT29 | 已做 | Mistral：name 只留在 tool 消息；developer→system；只放行 safe_prompt、prediction、guardrails、repetition_penalty 等原生字段；metadata 空值删掉（request_test） | 白名单 | 多余字段 422 | 跨协议本来不带这些；同协议原样（部分一样） | 缺 | 接 Mistral 可能 422 | 已做（feat/axonhub-parity，只读过代码）：name 只在 tool 消息保留、developer 改 system、metadata 只留非空字符串（一条不剩整个键去掉，跨协议记损失）；白名单没做，改用 H81 的黑名单；未打真实上游 |
+| CT30 | 丢9 | Mistral/FastAPI 错误：{"object":"error","message":{"detail":[{msg}]}}、{"detail":"Invalid API Key"}、数组 detail（TransformError_Bodies 7 例） | 逐层取 msg/type/code/param | 形状多样 | message_of 认不出（HTTP 错误的正文由主程序按原样处理，未验证呈现） | 缺 | 流内错误原因丢 | 已做（feat/axonhub-parity，只读过代码）：这几种形状都取出原因给客户端，见 H71；HTTP 错误正文仍由主程序原样处理，未验证呈现 |
 | CT31 | 不做 | OpenRouter / NanoGPT：上游流自带 [DONE] 被滤掉，末尾一律补一个（outbound.go TransformStream） | 过滤再追加 | 统一收尾 | 只在上游给 [DONE] 或说过停止原因时收尾，否则报断流 | 做法不同 | 它的断流可能被当成功（没验证） | 不做 |
 | CT32 | 已有 | OpenRouter 流片段同时有 reasoning 和 reasoning_details summary（or-reasoning-summary.chunk.json）。期望思考只出一遍 "**Planning** the" | details 优先 | 同一段两处写 | reasoning_content/reasoning 优先，有就返回 | 一样 | — | 不做 |
 | CT33 | 已有 | Cline 回复 reasoning_details 多段。期望 text 全部拼起来 | 拼接 | — | 没有 reasoning 字段时逐段发 text/summary | 一样 | — | 不做 |

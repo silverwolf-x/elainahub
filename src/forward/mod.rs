@@ -1,5 +1,6 @@
 //! 转发。
 
+pub(crate) mod adapt;
 pub(crate) mod compact;
 pub(crate) mod encoding;
 pub(crate) mod multipart;
