@@ -194,6 +194,7 @@ export async function reload(y = 0) {
     loadedPage = page;
     batch(() => { showPage(items, keep, started); phase.set("ready"); problem.set(""); });
     if (!keep) release(y);
+    else if (y > 0) jump.set({ y });
     clamp();
   } catch (error) {
     if (mine !== turn) return;
