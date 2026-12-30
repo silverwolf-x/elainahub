@@ -53,6 +53,10 @@ use crate::{App, Snapshot, admin, now_ms};
 /// 大正文同步解析和转换会占用异步工作线程。沿用 256 KiB 调度门槛，实际开销还取决于节点数和转义密度。
 const BLOCKING_BODY: usize = 256 * 1024;
 const MIN_RECOVERY_DELAY: Duration = Duration::from_secs(1);
+/// 一个渠道的搜索最多等这么久。见过的成功搜索最慢 27.7 秒，留一倍余量。
+const SEARCH_REPLY: Duration = Duration::from_secs(60);
+/// 一次搜索连排队带换渠道最多这么久，够等满两个渠道。Codex 自己不限时，出错后还会重发 4 次。
+const SEARCH_TOTAL: Duration = Duration::from_secs(120);
 const AUTH_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
 const WORKSPACE_HEADERS: [&str; 3] = ["openai-organization", "openai-project", "x-goog-user-project"];
 fn hash_headers(headers: &HeaderMap, names: impl IntoIterator<Item = &'static str>, hasher: &mut impl Hasher) {
@@ -394,8 +398,11 @@ pub(crate) async fn forward(
             return reject(log, StatusCode::BAD_REQUEST, message);
         }
     }
-    let progress_by =
-        deadline(start, Duration::from_secs(config.stream_progress_timeout.into())).filter(|_| req.stream);
+    let progress_by = if api == Some(Api::AlphaSearch) {
+        Some(start + SEARCH_TOTAL)
+    } else {
+        deadline(start, Duration::from_secs(config.stream_progress_timeout.into())).filter(|_| req.stream)
+    };
     let early = early_at.map(|_| Arc::new(AtomicBool::new(false)));
     log.early.clone_from(&early);
     let flow = Flow {
@@ -766,7 +773,8 @@ impl Flow {
     async fn run(mut self, route: &Route) -> Response<Body> {
         let config = &self.snapshot.config;
         let max_tries = config.max_tries;
-        let max_retries = config.max_same_channel_retries;
+        // 搜索卡一次就很久，不在原渠道重发，直接换下一个。
+        let max_retries = if self.api == Some(Api::AlphaSearch) { 0 } else { config.max_same_channel_retries };
         let retry_delay = Duration::from_millis(u64::from(config.retry_delay_ms).max(1));
         let recovery_delay = retry_delay.max(MIN_RECOVERY_DELAY);
         let bound = self.bound.is_some();
@@ -904,7 +912,18 @@ impl Flow {
     }
 
     fn first_deadline(&self) -> Option<Instant> {
-        deadline(self.sent_at, self.log.first_timeout()).into_iter().chain(self.progress_by).min()
+        let search = (self.api == Some(Api::AlphaSearch)).then(|| self.sent_at + SEARCH_REPLY);
+        deadline(self.sent_at, self.log.first_timeout()).into_iter().chain(self.progress_by).chain(search).min()
+    }
+
+    /// 等到时限的说法。搜索单独点名，免得看成对话超时。
+    fn overdue(&self, usual: Said) -> Said {
+        match self.api {
+            Some(Api::AlphaSearch) => {
+                Said::new("attempt.search_timeout").with("seconds", self.sent_at.elapsed().as_secs())
+            }
+            _ => usual,
+        }
     }
 
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
@@ -1542,7 +1561,7 @@ impl Flow {
                     return Err((Lost::UnsentTimeout, Said::rule(17)));
                 }
                 let lost = if streaming { Lost::FirstEvent } else { Lost::Timeout };
-                Err((lost, Said::new("attempt.no_reply").with("seconds", sent.elapsed().as_secs())))
+                Err((lost, self.overdue(Said::new("attempt.no_reply").with("seconds", sent.elapsed().as_secs()))))
             }
             Ok(Err(e)) => {
                 let not_written = unwritten(&capture);
@@ -1743,7 +1762,8 @@ impl Flow {
             let end = if preamble {
                 deadline(last_byte, preamble_idle).into_iter().chain(self.progress_by).min()
             } else {
-                match heard {
+                // 搜索收完整份回复才能用，从头到尾算一个时限。
+                match heard.filter(|_| self.api != Some(Api::AlphaSearch)) {
                     None => self.first_deadline(),
                     Some(last) => deadline(last, self.log.stream_timeout()),
                 }
@@ -1758,7 +1778,7 @@ impl Flow {
                     return Held::Lost(Lost::FirstEvent, Said::rule(12));
                 }
                 Err(_) if sse || streaming => return Held::Lost(Lost::Preamble, Said::new("attempt.reply_stalled")),
-                Err(_) => return Held::Lost(Lost::Timeout, Said::new("attempt.reply_stalled")),
+                Err(_) => return Held::Lost(Lost::Timeout, self.overdue(Said::new("attempt.reply_stalled"))),
             };
             let mut chunk = match frame {
                 Some(Ok(frame)) => match frame.into_data() {
@@ -2039,11 +2059,14 @@ impl Flow {
         self.log.this().error = Some(message.clone());
         let may_have_sent = !matches!(self.log.this().head_send, HeaderSend::NotSent);
         let unsent = !may_have_sent && matches!(seen.lost, Some(Lost::Connect | Lost::Reused | Lost::UnsentTimeout));
+        let search = self.api == Some(Api::AlphaSearch);
         // 超时的上游可能还在做，500 可能是请求本身的错，这些只按次数重试，免得重复收费。
-        let again = unsent || rules::unavailable(decision.rule, seen.status);
+        // 搜索失败 Codex 自己会重发，每个渠道问过一遍就回错误，不在这里等恢复。
+        let again = unsent || !search && rules::unavailable(decision.rule, seen.status);
         // 上游嫌正文不合规矩、没开始回答，搜索也没有做过，改好正文再发不会重复收费。
         let refused = matches!(decision.rule, 41 | 46 | 47 | 48);
-        if (self.no_replay && !refused || self.api.is_some()) && may_have_sent {
+        // 别的单次接口按次或按量收费，发出去过就不重发。搜索失败不收费，照常换渠道。
+        if (self.no_replay && !refused || self.api.is_some() && !search) && may_have_sent {
             decision.next = Next::Stop;
             self.empty = None;
             self.error = None;
