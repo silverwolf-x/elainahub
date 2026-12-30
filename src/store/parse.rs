@@ -5,18 +5,19 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use elaina_plugin::outcome;
+use elaina_plugin::{operation, outcome};
 use hyper::HeaderMap;
 use memchr::memmem;
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::forward::proxy::generates;
 use crate::forward::scan::session_header;
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::secrets::Secrets;
-use crate::store::add_usage;
+use crate::store::{add_usage, cost};
 pub use crate::store::redact::HeaderList;
 use crate::store::redact::{self, Known, redact, redact_pairs};
 use crate::types::{
@@ -114,6 +115,23 @@ pub struct Parsed {
     pub error_body: String,
     /// 读不懂的事件数。
     pub unread: u32,
+}
+
+impl Parsed {
+    pub(crate) fn billable_tries(&self) -> impl Iterator<Item = (usize, &ParsedTry)> {
+        let last = self.tries.len().saturating_sub(1);
+        self.tries.iter().enumerate().filter(move |(at, t)| {
+            let sent = !t.header_trace.as_ref().is_some_and(|trace| {
+                matches!(trace.send, crate::types::HeaderSend::NotSent)
+            });
+            if self.operation == operation::ALPHA_SEARCH {
+                return *at == last && cost::search_billable(t.status, t.rule, self.outcome, sent);
+            }
+            let canceled = self.outcome == outcome::CANCELED && *at == last;
+            sent && operation::token_priced(self.operation)
+                && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing, canceled)
+        })
+    }
 }
 
 /// 事件里的一个值。类型对不上就当没写，不连累整个事件。
@@ -420,6 +438,7 @@ struct Found {
     /// 看到了最终用量，而不是开头或中途的。
     final_usage: bool,
     final_output: Option<u64>,
+    provisional_response_usage: bool,
     gemini_usage: bool,
     unread: u32,
 }
@@ -477,26 +496,32 @@ fn salvage(hay: &[u8]) -> Option<Node> {
 }
 
 /// 一份用量，和它有没有说缓存读、推理。OpenAI 的输入含缓存，Anthropic 的不含，归成互斥的四类。
-fn counted(u: &Tokens) -> (Usage, Option<u64>, Option<u64>) {
+fn counted(u: &Tokens) -> Option<(Usage, Option<u64>, Option<u64>)> {
     let input = u.prompt_details.as_ref().or(u.input_details.as_ref());
     let output = u.completion_details.as_ref().or(u.output_details.as_ref());
     let cached = input.and_then(|d| d.cached).or(u.cache_hit);
-    let written = input.and_then(|d| d.cache_write).unwrap_or(0);
+    let written = input.and_then(|d| d.cache_write);
     let total = u.prompt.or(u.input);
     let read = cached.or(u.cache_read);
     let reasoning = output.and_then(|d| d.reasoning).or_else(|| output.and_then(|d| d.thinking));
-    (
+    let write = u.cache_creation_input.or(written);
+    let hour = u.cache_creation.as_ref().and_then(|c| c.hour);
+    let output = u.completion.or(u.output);
+    if [total, read, write, hour, output, reasoning].iter().all(Option::is_none) {
+        return None;
+    }
+    Some((
         Usage {
-            input: total.unwrap_or(0).saturating_sub(cached.unwrap_or(0)).saturating_sub(written),
+            input: total.unwrap_or(0).saturating_sub(cached.unwrap_or(0)).saturating_sub(written.unwrap_or(0)),
             cache_read: read.unwrap_or(0),
-            cache_write: u.cache_creation_input.unwrap_or(written),
-            cache_write_1h: u.cache_creation.as_ref().and_then(|c| c.hour).unwrap_or(0),
-            output: u.completion.or(u.output).unwrap_or(0),
+            cache_write: write.unwrap_or(0),
+            cache_write_1h: hour.unwrap_or(0),
+            output: output.unwrap_or(0),
             reasoning: reasoning.unwrap_or(0),
         },
         read,
         reasoning,
-    )
+    ))
 }
 
 impl Found {
@@ -536,7 +561,16 @@ impl Found {
 
     fn broken(&mut self, hay: &[u8]) {
         match salvage(hay) {
-            Some(mut o) => self.fields(&mut o, ""),
+            Some(mut o) => {
+                // 长事件只留下头尾。捞不到数字时，仍保留已知的临时用量。
+                if self.provisional_response_usage
+                    && !self.final_usage
+                    && o.usage.as_ref().and_then(counted).is_some()
+                {
+                    self.clear_usage();
+                }
+                self.fields(&mut o, "");
+            }
             None => self.unread += 1,
         }
     }
@@ -544,8 +578,15 @@ impl Found {
     fn object(&mut self, mut o: Node) {
         let kind = o.kind.clone().unwrap_or_default();
         self.fields(&mut o, &kind);
-        for inner in [&mut o.response, &mut o.message].into_iter().flatten() {
-            self.fields(inner, &kind);
+        if let Some(response) = &mut o.response {
+            // 完整的结束事件带整份用量，空用量也不能沿用开头的估计。
+            if matches!(kind.as_str(), "response.completed" | "response.incomplete") {
+                self.clear_usage();
+            }
+            self.fields(response, &kind);
+        }
+        if let Some(message) = &mut o.message {
+            self.fields(message, &kind);
         }
         if let Some(delta) = &o.delta {
             self.ending(delta);
@@ -617,37 +658,49 @@ impl Found {
             self.headers.push((name, value));
         }
         if let Some(u) = o.usage.take() {
-            self.count(&u);
-            self.final_usage |= kind != "message_start";
-            if kind != "message_start" {
-                self.final_output = u.completion.or(u.output).or(self.final_output);
+            if self.count(&u) {
+                if matches!(kind, "response.created" | "response.in_progress" | "response.queued") {
+                    self.provisional_response_usage = true;
+                } else if kind != "message_start" {
+                    self.final_usage = true;
+                    self.final_output = u.completion.or(u.output).or(self.final_output);
+                }
             }
             last(&mut self.tier, u.speed.or(u.service_tier));
         }
         if let Some(u) = o.usage_metadata.take() {
             self.gemini(&u);
-            self.gemini_usage = true;
-            if let Some(tokens) = u.candidates_count {
-                self.final_output = Some(tokens.saturating_add(u.thoughts_count.unwrap_or(0)));
-            }
         }
     }
 
+    fn clear_usage(&mut self) {
+        self.usage = Usage::default();
+        self.rounds = None;
+        self.reasoning = None;
+        self.cache_read = None;
+        self.any_usage = false;
+        self.final_usage = false;
+        self.final_output = None;
+        self.provisional_response_usage = false;
+    }
+
     /// 流里的用量是累计的。
-    fn count(&mut self, u: &Tokens) {
+    fn count(&mut self, u: &Tokens) -> bool {
         if u.kind.as_deref() == Some("duration") {
-            return;
+            return false;
         }
-        let (usage, read, reasoning) = counted(u);
-        self.merge(usage, read, reasoning);
+        let counted_total = counted(u);
+        if let Some((usage, read, reasoning)) = counted_total {
+            self.merge(usage, read, reasoning);
+        }
         let is_compaction = |round: &Tokens| round.kind.as_deref() == Some("compaction");
         let rounds = u.iterations.as_deref().unwrap_or_default();
         if !rounds.iter().any(is_compaction) {
-            return;
+            return counted_total.is_some();
         }
         let mut sum = Rounds { all: Usage::default(), compacted: Usage::default(), context: 0 };
         for round in rounds {
-            let (one, ..) = counted(round);
+            let Some((one, ..)) = counted(round) else { continue };
             add_usage(&mut sum.all, &one);
             if is_compaction(round) {
                 add_usage(&mut sum.compacted, &one);
@@ -655,10 +708,18 @@ impl Found {
             sum.context = sum.context.max(one.context());
         }
         self.rounds = Some(sum);
+        counted_total.is_some()
     }
 
     fn gemini(&mut self, u: &Tokens) {
         let (cached, thoughts) = (u.cached_count, u.thoughts_count);
+        if [u.prompt_count, u.tool_count, cached, u.candidates_count, thoughts].iter().all(Option::is_none) {
+            return;
+        }
+        self.gemini_usage = true;
+        if let Some(tokens) = u.candidates_count {
+            self.final_output = Some(tokens.saturating_add(thoughts.unwrap_or(0)));
+        }
         let input = u.prompt_count.unwrap_or(0) + u.tool_count.unwrap_or(0);
         self.merge(
             Usage {
@@ -736,11 +797,16 @@ struct Context<'a> {
     efforts: &'a [(u32, Option<Box<str>>)],
     /// 最后一次尝试的响应没有收完。
     cut: bool,
+    generates: bool,
 }
 
 fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
     let found = read(&t);
-    let usage_state = found.usage_state(last && ctx.cut);
+    let usage_state = if ctx.generates && t.ttft_ms.is_some() && found.usage == Usage::default() {
+        UsageState::Missing
+    } else {
+        found.usage_state(last && ctx.cut)
+    };
     let name = |value: Option<String>| value.map(|v| redact::text(v, &ctx.known, MAX_NAME));
     let changed = ctx.efforts.iter().find(|(seq, _)| *seq == t.seq);
     let effort = changed.map_or(&ctx.sent.effort, |(_, effort)| effort);
@@ -869,6 +935,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
         sent: &r.req.facts,
         efforts: &r.efforts,
         cut: cut_short(r.outcome),
+        generates: r.req.operation == operation::GENERATE && (generates(&r.req.path) || r.req.path == "/completions"),
     };
     let known = &ctx.known;
     let private_errors = r.error_identifiers.as_deref().filter(|values| !values.is_empty())

@@ -4,6 +4,7 @@ import { inputOf, paceOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
 import { type Kind, open, opened, query, toggle } from "./state";
+import { CostValue, costName, COST_FILTERS } from "./Cost";
 
 export const speedOf = (row: Row) => paceOf(row);
 export const speedNote = (reason: Row["gen_reason"]) => t(`requests.speed_${reason ?? "not_recorded"}`);
@@ -45,12 +46,15 @@ export function Cached(props: { kind: "read" | "write"; text: string; note?: str
   const name = () => [t(props.kind === "read" ? "common.cache_read" : "common.cache_write"), props.note].filter(Boolean).join("\n");
   return <View accessibilityLabel={name()} tooltip={tip(name())} class="shrink-0 flex-row items-center gap-0.5"><Icon name={props.kind === "read" ? "cache" : "cacheWrite"} size="sm" tone={props.kind === "read" ? "blue" : "yellow"} /><Label size="xs" tone="muted" text={props.text} /></View>;
 }
-/** 花了多少，四位小数，用量不全的是黄字。没有价格的能点来只看这些。 */
-const Money = (props: { row: Row }) => (
-  <If when={props.row.cost_state !== "unpriced"} else={<Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Pill text={t("common.unpriced")} tone="yellow" /></Tap>}>
-    <Amount kind="money" digits={4} strong tone={props.row.cost_state === "partial" ? "yellow" : undefined} value={props.row.cost_usd} />
-  </If>
-);
+const Money = (props: { row: Row }) => {
+  const state = () => props.row.cost_state;
+  const value = () => <CostValue amount={props.row.cost_usd} state={state()} pending={props.row.cost_pending} />;
+  return <If when={!props.row.flying} else={<Amount kind="money" value={null} />}>
+    <If when={props.row.cost_usd === null && COST_FILTERS.some((one) => one === state())} else={value()}>
+      <Tap label={only("cost_state", state(), costName(state()))} onPress={() => toggle("cost_state", state())}>{value()}</Tap>
+    </If>
+  </If>;
+};
 /** 费用只供参考时才有。列表里不知道原因，点开看费用那一段。 */
 const Partial = (props: { row: Row }) => <If when={props.row.cost_state === "partial"}><Tap label={t("requests.see_partial")} onPress={() => open(props.row.id, "cost")}><Icon name="warn" size="sm" tone="yellow" /></Tap></If>;
 /** 上游回的是 JSON 时只拿里面的那句话；不是 JSON 或里面没有话，就是原文。 */

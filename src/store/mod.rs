@@ -21,12 +21,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use elaina_plugin::{operation, outcome};
 use hyper::HeaderMap;
 use tokio::sync::broadcast;
 use tokio::task::block_in_place;
 
 use crate::now_ms;
-use crate::plugins::Plugins;
+use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::Cost;
@@ -34,7 +35,8 @@ use crate::store::parse::usage_of;
 use crate::store::redact::{HeaderRules, keep_credentials};
 use crate::store::sqlite::{Db, DbError, Tx};
 use crate::types::{
-    Counters, Finding, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
+    Counters, Finding, HeaderSend, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
+    UsageState,
 };
 
 const FILE: &str = "telemetry.db";
@@ -49,6 +51,10 @@ const WRITE_WAIT: Duration = Duration::from_secs(10);
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
+
+fn request_hour(id: i64) -> i64 {
+    (id >> 10).div_euclid(HOUR_MS)
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -75,7 +81,7 @@ struct Hour {
     n: u64,
     errors: u64,
     /// 没算出价钱的条数。
-    unpriced: u64,
+    without_cost: u64,
     usage: Usage,
     /// 只算流式的：不是流式的，首字和整段回答一起到。
     ttft_sum: u64,
@@ -91,7 +97,7 @@ impl Hour {
     fn add(&mut self, o: &Hour) {
         self.n += o.n;
         self.errors += o.errors;
-        self.unpriced += o.unpriced;
+        self.without_cost += o.without_cost;
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;
         self.ttft_n += o.ttft_n;
@@ -102,20 +108,43 @@ impl Hour {
 
     fn bill(&mut self, cost: Cost) {
         self.cost = cost.nano.unwrap_or_default();
-        self.unpriced = if cost.nano.is_none() { self.n } else { 0 };
+        self.without_cost = if cost.nano.is_none() { self.n } else { 0 };
     }
 }
 
 type Hours = HashMap<HourKey, Hour>;
-type LostHours = HashMap<(HourKey, u8), Hour>;
 
-fn lost_operation(op: u8, billed: bool) -> u8 {
-    use elaina_plugin::operation;
-    match op {
-        operation::ALPHA_SEARCH if billed => operation::ALPHA_SEARCH,
-        operation::ALPHA_SEARCH | operation::MODERATION => operation::MODERATION,
-        _ => operation::GENERATE,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FoldedCost {
+    Free,
+    Missing,
+    Estimate,
+    Search,
+    SearchUnknown,
+}
+
+impl FoldedCost {
+    fn of(op: u8, result: u8, billable: bool, usage: &Usage) -> Self {
+        if !billable {
+            return Self::Free;
+        }
+        if op == operation::ALPHA_SEARCH {
+            return if result == outcome::OK { Self::Search } else { Self::SearchUnknown };
+        }
+        if *usage == Usage::default() {
+            Self::Missing
+        } else {
+            Self::Estimate
+        }
     }
+}
+
+type LostHours = HashMap<usize, (Arc<Plugins>, HashMap<(HourKey, FoldedCost), Hour>)>;
+
+fn fold_hour(lost: &mut LostHours, plugins: &Arc<Plugins>, key: HourKey, hour: &Hour, cost: FoldedCost) {
+    lost.entry(Arc::as_ptr(plugins) as usize)
+        .or_insert_with(|| (plugins.clone(), HashMap::new()))
+        .1.entry((key, cost)).or_default().add(hour);
 }
 
 pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
@@ -199,7 +228,6 @@ struct Queue {
     header_at: usize,
     /// 丢了明细的请求只剩用量。
     lost: LostHours,
-    lost_plugins: Option<Arc<Plugins>>,
     health: HashMap<(String, String), HealthRow>,
     jobs: VecDeque<Job>,
     settings: Option<Settings>,
@@ -246,20 +274,35 @@ impl Queue {
     fn fold(&mut self, r: &RequestRecord, shared: &Shared) {
         shared.details_lost.fetch_add(1, Relaxed);
         let last = r.tries.last();
-        let (usage, _) = last.map(|t| usage_of(t, r.outcome)).unwrap_or_default();
+        let (usage, state) = last.map(|t| usage_of(t, r.outcome)).unwrap_or_default();
+        let op = r.req.operation;
+        let billable = if op == operation::ALPHA_SEARCH {
+            last.is_some_and(|t| {
+                cost::search_billable(t.status, t.rule, r.outcome, !matches!(t.head_send, HeaderSend::NotSent))
+            })
+        } else {
+            operation::token_priced(op)
+                && r.tries.iter().rev().enumerate().any(|(at, t)| {
+                    if matches!(t.head_send, HeaderSend::NotSent) {
+                        return false;
+                    }
+                    let state = if at == 0 { state } else { usage_of(t, outcome::ERROR).1 };
+                    elaina_plugin::billed(t.status, t.rule, t.ttft_ms.is_some(), state != UsageState::Missing,
+                        at == 0 && r.outcome == outcome::CANCELED)
+                })
+        };
         let key = HourKey {
-            hour: r.time_ms.div_euclid(HOUR_MS),
+            hour: request_hour(r.req.id as i64),
             channel: last.map_or(0, |t| t.channel_id),
             account: last.map_or(0, |t| t.account_id),
-            model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
+            model: last.map(|t| &t.model_sent).filter(|name| !name.is_empty()).unwrap_or(&r.req.model).clone(),
             client: r.req.client.clone(),
             origin: r.origin.clone(),
             protocol: r.req.protocol,
         };
         let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), usage, ..Hour::default() };
-        let billed = last.is_some_and(|t| elaina_plugin::search_billed(t.status, t.rule, r.outcome));
-        self.lost.entry((key, lost_operation(r.req.operation, billed))).or_default().add(&one);
-        self.lost_plugins = Some(r.plugins.clone());
+        let cost = FoldedCost::of(op, r.outcome, billable, &usage);
+        fold_hour(&mut self.lost, &r.plugins, key, &one, cost);
     }
 
     fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {
@@ -315,6 +358,14 @@ struct Shared {
 }
 
 impl Shared {
+    fn report_plugins(&self, errors: Vec<PluginError>) {
+        for e in errors {
+            self.plugin_errors.fetch_add(1, Relaxed);
+            let why = crate::plugins::said(&e.plugin, &e.reason);
+            self.note(Said::new("error.db.plugin").with("plugin", e.plugin).with("why", why));
+        }
+    }
+
     fn note(&self, message: Said) {
         let mut status = lock(&self.status);
         status.last_error = Some(message);

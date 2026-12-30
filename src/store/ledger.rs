@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use elaina_plugin::{agent, class, outcome};
+use elaina_plugin::{agent, class, outcome, uncertain};
 use http_body_util::BodyExt;
 use hyper::header::CONTENT_TYPE;
 use hyper::{HeaderMap, Request};
@@ -226,7 +226,11 @@ fn note(log: &mut Log, got: &Got, stream: Option<&Tap>) {
         },
         None => None,
     };
-    let rule = error.map_or(0, |body| log.rejection(body).rule);
+    let rule = if got.status == 0 && !got.unreachable && got.error.is_some() {
+        uncertain::TIMEOUT
+    } else {
+        error.map_or(0, |body| log.rejection(body).rule)
+    };
     let record = log.record();
     record.status = got.status;
     record.outcome = if !ok || error.is_some() && first.is_none() {

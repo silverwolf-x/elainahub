@@ -1272,10 +1272,7 @@ impl Flow {
         let (mut headers, live) = loop {
             let reused = idle.is_some();
             let (headers, conn) = match idle.take() {
-                Some(conn) => {
-                    self.log.this().head_send = HeaderSend::ReusedWebsocket;
-                    (HeaderMap::new(), conn)
-                }
+                Some(conn) => (HeaderMap::new(), conn),
                 None => {
                     let mut hand = Request::new(SendBody::from(Bytes::new()));
                     *hand.uri_mut() = parts.uri.clone();
@@ -1284,20 +1281,15 @@ impl Flow {
                         hand.headers_mut().remove(name);
                     }
                     let end = self.first_deadline().into_iter().chain(retry_by).min();
-                    let this = self.log.this();
-                    this.head_send = HeaderSend::Unknown;
-                    let opened = before(end, ws::open(client, hand, &mut this.ws_head)).await;
-                    if this.ws_head.is_some() {
-                        this.head_send = HeaderSend::Websocket;
-                    }
+                    let opened = before(end, ws::open(client, hand, &mut self.log.this().ws_head)).await;
                     match opened.map_err(|_| (Lost::UnsentTimeout, Said::rule(17)))? {
                         Ok((headers, io)) => (headers, pool.opened(io)),
                         Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status())
                             || needs_socket && (500..=504).contains(&response.status().as_u16()) => {
+                            self.log.this().head_send = HeaderSend::Websocket;
                             return Ok(Sent::Answered(*response));
                         }
                         Err(ws::Unopened::Transport(error)) if permanent_connect_error(&error) => {
-                            self.log.this().head_send = HeaderSend::NotSent;
                             return Err((Lost::BadEndpoint, Said::new("attempt.connect_failed").with("why", explain(&error))));
                         }
                         Err(ws::Unopened::Timeout) if needs_socket => return Err((Lost::UnsentTimeout, Said::rule(17))),
@@ -1324,18 +1316,20 @@ impl Flow {
             }
             let end = self.first_deadline();
             self.log.sent();
+            // 握手只建立连接。发送 response.create 时，这一轮才可能产生费用。
+            self.log.this().head_send = if reused { HeaderSend::ReusedWebsocket } else { HeaderSend::Websocket };
             match before(end, live.send(reused)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
                 Ok(true) => {}
-                // 旧连接已经坏了，什么都没写，换新连接发一次。
-                Ok(false) if reused => {
-                    self.log.this().timing.sent_ms = None;
+                Ok(false) => {
+                    let this = self.log.this();
+                    this.head_send = HeaderSend::NotSent;
+                    this.timing.sent_ms = None;
                     if required.is_some() {
                         return Ok(Sent::NoContinuation);
                     }
-                    continue;
-                }
-                Ok(false) => {
-                    self.log.this().timing.sent_ms = None;
+                    if reused {
+                        continue;
+                    }
                     if needs_socket {
                         return Err((Lost::Connect, Said::rule(10)));
                     }
@@ -1379,8 +1373,13 @@ impl Flow {
                     return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
                 }
                 // 这条连接不再用，下一轮开新的，自然是全量。
-                Ok(Ok(None)) if required.is_some() && live.lost() => return Ok(Sent::NoContinuation),
-                Ok(Ok(None)) if delta && live.lost() => resend = true,
+                Ok(Ok(None)) if (required.is_some() || delta) && live.lost() => {
+                    if required.is_some() {
+                        return Ok(Sent::NoContinuation);
+                    }
+                    self.log.this().head_send = HeaderSend::NotSent;
+                    resend = true;
+                }
                 Ok(Ok(None)) => break (headers, live),
             }
         };
@@ -1971,13 +1970,13 @@ impl Flow {
         let seen = Seen { stripped: seen.stripped || self.api.is_some(), ..seen };
         let mut decision = classify(&seen);
         self.log.this().error = Some(message.clone());
-        let unsent = matches!(seen.lost, Some(Lost::Connect | Lost::Reused | Lost::UnsentTimeout));
-        let may_have_sent = !unsent && !matches!(self.log.this().head_send, HeaderSend::NotSent);
+        let may_have_sent = !matches!(self.log.this().head_send, HeaderSend::NotSent);
+        let unsent = !may_have_sent && matches!(seen.lost, Some(Lost::Connect | Lost::Reused | Lost::UnsentTimeout));
         if (self.no_replay || self.api.is_some()) && may_have_sent {
             decision.next = Next::Stop;
             self.empty = None;
             self.error = None;
-        } else if decision.next == Next::Retry && !unsent
+        } else if decision.next == Next::Retry && may_have_sent
             || seen.lost == Some(Lost::Undecodable) && self.streaming()
         {
             self.empty = None;

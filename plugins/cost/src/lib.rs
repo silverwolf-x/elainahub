@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use elaina_plugin::{
-    Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, hook, op, operation, plugin, task,
+    Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, hook, op, operation, outcome, plugin, task,
 };
 use serde_json::{Value as Json, json};
 
@@ -180,16 +180,18 @@ impl Cost {
     }
 
     fn search(&self, manual: &Manual, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
-        let (seq, channel, count) = if view.detail_lost > 0 {
-            (0, view.channel, view.detail_lost)
-        } else if let Some(last) = view.tries.items().last()
-            && elaina_plugin::search_billed(last.status, last.rule, view.outcome)
-        {
-            (last.seq, last.channel, 1)
+        let (seq, channel, count, uncertain) = if view.detail_lost > 0 {
+            (0, view.channel, view.detail_lost, view.outcome == outcome::CANCELED)
+        } else if let Some(last) = view.tries.items().last() {
+            // 写入时只传可能收费的尝试，补算时只还原已选中的尝试。
+            let uncertain = !elaina_plugin::search_billed(last.status, last.rule, view.outcome);
+            (last.seq, last.channel, 1, uncertain)
         } else {
             return Ok(());
         };
-        let (amount, price, state) = match manual.search(channel) {
+        let rate = if uncertain { None } else { manual.search(channel) };
+        let (amount, price, state) = match rate {
+            None if uncertain => (None, None, State::Unknown),
             None => (None, None, State::Unpriced),
             Some(rate) => {
                 let total = u128::from(rate) * u128::from(count);
@@ -243,7 +245,7 @@ impl Cost {
         Ok(())
     }
 
-    /// 首字前失败且没报用量才免计。出字后中断又没报用量的，金额未知。
+    /// 可能产生费用的尝试交给计价。缺用量时费用未知。
     fn attempt(
         &self,
         prices: (&Manual, &Table),
@@ -252,10 +254,6 @@ impl Cost {
         model: &str,
         out: &Out,
     ) -> Result<(), String> {
-        // 补算队列只收已判定要计价的尝试，重建时没有首字和规则。
-        if !view.late() && !elaina_plugin::billed(t.status, t.rule, t.ttft_ms != u32::MAX, t.tokens.state != MISSING) {
-            return Ok(());
-        }
         // 按上游报的档位计价，没报才看请求里写的。
         let tier = [t.tier_reported, t.tier_sent]
             .iter()
@@ -325,7 +323,7 @@ impl Plugin for Cost {
         let prices: (&Manual, &Table) = (&manual, &table);
         match view.request.operation {
             operation::ALPHA_SEARCH => return self.search(&manual, view, out),
-            operation::MODERATION => return Ok(()),
+            op if !operation::token_priced(op) => return Ok(()),
             _ => {}
         }
         if view.detail_lost > 0 {
@@ -333,9 +331,6 @@ impl Plugin for Cost {
             // 合起来的用量超过长上下文的门槛，不说明单个请求超过。档位也不知道。都按标准价。
             let terms = Terms { tier: Tier::Standard, context: 0, time_ms: view.time_ms, late: view.late() };
             return self.bill(prices, view, (0, view.channel, model), &view.tokens, terms, out);
-        }
-        if !matches!(view.request.operation, operation::GENERATE | operation::COMPACT) {
-            return Ok(());
         }
         view.tries.items().iter().enumerate().try_for_each(|(at, t)| {
             // 按官方名计价。用户给中转的写法单独定过价就照他的；官方名没有价（用户自己起的名字）就看原来的写法。

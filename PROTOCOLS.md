@@ -33,9 +33,9 @@
 |---|---|---|
 | `/v1/completions` | 保留 `prompt`、`suffix`、流事件和用量。流的内容从 `choices[].text` 识别 | 源码核对 |
 | `/v1/moderations` | 保留输入和输出数组顺序。缺省模型为 `omni-moderation-latest`。不计 Token 费用 | 源码核对 |
-| `/v1/rerank`、`/jina/v1/rerank` | 共用选路，保留文档和结果下标 | 源码核对 |
+| `/v1/rerank`、`/jina/v1/rerank` | 共用选路，保留文档和结果下标。上游仅报告输入 Token 时按输入量计费 | 源码核对 |
 | `/ai-sdk`、`/v1/ai-sdk` | 转换插件将 UI 消息发给 Chat API 密钥渠道，并返回 [AI SDK UI Message Stream v1](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)。请求体须提供 `model`。启用丢失记录时，记录转换省略的 `source-url`、`source-document`、`data-*` 部件。收到有效的 Chat `[DONE]`，或正常读完且已收到停止原因，都可以收尾。提前断流及错误只返回 `error` 事件。上游错误原因经凭据遮罩后放入 `errorText`，缺少原因时使用固定文案。`strict` 和 logprobs 的完整回复校验用于四协议转换 | 源码核对 |
-| `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code`。成功按次计费，失败免费。单价取费用插件的 `alpha_search_prices`，缺价记未定价 | 源码核对 |
+| `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code`。成功按次计费，失败免费。单价取费用插件的 `alpha_search_prices`，缺价记未定价。发送开始后、结果明确前取消时记费用未知。确认未发送的取消免费 | 源码核对 |
 | `/v1/decisions` | 要求 `input` 和非空 `questions` 数组，拒绝 `stream: true` | 源码核对 |
 | `/v1/systemone`、`/typesafe/v1/systemone` | JSON 请求使用 `state` 和非空 `questions` 对象。可在请求体或 URL 查询参数中指定模型，两处同时指定时须一致。保留答案的键 | 源码核对 |
 | `/v1/audio/speech` | 按块读写音频，保留内容类型。SSE 识别 `speech.audio.done` | 源码核对 |
@@ -116,7 +116,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 用量 | 输入、输出、缓存读写、思考 Token 互转 | 只读过代码 | 各协议的 usage_of、write_usage |
 | 完整回复的分类用量 | Chat 与 Gemini 保留目标能表示的输入和输出文本、图片、音频分类。缺省分类省略，显式 0 保留，已知分类和超过原厂总量时拒绝。Chat 输出图片、Gemini 的缓存与工具提示词细分，以及目标为 Responses 或 Messages 的多模态分类记有损。 | 源码核对 | [Chat 细分字段](https://github.com/openai/openai-python/blob/main/src/openai/types/completion_usage.py)、[Gemini UsageMetadata](https://ai.google.dev/api/generate-content#UsageMetadata) |
 | 费用统计 | Chat、Messages、Responses、Gemini 分开保留流式累计用量和停止原因，重复快照不累加。Gemini 两者任一先到都能确认完整用量 | 已实测（假上游） | #148、#158，src/forward/tap.rs Watch::see、src/store/parse.rs Found::merge、plugins/cost/src/lib.rs record。四协议直通均记为输入 1000、输出 50，未测真实扣费 |
-| 尝试计费 | HTTP 非 2xx 或规则判失败时，未出字且无用量才免计。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算。出字后中断没报用量仍记未知 | 只读过代码 | sdk/src/lib.rs billed、forward/relay.rs Log::observe、forward/proxy.rs judge。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |
+| 尝试计费 | 确认未发送或上游明确拒绝且无内容、无用量时免计。选路排队时尚未发起的尝试不计费。WebSocket 握手后开始写入本轮请求时才可能计费。响应头前取消时，已发出或发送状态不明且缺用量，费用记为未知。收到 2xx 后中断且缺用量也记为未知。文本生成见过内容且最终用量全零时视为缺失。Responses 的完整结束事件覆盖临时用量，空或无法识别的最终用量记为缺失。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算 | 只读过代码 | sdk/src/lib.rs billed、store/parse.rs billable_tries、store/cost.rs recover_history、forward/relay.rs Log::observe、forward/proxy.rs socket 和 response。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |
 
 ## 4. 流式
 
@@ -326,6 +326,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 重试和冷却 | 暂态失败后原候选默认再发 2 次，默认等 1000 毫秒，设为 0 时通常等 1 毫秒。确认未发出时，恢复轮选及超出单渠道次数的原候选重试每轮至少等 1000 毫秒，恢复最多 60 秒。R18 沿用 R10 的地址冷却，当前请求的后续轮次跳过该地址。首内容绝对期限、开始发送次数、取消和关机仍可终止重试 | 本 PR 只读过代码 | #208，forward/proxy.rs run、fail，routing/route.rs Tried、Route::pick。单渠道默认值和固定延迟取自 AxonHub |
 | 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |
 | 日志和费用落盘 | 队列限 4096 条、32 MiB，SQLite 写线程每批最多 256 条，正常写完非满批后等 10 ms。为避免转发等待磁盘，超字节预算先去正文再去头，明细放不下就折入小时汇总。与 sub2api 默认满队列后同步执行不同 | 只读过代码 | #46，store/mod.rs Queue::push、fold、store/writer.rs run、flush、leave。退出时仍未写入的明细和汇总可能丢失，未保存条数不能还原内容。对照 sub2api backend/internal/service/usage_record_worker_pool.go:178 |
+| 请求费用分类与小时读回 | 插件按尝试计价，写线程按请求分类，在同一事务记录金额和小时计数。用请求编号中的时间确定小时，重算沿用实际计价时间。折叠明细时按计价插件快照和计费方式汇总，成功搜索按次数归入小时。补算按请求覆盖。过期明细从可跳转计数中扣除，仍可用欠账输入补齐小时金额和分类。缺少原费用依据的旧欠账保留并报错 | 已静态审阅，待实测 | #188、#194、#204，`src/store/cost.rs`、`src/store/owed.rs`、`src/store/writer.rs`、`src/store/query.rs` |
 | 停机和更新 | 和 new-api 一样分阶段退出，先停接收，给连接 3 秒收尾，再给运行时 1 秒，最后给存储 2 秒处理余项。更新每 200 ms 查看在途请求，最多等 300 秒，避免一直装不上 | 只读过代码 | #135、#162，lib.rs Gateway::shutdown、server.rs serve、store/mod.rs close、update.rs replace。对照 new-api main.go:272 |
 
 ### 不照搬的做法

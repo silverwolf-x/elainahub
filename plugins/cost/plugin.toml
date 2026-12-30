@@ -7,7 +7,7 @@ plugin_requests = true
 default = true
 name = { zh = "模型和价格", en = "Models and prices" }
 about = { zh = "按官方美元定价计算每个请求的费用。", en = "Calculates the cost of each request at official USD list prices." }
-off = { zh = "不再显示费用", en = "Costs are no longer shown" }
+off = { zh = "停止计算新请求的费用", en = "Stops calculating costs for new requests" }
 
 [text]
 settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }
@@ -62,7 +62,7 @@ type = "map"
 default = {}
 label = { zh = "Alpha Search 每次成功请求的美元价。键填渠道 ID 或 default，留空时金额未定。", en = "USD per successful Alpha Search request. Use a channel ID or default as the key. A missing price leaves the cost unknown." }
 
-# 生成和压缩按尝试计价。非 2xx 或命中失败规则，且没有首字、没有用量时，不写费用行。
+# 生成和压缩按尝试计价。确认未发出免费。可能已发出且结果不明时，没有用量就记费用未知。
 # state：0 正常，1 用量不全或缺档按标准价算，2 未定价，3 没有用量（含出字后中断），4 缓存价未知，按输入价算，5 数字太大，已封顶。
 [[table]]
 columns = [

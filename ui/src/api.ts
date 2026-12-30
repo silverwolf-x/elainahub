@@ -87,29 +87,44 @@ function explain(error: unknown) {
   return new Failure(t("api.network"), "network", 0);
 }
 
-/** 调用 /api 下的一个接口。失败抛 Failure。 */
-export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, token = adminToken(), wait = method === "GET" ? 15_000 : 180_000): Promise<T> {
+type Method = "GET" | "POST" | "PATCH" | "DELETE";
+const writes = new Map<string, Promise<unknown>>();
+
+/** 连点同一个管理动作时，共用正在等待的写入。 */
+export async function call<T>(method: Method, path: string, body?: unknown, token = adminToken(), wait = method === "GET" ? 15_000 : 180_000): Promise<T> {
+  const url = address(path);
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  if (method === "GET") return request<T>(method, url, payload, token, wait);
+  const key = JSON.stringify([token, method, url, payload]);
+  const active = writes.get(key);
+  if (active) return active as Promise<T>;
+  const pending = request<T>(method, url, payload, token, wait).finally(() => writes.delete(key));
+  writes.set(key, pending);
+  return pending;
+}
+
+async function request<T>(method: Method, url: string, body: string | undefined, token: string, wait: number): Promise<T> {
   // x-elaina-admin 是本机管理接口认的口令头，不会发给上游。
   const headers: Record<string, string> = { "x-elaina-admin": token };
   if (body !== undefined) headers["content-type"] = "application/json";
-  let status = 0;
-  let text = "";
+  let response: Awaited<ReturnType<typeof fetch>>;
   try {
-    const response = await fetch(address(path), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(wait) });
-    status = response.status;
-    text = await response.text();
+    response = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(wait) });
   } catch (error) {
     throw explain(error);
   }
-  let data: any = null;
+  const status = response.status;
+  const text = await response.text().catch((error) => { throw explain(error); });
+  let data: unknown;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
     throw new Failure(t("api.bad_json", { status }), "bad_json", status);
   }
   if (status >= 200 && status < 300) return data as T;
-  if (status === 403 && data?.error?.code === "forbidden" && token && token === adminToken()) locked.set(true);
-  throw new Failure(data?.error?.say ? say(data.error.say) : t("api.failed", { status }), data?.error?.code ?? "http", status, data?.error?.say);
+  const error = (data as { error?: { code?: string; say?: Said } } | null)?.error;
+  if (status === 403 && error?.code === "forbidden" && token && token === adminToken()) locked.set(true);
+  throw new Failure(error?.say ? say(error.say) : t("api.failed", { status }), error?.code ?? "http", status, error?.say);
 }
 
 const escape = (part: string) => part.replaceAll("~", "~0").replaceAll("/", "~1");
@@ -158,7 +173,7 @@ export interface Row {
   /** 进行中的行才有：已收字节。 */
   flying?: boolean; bytes?: number;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string;
-  cost_usd: number | null; cost_state: "ok" | "partial" | "unpriced" | "unknown" | "off";
+  cost_usd: number | null; cost_state: CostState; cost_pending: boolean;
   class?: RequestClass; compact?: Compact | null;
 }
 /** 输入的总数：没命中的、读缓存的、写缓存的。 */
@@ -169,8 +184,10 @@ export const rateOf = (usage: Usage) => (inputOf(usage) ? usage.cache_read / inp
 export const firstOf = (sum: { ttft_sum_ms: number; ttft_n: number }) => (sum.ttft_n ? sum.ttft_sum_ms / sum.ttft_n : null);
 export const paceOf = (sum: { gen_ms: number; gen_tokens: number }) => (sum.gen_ms ? sum.gen_tokens / (sum.gen_ms / 1000) : null);
 /** 筛选条件下全部请求的合计。 */
+export type CostState = "ok" | "partial" | "unpriced" | "unknown" | "off" | "pending" | "unclassified";
+export type CostCounts = Partial<Record<CostState, number>>;
 export interface Totals {
-  count: number; failed: number; usage: Usage; cost_usd: number | null; cost_unknown: number; cost_partial: number;
+  count: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
   ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; first_ms: number | null; last_ms: number | null;
   gen_ms: number; gen_tokens: number;
   account_changes: number; compactions: number; compaction_cost_usd: number | null;
@@ -203,13 +220,13 @@ export interface Bill {
   pending?: boolean;
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
-export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[] }
+export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean }
 
 /** 能排序的列。 */
 export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
 export interface RequestQuery {
   since?: number; until?: number; channel?: string; account?: string; model?: string; client?: string; key?: string;
-  protocol?: string; transport?: string; status?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; class?: string; unpriced?: string;
+  protocol?: string; transport?: string; status?: string; effort?: string; result?: string; session?: string; origin?: string; q?: string; class?: string; cost_state?: string;
   /** 只要编号不大于它的。 */
   upto?: number;
 }
@@ -217,6 +234,7 @@ const search = (query: object) => Object.entries(query).filter(([, value]) => va
 /** 一页请求，默认新的在前。offset 是跳过前面几条。 */
 export const listRequests = async (query: RequestQuery & { limit?: number; offset?: number; sort?: RequestSort; asc?: "1" }) => named((await call<{ items: Row[] }>("GET", "requests?" + search(query))).items);
 export const getTotals = (query: RequestQuery) => call<Totals>("GET", "requests/totals?" + search(query));
+export const repriceRequest = (id: number) => call("POST", `requests/${id}/cost`);
 /** 筛选里能选的模型或客户端，只有来过的。 */
 export const getValues = async (field: "model" | "client") => (await call<{ items: string[] }>("GET", "requests/values?field=" + field)).items;
 /** 渠道状态里见过的账号，getState 记下，say 和请求记录照它起名。 */
@@ -514,7 +532,8 @@ export interface UsageRow {
   /** 分钟或小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
   requests: number; errors: number; usage: Usage;
-  ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number; cost_usd: number | null; unpriced: number;
+  ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number; cost_usd: number | null;
+  cost_counts: CostCounts; cost_listed: CostCounts;
 }
 /** 从 from 到 to（不含，默认到现在），按整点算；minute 只有最近一小时。不含网关自己发的检测和测试。 */
 export const getUsage = (by: UsageBy, from: number, to?: number) => call<{ items: UsageRow[] }>("GET", `usage?by=${by}&from_ms=${from}${to === undefined ? "" : `&to_ms=${to}`}`);

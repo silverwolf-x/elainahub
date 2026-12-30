@@ -606,7 +606,7 @@ impl Plugins {
         self.running(PRICES).is_ok()
     }
 
-    /// 用户开着算花费的插件。它可能因为出错没在运行，那时的请求要算作没有价格，不能当作没开。
+    /// 用户开着算花费的插件。插件出错停用时，符合条件的请求还会等着补算。
     pub(crate) fn prices_wanted(&self) -> bool {
         self.all.iter().any(|p| p.id() == PRICES)
             || self.refused.contains_key(PRICES)
@@ -951,38 +951,42 @@ impl Plugins {
 
     /// 在写线程上、一批请求共用的事务里调用。
     pub fn record(&self, record: &Parsed, tx: &Tx<'_>) -> Recorded {
-        self.tell(record, tx, false)
+        self.tell(record, tx, false, true)
     }
 
-    /// 补算一次尝试的花费：让花费插件再算，再告诉跟着花费走的插件（预算）。
+    pub(crate) fn record_folded(&self, record: &Parsed, tx: &Tx<'_>, billable: bool) -> Recorded {
+        self.tell(record, tx, false, billable)
+    }
+
+    /// 按当前价格补算请求的尝试。
     pub(crate) fn price(&self, record: &Parsed, tx: &Tx<'_>) -> Recorded {
-        self.tell(record, tx, true)
+        self.tell(record, tx, true, true)
     }
 
-    fn tell(&self, record: &Parsed, tx: &Tx<'_>, late: bool) -> Recorded {
-        let mut done = Recorded { errors: Vec::new(), unbilled: self.prices_wanted() };
+    fn tell(&self, record: &Parsed, tx: &Tx<'_>, late: bool, billable: bool) -> Recorded {
+        let mut done = Recorded { errors: Vec::new(), unbilled: billable && self.prices_wanted() };
         if self.record.is_empty() {
             return done;
         }
         let losses = view::losses(record);
-        let protocols: Vec<u8> = record.tries.iter().map(|t| t.protocol as u8).collect();
-        let officials: Vec<Str<'_>> =
-            record.tries.iter().map(|t| t.official.as_deref().map_or(Str::NONE, Str::from)).collect();
-        let contexts: Vec<u64> = record.tries.iter().map(|t| t.context).collect();
-        let mut room = view::Tries::default();
-        let tries = room.fill(record, &losses);
+        let mut all_tries = None;
+        let mut billable_tries = None;
         let body_rules: Vec<_> = record.body_rules.iter()
             .map(|(seq, name)| RuleHit { seq: *seq, name: name.as_str().into() })
             .collect();
         let request = view::recorded_request(record);
         // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
         let everyone = record.origin.is_client();
-        let asked = |p: &&Arc<Instance>| !late || p.id() == PRICES;
+        let asked = |p: &&Arc<Instance>| if p.id() == PRICES { billable } else { !late };
         let wants = |p: &&Arc<Instance>| !p.stopped() && (everyone || p.manifest.plugin_requests);
         for plugin in self.record.iter().filter(asked).filter(wants) {
             let Some(hook) = plugin.vtable.record else { continue };
-            let each = (tries, &*protocols, &*officials, &*contexts);
-            let view = view::record(record, &request, each, plugin.manifest.needs_body(), late, &body_rules);
+            let tries = if plugin.id() == PRICES && !late {
+                billable_tries.get_or_insert_with(|| view::Tries::new(record, &losses, record.billable_tries()))
+            } else {
+                all_tries.get_or_insert_with(|| view::Tries::new(record, &losses, record.tries.iter().enumerate()))
+            };
+            let view = view::record(record, &request, tries.items(), plugin.manifest.needs_body(), late, &body_rules);
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
