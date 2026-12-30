@@ -69,6 +69,7 @@ struct Kit {
     table: &'static VTable,
     plugin: This,
     about: About,
+    quirks: Value,
 }
 
 extern "C" fn channels(_: *const std::ffi::c_void, _: Out) {}
@@ -89,7 +90,7 @@ impl Kit {
         let mut sink = Sink::default();
         let plugin = (table.create)(&host, settings.to_string().as_str().into(), &out(&mut sink));
         assert!(!plugin.is_null(), "{}", sink.error);
-        Kit { table, plugin, about: About::default() }
+        Kit { table, plugin, about: About::default(), quirks: json!({}) }
     }
 
     fn open(&self, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
@@ -110,12 +111,13 @@ impl Kit {
             headers: Headers { ctx: std::ptr::null(), get: no_header, each: no_headers },
             models: List::new(&[]),
         };
+        let quirks = self.quirks.to_string();
         let view = ConvertView {
             from,
             to,
             stream: stream.into(),
             request: &request,
-            quirks: "{}".into(),
+            quirks: quirks.as_str().into(),
             model: model.into(),
             body: body.into(),
             about: self.about,
@@ -791,7 +793,7 @@ fn losses_are_told(kit: &Kit) -> Check {
     });
     let mut turn = kit.open((MESSAGES, CHAT), "m", false, &body.to_string())?;
     turn.losses.sort();
-    same!(turn.losses, ["tool_choice", "tools[].computer_20250124", "tools[].web_search_20250305"]);
+    same!(turn.losses, ["tool_choice", "tools[].computer_20250124"]);
     same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
     same!(turn.sent["tools"][0]["function"]["name"], json!("run"));
     same!(turn.sent["tool_choice"], json!("auto"));
@@ -1077,32 +1079,64 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         "include": ["web_search_call.action.sources"],
     });
     let mut enabled = Kit::new(&json!({"hosted_tools": "drop", "claude_search": true}));
+    let target = (RESPONSES, MESSAGES);
     enabled.about.can = 1 << 10;
-    let turn = enabled.open((RESPONSES, MESSAGES), "m", false, &mixed.to_string())?;
+    same!(enabled.open(target, "m", false, &mixed.to_string()).err(),
+        Some(elaina_plugin::said!("search_unknown").to_string()));
+    enabled.about.can = 0;
+    let support = json!({"web_search": {"supported": true, "source": "config", "max_uses": true}});
+    enabled.quirks = support.clone();
+    let turn = enabled.open(target, "m", false, &mixed.to_string())?;
     same!(turn.sent["tools"][0]["name"], json!("run"));
     same!(turn.sent["tools"][1], json!({"type": "web_search_20250305", "name": "web_search"}));
     same!(turn.sent["tool_choice"]["type"], json!("auto"));
     same!(turn.losses, Vec::<String>::new());
-    for (paid, can, reason) in [(false, 1 << 10, "claude_search=false"), (true, 0, "supports_web_search!=true")] {
-        let mut blocked = Kit::new(&json!({"hosted_tools": "drop", "claude_search": paid}));
-        blocked.about.can = can;
-        let turn = blocked.open((RESPONSES, MESSAGES), "m", false, &mixed.to_string())?;
+    let mut unpaid = Kit::new(&json!({"hosted_tools": "drop"}));
+    unpaid.quirks = support;
+    same!(unpaid.open(target, "m", false, &mixed.to_string()).err(),
+        Some(elaina_plugin::said!("search_payment", setting = "claude_search").to_string()));
+    same!(unpaid.open((RESPONSES, RESPONSES), "m", false, &mixed.to_string())?.sent["tools"], mixed["tools"]);
+    let mut denied = Kit::new(&json!({"claude_search": true}));
+    denied.quirks = json!({"web_search": {"supported": false, "source": "models", "max_uses": true}});
+    same!(denied.open(target, "m", false, &mixed.to_string()).err(),
+        Some(elaina_plugin::said!("search_denied", source = "models").to_string()));
+
+    mixed["tool_choice"] = json!({"type": "web_search"});
+    let turn = enabled.open(target, "m", false, &mixed.to_string())?;
+    same!(turn.sent["tool_choice"], json!({"type": "tool", "name": "web_search"}));
+    mixed["max_tool_calls"] = json!(2);
+    same!(enabled.open(target, "m", false, &mixed.to_string())?.sent["tools"][1]["max_uses"], json!(2));
+    mixed.as_object_mut().expect("object").remove("max_tool_calls");
+    mixed["tools"][1]["external_web_access"] = json!(false);
+    same!(enabled.open(target, "m", false, &mixed.to_string()).err(),
+        Some(elaina_plugin::said!("search_limits").to_string()));
+    mixed["tools"][1] = json!({"type": "web_search"});
+
+    for choice in [json!("none"), json!({"type": "allowed_tools", "mode": "auto",
+        "tools": [{"type": "function", "name": "run"}]})] {
+        mixed["tool_choice"] = choice;
+        let turn = unpaid.open(target, "m", false, &mixed.to_string())?;
         same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
-        same!(turn.losses, [format!("tools[].web_search ({reason})")]);
-        let mut required = mixed.clone();
-        required["tool_choice"] = json!({"type": "web_search"});
-        let error = blocked.open((RESPONSES, MESSAGES), "m", false, &required.to_string()).err();
-        same!(error, Some(elaina_plugin::said!("search_unavailable", reason = reason).to_string()));
+        same!(turn.losses, Vec::<String>::new());
     }
-    mixed["tool_choice"] = json!("none");
-    let turn = enabled.open((RESPONSES, MESSAGES), "m", false, &mixed.to_string())?;
-    same!(turn.sent["tool_choice"]["type"], json!("none"));
+    mixed["tools"][0]["name"] = json!("web_search");
+    mixed["tool_choice"] = json!({"type": "function", "name": "web_search"});
+    let turn = unpaid.open(target, "m", false, &mixed.to_string())?;
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    holds!(turn.sent["tools"][0].get("input_schema").is_some(), "{}", turn.raw);
+
+    let mut undeclared = json!({"input": "hi", "tools": [{"type": "function", "name": "run"}]});
+    let turn = enabled.open(target, "m", false, &undeclared.to_string())?;
     same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
     same!(turn.losses, Vec::<String>::new());
-    let undeclared = json!({"input": "hi", "tools": [{"type": "function", "name": "run"}]});
-    let turn = enabled.open((RESPONSES, MESSAGES), "m", false, &undeclared.to_string())?;
-    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
-    same!(turn.losses, Vec::<String>::new());
+    undeclared["input"] = json!([
+        {"type": "message", "role": "user", "content": "hi"},
+        {"type": "additional_tools", "tools": [{"type": "web_search"}]},
+    ]);
+    same!(enabled.open(target, "m", false, &undeclared.to_string())?.sent["tools"].as_array().map(Vec::len), Some(1));
+    undeclared["tool_choice"] = json!({"type": "web_search"});
+    same!(enabled.open(target, "m", false, &undeclared.to_string()).err(),
+        Some(elaina_plugin::said!("search_not_declared").to_string()));
     // 分了组的工具，点名时没写组。
     let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "function", "name": "add"},
         "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});

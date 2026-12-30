@@ -687,7 +687,7 @@ impl Flow {
         }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
         self.collect = streams && !self.streaming();
-        let (mut path, body, pipe) = match apart(self.upload.size() as usize, || self.outgoing_body(&channel, target, &model_sent, forced)) {
+        let (mut path, body, pipe) = match apart(self.upload.size() as usize, || self.outgoing_body(&channel, &prefix, target, &model_sent, forced)) {
             Ok(prepared) => prepared,
             Err(Unsendable::NoThinkingChange) => {
                 return self.end(outcome::ERROR, 47).err().unwrap_or(Step::Stop);
@@ -1488,6 +1488,7 @@ impl Flow {
     fn outgoing_body(
         &mut self,
         channel: &Channel,
+        prefix: &str,
         target: Protocol,
         model: &str,
         forced: Option<&Forced>,
@@ -1515,7 +1516,8 @@ impl Flow {
             if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.log.record().req.stream;
                 let req = &self.log.record().req;
-                let quirks = quirks(channel, !self.uncached, forced.is_some());
+                let web_search = if same { None } else { channel.web_search(target, prefix, model, self.log.kind()) };
+                let quirks = quirks(channel, !self.uncached, forced.is_some(), web_search);
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };

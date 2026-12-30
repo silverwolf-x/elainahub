@@ -37,6 +37,7 @@ struct Settings {
     /// 只有原厂能执行的工具：拒绝整个请求，还是去掉它继续。
     drop_hosted: bool,
     claude_search: bool,
+    paid_search: bool,
     max_tokens: u64,
 }
 
@@ -54,6 +55,7 @@ impl Settings {
             strict: all.get("strict").and_then(Node::as_bool) == Some(true),
             drop_hosted: all.str("hosted_tools") == Some("drop"),
             claude_search: all.get("claude_search").and_then(Node::as_bool) == Some(true),
+            paid_search: all.get("paid_search").and_then(Node::as_bool) == Some(true),
             max_tokens: all.get("max_tokens").and_then(Node::as_u64).unwrap_or(32_000),
         })
     }
@@ -409,9 +411,7 @@ fn fit_media(
 fn settle_choice(request: &mut Request<'_>, context: &mut Context<'_>) {
     let search = request.search.as_ref();
     let gone = match &request.tool_choice {
-        Some(Choice::Tool(name)) => {
-            !request.tools.iter().any(|tool| tool.name == *name) && !search.is_some_and(|s| s.name == *name)
-        }
+        Some(Choice::Tool(name)) => !request.tools.iter().any(|tool| tool.name == *name),
         Some(Choice::Required) => request.tools.is_empty() && search.is_none(),
         _ => false,
     };
@@ -570,12 +570,12 @@ impl Plugin for Translate {
         }
         signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
-        search::settle(&mut request, &mut context, upstream)?;
         let safe_tail = fit_input(&mut request, &mut context, upstream)?;
         if context.about.wire & about::NO_SAMPLING != 0 {
             drop_sampling(&mut request, &mut context);
         }
         let names = names::apply(&mut request, upstream)?;
+        search::settle(&mut request, &mut context, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);
         // 要在去掉断点之前看客户端标没标。`auto_cache` 怪癖是网关在上游拒绝这个字段后重试时加的。

@@ -116,9 +116,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("tools[].function.", function);
     }
     if let Some(fields) = body.fields("web_search_options") {
-        crate::search::Search::read(&mut request, "web_search_options".into(), fields, &mut context.losses)?;
+        crate::search::Search::read(&mut request, fields, &mut context.losses)?;
     }
-    request.tool_choice = body.take("tool_choice").and_then(|node| allowed(node, &mut request));
+    request.tool_choice = body.take("tool_choice").map(|node| allowed(node, &mut request)).transpose()?.flatten();
     context.losses.rest("", body);
     Ok(request)
 }
@@ -133,19 +133,25 @@ pub fn read_format(mut format: Fields<'_>) -> Option<Format<'_>> {
 }
 
 /// `allowed_tools` 是“这几个里选”：只发名单内的工具，模式照旧。时间 O(工具数 × 名单长度)。
-pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Option<Choice<'a>> {
-    if node.str("type") != Some("allowed_tools") {
-        return choice_of(node);
+pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Result<Option<Choice<'a>>, String> {
+    match node.str("type") {
+        Some(kind) if crate::search::responses_kind(kind) => return Ok(Some(Choice::Search)),
+        Some("allowed_tools") => {}
+        _ => return Ok(choice_of(node)),
     }
     let list = node.get("allowed_tools").unwrap_or(&node);
-    if !list.list("tools").iter().any(|t| t.str("type").is_some_and(|k| k.starts_with("web_search"))) {
+    let allowed = list.list("tools");
+    if allowed.iter().any(|t| t.str("type").is_some_and(crate::search::responses_kind)) {
+        if request.search.is_none() {
+            return Err(elaina_plugin::said!("search_not_declared").to_string());
+        }
+    } else {
         request.search = None;
     }
-    let names = list.list("tools").iter();
     let names: std::collections::HashSet<&str> =
-        names.filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
+        allowed.iter().filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
     request.tools.retain(|tool| names.contains(&tool.name.as_ref()));
-    Some(if list.str("mode") == Some("required") { Choice::Required } else { Choice::Auto })
+    Ok(Some(if list.str("mode") == Some("required") { Choice::Required } else { Choice::Auto }))
 }
 
 /// Chat 把名字放在 `function` 里，Responses 直接放在外面。
@@ -729,6 +735,7 @@ pub fn choice_text(choice: &Choice<'_>) -> &'static str {
         Choice::None => "none",
         Choice::Required => "required",
         Choice::Auto | Choice::Tool(_) => "auto",
+        Choice::Search => unreachable!("native web search requires a search-capable target"),
     }
 }
 

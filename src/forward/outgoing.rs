@@ -2,12 +2,12 @@
 use bytes::Bytes;
 use hyper::Uri;
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::channels::discover;
 use crate::config::Channel;
 use crate::said::Said;
-use crate::types::Protocol;
+use crate::types::{Protocol, WebSearchSupport};
 
 pub(crate) const HOP_BY_HOP: [&str; 8] = [
     "connection",
@@ -26,8 +26,8 @@ pub(crate) const TURN_STATE: &str = "x-codex-turn-state";
 const NATIVE_PREFIXES: [&str; 8] =
     ["anthropic-", "openai-", "x-openai-", "x-stainless-", "x-codex-", "x-claude-", "x-goog-", "content-type"];
 
-/// 转换插件要知道的渠道信息：预设里的怪癖，加上厂商名。通用预设说不出是哪家，就不写厂商。O(怪癖数)。
-pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool) -> String {
+/// 转换用的预设兼容规则及本次候选的联网搜索能力。O(规则数)。
+pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>) -> String {
     let id = if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset };
     let mut all = match discover::preset(id) {
         Some(preset) => {
@@ -44,6 +44,11 @@ pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool) -> 
     }
     if !auto_cache {
         all.insert("auto_cache".into(), false.into());
+    }
+    if let Some(support) = web_search {
+        all.insert("web_search".into(), json!(support));
+    } else {
+        all.remove("web_search");
     }
     Value::Object(all).to_string()
 }

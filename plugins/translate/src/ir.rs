@@ -247,6 +247,7 @@ pub enum Choice<'a> {
     Auto,
     None,
     Required,
+    Search,
     Tool(Text<'a>),
 }
 

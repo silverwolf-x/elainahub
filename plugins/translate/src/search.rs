@@ -1,10 +1,9 @@
 //! 联网搜索：Claude 的 `web_search_*`、Responses 的 `web_search`、Gemini 的 `googleSearch` 互转。
-//! 做法同 AxonHub。不同处：上游搜不了时告诉模型和 Claude 客户端；我们写给客户端的搜索块带记号，
-//! 发回 Anthropic 时换成文字（造不出 `encrypted_content`，原样发回会被拒）。时间和空间 O(来源总长)。
+//! 客户端回传的合成搜索结果转成历史文字。时间和空间 O(来源总长)。
 use elaina_plugin::protocol;
 
 use crate::flow::{Flow, Searched};
-use crate::ir::{Block, Choice, Losses, Request, Text};
+use crate::ir::{Choice, Losses, Request, Text};
 use crate::json::{self, Fields, Kind, List, Node, Object};
 use crate::Context;
 
@@ -12,14 +11,12 @@ use crate::Context;
 pub const CLAUDE: [&str; 2] = ["web_search_20250305", "web_search_20260209"];
 /// 我们造的搜索块的编号开头。带 `elaina:`：主程序看到它，同协议直通时才交给本插件清洗。
 pub const OURS: &str = "srvtoolu_elaina:";
-/// 上游搜不了时加在系统提示词最后。
-const NOTE: &str = "Web search is unavailable for this request. Do not claim or imply that you searched the web; \
-                    if the answer needs a search, say that you could not search.";
+pub fn responses_kind(kind: &str) -> bool {
+    matches!(kind, "web_search" | "web_search_2025_08_26" | "web_search_preview" | "web_search_preview_2025_03_11")
+}
 
 /// 客户端声明的联网搜索。域名列表保留 JSON 原文。
 pub struct Search<'a> {
-    /// 客户端写的类型，记丢失和报错用。
-    pub kind: Text<'a>,
     pub name: Text<'a>,
     pub max_uses: Option<u64>,
     allowed: Option<&'a str>,
@@ -30,12 +27,12 @@ pub struct Search<'a> {
 
 impl<'a> Search<'a> {
     /// Messages 把域名写在工具上，Responses 写在 `filters` 里。
-    pub fn read(request: &mut Request<'a>, kind: Text<'a>, mut tool: Fields<'a>, losses: &mut Losses) -> Result<(), String> {
-        let cached_only = tool.take("external_web_access").and_then(|n| n.as_bool()) == Some(false);
-        if request.search.is_some() {
-            return Err(elaina_plugin::said!("search_limits").to_string());
-        }
+    pub fn read(request: &mut Request<'a>, mut tool: Fields<'a>, losses: &mut Losses) -> Result<(), String> {
         let invalid = || elaina_plugin::said!("search_limits").to_string();
+        let live = tool.take("external_web_access").map(|value| value.as_bool().ok_or_else(invalid)).transpose()?;
+        if request.search.is_some() {
+            return Err(invalid());
+        }
         let name = tool.text("name").unwrap_or("web_search".into());
         let mut filters = match tool.take("filters") {
             Some(node) => node.into_fields().ok_or_else(invalid)?,
@@ -63,7 +60,7 @@ impl<'a> Search<'a> {
         let location = tool.take("user_location").filter(Node::is_object);
         losses.rest("tools[].filters.", filters);
         losses.rest("tools[].", tool);
-        request.search = Some(Search { kind, name, max_uses, allowed, blocked, location, cached_only });
+        request.search = Some(Search { name, max_uses, allowed, blocked, location, cached_only: live == Some(false) });
         Ok(())
     }
 
@@ -119,68 +116,49 @@ pub fn limit(node: &Node<'_>) -> Result<u64, String> {
         .ok_or_else(|| elaina_plugin::said!("search_limits").to_string())
 }
 
-/// 保留搜索范围和次数上限。时间 O(工具数)，额外空间 O(1)。
+/// 校验请求意图、收费许可、端点能力和限制。时间 O(工具数)，额外空间 O(1)。
 pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) -> Result<(), String> {
-    let Some(search) = &mut request.search else { return Ok(()) };
-    if matches!(request.tool_choice, Some(Choice::None)) {
+    if matches!(request.tool_choice, Some(Choice::None | Choice::Tool(_))) {
         request.search = None;
-        return Ok(());
     }
-    let forced = match &mut request.tool_choice {
-        Some(Choice::Tool(name)) if *name == search.name || *name == search.kind => {
-            *name = "web_search".into();
-            true
-        }
-        Some(Choice::Required) => request.tools.is_empty(),
-        _ => false,
+    let Some(search) = &request.search else {
+        return if matches!(request.tool_choice, Some(Choice::Search)) {
+            Err(elaina_plugin::said!("search_not_declared").to_string())
+        } else {
+            Ok(())
+        };
     };
-    let only = request.tools.is_empty();
-    let vendor = context.quirks.str("vendor");
-    let relay = vendor.is_none() && (forced || only);
-    let model_supports_search = context.about.can & (1 << 10) != 0;
-    let reason = match upstream {
-        protocol::MESSAGES if !context.settings.claude_search => Some("claude_search=false"),
-        protocol::MESSAGES if !model_supports_search => Some("supports_web_search!=true"),
-        _ => None,
-    };
-    let can = !search.cached_only && model_supports_search && match upstream {
-        protocol::RESPONSES => (relay || matches!(vendor, Some("openai" | "codex"))) && search.blocked.is_none(),
-        protocol::MESSAGES => reason.is_none() && matches!(vendor, None | Some("" | "anthropic"))
-            && !(search.allowed.is_some() && search.blocked.is_some())
+    let preserves = !search.cached_only && match upstream {
+        protocol::RESPONSES => search.blocked.is_none(),
+        protocol::MESSAGES => !(search.allowed.is_some() && search.blocked.is_some())
             && !request.tools.iter().any(|tool| tool.name == "web_search"),
-        protocol::GEMINI => (relay || vendor == Some("gemini")) && only
-            && search.allowed.is_none() && search.blocked.is_none(),
+        protocol::GEMINI => request.tools.is_empty() && search.allowed.is_none() && search.blocked.is_none()
+            && !matches!(request.tool_choice, Some(Choice::Search | Choice::Required)),
         _ => false,
     };
-    let caps_search = upstream == protocol::MESSAGES
-        || (upstream == protocol::RESPONSES && vendor == Some("openai") && context.quirk("codex_login") != Some(true));
-    let unavailable = || match reason {
-        Some(reason) => elaina_plugin::said!("search_unavailable", reason = reason).to_string(),
-        None => elaina_plugin::said!("search_limits").to_string(),
-    };
-    if search.max_uses.is_some() && (!can || !caps_search) {
-        return Err(unavailable());
+    if !preserves {
+        return Err(elaina_plugin::said!("search_limits").to_string());
     }
-    if can {
-        if upstream == protocol::GEMINI && forced {
-            context.losses.add("tool_choice");
-            request.tool_choice = None;
+    let (paid, setting) = if upstream == protocol::MESSAGES {
+        (context.settings.claude_search, "claude_search")
+    } else {
+        (context.settings.paid_search, "paid_search")
+    };
+    if !paid {
+        return Err(elaina_plugin::said!("search_payment", setting = setting).to_string());
+    }
+    let capability = context.quirks.get("web_search");
+    match capability.and_then(|value| value.get("supported")).and_then(Node::as_bool) {
+        None => return Err(elaina_plugin::said!("search_unknown").to_string()),
+        Some(false) => {
+            let source = capability.and_then(|value| value.str("source")).unwrap_or_default();
+            return Err(elaina_plugin::said!("search_denied", source = source).to_string());
         }
-        return Ok(());
+        Some(true) => {}
     }
-    if forced || (only && context.client == protocol::MESSAGES) || search.allowed.is_some() || search.blocked.is_some()
-        || (!context.settings.drop_hosted && reason.is_some())
-    {
-        return Err(unavailable());
+    if search.max_uses.is_some() && capability.and_then(|v| v.get("max_uses")).and_then(Node::as_bool) != Some(true) {
+        return Err(elaina_plugin::said!("search_limits").to_string());
     }
-    context.hosted(&search.kind)?;
-    let loss = match reason {
-        Some(reason) => format!("tools[].{} ({reason})", search.kind),
-        None => format!("tools[].{}", search.kind),
-    };
-    context.losses.add(&loss);
-    request.search = None;
-    request.system.push(Block::new(NOTE));
     Ok(())
 }
 

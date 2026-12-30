@@ -69,7 +69,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("text.", text);
     }
     // 历史里搜出来的工具接在后面，声明过的次序不变。
-    read_tools(body.list("tools"), &mut request, context)?;
+    read_tools(body.list("tools"), &mut request, context, "tools")?;
     if let Some(limit) = tool_limit {
         if let Some(search) = &mut request.search {
             search.max_uses = Some(search.max_uses.map_or(limit, |per_tool| per_tool.min(limit)));
@@ -89,20 +89,22 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     // 同一个工具会被搜出来好几次。
     let mut seen = HashSet::new();
     request.tools.retain(|tool| seen.insert((tool.namespace.clone(), tool.name.clone())));
-    request.tool_choice = body.take("tool_choice").and_then(|node| chat::allowed(node, &mut request));
+    request.tool_choice = body.take("tool_choice").map(|node| chat::allowed(node, &mut request)).transpose()?.flatten();
     context.losses.rest("", body);
     Ok(request)
 }
 
-fn read_tools<'a>(tools: Vec<Node<'a>>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
+fn read_tools<'a>(
+    tools: Vec<Node<'a>>, request: &mut Request<'a>, context: &mut Context<'_>, path: &str,
+) -> Result<(), String> {
     for mut tool in tools.into_iter().filter_map(Node::into_fields) {
         if tool.0.iter().any(|(k, v)| k == "type" && v.text() == Some("namespace")) {
             let space = tool.text("name").unwrap_or_default();
             for inner in tool.list("tools").into_iter().filter_map(Node::into_fields) {
-                read_tool(inner, Some(space.clone()), request, context)?;
+                read_tool(inner, Some(space.clone()), request, context, path)?;
             }
         } else {
-            read_tool(tool, None, request, context)?;
+            read_tool(tool, None, request, context, path)?;
         }
     }
     Ok(())
@@ -113,11 +115,18 @@ fn read_tool<'a>(
     namespace: Option<Text<'a>>,
     request: &mut Request<'a>,
     context: &mut Context<'_>,
+    path: &str,
 ) -> Result<(), String> {
     let kind = tool.text("type").unwrap_or_default();
-    // `web_search`、`web_search_preview` 和带日期的版本。
-    if kind.starts_with("web_search") {
-        return Search::read(request, kind, tool, &mut context.losses);
+    if kind == "web_search" || kind.starts_with("web_search_") {
+        if path != "tools" || namespace.is_some() {
+            context.losses.add(&format!("{path}[].{kind}"));
+            return Ok(());
+        }
+        if search::responses_kind(&kind) {
+            return Search::read(request, tool, &mut context.losses);
+        }
+        return Err(elaina_plugin::said!("search_version", kind = kind.as_ref()).to_string());
     }
     let form = Form::of_tool(&kind, &tool).filter(|f| *f == Form::Function || context.settings.custom_tools);
     let Some(form) = form else {
@@ -240,7 +249,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         // 搜到的工具从这一轮起可以用。
         "tool_search_output" => {
             let from = request.tools.len();
-            read_tools(item.list("tools"), request, context)?;
+            read_tools(item.list("tools"), request, context, "input[].tools")?;
             let names: Vec<Text<'a>> = request.tools[from..]
                 .iter()
                 .map(|tool| qualified(tool.namespace.as_deref(), tool.name.clone()))
@@ -253,7 +262,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         }
         // Codex 对有的模型把工具放在这里，不放在 tools 里。
         "additional_tools" => {
-            read_tools(item.list("tools"), request, context)?;
+            read_tools(item.list("tools"), request, context, "input[].tools")?;
             item.skip(&["role"]);
             (Role::User, Vec::new())
         }
@@ -468,12 +477,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
             });
             match &request.tool_choice {
-                Some(Choice::Tool(name))
-                    if request.search.as_ref().is_some_and(|s| s.name == *name)
-                        && !request.tools.iter().any(|t| t.name == *name) =>
-                {
-                    o.object("tool_choice", |o| o.str("type", "web_search"));
-                }
+                Some(Choice::Search) => o.object("tool_choice", |o| o.str("type", "web_search")),
                 Some(Choice::Tool(name)) => o.object("tool_choice", |o| {
                     o.str("type", "function");
                     o.str("name", name);

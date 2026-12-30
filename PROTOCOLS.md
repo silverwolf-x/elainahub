@@ -61,7 +61,7 @@
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
 | 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
 | 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
-| 联网搜索的转换 | 接收 Chat web_search_options、Responses web_search、Messages web_search_*、Gemini googleSearch。只有客户端声明才会转换。显式禁止工具或从允许列表排除搜索时不发送。转 Messages 需明确开启付费搜索（claude_search 默认关）且价表标注模型支持。对 Anthropic 和未标厂商的兼容 Messages 渠道都保留与普通函数并列的搜索。价表只描述模型能力。许可关闭或能力未确认时，错误或转换丢失记录注明原因。未标厂商的 Responses 和 Gemini 仅在强制搜索或搜索为唯一工具时尝试。无法遵守域名限制、无法执行纯搜索 Messages 时换候选。单一搜索工具的正整数上限在 Responses 的 max_tool_calls 和 Messages 的 max_uses 间转换。Codex 登录、未知 Responses 中转及 Gemini 无法保证此上限时拒绝候选。Gemini 的强制选择记损失。 | 源码核对 | #205，#153 7d5cbd4 实测旧转换，[Responses 搜索工具](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/web_search_tool_param.py)、[Messages 搜索工具](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/web_search_tool_20250305_param.py) |
+| 联网搜索的转换 | 跨协议仅转换本轮声明并允许的搜索。禁用工具、点名普通函数或从允许列表排除搜索时省略搜索。Responses 可以和普通函数并列声明。按已选渠道、协议、端点前缀及最终上游模型查能力，区分支持、明确不支持和未知。Messages 读取同前缀模型列表的公开声明，也可按渠道配置实测结果。`claude_search`（Messages）和 `paid_search`（Responses、Gemini）默认关闭。缺能力、缺许可或无法保留工具选择及限制时按 R14 换候选，耗尽后返回原因。Messages 的 `max_uses` 与官方 API Key Responses 的 `max_tool_calls` 保留正整数上限。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[渠道配置](docs/architecture.md#12-协议转换)、[Messages 模型搜索能力](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/server_tools_capability.py) |
 
 ## 3. 回复怎么转
 

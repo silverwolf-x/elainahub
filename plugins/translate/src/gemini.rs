@@ -143,7 +143,8 @@ fn read_tools<'a>(tool: Node<'a>, request: &mut Request<'a>, context: &mut Conte
     // 剩下的键都是 Google 自己执行的工具，例如 googleSearch。
     for (kind, value) in tool.remaining() {
         if matches!(&*kind, "googleSearch" | "google_search" | "googleSearchRetrieval" | "google_search_retrieval") {
-            Search::read(request, kind, value.into_fields().unwrap_or_default(), &mut context.losses)?;
+            let fields = value.into_fields().ok_or_else(|| elaina_plugin::said!("search_limits").to_string())?;
+            Search::read(request, fields, &mut context.losses)?;
             continue;
         }
         context.hosted(&kind)?;
@@ -503,6 +504,7 @@ fn write_tools(o: &mut Object<'_>, request: &Request<'_>) {
                         None | Some(Choice::Auto) => "AUTO",
                         Some(Choice::None) => "NONE",
                         Some(Choice::Required | Choice::Tool(_)) => "ANY",
+                        Some(Choice::Search) => unreachable!("Gemini cannot force native web search"),
                     },
                 );
                 if let Some(Choice::Tool(name)) = choice {

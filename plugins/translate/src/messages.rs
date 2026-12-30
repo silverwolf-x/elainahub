@@ -102,19 +102,31 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         push(&mut request.messages, role, parts);
     }
     for tool in body.list("tools") {
-        if tool.str("type").is_some_and(|kind| search::CLAUDE.contains(&kind)) {
-            let Some(mut fields) = tool.into_fields() else { continue };
-            let kind = fields.text("type").unwrap_or_default();
-            Search::read(&mut request, kind, fields, &mut context.losses)?;
-        } else {
-            request.tools.extend(read_tool(tool, context)?);
+        match tool.str("type") {
+            Some(kind) if search::CLAUDE.contains(&kind) => {
+                let Some(mut fields) = tool.into_fields() else { continue };
+                fields.skip(&["type"]);
+                Search::read(&mut request, fields, &mut context.losses)?;
+            }
+            Some(kind) if kind == "web_search" || kind.starts_with("web_search_") => {
+                return Err(elaina_plugin::said!("search_version", kind = kind).to_string());
+            }
+            _ => request.tools.extend(read_tool(tool, context)?),
         }
     }
     if let Some(mut choice) = body.fields("tool_choice") {
         request.tool_choice = match choice.text("type").as_deref() {
             Some("any") => Some(Choice::Required),
             Some("none") => Some(Choice::None),
-            Some("tool") => choice.text("name").map(Choice::Tool),
+            Some("tool") => choice.text("name").map(|name| {
+                if (name == "web_search" || request.search.as_ref().is_some_and(|search| search.name == name))
+                    && !request.tools.iter().any(|tool| tool.name == name)
+                {
+                    Choice::Search
+                } else {
+                    Choice::Tool(name)
+                }
+            }),
             Some("auto") => Some(Choice::Auto),
             _ => {
                 context.lose(Field::Choice);
@@ -454,7 +466,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     // 反过来也换。只给不用 beta 头就支持快速模式的型号写：别的型号会报错，网关也不补头。
     let fast = matches!(request.tier.as_deref(), Some("priority" | "fast"))
         && FAST_MODELS.iter().any(|name| context.model.contains(name));
-    let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_)))
+    let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_) | Choice::Search))
         && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());
     let too_small = request.max_tokens.is_some_and(|limit| limit <= MIN_BUDGET);
@@ -494,6 +506,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     None | Some(Choice::Auto) => o.str("type", "auto"),
                     Some(Choice::None) => o.str("type", "none"),
                     Some(Choice::Required) => o.str("type", "any"),
+                    Some(Choice::Search) => {
+                        o.str("type", "tool");
+                        o.str("name", "web_search");
+                    }
                     Some(Choice::Tool(name)) => {
                         o.str("type", "tool");
                         o.str("name", name);
