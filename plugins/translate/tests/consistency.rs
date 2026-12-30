@@ -961,6 +961,76 @@ fn reasoning_comes_back(kit: &Kit) -> Check {
     Ok(())
 }
 
+/// 21. 历史思考在直通和 Responses 目标上都按目标厂商的要求补。没有签名的文字转成摘要，不丢弃。
+fn carry_on_every_target(kit: &Kit) -> Check {
+    // Chat 直通：DeepSeek 每条助手消息都补 reasoning_content，原来的文字留着。
+    let body = json!({"model": "deepseek-v4", "messages": [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "content": "答"},
+        {"role": "assistant", "content": null, "reasoning_content": "想", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "好"},
+    ]})
+    .to_string();
+    let turn = kit.open((CHAT, CHAT), "deepseek-v4", false, &body)?;
+    same!(turn.sent["messages"][1]["reasoning_content"], json!(""));
+    same!(turn.sent["messages"][2]["reasoning_content"], json!("想"));
+    // 明确关掉思考就不补。
+    let off = json!({"model": "deepseek-v4", "reasoning_effort": "none", "messages": [
+        {"role": "user", "content": "问"}, {"role": "assistant", "content": "答"}]})
+    .to_string();
+    holds!(
+        kit.open((CHAT, CHAT), "deepseek-v4", false, &off)?.sent["messages"][1].get("reasoning_content").is_none(),
+        "关掉思考不能补"
+    );
+    // Kimi 只补带工具调用的回复，普通回复原样发。不要的型号整个正文原样发。
+    let kimi = json!({"model": "kimi-k3", "messages": [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "content": "答"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+    ]})
+    .to_string();
+    let turn = kit.open((CHAT, CHAT), "kimi-k3", false, &kimi)?;
+    holds!(turn.sent["messages"][1].get("reasoning_content").is_none(), "{}", turn.raw);
+    same!(turn.sent["messages"][2]["reasoning_content"], json!(""));
+    let plain = json!({"model": "gpt-5", "messages": [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+    ]})
+    .to_string();
+    same!(kit.open((CHAT, CHAT), "gpt-5", false, &plain)?.raw.as_str(), plain.as_str());
+
+    // 转到 Responses：没有签名的历史思考按摘要发过去，不加密文。
+    let history = json!({"model": "deepseek-v4", "messages": [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "reasoning_content": "想", "content": "答"},
+        {"role": "user", "content": "再问"},
+    ]})
+    .to_string();
+    let sent = kit.open((CHAT, RESPONSES), "deepseek-v4", false, &history)?.sent.clone();
+    same!(sent["input"][1], json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "想"}]}));
+    let turn = kit.open((CHAT, RESPONSES), "gpt-5.6", false, &history)?;
+    holds!(
+        turn.sent["input"].as_array().is_some_and(|items| items.iter().all(|item| item["type"] != "reasoning")),
+        "{}",
+        turn.raw
+    );
+
+    // Responses 直通：我们标的无签名推理去掉标记，摘要留着。
+    let marker = json!({"model": "deepseek-v4", "input": [
+        {"role": "user", "content": "问"},
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "想"}], "encrypted_content": "elaina:carry:"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "答"}]},
+    ]})
+    .to_string();
+    let sent = kit.open((RESPONSES, RESPONSES), "deepseek-v4", false, &marker)?.sent.clone();
+    same!(sent["input"][1]["summary"][0]["text"], json!("想"));
+    holds!(sent["input"][1].get("encrypted_content").is_none(), "{}", sent);
+    Ok(())
+}
+
 /// 17. apply_patch 经过别的协议往返一次，逐字节相同，流式和非流式都是。
 fn custom_tool_round_trip(kit: &Kit) -> Check {
     let patch = "*** Begin Patch\n*** Update File: a\\b.rs\n-\t\"旧\"\n+\t'新' \u{1F600}\u{1}\n*** End Patch\n";
@@ -1287,7 +1357,7 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
 type Case = (&'static str, fn(&Kit) -> Check, &'static str);
 
 /// 用例和管它的开关。开关是空的，表示关掉哪个都不受影响。
-const CASES: [Case; 20] = [
+const CASES: [Case; 21] = [
     ("1 签名逐字节归还", seal_returns, "signature"),
     ("2 Gemini 签名回到原处", gemini_seal_returns, "signature"),
     ("3 推理丢了给空串", lost_reasoning_is_empty, "reasoning_carry"),
@@ -1308,6 +1378,7 @@ const CASES: [Case; 20] = [
     ("18 跨厂商签名", foreign_seal_is_dropped, ""),
     ("19 客户端执行的工具往返", client_tools_round_trip, "custom_tools"),
     ("20 点名的工具没了", gone_tool_is_not_forced, ""),
+    ("21 历史思考在直通和 Responses 目标上补回", carry_on_every_target, "reasoning_carry"),
 ];
 
 #[test]

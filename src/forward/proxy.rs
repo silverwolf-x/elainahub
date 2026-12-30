@@ -29,8 +29,8 @@ use crate::forward::encoding::encoded;
 use crate::forward::multipart::Multipart;
 use crate::forward::native::{Api, SearchReply};
 use crate::forward::outgoing::{
-    HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, escaped, native_path, outgoing_headers, provider_id, quirks, translate_headers, upstream_uri,
-    wire_headers,
+    HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, carries_reasoning, escaped, native_path, outgoing_headers,
+    provider_id, quirks, translate_headers, upstream_uri, wire_headers,
 };
 use crate::forward::privacy::{self, BodyCache, MessagesPrivacy};
 use crate::forward::references::{self, Bound, Kind};
@@ -2159,18 +2159,22 @@ impl Flow {
         pick
     }
 
-    /// R47 补空 thinking，跨协议时等转成 Messages 再补。R41 剥掉加密推理和 thinking。时间、空间 O(正文长度)。
+    /// R47 补空历史思考：Messages 补 thinking 块，Chat 补 reasoning_content，跨协议时等转成目标协议再补。
+    /// R41 剥掉加密推理和 thinking。时间、空间 O(正文长度)。
     fn strip(&mut self, rule: u8, pick: &Pick) -> bool {
-        if rule == 47 && self.protocol != Protocol::Messages {
-            self.padded_for = (pick.protocol == Protocol::Messages).then_some(pick.account.id);
+        if rule == 47 && self.protocol != pick.protocol {
+            self.padded_for = matches!(pick.protocol, Protocol::Messages | Protocol::Chat).then_some(pick.account.id);
             return self.padded_for.is_some();
         }
         let body = self.upload.whole();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
-        let stripped = if rule == 47 {
-            scan::with_thinking(&body)
-        } else {
-            scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body))
+        let stripped = match rule {
+            47 => match self.protocol {
+                Protocol::Messages => scan::with_thinking(&body),
+                Protocol::Chat => scan::with_reasoning_content(&body),
+                _ => None,
+            },
+            _ => scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body)),
         };
         self.stripped = stripped.map(Bytes::from);
         self.padded_for = (rule == 47 && self.stripped.is_some()).then_some(pick.account.id);
@@ -2280,13 +2284,18 @@ impl Flow {
         let same = target == self.protocol;
         let chat_adapter = same && target == Protocol::Chat && converter.as_ref().is_some_and(|c| c.id() == "translate");
         let chat_request = chat_adapter && op == operation::GENERATE && matches!(provider_id(channel), "bailian" | "mistral");
+        // 同协议直通也要过插件：要求回传历史思考的厂商，缺思考字段的助手消息要补占位。
+        let carry_request = chat_adapter
+            && forced.is_none()
+            && op == operation::GENERATE
+            && carries_reasoning(channel, model);
         // 其他同协议转换只在需清理本地签名标记时调用。
         if let Some(converter) = converter
             && self.generates
-            && (!same || chat_request || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
+            && (!same || chat_request || carry_request || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            if !same || chat_request || memmem::find(&whole, b"elaina:").is_some() {
+            if !same || chat_request || carry_request || memmem::find(&whole, b"elaina:").is_some() {
                 let projected = self.project_client_metadata(&whole)?;
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();
@@ -2299,7 +2308,7 @@ impl Flow {
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body, about };
                 match converter.open(&opening) {
                     Ok((mut body, mut conversion)) => {
-                        if chat_request {
+                        if chat_request || carry_request {
                             if let Some(effort) = conversion.effort.take() {
                                 let seq = self.log.this().seq;
                                 self.log.record().efforts.push((seq, Some(effort)));
@@ -2308,10 +2317,16 @@ impl Flow {
                         }
                         self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
                         self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same;
-                        if !same && target == Protocol::Messages
+                        if !same
+                            && matches!(target, Protocol::Messages | Protocol::Chat)
                             && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
                         {
-                            body = scan::with_thinking(&body).ok_or(Unsendable::NoThinkingChange)?.into();
+                            let padded = if target == Protocol::Messages {
+                                scan::with_thinking(&body)
+                            } else {
+                                scan::with_reasoning_content(&body)
+                            };
+                            body = padded.ok_or(Unsendable::NoThinkingChange)?.into();
                         }
                         // 转换时历史很难和原来逐字相同，客户端中途也会改工具。只对官方地址写：中转站不一定认。
                         if !same && binds_thinking(target, prefix, model) && let Some(fixed) = scan::with_drop_block(&body) {

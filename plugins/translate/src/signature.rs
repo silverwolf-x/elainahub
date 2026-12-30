@@ -250,6 +250,23 @@ fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
     if item.str("type") != Some("reasoning") {
         return Cleaned::Same;
     }
+    // 我们自己标的无签名推理只有摘要：去掉标记留着。别家的推理照旧整条去掉。
+    let carried = item.get("encrypted_content").and_then(Node::text).is_some_and(|seal| {
+        seal.strip_prefix(TAG).and_then(|rest| rest.strip_suffix(':')).is_some_and(|vendor| vendor == crate::carry::VENDOR)
+    });
+    if carried {
+        let mut text = String::new();
+        json::object(&mut text, |o| {
+            if let Kind::Object(fields) = &item.kind {
+                for (name, value) in &fields.0 {
+                    if name.as_ref() != "encrypted_content" {
+                        o.raw(name, value.raw);
+                    }
+                }
+            }
+        });
+        return Cleaned::Changed(text);
+    }
     unsealed(item, "encrypted_content", vendor)
 }
 

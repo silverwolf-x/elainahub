@@ -53,6 +53,19 @@ pub(crate) fn provider_id(channel: &Channel) -> &str {
     if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset }
 }
 
+/// 上游要不要把历史思考放回去：渠道预设写了 `carry_reasoning` 就听它的，没写按模型名认，
+/// 中转站上的同款模型也要能用。和转换插件 `carry.rs` 的 `wanted` 是同一套规则，改一处得改两处。
+/// 时间 O(型号长度)。
+pub(crate) fn carries_reasoning(channel: &Channel, model: &str) -> bool {
+    let told = discover::preset(provider_id(channel))
+        .and_then(|preset| preset.quirks.get("carry_reasoning"))
+        .and_then(Value::as_bool);
+    told.unwrap_or_else(|| {
+        let model = model.to_ascii_lowercase();
+        ["deepseek", "kimi", "glm-", "mimo", "minimax"].iter().any(|name| model.contains(name))
+    })
+}
+
 /// 转换用的预设兼容规则及本次候选的联网搜索能力。O(规则数)。
 pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>) -> String {
     let id = provider_id(channel);

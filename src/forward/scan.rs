@@ -927,6 +927,37 @@ pub fn with_thinking(body: &[u8]) -> Option<Vec<u8>> {
     changed.then(|| replaced(body, messages, &[&b"["[..], &kept.join(&b","[..]), b"]"].concat()))
 }
 
+/// 给 Chat 请求里没带 reasoning_content 的历史回复补一个空的，DeepSeek 的思考模式要求带工具时每条都带；
+/// 其余字节不动。没有可补的返回 `None`。时间 O(正文)。
+pub fn with_reasoning_content(body: &[u8]) -> Option<Vec<u8>> {
+    const EMPTY: &[u8] = br#""reasoning_content":"""#;
+    let messages = member(body, "messages")?;
+    let mut changed = false;
+    let kept: Vec<Vec<u8>> = items(messages)
+        .into_iter()
+        .map(|message| {
+            let reply = member(message, "role").is_some_and(|role| role == b"\"assistant\"");
+            let added = if !reply {
+                None
+            } else {
+                match member(message, "reasoning_content") {
+                    Some(value) if value == &b"null"[..] => Some(replaced(message, value, b"\"\"")),
+                    Some(_) => None,
+                    None => {
+                        let head = skip_ws(message, 0);
+                        let inside = &message[head + 1..message.len().saturating_sub(1)];
+                        let comma: &[u8] = if inside.iter().all(|b| b.is_ascii_whitespace()) { b"" } else { b"," };
+                        Some([&message[..=head], EMPTY, comma, &message[head + 1..]].concat())
+                    }
+                }
+            };
+            changed |= added.is_some();
+            added.unwrap_or_else(|| message.to_vec())
+        })
+        .collect();
+    changed.then(|| replaced(body, messages, &[&b"["[..], &kept.join(&b","[..]), b"]"].concat()))
+}
+
 /// 把 `outer` 里的一段 `old`（必须是它的切片）换成 `new`。
 fn replaced(outer: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
     let start = old.as_ptr() as usize - outer.as_ptr() as usize;

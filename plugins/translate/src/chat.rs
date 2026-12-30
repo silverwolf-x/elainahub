@@ -80,14 +80,45 @@ fn mistral_assistant(item: &Node<'_>) -> Option<String> {
     Some(out)
 }
 
+/// 直通时给助手消息补 reasoning_content。原来就有字面量的留着（空串也算），`null` 换成空串；
+/// 没有的补上，文字写在 `reasoning` 里的照抄过去。带工具调用的回复和 DeepSeek 每条回复都要带。
+fn reasoning_pad(item: &Node<'_>, deepseek: bool) -> Option<String> {
+    let Kind::Object(fields) = &item.kind else { return None };
+    if item.str("role") != Some("assistant") || !deepseek && item.list("tool_calls").is_empty() {
+        return None;
+    }
+    let text = match fields.0.iter().find(|(key, _)| key.as_ref() == "reasoning_content") {
+        Some((_, value)) if matches!(value.kind, Kind::Text(_)) => return None,
+        Some(_) => "",
+        None => item.str("reasoning").unwrap_or_default(),
+    };
+    let mut out = String::with_capacity(item.raw.len() + 24);
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            if key.as_ref() != "reasoning_content" {
+                o.raw(key, value.raw);
+            }
+        }
+        o.str("reasoning_content", text);
+    });
+    Some(out)
+}
+
 pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<String> {
     let Kind::Object(fields) = &body.kind else { return None };
     let off = context.vendor == "bailian"
         && body.str("reasoning_effort").is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
         && bailian_can_disable(context);
     let messages = body.list("messages");
-    let changed: Vec<_> = if context.vendor == "mistral" && context.settings.reasoning_carry {
+    let changed: Vec<Option<String>> = if context.vendor == "mistral" && context.settings.reasoning_carry {
         messages.iter().map(mistral_assistant).collect()
+    } else if context.settings.reasoning_carry
+        && carry::wanted(context.quirks, context.model)
+        && !carry::muted(body)
+    {
+        // 要求回传历史思考的厂商，同协议直通也按转发的写法补：带工具调用的回复要带，DeepSeek 每条回复都带。
+        let deepseek = context.model.to_ascii_lowercase().contains("deepseek");
+        messages.iter().map(|message| reasoning_pad(message, deepseek)).collect()
     } else {
         Vec::new()
     };

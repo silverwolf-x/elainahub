@@ -126,7 +126,7 @@ label = { zh = "推理签名按来源厂商回传（禁用后转换时丢弃签�
 key = "reasoning_carry"
 type = "bool"
 default = true
-label = { zh = "向 DeepSeek、Kimi、GLM 回传历史推理内容（禁用后其工具调用对话将报错）", en = "Send earlier reasoning back to DeepSeek, Kimi and GLM. Off: their tool conversations fail" }
+label = { zh = "把历史推理回传给要求它的厂商（DeepSeek、Kimi、GLM、MiMo、MiniMax），直通和转换都算（禁用后其工具调用对话将报错）", en = "Send earlier reasoning back to the vendors that require it (DeepSeek, Kimi, GLM, MiMo, MiniMax), both direct and converted. Off: their tool conversations fail" }
 
 [[setting]]
 key = "custom_tools"
