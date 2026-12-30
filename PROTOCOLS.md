@@ -87,6 +87,7 @@
 | 保活 | 可提前回应的 SSE 请求用同一个转发任务等响应。从请求到达满 60 秒先发 200 和保活，随后每隔 30 秒发一次。转换流交付内容后仍可保活。Messages 用 ping，Codex 用 keepalive，其他客户端在流开头用 SSE 注释 | 本 PR 只读过代码 | #190，forward/proxy.rs forward、server.rs Body::Waiting、forward/relay.rs ping |
 | 提前回应后的响应 | 上游晚到的响应头用于判定和记录。上游忽略 identity 时，gzip 和 deflate 流边解边发，其他编码按流内错误收尾 | 本 PR 只读过代码 | #190，forward/proxy.rs receive、deliver，forward/encoding.rs |
 | 流超时 | 响应头默认 600 秒。头到达后，内容前无字节默认 300 秒，首个有效内容还有自请求到达起 600 秒的绝对期限。内容后渠道段间默认 180 秒。前导暂存达到 64 个事件或 256 KiB 且仍无内容时结束 | 本 PR 只读过代码 | #190，forward/proxy.rs first_deadline、hold，forward/tap.rs Tap::gate，forward/relay.rs Relay::wait |
+| 首字和输出速率 | 转换前只对已识别的文字、推理、工具参数和媒体输出计时。逐次记录发送、首字节、首内容、首文字、末输出、终止和清理。成功尝试的最终输出用量除以首末输出间隔。明细和小时汇总只使用合格样本 | 本 PR 只读过代码 | #192，forward/tap.rs Watch::see，forward/relay.rs Log，store/writer.rs generation、usage_timing_hourly |
 | 中途断流 | 用客户端格式的错误事件收尾，不补假的结束。已转发上游错误事件后关机或断开，按原错误记为未完成，不再补第二个错误 | 部分实测 | 压测 911717f 直通和转换各 20 次都收到错误事件。关机和断开时的错误优先级只读过代码，forward/relay.rs failed_inside、interrupt、drop |
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |

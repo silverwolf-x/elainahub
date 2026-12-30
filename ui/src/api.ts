@@ -152,6 +152,7 @@ export interface Row {
   session: string | null;
   result: Result; status: number; attempts: number; aborted: boolean; error: Said | "";
   gw_us: number; ttft_ms: number | null; duration_ms: number;
+  gen_ms: number; gen_tokens: number; gen_reason: string | null;
   usage: Usage;
   /** 进行中的行才有：已收字节。 */
   flying?: boolean; bytes?: number;
@@ -170,12 +171,19 @@ export const paceOf = (sum: { gen_ms: number; gen_tokens: number }) => (sum.gen_
 export interface Totals {
   count: number; failed: number; usage: Usage; cost_usd: number | null; cost_unknown: number; cost_partial: number;
   ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; first_ms: number | null; last_ms: number | null;
+  gen_ms: number; gen_tokens: number;
   account_changes: number; compactions: number; compaction_cost_usd: number | null;
 }
 type Pairs = [name: string, value: string][];
+interface AttemptTiming {
+  sent_ms: number | null; first_byte_ms: number | null; first_content_ms: number | null;
+  first_text_ms: number | null; last_output_ms: number | null; upstream_end_ms: number | null;
+  cleanup_ms: number | null; unknown_event: string | null;
+}
 export interface Try {
   seq: number; channel: string; account: string; channel_id: number; account_id: number; model_sent: string;
   status: number; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
+  timing: AttemptTiming | null; gen_reason: string | null;
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
   /** ws_fallback：0 没退回，1 冷却中，2 握手状态码，3 连不上，4 超时，5 升级失败，6 请求体不是 JSON，7 没给消息就关闭。ws_error 是原文。 */
   upstream_ws: boolean; ws_fallback: number; ws_error: string | null;
@@ -470,6 +478,7 @@ export interface ClientKey { id: string; models: string[]; enabled: boolean; rol
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
   sticky_minutes: number; quota_percent: number; retry_empty: boolean; replay_unknown: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; stream_timeout: number; first_timeout: number;
+  stream_header_after: number; stream_keepalive: number; stream_preamble_idle: number; stream_progress_timeout: number;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
   headers: { enabled: boolean; keep_days: number; unknown_response: "value" | "length"; unknown_request: "value" | "length"; record: string[] };
 }

@@ -93,6 +93,7 @@ impl<'a> Payer<'a> {
             status: 0,
             duration_ms: 0,
             ttft_ms: None,
+            timing: Default::default(),
             rule: 0,
             official,
             why: "attempt.own",

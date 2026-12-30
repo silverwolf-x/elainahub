@@ -103,7 +103,7 @@ pub static RULES: &[Rule] = rules! {
     15 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
     10 Endpoint     Endpoint    cool(10, 300, 3), |f| f.lost(Lost::Connect);
     11 None         SameOnce    None, |f| f.lost(Lost::Reused);
-    17 Endpoint     Endpoint    cool(10, 300, 3), |f| f.lost(Lost::UnsentTimeout);
+    17 None         Candidate   None, |f| f.lost(Lost::UnsentTimeout);
     12 Route        Stop        cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
     13 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Preamble);
     16 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Timeout);

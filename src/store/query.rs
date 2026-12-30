@@ -17,7 +17,7 @@ use crate::store::cost::{self, Cost, CostState, NANO};
 use crate::store::redact::HeaderList;
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
-    Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
+    AttemptTiming, Compact, CompactKind, CompareRow, Generation, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
     RequestView, ResultFilter, StorageView, Transport, TransportFilter, TryView, Usage, UsageBy, UsageRow, UsageState,
 };
 
@@ -31,8 +31,12 @@ const ONE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mi
         SELECT n.in_uncached + n.in_cache_read + n.in_cache_write
             - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
-            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws, r.cost_nano, r.cost_state
-    FROM request r JOIN request_info i ON i.id = r.id WHERE r.id = ?1";
+            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws, r.cost_nano, r.cost_state,
+    t.gen_ms, t.gen_tokens, t.gen_reason
+    FROM request r JOIN request_info i ON i.id = r.id
+    LEFT JOIN attempt_timing t ON t.request_id = r.id AND t.seq = i.attempts WHERE r.id = ?1";
+const LAST_TIMING: &str = "LEFT JOIN attempt_timing t ON t.request_id = r.id
+    AND t.seq = (SELECT attempts FROM request_info WHERE id = r.id)";
 
 /// 占用的一类。`bytes` 的算法见 docs/plans/91-backend-backlog.md。
 #[derive(Serialize)]
@@ -204,6 +208,11 @@ fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
         aborted: [outcome::CANCELED, outcome::INCOMPLETE].map(i64::from).contains(&row.int(9)),
         gw_us: small(row, 10),
         ttft_ms: maybe(row, 11),
+        generation: Generation {
+            gen_ms: small(row, 43),
+            gen_tokens: small(row, 44),
+            gen_reason: maybe_text(row, 45),
+        },
         duration_ms: small(row, 12),
         error: said(row.text(13)),
         usage: usage(row, 14),
@@ -410,8 +419,8 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), sum(ttft_ms), count(ttft_ms),
          sum(duration_ms), min(id) >> 10, max(id) >> 10, total(cost_nano), count(*) - count(cost_nano),
          count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
-         count(CASE WHEN cost_state = {PARTIAL} THEN 1 END)
-         FROM request r WHERE {}",
+         count(CASE WHEN cost_state = {PARTIAL} THEN 1 END), sum(t.gen_ms), sum(t.gen_tokens)
+         FROM request r {LAST_TIMING} WHERE {}",
         filter.sql,
         PARTIAL = CostState::Partial as i64
     );
@@ -425,6 +434,8 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
             ttft_sum_ms: small(r, 8),
             ttft_n: small(r, 9),
             duration_sum_ms: small(r, 10),
+            gen_ms: small(r, 18),
+            gen_tokens: small(r, 19),
             first_ms: (!r.is_null(11)).then(|| r.int(11)),
             last_ms: (!r.is_null(12)).then(|| r.int(12)),
             cost_usd: known.then(|| cost::real(r, 13) / NANO),
@@ -454,9 +465,13 @@ fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbErr
     let Some(view) = views.pop() else { return Ok(None) };
     let mut all: HashMap<u32, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
-        "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request_info WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
+        "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request_info WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.rule, a.why, a.usage_state,
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
-         a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error FROM attempt a
+         a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error,
+         t.seq, t.sent_ms, t.first_byte_ms, t.first_content_ms, t.first_text_ms, t.last_output_ms,
+         t.upstream_end_ms, t.cleanup_ms, t.unknown_event, t.gen_reason
+         FROM attempt a
+         LEFT JOIN attempt_timing t ON t.request_id = a.request_id AND t.seq = a.seq
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
          WHERE a.request_id = ?1 ORDER BY a.seq"
@@ -464,33 +479,47 @@ fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbErr
     let tries = db.rows(&sql, &[Value::Int(key)], |r| {
         let seq = small(r, 0);
         let [req_headers, res_headers, stream_headers] = all.remove(&seq).unwrap_or_default();
+        let timing = (!r.is_null(24)).then(|| AttemptTiming {
+            sent_ms: maybe(r, 25),
+            first_byte_ms: maybe(r, 26),
+            first_content_ms: maybe(r, 27),
+            first_text_ms: maybe(r, 28),
+            last_output_ms: maybe(r, 29),
+            upstream_end_ms: maybe(r, 30),
+            cleanup_ms: maybe(r, 31),
+            unknown_event: maybe_text(r, 32).map(String::into_boxed_str),
+            ..AttemptTiming::default()
+        });
+        let ttft_ms = timing.as_ref().and_then(|t| t.first_content_ms?.checked_sub(t.sent_ms?));
         TryView {
             seq,
             channel: r.text(1),
             account: r.text(2),
             model_sent: r.text(3),
-            official: (!r.is_null(20)).then(|| r.text(20)),
+            official: (!r.is_null(19)).then(|| r.text(19)),
             status: small(r, 4),
             duration_ms: small(r, 5),
-            ttft_ms: maybe(r, 6),
-            rule: match small::<u8>(r, 7) {
+            ttft_ms,
+            timing,
+            gen_reason: maybe_text(r, 33),
+            rule: match small::<u8>(r, 6) {
                 0 => 0.into(),
                 id => describe(id).into(),
             },
-            why: said(r.text(8)),
-            usage: usage(r, 13),
-            usage_state: usage_state(r.int(9)),
-            channel_id: small(r, 10),
-            account_id: small(r, 11),
-            body_bytes: small(r, 12),
+            why: said(r.text(7)),
+            usage: usage(r, 12),
+            usage_state: usage_state(r.int(8)),
+            channel_id: small(r, 9),
+            account_id: small(r, 10),
+            body_bytes: small(r, 11),
             req_headers,
             res_headers,
             stream_headers,
-            protocol: protocol(r, 19),
-            upstream_ws: r.int(21) != 0,
-            ws_conn: r.int(22).unsigned_abs(),
-            ws_fallback: small(r, 23),
-            ws_error: maybe_text(r, 24),
+            protocol: protocol(r, 18),
+            upstream_ws: r.int(20) != 0,
+            ws_conn: r.int(21).unsigned_abs(),
+            ws_fallback: small(r, 22),
+            ws_error: maybe_text(r, 23),
         }
     })?;
     let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();
@@ -529,19 +558,21 @@ fn usage_rows(
     let (source, which) = if by == UsageBy::Minute {
         // 主键的高位就是开始时间，只碰这段里开始的行。列名照小时汇总。
         let rows = format!(
-            "(SELECT ((id >> 10) + duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
+            "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
               cost_nano IS NULL AS n_unpriced, {TOKENS}, ttft_ms AS ttft_sum_ms, ttft_ms IS NOT NULL AS ttft_n,
-              0 AS gen_sum_ms, 0 AS gen_tokens, cost_nano FROM request r
-              WHERE id BETWEEN ?1 AND ?2 AND (origin IN ('probe', 'hidden', 'test')) = ?3)"
+              t.gen_ms AS window_ms, t.gen_tokens AS generated_tokens, cost_nano
+              FROM request r {LAST_TIMING}
+              WHERE r.id BETWEEN ?1 AND ?2 AND (origin IN ('probe', 'hidden', 'test')) = ?3)"
         );
         (rows, [id_at(from_ms), id_at(to_ms.min(i64::MAX >> 11)) | 1023, own.into()])
     } else {
-        let rows = "usage_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3";
+        let rows = "usage_hourly LEFT JOIN usage_timing_hourly USING (hour, channel_id, account_id, model, key, protocol, own)
+                    WHERE hour BETWEEN ?1 AND ?2 AND own = ?3";
         (rows.to_owned(), [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()])
     };
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_unpriced), {},
-         sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), total(cost_nano)
+         sum(ttft_sum_ms), sum(ttft_n), sum(window_ms), sum(generated_tokens), total(cost_nano)
          FROM {source} GROUP BY {group} ORDER BY {group}",
         TOKENS.split(", ").map(|column| format!("sum({column})")).collect::<Vec<_>>().join(", ")
     );
@@ -590,8 +621,9 @@ fn usage_rows(
 /// O(窗口内的尝试数)。
 fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
     let sql = format!(
-        "SELECT channel_id, account_id, model_sent, status, rule, ttft_ms, usage_state, {TOKENS} FROM attempt
-         WHERE request_id >= ?1"
+        "SELECT channel_id, account_id, model_sent, status, rule, t.first_content_ms - t.sent_ms, usage_state, {TOKENS}
+         FROM attempt a LEFT JOIN attempt_timing t ON t.request_id = a.request_id AND t.seq = a.seq
+         WHERE a.request_id >= ?1"
     );
     let mut stmt = db.prepare(&sql)?;
     stmt.bind(1, Value::Int(id_at(from_ms)))?;

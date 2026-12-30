@@ -20,7 +20,7 @@ use crate::store::add_usage;
 pub use crate::store::redact::HeaderList;
 use crate::store::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
 use crate::types::{
-    AttemptFacts, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
+    AttemptFacts, AttemptTiming, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
 };
 
 const MAX_ERROR: usize = 300;
@@ -47,6 +47,8 @@ pub struct ParsedTry {
     pub rule: u8,
     pub why: &'static str,
     pub facts: AttemptFacts,
+    pub timing: AttemptTiming,
+    pub final_output: Option<u64>,
     pub usage: Usage,
     pub usage_state: UsageState,
     /// 边答边压的那几轮，已经加在 `usage` 里。
@@ -412,6 +414,7 @@ struct Found {
     any_usage: bool,
     /// 看到了最终用量，而不是开头或中途的。
     final_usage: bool,
+    final_output: Option<u64>,
     gemini_usage: bool,
     unread: u32,
 }
@@ -611,11 +614,17 @@ impl Found {
         if let Some(u) = o.usage.take() {
             self.count(&u);
             self.final_usage |= kind != "message_start";
+            if kind != "message_start" {
+                self.final_output = u.completion.or(u.output).or(self.final_output);
+            }
             last(&mut self.tier, u.speed.or(u.service_tier));
         }
         if let Some(u) = o.usage_metadata.take() {
             self.gemini(&u);
             self.gemini_usage = true;
+            if let Some(tokens) = u.candidates_count {
+                self.final_output = Some(tokens.saturating_add(u.thoughts_count.unwrap_or(0)));
+            }
         }
     }
 
@@ -686,7 +695,7 @@ impl Found {
 fn read(t: &Try) -> Found {
     let mut found = Found::default();
     // 要了 identity 却收到压缩体时读不了，不当成坏 JSON。
-    if (200..300).contains(&t.status) && !compressed(&t.res_headers) {
+    if (200..300).contains(&t.status) && (t.timing.decoded || !compressed(&t.res_headers)) {
         t.events.iter().for_each(|event| found.slice(event));
     }
     // Anthropic 的总数不含压缩那几轮。哪天含了，就不再加。
@@ -733,6 +742,10 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             safety.push(format!("{part}={value}"));
         }
     }
+    let mut timing = t.timing;
+    timing.unknown_event = timing
+        .unknown_event
+        .map(|kind| redact::text(kind.into_string(), &ctx.known, 96).into_boxed_str());
     let joined = |parts: Vec<String>| (!parts.is_empty()).then(|| parts.join("; "));
     let fallbacks = (!found.fallbacks.is_empty()).then(|| Value::from(found.fallbacks).to_string());
     let upstream_id = ["x-request-id", "request-id", "x-oai-request-id", "x-goog-request-id"];
@@ -774,8 +787,10 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             upstream_request_id: name(header(&t.res_headers, &upstream_id)),
             ttft_ms: t.ttft_ms,
             body_bytes: t.body_bytes,
-            partial: if compressed(&t.res_headers) { 2 } else { u8::from(t.partial) },
+            partial: if !timing.decoded && compressed(&t.res_headers) { 2 } else { u8::from(t.partial) },
         },
+        timing,
+        final_output: found.final_output,
         usage: found.usage,
         usage_state,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),

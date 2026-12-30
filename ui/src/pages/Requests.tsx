@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { cleanup, computed, effect, type JSX, signal, untracked, View, windowSize } from "nsh";
-import { firstOf, getState, getValues, inputOf, listen, online, rateOf } from "../api";
+import { firstOf, getState, getValues, inputOf, listen, online, paceOf, rateOf } from "../api";
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
@@ -77,6 +77,7 @@ function Tally() {
   const usage = () => totals()?.usage;
   const rate = () => { const one = usage(); return one ? rateOf(one) : null; };
   const first = () => { const now = totals(); return now && firstOf(now); };
+  const speed = () => { const now = totals(); return now && paceOf(now); };
   const tokens = (n: number | undefined) => (n === undefined ? null : T.tokens(n));
   const compactions = () => [t("requests.compactions", { n: totals()?.compactions ?? 0 }), totals()?.compaction_cost_usd == null ? "" : T.money(totals()!.compaction_cost_usd!)].join(" ").trim();
   return (
@@ -96,6 +97,7 @@ function Tally() {
       <Figure name={t("common.output")} value={tokens(usage()?.output)}><If when={usage()?.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Figure>
       <Figure name={t("common.cache_rate")} value={rate() === null ? null : T.percent(rate()!, 1)} tone={T.level.cache(rate())} tip={T.bands("cache")} />
       <Figure name={t("common.ttft")} value={first() == null ? null : T.duration(first()!)} tone={T.level.first(first())} tip={T.bands("first")} />
+      <Figure name={t("requests.speed")} value={speed() == null ? null : T.speed(speed()!)} tip={t("requests.speed_window")} />
       <Figure name={t("requests.avg_time")} value={totals()?.count ? T.duration(totals()!.duration_sum_ms / totals()!.count) : null} />
     </View>
   );

@@ -42,7 +42,8 @@ const HOST_REFUSED: &str = "error.host_refused";
 /// 提前提交的响应体持有原转发任务。丢弃正文会一起取消它。
 pub(crate) struct Waiting {
     task: Pin<Box<dyn Future<Output = Response<Body>> + Send>>,
-    ping: Option<Bytes>,
+    ping: Bytes,
+    started: bool,
     interval: Duration,
     next: Option<Pin<Box<tokio::time::Sleep>>>,
 }
@@ -60,7 +61,7 @@ impl Body {
         interval: Duration,
         task: Pin<Box<dyn Future<Output = Response<Body>> + Send>>,
     ) -> Self {
-        Self::Waiting(Box::new(Waiting { task, ping: Some(ping), interval, next: None }))
+        Self::Waiting(Box::new(Waiting { task, ping, started: false, interval, next: None }))
     }
 
     pub(crate) fn empty() -> Body {
@@ -76,12 +77,12 @@ impl HttpBody for Body {
         let body = self.get_mut();
         match body {
             Body::Waiting(wait) => {
-                if wait.next.is_none() && let Some(ping) = wait.ping.take() {
+                if !wait.started {
+                    wait.started = true;
                     if !wait.interval.is_zero() {
                         wait.next = Some(Box::pin(tokio::time::sleep(wait.interval)));
-                        wait.ping = Some(ping.clone());
                     }
-                    return Poll::Ready(Some(Ok(Frame::data(ping))));
+                    return Poll::Ready(Some(Ok(Frame::data(wait.ping.clone()))));
                 }
                 if let Poll::Ready(ready) = wait.task.as_mut().poll(cx) {
                     *body = ready.into_body();
@@ -92,8 +93,7 @@ impl HttpBody for Body {
                     return Poll::Pending;
                 }
                 next.as_mut().reset(tokio::time::Instant::now() + wait.interval);
-                let ping = wait.ping.as_ref().expect("keepalive timer requires a frame");
-                Poll::Ready(Some(Ok(Frame::data(ping.clone()))))
+                Poll::Ready(Some(Ok(Frame::data(wait.ping.clone()))))
             }
             Body::Full(full) => Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {}))),
             Body::Proxied(relay) => relay.poll_frame(cx),

@@ -146,6 +146,8 @@ fn restore(id: i64, owed: &Owed, plugins: &Arc<Plugins>) -> Parsed {
             tier_reported: owed.tier_reported.clone(),
             ..AttemptFacts::default()
         },
+        timing: Default::default(),
+        final_output: None,
         usage: owed.usage,
         usage_state: owed.state,
         compacted: None,

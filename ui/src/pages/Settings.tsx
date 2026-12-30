@@ -71,6 +71,12 @@ const Forward = () => (
       <Flag path="/server/retry_empty" value={state()!.retry_empty} title={t("settings.retry_empty")} note={t("settings.retry_empty_note")} />
       <Flag path="/server/replay_unknown" value={state()!.replay_unknown} title={t("settings.replay")} note={t("settings.replay_note")} />
     </Card>
+    <Card title={t("settings.stream_timing")} flush>
+      <Amounts path="/server/stream_header_after" value={state()!.stream_header_after} title={t("settings.stream_header_after")} note={t("settings.stream_header_after_note")} options={[0, 30, 60, 120, 300]} unit={timeoutLabel} />
+      <Amounts path="/server/stream_keepalive" value={state()!.stream_keepalive} title={t("settings.stream_keepalive")} note={t("settings.stream_keepalive_note")} options={[0, 15, 30, 60, 120]} unit={timeoutLabel} />
+      <Amounts path="/server/stream_preamble_idle" value={state()!.stream_preamble_idle} title={t("settings.stream_preamble_idle")} note={t("settings.stream_preamble_idle_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
+      <Amounts path="/server/stream_progress_timeout" value={state()!.stream_progress_timeout} title={t("settings.stream_progress_timeout")} note={t("settings.stream_progress_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
+    </Card>
   </>
 );
 

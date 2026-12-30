@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use elaina_plugin::{agent, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -672,6 +672,7 @@ impl Flow {
             status: 0,
             duration_ms: 0,
             ttft_ms: None,
+            timing: Default::default(),
             rule: 0,
             why,
             body_bytes: req.body_bytes,
@@ -895,11 +896,16 @@ impl Flow {
             let delta = message.delta;
             let mut live = ws::Live::new(pool.clone(), key, conn, message).map_err(failed)?;
             let end = self.first_deadline();
+            self.log.sent();
             match before(end, live.send(reused)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
                 Ok(true) => {}
                 // 旧连接已经坏了，什么都没写，换新连接发一次。
-                Ok(false) if reused => continue,
+                Ok(false) if reused => {
+                    self.log.this().timing.sent_ms = None;
+                    continue;
+                }
                 Ok(false) => {
+                    self.log.this().timing.sent_ms = None;
                     self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, "no bytes written".into());
                     return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
                 }
@@ -913,7 +919,7 @@ impl Flow {
             this.upstream_ws = true;
             this.ws_conn = live.id();
             // 等第一条消息的期限和 `hold` 等首个事件的一样。
-            let got = before(end, live.first(delta)).await;
+            let got = before(end, live.first(delta, |at| self.log.first_byte(at))).await;
             match got {
                 Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
                 Ok(Err(e)) => {
@@ -987,6 +993,7 @@ impl Flow {
         let sent = self.sent_at;
         let streaming = self.streaming() || self.collect || self.rewritten;
         let capture = capture_connection(&mut request);
+        self.log.sent();
         match before(self.first_deadline(), client.request(request)).await {
             Ok(Ok(response)) => Ok(response),
             Err(_) => {
@@ -1024,20 +1031,22 @@ impl Flow {
         head.headers.remove(LOCATION);
         if head.status.is_success()
             && (self.streaming() || matches!(pipe, Pipe::Convert(_)) || self.rewritten || self.collect)
-            && let Some(coding) = head.headers.get(CONTENT_ENCODING).filter(|v| *v != "identity")
+            && let Some(coding) = head.headers.get(CONTENT_ENCODING)
+                .filter(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
             && let Source::Http(body) = source
         {
             let Some(decoded) = Decoded::new(coding.as_bytes(), body) else {
                 return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::new("attempt.reply_compressed")).await;
             };
             source = Source::Decoded(Box::new(decoded));
+            self.log.this().timing.decoded = true;
             head.headers.remove(CONTENT_ENCODING);
             head.headers.remove(CONTENT_LENGTH);
         }
         let mut answer = Box::new(Answer::new(head, source, pipe));
         if !answer.head.status.is_success() {
             self.clock.pause();
-            read_error(&mut answer).await;
+            read_error(&mut answer, &mut self.log).await;
             self.clock.resume();
             self.log.keep((vec![answer.error.clone()], false));
             let (headers, body) = (answer.head.headers.clone(), answer.error.clone());
@@ -1062,19 +1071,16 @@ impl Flow {
         self.clock.resume();
         match held {
             Held::Refused(message) => {
-                if let Some(tap) = answer.tap.take() {
-                    self.log.keep(tap.into_events());
-                }
                 self.refuse(message)
             }
             Held::Commit | Held::Good | Held::Empty if self.log.early() && !answer.sse => {
                 self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::rule(60)).await
             }
             Held::Commit => {
-                if answer.tap.as_ref().and_then(Tap::failed).is_none() {
+                if self.log.tap.as_ref().and_then(Tap::failed).is_none() {
                     self.log.succeed(&answer.head.headers);
                 }
-                self.log.this().partial = answer.tap.is_none();
+                self.log.this().partial = self.log.tap.is_none();
                 Step::Deliver(answer, outcome::OK)
             }
             Held::Good if self.rewritten => self.restore(answer).await,
@@ -1096,9 +1102,6 @@ impl Flow {
             Held::Empty => {
                 self.log.succeed(&answer.head.headers);
                 let ended = if answer.sse { answer.end() } else { answer.convert_body() };
-                if let Some(tap) = answer.tap.take() {
-                    self.log.keep(tap.into_events());
-                }
                 answer.source = None;
                 if let Err(step) = self.end(outcome::EMPTY, 0) {
                     return step;
@@ -1115,9 +1118,6 @@ impl Flow {
                 Step::Deliver(answer, outcome::EMPTY)
             }
             Held::Failed(error) => {
-                if let Some(tap) = answer.tap.take() {
-                    self.log.keep(tap.into_events());
-                }
                 answer.source = None;
                 answer.flush();
                 answer.error = error.clone();
@@ -1135,9 +1135,6 @@ impl Flow {
                     .await
             }
             Held::Lost(lost, message) => {
-                if let Some(tap) = answer.tap.take() {
-                    self.log.keep(tap.into_events());
-                }
                 drop(answer);
                 self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await
             }
@@ -1166,10 +1163,12 @@ impl Flow {
         let mut last_byte = Instant::now();
         let mut total = 0;
         let streaming = self.streaming();
+        let mut inspecting = !answer.sse && (self.rewritten || self.collect || streaming);
+        let mut prefix = BytesMut::new();
         let preamble_idle = Duration::from_secs(self.snapshot.config.stream_preamble_idle.into());
         loop {
             let sse = answer.sse;
-            let has_content = answer.tap.as_ref().is_some_and(Tap::content);
+            let has_content = self.log.tap.as_ref().is_some_and(Tap::content);
             let preamble = streaming && !has_content;
             let end = if preamble {
                 deadline(last_byte, preamble_idle).into_iter().chain(self.progress_by).min()
@@ -1203,16 +1202,17 @@ impl Flow {
                     return Held::Lost(lost, Said::new("attempt.stream_broken").with("detail", detail));
                 }
                 None if sse => {
+                    self.log.upstream_end();
                     match answer.last_event(&mut self.log) {
                         Ok(true) => {
-                            if let Some(held) = self.look(answer) {
+                            if let Some(held) = self.look() {
                                 return held;
                             }
                         }
                         Ok(false) => {}
                         Err(message) => return Held::Lost(Lost::Undecodable, message),
                     }
-                    let tap = answer.tap.as_ref();
+                    let tap = self.log.tap.as_ref();
                     if tap.is_some_and(Tap::finished) {
                         return Held::Empty;
                     }
@@ -1223,6 +1223,13 @@ impl Flow {
                     return Held::Lost(lost, said.with("bytes", total).with("detail", detail));
                 }
                 None => {
+                    self.log.upstream_end();
+                    if !prefix.is_empty() {
+                        answer.ready.push_back(prefix.split().freeze());
+                    }
+                    if self.log.tap.is_some() {
+                        return Held::Lost(Lost::Preamble, Said::new("attempt.unfinished"));
+                    }
                     answer.source = None;
                     continue;
                 }
@@ -1230,23 +1237,34 @@ impl Flow {
             if chunk.is_empty() {
                 if matches!(answer.source, Some(Source::Decoded(_))) {
                     last_byte = Instant::now();
+                    self.log.first_byte(last_byte);
                 }
                 continue;
             }
-            if heard.is_none() && !sse && (self.rewritten || self.collect || self.streaming()) {
-                // 有的中转不写 content-type。
-                let text = tap::without_bom(&chunk);
-                if [&b"data:"[..], b"event:", b":"].iter().any(|p| text.starts_with(p)) {
-                    self.open_stream(answer, target);
-                } else if target == Protocol::Gemini && matches!(answer.pipe, Pipe::Direct) {
-                    // 没带 alt=sse 的 Gemini 流是一个慢慢长大的 JSON 数组，不能等它收完。
-                    self.log.first_content();
-                    answer.ready.push_back(chunk);
-                    return Held::Commit;
-                }
-            }
             last_byte = Instant::now();
             heard = Some(last_byte);
+            self.log.first_byte(last_byte);
+            if inspecting {
+                if !prefix.is_empty() {
+                    prefix.extend_from_slice(&chunk);
+                    chunk = prefix.split().freeze();
+                }
+                let text = tap::without_bom(&chunk).trim_ascii_start();
+                let fields = [&b"data:"[..], b"event:", b":"];
+                if fields.iter().any(|field| text.starts_with(field)) {
+                    self.open_stream(answer, target);
+                } else if chunk.len() <= 6
+                    && (b"\xef\xbb\xbf".starts_with(&chunk) || fields.iter().any(|field| field.starts_with(text)))
+                {
+                    prefix.extend_from_slice(&chunk);
+                    continue;
+                } else if target == Protocol::Gemini && text.starts_with(b"[") && matches!(answer.pipe, Pipe::Direct) {
+                    self.log.tap = Some(Tap::gemini_array());
+                    // BOM 属于传输前导，不属于 JSON 数组。
+                    chunk = chunk.slice(chunk.len() - text.len()..);
+                }
+                inspecting = false;
+            }
             if streaming && answer.sse && answer.preamble {
                 answer.strip_comments(&mut chunk);
                 if chunk.is_empty() {
@@ -1254,15 +1272,15 @@ impl Flow {
                 }
             }
             total += chunk.len();
-            if answer.sse {
+            if self.log.tap.is_some() {
                 if let Err(message) = answer.feed(chunk, &mut self.log) {
                     return Held::Lost(Lost::Undecodable, message);
                 }
-                if let Some(held) = self.look(answer) {
+                if let Some(held) = self.look() {
                     return held;
                 }
             } else {
-                self.log.first_content();
+                self.log.first_body();
                 answer.ready.push_back(chunk);
             }
             if total > MAX_WHOLE && matches!(answer.pipe, Pipe::Direct) && !self.rewritten && !self.collect {
@@ -1275,13 +1293,13 @@ impl Flow {
     }
 
     /// 看旁路见到了什么。还不能判定时是 `None`。
-    fn look(&mut self, answer: &mut Answer) -> Option<Held> {
-        let tap = answer.tap.as_mut()?;
-        if let Some(headers) = tap.take_headers()
+    fn look(&mut self) -> Option<Held> {
+        if let Some(headers) = self.log.tap.as_mut()?.take_headers()
             && let Err(message) = self.log.upstream_headers(&headers, true)
         {
             return Some(Held::Refused(message));
         }
+        let tap = self.log.tap.as_ref()?;
         let gate = tap.gate();
         if gate == Gate::Overflow {
             return Some(Held::Lost(Lost::Preamble, Said::new("attempt.stream_preamble_limit")));
@@ -1314,7 +1332,7 @@ impl Flow {
 
     fn open_stream(&mut self, answer: &mut Answer, protocol: Protocol) {
         answer.sse = true;
-        answer.tap = Some(Tap::new(protocol));
+        self.log.tap = Some(Tap::new(protocol));
         self.log.this().transport = Transport::Sse;
     }
 
@@ -1348,9 +1366,6 @@ impl Flow {
         answer.flush();
         let text = answer.ready.make_contiguous().concat();
         let Some(body) = compact::reply(&text, &original) else { return self.uncompacted(answer) };
-        if let Some(tap) = answer.tap.take() {
-            self.log.keep(tap.into_events());
-        }
         self.log.succeed(&answer.head.headers);
         plain(&mut answer, body.into());
         let pick = match self.end(outcome::OK, 0) {
@@ -1365,9 +1380,6 @@ impl Flow {
 
     /// 收完的事件流合成客户端要的那一段 JSON。转换过的由插件攒好，同协议的这里拼。O(回复)。
     async fn collected(&mut self, mut answer: Box<Answer>) -> Step {
-        if let Some(tap) = answer.tap.take() {
-            self.log.keep(tap.into_events());
-        }
         let ended = if matches!(answer.pipe, Pipe::Convert(_)) {
             answer.end().map(|()| Some(answer.ready.make_contiguous().concat()))
         } else {
@@ -1392,9 +1404,6 @@ impl Flow {
     /// 让原厂压缩，回来的却没有压缩条目。换一家也读不了旧密文，还要再花一次钱，所以停下，开着空回复重试也不换。
     fn uncompacted(&mut self, mut answer: Box<Answer>) -> Step {
         self.log.succeed(&answer.head.headers);
-        if let Some(tap) = answer.tap.take() {
-            self.log.keep(tap.into_events());
-        }
         if let Err(step) = self.end(outcome::EMPTY, 0) {
             return step;
         }
@@ -1415,7 +1424,10 @@ impl Flow {
                 decision.next = Next::Stop;
             }
             self.retried_unsent = true;
-        } else if self.streaming() && self.log.this().status / 100 == 2 && answer.as_ref().is_some_and(|a| a.sse) {
+        } else if self.streaming()
+            && (matches!(seen.status, 408 | 500..=504)
+                || (200..300).contains(&self.log.this().status) && answer.as_ref().is_some_and(|a| a.sse))
+        {
             decision.next = Next::Stop;
         }
         if seen.remote && decision.next == Next::UnknownOnce {
@@ -1751,6 +1763,9 @@ impl Flow {
             headers.remove(CONTENT_LENGTH);
         }
         self.clock.pause();
+        if answer.source.is_none() {
+            self.log.complete(None);
+        }
         let early = self.log.early();
         let record = self.log.record();
         if !early {
@@ -1793,7 +1808,7 @@ fn origin(headers: &HeaderMap) -> Option<String> {
 }
 
 /// 只保留错误正文开头。截断时立即释放连接，转发前仍须遮掉不完整的尾部。
-async fn read_error(answer: &mut Answer) {
+async fn read_error(answer: &mut Answer, log: &mut Log) {
     let until = Instant::now() + ERROR_BODY_WAIT;
     let mut text = Vec::new();
     while text.len() < MAX_ERROR_BODY
@@ -1801,7 +1816,8 @@ async fn read_error(answer: &mut Answer) {
     {
         match timeout_at(until, source.frame()).await {
             Ok(Some(Ok(frame))) => {
-                if let Ok(chunk) = frame.into_data() {
+                if let Ok(chunk) = frame.into_data() && !chunk.is_empty() {
+                    log.first_byte(Instant::now());
                     text.extend_from_slice(&chunk[..chunk.len().min(MAX_ERROR_BODY - text.len())]);
                     answer.ready.push_back(chunk);
                 }
@@ -1810,7 +1826,10 @@ async fn read_error(answer: &mut Answer) {
                 log::warn!("读取上游错误正文时断开：{error}");
                 break;
             }
-            Ok(None) => answer.source = None,
+            Ok(None) => {
+                log.upstream_end();
+                answer.source = None;
+            }
             Err(_) => {
                 log::warn!("等待上游错误正文超时，停止读取");
                 break;

@@ -60,7 +60,6 @@ pub(crate) fn millis(since: Instant) -> u32 {
 struct Live {
     pick: Pick,
     started_ms: i64,
-    sent: Instant,
 }
 
 /// 一个请求的记录。无论正常结束、出错还是客户端断开，都在 Drop 里交一次。
@@ -73,6 +72,8 @@ pub(crate) struct Log {
     pub(crate) upload: Option<Arc<Upload>>,
     pub(crate) start: Instant,
     live: Option<Live>,
+    pub(crate) tap: Option<Tap>,
+    complete: Option<u32>,
     /// 已经有字节交给客户端。
     committed: bool,
     pub(crate) early: Option<Arc<AtomicBool>>,
@@ -87,7 +88,10 @@ impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
         let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
-        Log { app, record, flight, upload: None, start, live: None, committed: false, early: None, guesses: 0 }
+        Log {
+            app, record, flight, upload: None, start, live: None, tap: None, complete: None,
+            committed: false, early: None, guesses: 0,
+        }
     }
 
     pub(crate) fn early(&self) -> bool {
@@ -113,7 +117,7 @@ impl Log {
     pub(crate) fn begin(&mut self, pick: Pick, entry: Try, started_ms: i64) {
         let req = &self.record.as_deref().expect("record is only taken in drop").req;
         self.flight.routed(&req.model, req.stream, pick.protocol, pick.channel.id, pick.account.id);
-        self.live = Some(Live { pick, started_ms, sent: Instant::now() });
+        self.live = Some(Live { pick, started_ms });
         self.record().tries.push(entry);
     }
 
@@ -168,24 +172,72 @@ impl Log {
         }
     }
 
-    /// 上游给出了第一段内容。流式的见到内容才算，非流式的收到正文就算。
-    pub(crate) fn first_content(&mut self) {
-        if self.live.is_none() || self.this().ttft_ms.is_some() {
-            return;
-        }
-        let elapsed = millis(self.start);
-        self.this().ttft_ms = Some(elapsed);
-        self.flight.first(elapsed);
+    pub(crate) fn sent(&mut self) {
+        let now = millis(self.start);
+        let timing = &mut self.this().timing;
+        timing.uncertain |= timing.sent_ms.replace(now).is_some();
+        timing.first_byte_ms = None;
     }
 
-    /// 在转换前记首字。内容和错误可能在同一块，提交也可能只是排队或超过暂存上限。
-    fn observe(&mut self, tap: &mut Tap, chunk: &Bytes) -> usize {
-        let had_content = tap.content();
+    pub(crate) fn first_byte(&mut self, at: Instant) {
+        let ms = u32::try_from(at.saturating_duration_since(self.start).as_millis()).unwrap_or(u32::MAX);
+        self.this().timing.first_byte_ms.get_or_insert(ms);
+    }
+
+    pub(crate) fn upstream_end(&mut self) {
+        let now = millis(self.start);
+        self.this().timing.upstream_end_ms.get_or_insert(now);
+    }
+
+    pub(crate) fn complete(&mut self, at: Option<u32>) {
+        self.complete = at.or_else(|| Some(millis(self.start)));
+    }
+
+    /// 保留非流正文的计费用标记。
+    pub(crate) fn first_body(&mut self) {
+        let elapsed = millis(self.start);
+        self.this().ttft_ms.get_or_insert(elapsed);
+    }
+
+    fn observe(&mut self, chunk: &Bytes) -> Option<usize> {
+        let tap = self.tap.as_mut()?;
         let whole = tap.feed(chunk);
-        if !had_content && tap.content() {
-            self.first_content();
+        let progress = tap.progress();
+        let ended = tap.ended() || tap.failed().is_some();
+        if progress.blocks != 0 || ended || progress.uncertain || progress.hidden {
+            let now = millis(self.start);
+            let timing = &mut self.this().timing;
+            timing.uncertain |= progress.uncertain;
+            timing.hidden |= progress.hidden;
+            if ended {
+                timing.upstream_end_ms.get_or_insert(now);
+            }
+            if progress.blocks != 0 {
+                let first = timing.first_content_ms.is_none();
+                timing.first_content_ms.get_or_insert(now);
+                timing.last_output_ms = Some(now);
+                timing.blocks = (timing.blocks + progress.blocks).min(2);
+                if progress.text {
+                    timing.first_text_ms.get_or_insert(now);
+                }
+                if first {
+                    self.this().ttft_ms = Some(now);
+                    if self.record().req.stream {
+                        self.flight.first(now);
+                    }
+                }
+            }
         }
-        whole
+        Some(whole)
+    }
+
+    fn keep_stream(&mut self) {
+        if let Some(tap) = self.tap.take() {
+            let timing = &mut self.this().timing;
+            timing.unknown_event = tap.unknown().map(Into::into);
+            timing.uncertain |= tap.incomplete();
+            self.keep(tap.into_events());
+        }
     }
 
     pub(crate) fn keep(&mut self, (events, partial): (Vec<Bytes>, bool)) {
@@ -252,10 +304,14 @@ impl Log {
     /// 当前这次尝试结束，每次尝试只有第一次调用有效。返回归还的候选。
     pub(crate) fn end(&mut self, outcome: u8, rule: u8) -> Option<Pick> {
         let live = self.live.take()?;
+        self.keep_stream();
         let committed = self.committed;
+        let now = millis(self.start);
         let this = self.this();
         this.rule = rule;
-        this.duration_ms = millis(live.sent);
+        this.timing.cleanup_ms = Some(now);
+        let stopped = this.timing.upstream_end_ms.unwrap_or(now);
+        this.duration_ms = this.timing.sent_ms.map_or(0, |sent| stopped.saturating_sub(sent));
         let took_ms = this.duration_ms;
         // 用户中途按停的，上游已经建好了缓存。数 token 走单独的限流，不说明这个账号能用。
         let served = outcome == outcome::OK || outcome == outcome::CANCELED && committed;
@@ -289,7 +345,7 @@ impl Drop for Log {
         self.end(outcome::CANCELED, 0);
         self.app.flights.end(self.flight.id);
         let Some(mut record) = self.record.take() else { return };
-        record.duration_ms = millis(self.start);
+        record.duration_ms = self.complete.unwrap_or_else(|| millis(self.start));
         if self.early() {
             record.status = 200;
             record.res_headers = early_headers();
@@ -421,8 +477,6 @@ pub(crate) struct Answer {
     /// `None` 表示收完了，或者不再读了。
     pub(crate) source: Option<Source>,
     pub(crate) pipe: Pipe,
-    /// 只有读得懂的 SSE 流才有。
-    pub(crate) tap: Option<Tap>,
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
@@ -443,7 +497,6 @@ impl Answer {
             ready: VecDeque::new(),
             source: Some(source),
             pipe,
-            tap: None,
             sse: false,
             error: Bytes::new(),
             error_cut: false,
@@ -483,12 +536,14 @@ impl Answer {
     }
 
     pub(crate) fn feed(&mut self, chunk: Bytes, log: &mut Log) -> Result<(), Said> {
-        let whole = self.tap.as_mut().map_or(chunk.len(), |tap| log.observe(tap, &chunk));
-        if self.tap.is_none() && !chunk.is_empty() {
-            log.first_content();
-        }
+        let whole = log.observe(&chunk).unwrap_or_else(|| {
+            if !chunk.is_empty() {
+                log.first_body();
+            }
+            chunk.len()
+        });
         // WebSocket 不会自己收尾，终止事件由旁路认。
-        if let (Some(Source::Socket(live)), Some(tap)) = (&mut self.source, &self.tap)
+        if let (Some(Source::Socket(live)), Some(tap)) = (&mut self.source, &log.tap)
             && (tap.ended() || tap.failed().is_some())
         {
             // 没说完就停的回答，连接不再用。
@@ -544,9 +599,9 @@ impl Answer {
 
     /// 上游关了流。最后一个事件没有空行收尾，但内容完整，就照样算数。返回有没有这样的事件。
     pub(crate) fn last_event(&mut self, log: &mut Log) -> Result<bool, Said> {
-        let Some(tap) = self.tap.as_mut().filter(|tap| tap.unclosed()) else { return Ok(false) };
+        if !log.tap.as_ref().is_some_and(Tap::unclosed) { return Ok(false) }
         let blank = Bytes::from_static(b"\n\n");
-        log.observe(tap, &blank);
+        log.observe(&blank);
         match &mut self.pipe {
             Pipe::Direct => {
                 self.flush();
@@ -628,6 +683,7 @@ pub(crate) struct Relay {
     answer: Answer,
     /// 正在把攒下的一批交出去。
     emitting: bool,
+    returned_at: Option<Instant>,
     gathered: usize,
     /// 攒着的时候，上游接连几次说没有。
     asked: u8,
@@ -654,6 +710,7 @@ impl Relay {
             log,
             answer,
             emitting: true,
+            returned_at: None,
             gathered: 0,
             asked: 0,
             heard: now,
@@ -677,6 +734,10 @@ impl Relay {
     }
 
     pub(crate) fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if let Some(at) = self.returned_at.take() {
+            self.heard += at.elapsed();
+            self.timer = None;
+        }
         if self.answer.source.is_some()
             && self.shutdown.as_mut().is_some_and(|stop| stop.as_mut().poll(cx).is_ready())
         {
@@ -692,6 +753,7 @@ impl Relay {
                     if !self.opened && matches!(self.answer.pipe, Pipe::Convert(_)) {
                         self.opened = chunk.starts_with(b"event: response.created\n");
                     }
+                    self.returned_at = Some(Instant::now());
                     return Poll::Ready(Some(Ok(Frame::data(chunk))));
                 }
                 self.emitting = false;
@@ -716,7 +778,10 @@ impl Relay {
                     let detail = self.log.masked(e.to_string());
                     self.cut(Said::new("attempt.stream_broken").with("detail", detail))
                 }
-                Poll::Ready(None) => self.finish(),
+                Poll::Ready(None) => {
+                    self.log.upstream_end();
+                    self.finish();
+                }
                 Poll::Pending if !self.answer.ready.is_empty() => {
                     self.asked += 1;
                     if self.asked < ASKS {
@@ -742,6 +807,9 @@ impl Relay {
 
     fn take(&mut self, chunk: Bytes) {
         self.heard = Instant::now();
+        if !chunk.is_empty() {
+            self.log.first_byte(self.heard);
+        }
         self.gathered += chunk.len();
         self.log.flight.received(chunk.len());
         self.asked = 0;
@@ -753,7 +821,7 @@ impl Relay {
 
     /// 看旁路有没有新发现。
     fn watch(&mut self) {
-        let Some(tap) = &mut self.answer.tap else { return };
+        let Some(tap) = &mut self.log.tap else { return };
         if matches!(self.answer.pipe, Pipe::Direct) {
             self.opened |= tap.created();
         }
@@ -817,7 +885,7 @@ impl Relay {
 
     /// 这个协议的流是不是已经说完。
     fn done(&self) -> bool {
-        let Some(tap) = &self.answer.tap else { return false };
+        let Some(tap) = &self.log.tap else { return false };
         let strict = matches!(self.upstream(), Protocol::Messages | Protocol::Responses);
         tap.ended() || !strict && tap.finished()
     }
@@ -835,7 +903,7 @@ impl Relay {
             return;
         }
         // 只缺 `[DONE]` 的中转很多，说过停下的原因就算说完。两样都没有，客户端分不清是断了还是答完了。
-        if self.answer.tap.as_ref().is_some_and(|tap| !tap.finished()) && self.marked() {
+        if self.log.tap.as_ref().is_some_and(|tap| !tap.finished()) && self.marked() {
             return self.cut(Said::new("attempt.unfinished"));
         }
         self.answer.source = None;
@@ -847,7 +915,7 @@ impl Relay {
 
     /// 上游自己在流里报了错。原文已经给了客户端。
     fn failed_inside(&mut self) -> bool {
-        let Some(error) = self.answer.tap.as_ref().and_then(Tap::failed).cloned() else { return false };
+        let Some(error) = self.log.tap.as_ref().and_then(Tap::failed).cloned() else { return false };
         if matches!(&self.answer.pipe, Pipe::Convert(c) if c.broken && c.fallback.is_none()) {
             return false;
         }
@@ -873,6 +941,8 @@ impl Relay {
         }
         // 该说的都说完了，之后连接怎么断都不影响客户端。
         if self.done() {
+            let detail = self.log.masked(reason.text(&self.log.language()));
+            log::debug!("上游结束事件之后读取停止：{detail}");
             match self.answer.end() {
                 Ok(()) => return self.settle(outcome::OK, 0, None),
                 Err(error) => reason = error,
@@ -924,13 +994,13 @@ impl Relay {
     }
 
     fn settle(&mut self, mut outcome: u8, rule: u8, error: Option<Said>) {
-        if let Some(tap) = self.answer.tap.take() {
-            // 让原厂压缩，却没有压缩条目。
-            if outcome == outcome::OK && !tap.compacted() && self.log.compacts() == Some(CompactKind::Remote) {
-                outcome = outcome::EMPTY;
-            }
-            self.log.keep(tap.into_events());
+        if outcome == outcome::OK && self.log.tap.as_ref().is_some_and(|tap| !tap.compacted())
+            && self.log.compacts() == Some(CompactKind::Remote)
+        {
+            outcome = outcome::EMPTY;
         }
+        let upstream_end = self.log.this().timing.upstream_end_ms;
+        self.log.complete(upstream_end);
         let losses = self.answer.take_losses();
         if !losses.is_empty() {
             self.log.this().losses = losses;
@@ -1007,10 +1077,6 @@ impl Drop for Relay {
                 drain(body, until);
             }
             return self.settle(outcome::OK, 0, None);
-        }
-        // 中途断开：按已收到的事件落库，结果由 Log 记成取消。
-        if let Some(tap) = self.answer.tap.take() {
-            self.log.keep(tap.into_events());
         }
     }
 }

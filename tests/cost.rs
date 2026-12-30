@@ -70,6 +70,7 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         status: 200,
         duration_ms: 5,
         ttft_ms: Some(1),
+        timing: Default::default(),
         rule: 0,
         why: "tier",
         body_bytes: 2,

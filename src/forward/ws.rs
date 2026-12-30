@@ -833,7 +833,7 @@ impl Live {
     }
 
     /// 仅在请求没发完，或首条消息前明确拒绝（1013）时返回可退回 HTTP 的原因。
-    pub(crate) async fn first(&mut self, whole: bool) -> io::Result<Option<String>> {
+    pub(crate) async fn first(&mut self, whole: bool, mut first_byte: impl FnMut(Instant)) -> io::Result<Option<String>> {
         let Some(turn) = &mut self.turn else { return Ok(None) };
         let mut early = BytesMut::new();
         let got = loop {
@@ -841,6 +841,9 @@ impl Live {
             let Some(Ok(frame)) = got else { break got };
             let start = early.len().saturating_sub(1);
             if let Some(data) = frame.data_ref() {
+                if early.is_empty() && !data.is_empty() {
+                    first_byte(Instant::now());
+                }
                 early.extend_from_slice(data);
             }
             if !whole || !turn.decoder.open || memchr::memmem::find(&early[start..], b"\n\n").is_some() {

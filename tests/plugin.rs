@@ -153,6 +153,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
             status,
             duration_ms: 5,
             ttft_ms: Some(1),
+            timing: Default::default(),
             rule: 0,
             why: "tier",
             body_bytes: 2,
