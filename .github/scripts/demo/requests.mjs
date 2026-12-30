@@ -15,8 +15,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     checks.push({name,model,options,expected,scenario});
   }
   async function send(model, scenario, options = {}) {
-    const { protocol = 'responses', stream = false, extra = {}, kind, signal } = options;
-    const prompt = '[demo:'+scenario+'] Summarize December invoice reconciliation for finance.';
+    const { protocol = 'responses', stream = false, extra = {}, kind, signal, demoLive } = options;
+    const prompt = '[demo:'+scenario+']'+(demoLive?' [demo-live]':'')+' Summarize December invoice reconciliation for finance.';
     const message = [{role:'user',content:prompt}];
     const paths = {responses:'/v1/responses',chat:'/v1/chat/completions',messages:'/v1/messages',
       gemini:'/v1beta/models/'+encodeURIComponent(model)+':generateContent'};
@@ -229,26 +229,62 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     console.log('请求 '+totals.count+' 条，历史 '+days+' 天，验证 '+checks.length+' 种请求');
   } catch (error) { fail('30 天历史及排行榜',error); }
 
-  for (const model of ['atlas-close-review','atlas-tax-review','atlas-payout-review']) {
-    void send(model,'pending',{stream:true,signal:stop}).catch(error=>{
-      if (!stop.aborted) { fail('进行中 '+model,error); process.exitCode=1; }
-    });
-  }
+  const startup = new AbortController();
+  const pendingModels = ['atlas-close-review','atlas-tax-review','atlas-payout-review'];
+  const startupRequests = pendingModels.map(model =>
+    send(model,'pending',{stream:true,signal:startup.signal}).catch(error=>{
+      if (!stop.aborted && !startup.signal.aborted) { fail('进行中 '+model,error); process.exitCode=1; }
+    }));
   try {
     const live = await request(G+'/api/live',{headers:{'x-elaina-admin':token},signal:AbortSignal.timeout(2000)});
     if (!live.ok) throw new Error('HTTP '+live.status);
     const reader = live.body.getReader();
     let events = '';
     try {
-      while (!['atlas-close-review','atlas-tax-review','atlas-payout-review'].every(model=>events.includes(model)) && events.length < 200000) {
+      while (!pendingModels.every(model=>events.includes(model)) && events.length < 200000) {
         const chunk = await reader.read();
         if (chunk.done) break;
         events += new TextDecoder().decode(chunk.value);
       }
     } finally { await reader.cancel(); }
-    for (const model of ['atlas-close-review','atlas-tax-review','atlas-payout-review'])
+    for (const model of pendingModels)
       if (!events.includes(model)) fail('进行中 '+model);
   } catch (error) { fail('进行中请求',error); }
+
+  const successful = [];
+  const unusual = [];
+  for (const check of checks) {
+    if (check.special && !['atlas-websocket','atlas-flex-billing','engineering-ledger-review'].includes(check.model)) continue;
+    // 只重放不会让共用账号或选路进入冷却的 HTTP 错误。
+    if (/^http-(400|404)$|^(cancel|empty|incomplete)$/.test(check.scenario)) unusual.push(check);
+    else if (!check.scenario.startsWith('http-')) successful.push(check);
+  }
+  return async function runLiveRequests() {
+    startup.abort();
+    await Promise.all(startupRequests);
+    const pending = new Set();
+    // 周期内随机分配失败位置，让短时间的演示也能看到不同结果。
+    let unusualAt;
+    let sent = 0;
+    try {
+      while (!stop.aborted) {
+        await sleep(1500 + Math.random() * 6500, undefined, {signal:stop});
+        if (pending.size >= 3) continue;
+        if (sent % 3 === 0) unusualAt = Math.floor(Math.random() * 3);
+        const pool = sent++ % 3 === unusualAt ? unusual : successful;
+        const {name, model, scenario, options} = pool[Math.floor(Math.random() * pool.length)];
+        const timeout = AbortSignal.timeout(scenario === 'cancel' ? 1200 : 8500);
+        const task = send(model, scenario, {...options, demoLive:true, signal:timeout}).catch(error => {
+          if (!stop.aborted && !(scenario === 'cancel' && timeout.aborted)) console.error('演示实时请求 '+name, error);
+        }).finally(() => pending.delete(task));
+        pending.add(task);
+      }
+    } catch (error) {
+      if (!stop.aborted) throw error;
+    } finally {
+      await Promise.all(pending);
+    }
+  };
 }
 
 // 从 request、request_info、attempt 复制样本，并给 usage_hourly 写对应的小时汇总。

@@ -20,8 +20,11 @@ function richRoute(req, res, path, token, body) {
     return json(res,401,{error:{code:token.endsWith('8')?'account_deactivated':'token_invalidated',message:'Session unavailable'}}),true;
   if(path.startsWith('/cobalt/'))
     return json(res,401,{error:{code:'invalid_api_key',message:'Invalid API key'}}),true;
-  if(path.startsWith('/willow/') && path.endsWith('/models'))
-    return setTimeout(()=>json(res,503,{error:{message:'Maintenance window'}}),15000),true;
+  if(path.startsWith('/willow/') && path.endsWith('/models')){
+    const timer=setTimeout(()=>json(res,503,{error:{message:'Maintenance window'}}),15000);
+    res.once('close',()=>clearTimeout(timer));
+    return true;
+  }
   if(path==='/cedar/api/status') return json(res,200,{success:true,data:{quota_per_unit:500000}}),true;
   if(path.endsWith('/api/usage/token/')){
     const cash={'demo-cedar-cash':147.82,'demo-cedar-low':0.26,'demo-cedar-empty':0};
@@ -117,7 +120,7 @@ function rich(req,res,path,body,token){
     if(scenario!=='empty')ev('response.output_item.done',{output_index:0,item});
     if(!['incomplete','partial-usage'].includes(scenario))ev('response.completed',{response:answer});
     res.end();
-  },scenario==='slow'?5400:180));
+  },scenario==='slow'?5400:text.includes('[demo-live]')?1200:180));
   res.once('close',()=>timers.forEach(clearTimeout));
   return true;
 }
@@ -149,15 +152,20 @@ export function upgrade(req, socket, head, stop) {
         content:[{type:'output_text',text:'Settlement confirmed.',annotations:[]}]};
       const response={id:'resp_demo_ws',object:'response',model,created_at:Math.floor(Date.now()/1000),
         status:'completed',output:[item],usage:{input_tokens:1200,output_tokens:40,total_tokens:1240}};
-      for (const event of [
-        {type:'response.created',response:{...response,status:'in_progress',output:[],usage:null}},
-        {type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:item.content[0].text},
-        {type:'response.completed',response},
-      ]) {
+      const send = event => {
         const bytes=Buffer.from(JSON.stringify(event));
         const header=bytes.length<126?Buffer.from([0x81,bytes.length]):Buffer.from([0x81,126,bytes.length>>8,bytes.length&255]);
         socket.write(Buffer.concat([header,bytes]));
-      }
+      };
+      for (const event of [
+        {type:'response.created',response:{...response,status:'in_progress',output:[],usage:null}},
+        {type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:item.content[0].text},
+      ]) send(event);
+      const complete = () => send({type:'response.completed',response});
+      if (payload.includes('[demo-live]')) {
+        const timer = setTimeout(complete, 1200);
+        socket.once('close', () => clearTimeout(timer));
+      } else complete();
     } catch (error) {
       console.error('演示 WebSocket',error.message);
       close();
