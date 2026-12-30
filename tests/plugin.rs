@@ -11,7 +11,6 @@ use elainahub::config::FeatureConfig;
 use elainahub::plugins::{Opening, Plugins};
 use elainahub::secrets::Secrets;
 use elainahub::store::parse::parse;
-use elainahub::store::redact::HeaderRules;
 use elainahub::store::sqlite::Db;
 use elainahub::types::{AttemptState, PluginView, Protocol, ReqFacts, RequestRecord, RequestState, Transport, Try};
 use hyper::HeaderMap;
@@ -174,7 +173,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
         .and_then(|()| db.exec("INSERT INTO ft_sample VALUES (1700000000000, 1048576, 0)"))
         .expect("old table");
     assert!(plugins.migrate(&db).is_empty());
-    let parsed = parse(record, secrets, &HeaderRules::default());
+    let parsed = parse(record, secrets);
     let errors = db.transaction(|tx| Ok(plugins.record(&parsed, tx).errors)).expect("transaction");
     assert!(errors.is_empty(), "{errors:?}");
     for at in 0..2 {

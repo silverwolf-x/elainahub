@@ -471,7 +471,7 @@ export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
   sticky_minutes: number; quota_percent: number; retry_empty: boolean; replay_unknown: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; stream_timeout: number; first_timeout: number;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
-  headers: { enabled: boolean; keep_days: number; unknown_response: "value" | "length"; unknown_request: "value" | "length"; record: string[] };
+  headers: { enabled: boolean; keep_days: number };
 }
 export interface Phone { key: string | null; addresses: string[]; error: Said | null }
 export interface Update { channel: "release" | "prerelease"; auto: boolean; latest: string | null; newer: boolean; url: string | null; checked_ms: number | null; installed: boolean; step: UpdateStep | null; error: Said | null }

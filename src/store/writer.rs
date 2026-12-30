@@ -976,8 +976,8 @@ impl Writer {
 
     fn parse(&mut self, taken: VecDeque<Box<Item>>) {
         for item in taken {
-            let (secrets, rules) = (&self.shared.secrets, &self.headers);
-            let Ok(p) = catch_unwind(AssertUnwindSafe(|| parse(item.record, secrets, rules))) else {
+            let secrets = &self.shared.secrets;
+            let Ok(p) = catch_unwind(AssertUnwindSafe(|| parse(item.record, secrets))) else {
                 self.shared.details_lost.fetch_add(1, Relaxed);
                 self.shared.parse_errors.fetch_add(1, Relaxed);
                 self.shared.note(Said::new("error.db.parse"));

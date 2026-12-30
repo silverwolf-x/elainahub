@@ -18,7 +18,7 @@ use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::add_usage;
 pub use crate::store::redact::HeaderList;
-use crate::store::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
+use crate::store::redact::{self, Known, redact, redact_pairs};
 use crate::types::{
     AttemptFacts, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
 };
@@ -780,9 +780,9 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         usage_state,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),
         context: found.rounds.map_or(found.usage.context(), |rounds| rounds.context),
-        req_headers: redact(&t.req_headers, &ctx.known, Side::Request),
-        res_headers: redact(&t.res_headers, &ctx.known, Side::Response),
-        stream_headers: redact_pairs(stream_headers, &ctx.known, Side::Response),
+        req_headers: redact(&t.req_headers, &ctx.known),
+        res_headers: redact(&t.res_headers, &ctx.known),
+        stream_headers: redact_pairs(stream_headers, &ctx.known),
         turnstate_removed: t.turnstate_removed,
         losses: t.losses,
     };
@@ -828,9 +828,9 @@ fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compa
 }
 
 /// 时间 O(事件字节 + 正文字节 + 头字节 × 密钥数)。
-pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed {
+pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
     let ctx = Context {
-        known: Known::new(secrets, [&r.req.headers, &r.credentials]).with_rules(rules),
+        known: Known::new(secrets, [&r.req.headers, &r.credentials]),
         sent: &r.req.facts,
         efforts: &r.efforts,
         cut: cut_short(r.outcome),
@@ -888,9 +888,8 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
                 .chain(r.credentials.iter().filter(|_| from_client))
                 .map(|(n, v)| (n.as_str(), v.as_bytes())),
             known,
-            Side::Request,
         ),
-        res_headers: redact(&r.res_headers, known, Side::Response),
+        res_headers: redact(&r.res_headers, known),
         skipped: r.skipped,
         error: error.map_or_else(String::new, |error| error.to_string()),
         plugins: r.plugins,

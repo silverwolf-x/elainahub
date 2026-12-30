@@ -1,5 +1,4 @@
-//! 落盘前的脱敏。四档规则见 docs/architecture.md 第 13 节，关不掉。
-//! 挡不住藏在陌生响应头里、网关从没见过的秘密。
+//! 头字段在落盘和读回时使用同一公开值白名单。
 use std::borrow::Cow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -14,23 +13,10 @@ const MAX_TOTAL: usize = 16 * 1024;
 
 pub type HeaderList = Vec<(String, String)>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    Request,
-    Response,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Class {
-    Secret,
-    Signal,
-    Unknown,
-}
-
 const SECRET_ENDS: [&str; 4] = ["key", "auth", "authorization", "token"];
 const SECRET_PARTS: [&str; 4] = ["secret", "password", "signature", "cookie"];
-const SIGNAL_PARTS: [&str; 3] = ["ratelimit", "request-id", "x-stainless-"];
-const SIGNALS: [&str; 27] = [
+const SIGNAL_PREFIXES: &[&str] = &["anthropic-ratelimit-", "x-ratelimit-"];
+const SIGNALS: &[&str] = &[
     "accept",
     "accept-encoding",
     "accept-language",
@@ -50,6 +36,7 @@ const SIGNALS: [&str; 27] = [
     "openai-processing-ms",
     "openai-version",
     "originator",
+    "request-id",
     "retry-after",
     "server",
     "transfer-encoding",
@@ -57,19 +44,25 @@ const SIGNALS: [&str; 27] = [
     "version",
     "x-claude-code-request-class",
     "x-codex-beta-features",
+    "x-codex-safety-buffering-enabled",
+    "x-codex-safety-buffering-faster-model",
+    "x-goog-request-id",
+    "x-models-etag",
+    "x-oai-request-id",
     "x-openai-model",
+    "x-request-id",
+    "x-stainless-arch",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version",
+    "x-stainless-timeout",
 ];
 
-fn classify(name: &str) -> Class {
-    let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
-    // turn-state 只在落盘时遮住：它要照常转发，不能进 `is_secret`。
-    if is_secret(name) || name.contains("turn-state") {
-        Class::Secret
-    } else if SIGNALS.contains(&name) || has(&SIGNAL_PARTS) {
-        Class::Signal
-    } else {
-        Class::Unknown
-    }
+fn public(name: &str) -> bool {
+    !is_secret(name) && (SIGNALS.contains(&name) || SIGNAL_PREFIXES.iter().any(|p| name.starts_with(p)))
 }
 
 /// 名字看上去就装着凭据的头。
@@ -83,24 +76,11 @@ pub struct HeaderRules {
     /// 关掉后不再存新的头，脱敏照做。
     pub enabled: bool,
     pub keep_days: u32,
-    /// 不认识的头存原值，否则只存长度。
-    pub show_unknown_response: bool,
-    pub show_unknown_request: bool,
-    /// 小写头名。存原值，但改不了密钥档。
-    pub record: Vec<String>,
 }
-
-static DEFAULT_RULES: HeaderRules = HeaderRules {
-    enabled: true,
-    keep_days: 14,
-    show_unknown_response: true,
-    show_unknown_request: true,
-    record: Vec::new(),
-};
 
 impl Default for HeaderRules {
     fn default() -> HeaderRules {
-        DEFAULT_RULES.clone()
+        HeaderRules { enabled: true, keep_days: 14 }
     }
 }
 
@@ -116,7 +96,6 @@ pub(crate) fn cut(mut text: String, max: usize) -> String {
 pub struct Known<'a> {
     secrets: &'a Secrets,
     given: Vec<String>,
-    rules: &'a HeaderRules,
 }
 
 /// 短于它的客户端头值不当作凭据去匹配正文，否则 `1` 这样的值会盖掉普通文字。它在头里照样隐藏。
@@ -145,33 +124,22 @@ impl<'a> Known<'a> {
             })
             .filter(|value| value.len() >= MIN_GIVEN)
             .collect();
-        Known { secrets, given, rules: &DEFAULT_RULES }
-    }
-
-    pub fn with_rules(self, rules: &'a HeaderRules) -> Known<'a> {
-        Known { rules, ..self }
+        Known { secrets, given }
     }
 
     fn found_in(&self, text: &str) -> bool {
         mask::appears(text, &self.given) || self.secrets.found_in(text)
     }
 
-    fn header(&self, name: &str, raw: &[u8], side: Side) -> String {
-        let length = || format!("({} B)", raw.len());
-        let recorded = self.rules.record.iter().any(|r| r == name);
-        let show = match classify(name) {
-            Class::Secret => return hidden(raw),
-            _ if recorded => true,
-            Class::Signal => true,
-            Class::Unknown if side == Side::Request => self.rules.show_unknown_request,
-            Class::Unknown => self.rules.show_unknown_response,
-        };
-        let lossy = String::from_utf8_lossy(raw);
-        if !show || self.found_in(&lossy) {
-            return length();
+    fn header(&self, name: &str, raw: &[u8]) -> String {
+        if !public(name) {
+            return hidden(raw.len());
         }
-        let text = if name == "location" { lossy.split(['?', '#']).next().unwrap_or_default() } else { lossy.as_ref() };
-        let mut text = cut(text.to_owned(), MAX_VALUE);
+        let lossy = String::from_utf8_lossy(raw);
+        if self.found_in(&lossy) {
+            return hidden(raw.len());
+        }
+        let mut text = cut(lossy.as_ref().to_owned(), MAX_VALUE);
         if matches!(lossy, Cow::Owned(_)) {
             text.push_str(" (non-UTF-8)");
         }
@@ -179,20 +147,30 @@ impl<'a> Known<'a> {
     }
 }
 
-/// 密钥只露末尾 4 个字符；短于 12 个字符的一个也不露。
-fn hidden(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let tail = text.char_indices().rev().nth(3).filter(|_| text.len() >= 12).map_or("", |(at, _)| &text[at..]);
-    format!("•••• ({} B){tail}", raw.len())
+fn hidden(bytes: usize) -> String {
+    format!("•••• ({bytes} B)")
+}
+
+/// 旧库的字典和行内值都可能含有现已停止记录的头，或带密钥尾缀的旧遮罩。
+pub(super) fn read_back(name: &str, value: &str, secrets: &Secrets) -> String {
+    let prior = value.strip_prefix("•••• (").and_then(|rest| rest.split_once(" B)").map(|(bytes, _)| bytes));
+    let length = prior.or_else(|| value.strip_prefix('(').and_then(|rest| rest.strip_suffix(" B)")));
+    if let Some(bytes) = length.and_then(|n| n.parse::<usize>().ok()) {
+        return hidden(bytes);
+    }
+    if name.starts_with('[') && value.is_empty() || public(name) && !secrets.found_in(value) {
+        return value.to_owned();
+    }
+    "••••".to_owned()
 }
 
 /// 时间 O(头数 × (头名长 + 值长 × 密钥数))。在写线程上跑。
-pub fn redact(headers: &HeaderMap, known: &Known<'_>, side: Side) -> HeaderList {
-    let mut out = redact_pairs(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())), known, side);
+pub fn redact(headers: &HeaderMap, known: &Known<'_>) -> HeaderList {
+    let mut out = redact_pairs(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())), known);
     // 标了 sensitive 的值（账号里自定义的请求头）不看名字，一律按密钥遮。
     for (shown, (_, value)) in out.iter_mut().zip(headers) {
         if value.is_sensitive() {
-            shown.1 = hidden(value.as_bytes());
+            shown.1 = hidden(value.as_bytes().len());
         }
     }
     out
@@ -202,13 +180,12 @@ pub fn redact(headers: &HeaderMap, known: &Known<'_>, side: Side) -> HeaderList 
 pub fn redact_pairs<'h>(
     headers: impl Iterator<Item = (&'h str, &'h [u8])>,
     known: &Known<'_>,
-    side: Side,
 ) -> HeaderList {
     let all = || {
         let mut out = HeaderList::new();
         let mut total = 0;
         for (name, raw) in headers {
-            let shown = known.header(name, raw, side);
+            let shown = known.header(name, raw);
             total += name.len() + shown.len();
             if total > MAX_TOTAL {
                 out.push(("[超过 16 KiB，后面的头没有记录]".to_owned(), String::new()));

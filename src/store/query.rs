@@ -13,8 +13,9 @@ use crate::forward::scan::class_name;
 use crate::now_ms;
 use crate::routing::rules::describe;
 use crate::said::Said;
+use crate::secrets::Secrets;
 use crate::store::cost::{self, Cost, CostState, NANO};
-use crate::store::redact::HeaderList;
+use crate::store::redact::{HeaderList, read_back};
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
     Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
@@ -148,13 +149,14 @@ pub(super) fn each_pair<'a>(blob: &'a [u8], mut each: impl FnMut(i64, Option<&'a
 
 struct Pairs<'a> {
     lookup: Stmt<'a>,
+    secrets: &'a Secrets,
     seen: HashMap<i64, (String, String)>,
 }
 
 impl<'a> Pairs<'a> {
-    fn new(db: &'a Db) -> Result<Pairs<'a>, DbError> {
+    fn new(db: &'a Db, secrets: &'a Secrets) -> Result<Pairs<'a>, DbError> {
         let lookup = db.prepare("SELECT name, value FROM header_pair WHERE id = ?1")?;
-        Ok(Pairs { lookup, seen: HashMap::new() })
+        Ok(Pairs { lookup, secrets, seen: HashMap::new() })
     }
 
     fn decode(&mut self, value: Value<'_>) -> Result<HeaderList, DbError> {
@@ -171,7 +173,8 @@ impl<'a> Pairs<'a> {
                 self.seen.insert(id, pair);
             }
             let (known_name, known_value) = self.seen.get(&id).map_or(("", ""), |(n, v)| (n, v));
-            out.push((name.unwrap_or(known_name).to_owned(), value.unwrap_or(known_value).to_owned()));
+            let name = name.unwrap_or(known_name);
+            out.push((name.to_owned(), read_back(name, value.unwrap_or(known_value), self.secrets)));
         }
         Ok(out)
     }
@@ -448,11 +451,11 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
     Ok(all)
 }
 
-fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbError> {
+fn detail(db: &Db, secrets: &Secrets, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbError> {
     let key = i64::try_from(id).unwrap_or(i64::MAX);
     let mut views = db.rows(ONE, &[Value::Int(key)], |r| view(r, priced))?;
     let Some(view) = views.pop() else { return Ok(None) };
-    let mut all: HashMap<u32, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
+    let mut all: HashMap<u32, [HeaderList; 3]> = headers(db, &mut Pairs::new(db, secrets)?, key)?.into_iter().collect();
     let sql = format!(
         "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request_info WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
@@ -634,7 +637,7 @@ impl Store {
     }
 
     pub fn detail(&self, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbError> {
-        self.read(|db| detail(db, id, priced))
+        self.read(|db| detail(db, &self.shared.secrets, id, priced))
     }
 
     /// 发给过上游的模型名。O(小时汇总的行数)。
