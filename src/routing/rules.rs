@@ -293,7 +293,7 @@ fn claude_generation_rejection_parts(
     third_party_extra_usage.then_some(37)
 }
 
-/// 明示的な Claude OAuth 使用范围拒绝。只用于生成请求，不改变凭据健康状态。
+/// 上游明说 Claude 登录账号被限定用途的拒绝。只用于生成请求，不改变凭据健康状态。
 pub(crate) fn claude_generation_rejection(kind: AccountKind, op: u8, status: u16, body: &[u8]) -> Option<u8> {
     let json = parse(body);
     let (_, text) = fields(json.as_ref(), body);

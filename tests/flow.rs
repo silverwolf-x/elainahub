@@ -110,8 +110,26 @@ struct Seen {
 /// 官方 Claude 的原话，出自用户遇到的一次失败。
 const BOUND: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". The `system` prompt and the `tools` list both differ from when this block was created."}}"#;
 
+/// Claude 登录账号被上游明确限定用途时的两句原话。
+const SCOPED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"This credential is only authorized for use with Claude Code and cannot be used for other API requests"}}"#;
+const EXTRA_USAGE: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Third-party apps now draw from your extra usage, not your plan limits"}}"#;
+/// 同样的 400，普通原因。
+const PLAIN_BAD: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages: field required"}}"#;
+
 /// 慢上游收到请求和测试放行，两个信号。
 type Gate = Arc<[Notify; 2]>;
+
+/// 假上游按客户端正文里的标记回明示拒绝，只认登录账号和普通密钥走到的路径。
+fn claude_denial(path: &str, body: &[u8]) -> Option<&'static str> {
+    let official = path.starts_with("/claude/") || path.starts_with("/codex/") || path.starts_with("/scoped/");
+    let marked = |mark: &str| body.windows(mark.len()).any(|w| w == mark.as_bytes());
+    if !official {
+        return None;
+    }
+    [("scope-deny", SCOPED), ("extra-deny", EXTRA_USAGE), ("plain-deny", PLAIN_BAD)]
+        .into_iter()
+        .find_map(|(mark, reply)| marked(mark).then_some(reply))
+}
 
 async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate, response_id: &'static str) {
     loop {
@@ -144,6 +162,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     } else if path.starts_with("/limited/") && body.windows(12).any(|w| w == br#""rate-limit""#) {
                         *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
                         response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
+                    } else if let Some(reply) = claude_denial(&path, &body) {
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from_static(reply.as_bytes()));
                     } else if path.ends_with("/responses/compact") {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                     } else if path == "/early-answer/v1/responses" {
@@ -712,6 +733,116 @@ fn failover_stream_usage_and_restart() {
     let (status, received) = api.send("POST", &messages.replace("messages", "responses"), &headers, late);
     assert_eq!(status, 200);
     assert!(received.starts_with(b"event: "), "{}", String::from_utf8_lossy(&received));
+    // Claude 登录账号被上游明确限定用途：只停这次请求并带回原话，不刷新、不换号、不冷却；同一状态码的其他原因和别家账号照旧。
+    {
+        let channel_id = api.admin(&gateway, "POST", "/api/upstreams", json!({"preset": "anthropic", "login": "oauth"}))["id"].clone();
+        let login = json!({"type": "claude", "access_token": "a", "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"});
+        let added = api.admin(&gateway, "POST", &format!("/api/upstreams/{channel_id}/import"), json!({"content": login.to_string()}));
+        let claude = added["added"][0].as_u64().expect("claude account");
+        let model = "claude-haiku-5-5";
+        let talk = [("authorization", bearer.as_str()), ("content-type", "application/json")];
+        let ask = |model: &str, said: &str| json!({"model": model, "stream": true, "messages": [{"role": "user", "content": said}]}).to_string();
+        // 等到这个模型名有第 `at` 条请求，交出它的明细。
+        let detail = |model: &str, at: usize| -> Value {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let items = api.admin(&gateway, "GET", &format!("/api/requests?model={model}"), json!(null));
+                let rows = items["items"].as_array().expect("requests");
+                if rows.len() == at {
+                    let row = rows.iter().max_by_key(|r| r["id"].as_u64()).expect("request row");
+                    return api.admin(&gateway, "GET", &format!("/api/requests/{}", row["id"]), json!(null));
+                }
+                assert!(Instant::now() < deadline, "请求没有入账：{items}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // 只认 Claude Code 的凭据：R36。
+        let before = seen.lock().expect("lock").len();
+        let (status, body) = api.send("POST", &messages, &talk, ask(model, "scope-deny"));
+        let shown = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(status, 400, "{shown}");
+        assert!(shown.contains("only authorized for use with Claude Code"), "{shown}");
+        {
+            let seen = seen.lock().expect("lock");
+            let paths: Vec<_> = seen[before..].iter().map(|s| s.path.as_str()).collect();
+            assert_eq!(paths, ["/claude/v1/messages"], "一次尝试，不刷新也不换号");
+        }
+        let first = detail(model, 1);
+        assert_eq!(first["attempts"], 1, "{first}");
+        let tries = first["tries"].as_array().expect("tries");
+        assert_eq!(tries.len(), 1, "{first}");
+        assert_eq!(tries[0]["account_id"].as_u64(), Some(claude), "{first}");
+        assert_eq!(tries[0]["rule"]["key"], "rule.36", "{first}");
+        // 第三方要用 extra usage：R37。
+        let before = seen.lock().expect("lock").len();
+        let (status, body) = api.send("POST", &messages, &talk, ask(model, "extra-deny"));
+        let shown = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(status, 400, "{shown}");
+        assert!(shown.contains("extra usage"), "{shown}");
+        {
+            let seen = seen.lock().expect("lock");
+            let paths: Vec<_> = seen[before..].iter().map(|s| s.path.as_str()).collect();
+            assert_eq!(paths, ["/claude/v1/messages"], "一次尝试，不刷新也不换号");
+        }
+        let second = detail(model, 2);
+        assert_eq!(second["attempts"], 1, "{second}");
+        let tries = second["tries"].as_array().expect("tries");
+        assert_eq!(tries[0]["account_id"].as_u64(), Some(claude), "{second}");
+        assert_eq!(tries[0]["rule"]["key"], "rule.37", "{second}");
+        // 两次拒绝都没让账号进冷却、停用或要重新登录。
+        let state = api.admin(&gateway, "GET", "/api/state", json!(null));
+        let held = state["channels"].as_array().expect("channels").iter().find(|c| c["id"] == channel_id).expect("channel").clone();
+        let view = held["accounts"].as_array().expect("accounts").iter().find(|a| a["id"].as_u64() == Some(claude)).expect("account").clone();
+        assert_eq!(view["status"]["state"], "ready", "{view}");
+        assert_eq!(view["limited"], json!([]), "{view}");
+        assert_eq!(view["enabled"], true, "{view}");
+        // 同样的 400，普通原因不命中新规则，仍按 R42 原样交出。
+        let (status, _) = api.send("POST", &messages, &talk, ask(model, "plain-deny"));
+        assert_eq!(status, 400);
+        let third = detail(model, 3);
+        assert_eq!(third["tries"][0]["rule"]["key"], "rule.42", "{third}");
+        // 之后的合法请求还能用这个账号。
+        let before = seen.lock().expect("lock").len();
+        let (status, body) = api.send("POST", &messages, &talk, ask(model, "ordinary"));
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body, Bytes::from_static(SSE.as_bytes()));
+        {
+            let seen = seen.lock().expect("lock");
+            let paths: Vec<_> = seen[before..].iter().map(|s| s.path.as_str()).collect();
+            assert_eq!(paths, ["/claude/v1/messages"]);
+        }
+        let fourth = detail(model, 4);
+        assert_eq!(fourth["tries"][0]["account_id"].as_u64(), Some(claude), "{fourth}");
+        // 普通 API 密钥渠道收到同一句话不命中。
+        let mut keyed = channel(format!("{mock}/scoped/v1"));
+        keyed["discovery"]["models"] = json!(["scope-api-model"]);
+        api.admin(&gateway, "POST", "/api/upstreams", keyed);
+        assert_eq!(api.send("POST", &messages, &talk, ask("scope-api-model", "scope-deny")).0, 400);
+        let keyed_row = detail("scope-api-model", 1);
+        assert_eq!(keyed_row["tries"][0]["rule"]["key"], "rule.42", "{keyed_row}");
+        assert_ne!(keyed_row["tries"][0]["account_id"].as_u64(), Some(claude), "{keyed_row}");
+        // Codex 登录账号收到同一句话也不命中。
+        let before = seen.lock().expect("lock").len();
+        let late = json!({"model": "gpt-6-sol", "stream": true, "input": "scope-deny"}).to_string();
+        assert_eq!(api.send("POST", &responses, &talk, late).0, 400);
+        {
+            let seen = seen.lock().expect("lock");
+            let paths: Vec<_> = seen[before..].iter().map(|s| s.path.as_str()).collect();
+            assert_eq!(paths, ["/codex/v1/responses"]);
+        }
+        // 这个模型还有别的记录，按这次回的状态码找，免得拿到上一条。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let codex_row = loop {
+            let items = api.admin(&gateway, "GET", "/api/requests?model=gpt-6-sol", json!(null));
+            let rows = items["items"].as_array().expect("requests");
+            if let Some(row) = rows.iter().find(|r| r["status"] == 400) {
+                break api.admin(&gateway, "GET", &format!("/api/requests/{}", row["id"]), json!(null));
+            }
+            assert!(Instant::now() < deadline, "请求没有入账：{items}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(codex_row["tries"][0]["rule"]["key"], "rule.42", "{codex_row}");
+    }
 
     for (field, value) in [
         ("stream_header_after", 1),
