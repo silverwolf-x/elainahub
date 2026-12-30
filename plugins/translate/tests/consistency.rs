@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use elaina_plugin::{
     About, ConvertView, Headers, Host, List, Out, RequestView, Str, This, VTable, Value as Cell, Visit, event, op, status,
 };
+use elaina_plugin::convert_flags::NO_REPLAY;
 use serde_json::{Value, json};
 
 const CHAT: u8 = 0;
@@ -34,17 +35,21 @@ macro_rules! holds {
 #[derive(Default)]
 struct Sink {
     bytes: Vec<u8>,
+    flags: u64,
     effort: Option<String>,
     losses: Vec<String>,
     error: String,
 }
 
-extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, _b: Str<'_>) {
+extern "C" fn put(ctx: *mut c_void, op: u32, n: u64, a: Str<'_>, _b: Str<'_>) {
     // SAFETY: `ctx` 是 `out` 里的 `Sink`，调用期间有效。
     let sink = unsafe { &mut *ctx.cast::<Sink>() };
     let text = || a.text().unwrap_or_default().to_owned();
     match op {
-        op::BYTES => sink.bytes.extend(a.bytes().unwrap_or_default()),
+        op::BYTES => {
+            sink.flags |= n;
+            sink.bytes.extend(a.bytes().unwrap_or_default());
+        }
         op::LOSS => sink.losses.push(text()),
         op::EFFORT => sink.effort = Some(text()),
         op::ERROR => sink.error = text(),
@@ -81,6 +86,7 @@ struct Turn<'k> {
     raw: String,
     sent: Value,
     losses: Vec<String>,
+    flags: u64,
 }
 
 impl Kit {
@@ -141,7 +147,7 @@ impl Kit {
                 return Err(format!("上报的推理强度与 {path} 不符"));
             }
         }
-        Ok(Turn { kit: self, state, raw, sent, losses: sink.losses })
+        Ok(Turn { kit: self, state, raw, sent, losses: sink.losses, flags: sink.flags })
     }
 }
 
@@ -1091,11 +1097,14 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     same!(turn.sent["tools"][1], json!({"type": "web_search_20250305", "name": "web_search"}));
     same!(turn.sent["tool_choice"]["type"], json!("auto"));
     same!(turn.losses, Vec::<String>::new());
+    same!(turn.flags & NO_REPLAY, NO_REPLAY);
     let mut unpaid = Kit::new(&json!({"hosted_tools": "drop"}));
     unpaid.quirks = support;
     same!(unpaid.open(target, "m", false, &mixed.to_string()).err(),
         Some(elaina_plugin::said!("search_payment", setting = "claude_search").to_string()));
-    same!(unpaid.open((RESPONSES, RESPONSES), "m", false, &mixed.to_string())?.sent["tools"], mixed["tools"]);
+    let direct = unpaid.open((RESPONSES, RESPONSES), "m", false, &mixed.to_string())?;
+    same!(direct.sent["tools"], mixed["tools"]);
+    same!(direct.flags & NO_REPLAY, 0);
     let mut denied = Kit::new(&json!({"claude_search": true}));
     denied.quirks = json!({"web_search": {"supported": false, "source": "models", "max_uses": true}});
     same!(denied.open(target, "m", false, &mixed.to_string()).err(),
@@ -1118,6 +1127,7 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         let turn = unpaid.open(target, "m", false, &mixed.to_string())?;
         same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
         same!(turn.losses, Vec::<String>::new());
+        same!(turn.flags & NO_REPLAY, 0);
     }
     mixed["tools"][0]["name"] = json!("web_search");
     mixed["tool_choice"] = json!({"type": "function", "name": "web_search"});

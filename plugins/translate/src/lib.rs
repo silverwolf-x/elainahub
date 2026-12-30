@@ -3,6 +3,7 @@
 //!
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
 use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
 
 mod cache_marks;
 mod carry;
@@ -604,7 +605,9 @@ impl Plugin for Translate {
         if settings.strict {
             refuse_losses(&context.losses)?;
         }
-        out.put(elaina_plugin::op::BYTES, u64::from(auto), text.as_str().into(), elaina_plugin::Str::NONE);
+        let cache = if auto { AUTO_CACHE } else { 0 };
+        let search = if request.search.is_some() { NO_REPLAY } else { 0 };
+        out.put(elaina_plugin::op::BYTES, cache | search, text.as_str().into(), elaina_plugin::Str::NONE);
         let Context { model, vendor, mut losses, sent, .. } = context;
         if let Some(word) = sent {
             out.effort(word);

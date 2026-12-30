@@ -60,7 +60,7 @@
 | GLM、豆包的用户标识 | 少于 6 个字符不发，超过 128 换成会话编号或哈希 | 只读过代码 | #154，chat.rs |
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
 | 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
-| 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
+| 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数。包含已发送的跨协议付费搜索工具时停止重试 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
 | 联网搜索的转换 | 跨协议仅转换本轮声明并允许的搜索。禁用工具、点名普通函数或从允许列表排除搜索时省略搜索。Responses 可以和普通函数并列声明。按已选渠道、协议、端点前缀及最终上游模型查能力，区分支持、明确不支持和未知。Messages 读取同前缀模型列表的公开声明，也可按渠道配置实测结果。`claude_search`（Messages）和 `paid_search`（Responses、Gemini）默认关闭。缺能力、缺许可或无法保留工具选择及限制时按 R14 换候选，耗尽后返回原因。Messages 的 `max_uses` 与官方 API Key Responses 的 `max_tool_calls` 保留正整数上限。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[渠道配置](docs/architecture.md#12-协议转换)、[Messages 模型搜索能力](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/server_tools_capability.py) |
 
 ## 3. 回复怎么转
@@ -110,6 +110,7 @@
 |---|---|---|---|
 | 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
 | 结果不明时重放 | 默认关闭，结果不明直接报错，开启后整个请求最多再发一次，可能重复扣费。建连失败和确认零写入的复用连接故障不消耗重放次数。提交后停止 | 源码核对 | routing/rules.rs R10–16、forward/upstream.rs Writes、forward/proxy.rs fail |
+| 跨协议付费联网搜索 | 转换器实际写入搜索工具时标记请求。发送前的 R14、建连失败和确认零写入仍可换路或重连。可能已发送后保留本次回复或错误，HTTP 状态、空回复、首事件超时及 WebSocket 关闭均不触发重发。此类 WebSocket 请求发送全量。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)，convert_open、forward/proxy.rs、forward/upstream.rs Writes |
 | 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
 | 思考签名被拒 | 去掉历史思考在同一账号重试一次 | 已实测（假上游） | #147，src/routing/rules.rs |

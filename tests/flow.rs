@@ -508,6 +508,52 @@ fn failover_stream_usage_and_restart() {
             assert!(got.headers.contains(key), "{key}");
         }
     }
+    #[cfg(feature = "translate")]
+    {
+        let [bad, good] = ["bad", "good"].map(|name| {
+            let prefix = format!("{mock}/{name}/search/v1");
+            let mut one = channel(prefix.clone());
+            one["discovery"]["models"] = json!(["search-origin"]);
+            one["aliases"] = json!({"search-alias": "search-origin"});
+            one["discovery"]["messages_web_search"] = json!({
+                "prefix": if name == "good" { prefix.clone() } else { format!("{prefix}/other") },
+                "models": {"search-origin": true}
+            });
+            api.admin(&gateway, "POST", "/api/upstreams", one)["id"].clone()
+        });
+        api.set(&gateway, "/feature/translate/claude_search", &json!(true));
+        let good_search = format!("/upstream/{good}/web_search");
+        api.set(&gateway, &good_search, &json!({
+            "messages": {"prefix": format!("{mock}/good/search/v1"), "models": {"search-origin": false}}
+        }));
+        let ask = json!({"model": "search-alias", "input": "hi", "stream": true,
+            "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
+        let talk = [headers[0], ("session_id", "search-route")];
+        let before = seen.lock().expect("lock").len();
+        assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 400);
+        assert_eq!(seen.lock().expect("lock").len(), before);
+        // 移除配置的否定后，只有同前缀的发现记录能放行。
+        api.set(&gateway, &good_search, &Value::Null);
+        assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 200);
+        {
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len() - before, 1);
+            assert_eq!(seen[before].path, "/good/search/v1/messages");
+            let body: Value = serde_json::from_str(&seen[before].body).expect("json");
+            assert_eq!(body["model"], "search-origin");
+            assert_eq!(body["tools"][1]["type"], "web_search_20250305");
+        }
+        api.set(&gateway, &format!("/upstream/{bad}/web_search"), &json!({
+            "messages": {"prefix": format!("{mock}/bad/search/v1"), "models": {"search-origin": true}}
+        }));
+        api.set(&gateway, "/server/replay_unknown", &json!(true));
+        let talk = [headers[0], ("session_id", "search-error")];
+        let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
+        assert_eq!(status, 529, "{}", String::from_utf8_lossy(&body));
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 2);
+        assert_eq!(seen[before + 1].path, "/bad/search/v1/messages");
+    }
     // `stream` 排在大段正文后面：网关曾当成非流式回一段 JSON，客户端一直重发，每次都计费。
     let made = api.admin(&gateway, "POST", "/api/upstreams", json!({"preset": "codex", "login": "oauth"}));
     let account = json!({"type": "codex", "access_token": "a", "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"});
