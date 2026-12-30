@@ -202,7 +202,7 @@ export async function reload(y = 0) {
       if (page !== loadedPage) phase.set("failed");
       problem.set(why(error));
     });
-    if (timedOut(error)) list.later();
+    if (timedOut(error)) list.retry();
   } finally {
     if (mine === turn) {
       busy.set(false);
@@ -231,7 +231,7 @@ export async function sum() {
   } catch (error) {
     if (revision !== sumTurn || mine !== filtered()) return;
     totalsProblem.set(why(error));
-    if (timedOut(error)) count.later();
+    if (timedOut(error)) count.retry();
   }
 }
 const timedOut = (error: unknown) => error instanceof Failure && error.code === "timeout";
@@ -255,7 +255,7 @@ const list = paced(async () => {
   } catch (error) {
     if (mine !== turn) return;
     missed(error);
-    if (timedOut(error)) list.later();
+    if (timedOut(error)) list.retry();
   }
 }, 500, 5000);
 const count = paced(async () => { if (route().page === "requests") await sum(); }, 500, 5000);
