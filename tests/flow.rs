@@ -598,42 +598,49 @@ fn failover_stream_usage_and_restart() {
             one["discovery"]["models"] = json!(["search-origin"]);
             one["aliases"] = json!({"search-alias": "search-origin"});
             one["discovery"]["messages_web_search"] = json!({
-                "prefix": if name == "good" { prefix.clone() } else { format!("{prefix}/other") },
+                "prefix": prefix,
                 "models": {"search-origin": true}
             });
             api.admin(&gateway, "POST", "/api/upstreams", one)["id"].clone()
         });
         api.set(&gateway, "/feature/translate/claude_search", &json!(true));
+        api.set(&gateway, &format!("/upstream/{bad}/enabled"), &json!(false));
         let good_search = format!("/upstream/{good}/web_search");
         api.set(&gateway, &good_search, &json!({
             "messages": {"prefix": format!("{mock}/good/search/v1"), "models": {"search-origin": false}}
         }));
-        let ask = json!({"model": "search-alias", "input": "hi", "stream": true,
+        let mut ask = json!({"model": "search-alias", "input": "hi", "stream": true, "tool_choice": {"type": "web_search"},
             "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
         let talk = [headers[0], ("session_id", "search-route")];
         let before = seen.lock().expect("lock").len();
         assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 400);
         assert_eq!(seen.lock().expect("lock").len(), before);
-        // 移除配置的否定后，只有同前缀的发现记录能放行。
-        api.set(&gateway, &good_search, &Value::Null);
+        // 没说必须搜，去掉搜索照发。
+        ask["tool_choice"] = json!("auto");
+        assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 200);
+        // 别的前缀的否定不算数，同前缀的发现记录放行。
+        api.set(&gateway, &good_search, &json!({
+            "messages": {"prefix": format!("{mock}/good/search/v1/other"), "models": {"search-origin": false}}
+        }));
         assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 200);
         {
             let seen = seen.lock().expect("lock");
-            assert_eq!(seen.len() - before, 1);
-            assert_eq!(seen[before].path, "/good/search/v1/messages");
-            let body: Value = serde_json::from_str(&seen[before].body).expect("json");
-            assert_eq!(body["model"], "search-origin");
-            assert_eq!(body["tools"][1]["type"], "web_search_20250305");
+            assert_eq!(seen.len() - before, 2);
+            for (got, search) in seen[before..].iter().zip([Value::Null, json!("web_search_20250305")]) {
+                assert_eq!(got.path, "/good/search/v1/messages");
+                let body: Value = serde_json::from_str(&got.body).expect("json");
+                assert_eq!(body["model"], "search-origin");
+                assert_eq!(body["tools"][0]["name"], "run");
+                assert_eq!(body["tools"][1]["type"], search);
+            }
         }
-        api.set(&gateway, &format!("/upstream/{bad}/web_search"), &json!({
-            "messages": {"prefix": format!("{mock}/bad/search/v1"), "models": {"search-origin": true}}
-        }));
+        api.set(&gateway, &format!("/upstream/{bad}/enabled"), &json!(true));
         let talk = [headers[0], ("session_id", "search-error")];
         let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
         assert_eq!(status, 529, "{}", String::from_utf8_lossy(&body));
         let seen = seen.lock().expect("lock");
-        assert_eq!(seen.len() - before, 2);
-        assert_eq!(seen[before + 1].path, "/bad/search/v1/messages");
+        assert_eq!(seen.len() - before, 3);
+        assert_eq!(seen[before + 2].path, "/bad/search/v1/messages");
     }
     // `stream` 排在大段正文后面：网关曾当成非流式回一段 JSON，客户端一直重发，每次都计费。
     let made = api.admin(&gateway, "POST", "/api/upstreams", json!({"preset": "codex", "login": "oauth"}));
