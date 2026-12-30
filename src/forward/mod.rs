@@ -4,6 +4,7 @@ pub(crate) mod compact;
 pub(crate) mod outgoing;
 pub(crate) mod privacy;
 pub mod proxy;
+pub(crate) mod references;
 pub(crate) mod relay;
 pub mod scan;
 pub mod tap;

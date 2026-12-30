@@ -12,7 +12,8 @@ use elaina_plugin::{agent, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+    LOCATION, RETRY_AFTER,
 };
 use hyper_util::client::legacy::connect::capture_connection;
 use hyper::http::response::Parts;
@@ -29,6 +30,7 @@ use crate::forward::outgoing::{
     wire_headers,
 };
 use crate::forward::privacy::{self, BodyCache, MessagesPrivacy};
+use crate::forward::references::{self, Bound, Kind};
 use crate::forward::relay::{self, Answer, Convert, Log, Pipe, Relay, Source};
 use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
@@ -61,7 +63,7 @@ async fn before<T>(end: Option<Instant>, work: impl Future<Output = T>) -> Resul
 /// DeepSeek 忙时先回 200，之后只发 `: keep-alive` 排队。首条完整注释后满这么久就提交，
 /// 客户端先拿到回复头和保活。取 60 秒：在此之前上游失败仍由网关换账号，又远小于客户端 300 秒的空闲超时。
 const QUEUE_COMMIT: Duration = Duration::from_secs(60);
-/// 非流式正文收到这么多还没完，就不再等，直接提交。
+/// 完整回复的缓冲上限。可以直通的回复到这个大小就提交。
 const MAX_WHOLE: usize = 32 * 1024 * 1024;
 /// 上游错误正文读这么多就够判定了，剩下的边收边交给客户端。
 const MAX_ERROR_BODY: usize = 64 * 1024;
@@ -70,6 +72,7 @@ const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
 /// 跨请求共用的转发状态。
 pub(crate) struct Engine {
     pub(crate) app: Arc<App>,
+    pub(crate) references: Arc<references::References>,
     stopped: tokio::sync::watch::Receiver<bool>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
@@ -77,7 +80,7 @@ pub(crate) struct Engine {
 
 impl Engine {
     pub(crate) fn new(app: Arc<App>, stopped: tokio::sync::watch::Receiver<bool>) -> Engine {
-        Engine { app, stopped, no_compact: Mutex::default() }
+        Engine { app, stopped, references: Arc::default(), no_compact: Mutex::default() }
     }
 }
 
@@ -176,7 +179,8 @@ pub(crate) async fn forward(
     let (upload, received) = tokio::select! {
         biased;
         _ = stop.changed() => return shutting_down(log),
-        result = Upload::read(body, Scan::new(protocol == Protocol::Gemini), &snapshot.config, &mut left) => result,
+        result = Upload::read(body, Scan::new(protocol == Protocol::Gemini).with_references(protocol),
+            &snapshot.config, &mut left) => result,
     };
     clock.resume();
     let upload = Arc::new(upload);
@@ -206,6 +210,32 @@ pub(crate) async fn forward(
         };
         return reject(log, StatusCode::FORBIDDEN, message);
     }
+    let req = &log.record().req;
+    let mut ids = upload.scan.references().to_vec();
+    if protocol == Protocol::Responses
+        && let Some(tail) = req.path.strip_prefix("/responses/")
+        && tail != "compact"
+    {
+        let part = tail.split('/').next().unwrap_or_default();
+        let id = match percent_encoding::percent_decode_str(part).decode_utf8() {
+            Ok(id) if !id.is_empty() && id.len() <= references::MAX_ID_BYTES && !id.contains('/') => id,
+            _ => return missing_reference(log, Kind::Response),
+        };
+        ids.insert(0, (Kind::Response, id.as_ref().into()));
+    }
+    if ids.len() > references::MAX_IDS {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("attempt.bad_reference"));
+    }
+    let scope = (!ids.is_empty() || req.path == "/responses").then(|| crate::sha256(&client.key));
+    let mut bound = if let Some(scope) = scope.filter(|_| !ids.is_empty()) {
+        match engine.references.resolve(scope, &ids) {
+            Ok(bound) => bound,
+            Err(kind) => return missing_reference(log, kind),
+        }
+    } else {
+        None
+    };
+    let reference = ids.iter().map(|(kind, _)| *kind).min();
     let offers = |name: &str| found.is_none() || snapshot.routes.find(protocol, name).is_some();
     if let Some(reply) = plugins.request(&mut log.record().req, &offers) {
         let response = crate::server::plugin_reply(reply);
@@ -225,6 +255,9 @@ pub(crate) async fn forward(
         None => return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field")),
     };
     let Some(route) = route else {
+        if let Some(kind) = bound.as_ref().map(|bound| bound.kind).or(reference) {
+            return missing_reference(log, kind);
+        }
         let message = if snapshot.routes.is_off(&req.model) {
             Said::new("error.model_off").with("model", req.model.as_str())
         } else if only_off(&snapshot, &req.model) {
@@ -236,9 +269,30 @@ pub(crate) async fn forward(
         };
         return reject(log, StatusCode::NOT_FOUND, message);
     };
+    if let Some(kind) = reference {
+        let selected = match bound {
+            Some(bound) => bound,
+            None => {
+                let Some(owner) = route.sole_reference_owner(req) else {
+                    if kind == Kind::Response {
+                        return missing_reference(log, kind);
+                    }
+                    return unavailable_reference(log, kind, "attempt.reference_account_unknown");
+                };
+                Bound { owner, kind, until: None }
+            }
+        };
+        if kind == Kind::Response
+            && (selected.until.is_none() || selected.kind != Kind::Response)
+            && selected.owner.codex_login()
+        {
+            return missing_reference(log, kind);
+        }
+        bound = Some(Bound { kind, ..selected });
+    }
     let generates = generates(&req.path);
     let mut queue = Queue::default();
-    if req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
+    if bound.is_none() && req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
         && !(generates && plugins.body_enabled())
         && !req.headers.contains_key(hyper::header::UPGRADE)
         && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"))
@@ -267,6 +321,8 @@ pub(crate) async fn forward(
         query,
         login,
         found,
+        scope,
+        bound,
         generates,
         log,
         clock,
@@ -409,8 +465,16 @@ fn refused(
     response
 }
 
-/// OpenAI 的写法：客户端认这个 `code`，收到后去掉 `previous_response_id` 重发全部内容。
-fn no_continuation(log: Log) -> Response<Body> {
+fn unavailable_reference(log: Log, kind: Kind, reason: &'static str) -> Response<Body> {
+    let field = if kind == Kind::File { "file_id" } else { "cachedContent" };
+    reject(log, StatusCode::BAD_REQUEST, Said::new(reason).with("field", field))
+}
+
+/// OpenAI 客户端看到这个 code 后会重发完整历史。
+fn missing_reference(log: Log, kind: Kind) -> Response<Body> {
+    if kind != Kind::Response {
+        return unavailable_reference(log, kind, "attempt.reference_unavailable");
+    }
     let say = Said::new("attempt.no_continuation");
     if log.early { return reject(log, StatusCode::BAD_REQUEST, say) }
     let message = say.text(&log.language());
@@ -459,8 +523,7 @@ enum Step {
     Reject(StatusCode, Said),
     /// 客户端走了。
     Gone,
-    /// 续接上一次回复的请求没法走 HTTP。
-    NoContinuation,
+    MissingReference(Kind),
 }
 
 /// 这一次发不出去。
@@ -477,7 +540,8 @@ enum Sent {
     /// 还没发，走 HTTP。
     Http(Request<SendBody>),
     Answered(Response<Incoming>),
-    Socket(Box<Parts>, Box<ws::Live>),
+    Socket(Box<Parts>, Box<ws::Live>, Option<ws::Binding>),
+    NoContinuation,
 }
 
 enum Held {
@@ -513,6 +577,8 @@ struct Flow {
     login: Login,
     /// 客户端写的模型名，和它在正文（Gemini 是路径）里的位置。
     found: Option<(String, Range<usize>)>,
+    scope: Option<references::Scope>,
+    bound: Option<Bound>,
     generates: bool,
     log: Log,
     clock: Clock,
@@ -587,22 +653,32 @@ impl Flow {
         let mut same: Option<(Pick, &'static str)> = None;
         let mut until = 0;
         while self.snapshot.config.max_tries == 0 || self.sent < self.snapshot.config.max_tries {
+            let expiry = self.bound.as_ref().and_then(|bound| bound.until.map(|until| (until, bound.kind)));
             let (pick, why) = match same.take() {
                 Some(again) => again,
-                None => match self.choose(route).await {
-                    None => return self.queued(),
-                    Some(Ok(pick)) => {
-                        let why = pick.why;
-                        (pick, why)
-                    }
-                    Some(Err(earliest)) => {
-                        if self.engine.stopped.has_changed().unwrap_or(true) {
-                            return shutting_down(self.log);
+                None => {
+                    let selected = match expiry {
+                        Some((until, kind)) => match before(Some(until), self.choose(route)).await {
+                            Ok(result) => result,
+                            Err(_) => return missing_reference(self.log, kind),
+                        },
+                        None => self.choose(route).await,
+                    };
+                    match selected {
+                        None => return self.queued(),
+                        Some(Ok(pick)) => {
+                            let why = pick.why;
+                            (pick, why)
                         }
-                        until = earliest;
-                        break;
+                        Some(Err(earliest)) => {
+                            if self.engine.stopped.has_changed().unwrap_or(true) {
+                                return shutting_down(self.log);
+                            }
+                            until = earliest;
+                            break;
+                        }
                     }
-                },
+                }
             };
             let step = if self.log.early {
                 let mut stopped = self.engine.stopped.clone();
@@ -625,7 +701,7 @@ impl Flow {
                 Step::Deliver(answer, outcome) => return self.deliver(*answer, outcome),
                 Step::Reject(status, message) => return reject(self.log, status, message),
                 Step::Gone => return Response::new(Body::empty()),
-                Step::NoContinuation => return no_continuation(self.log),
+                Step::MissingReference(kind) => return missing_reference(self.log, kind),
             }
         }
         self.give_up(route, until)
@@ -640,7 +716,8 @@ impl Flow {
         self.clock.pause();
         let RequestRecord { req, skipped, .. } = self.log.record();
         let mut stop = self.engine.stopped.clone();
-        let picking = route.pick(req, &self.tried, &self.snapshot.plugins, skipped, self.left, &mut self.queue);
+        let owner = self.bound.as_ref().map(|bound| &bound.owner);
+        let picking = route.pick(req, &self.tried, owner, &self.snapshot.plugins, skipped, self.left, &mut self.queue);
         let picked = tokio::select! {
             biased;
             _ = stop.changed() => Some(Err(0)),
@@ -658,6 +735,11 @@ impl Flow {
         self.no_replay = false;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
+        if let Some(bound) = &self.bound
+            && !bound.accepts(&account)
+        {
+            return Step::MissingReference(bound.kind);
+        }
         let target = pick.protocol;
         let cloud_error = if target != Protocol::Chat
             && let Some(cloud) = Cloud::of(&channel.preset)
@@ -818,16 +900,29 @@ impl Flow {
                 auth.apply(target, &mut headers);
             }
             Err(e) => {
+                if let Some(bound) = &self.bound {
+                    self.log.end(outcome::ERROR, 31);
+                    return Step::MissingReference(bound.kind);
+                }
                 // 号池自己记着这个账号为什么取不到凭据，这里只换人。
                 self.lost = Some((StatusCode::BAD_GATEWAY, e.into()));
                 return self.end(outcome::ERROR, 31).err().unwrap_or(Step::Next);
             }
+        }
+        if let Some(bound) = &self.bound
+            && !bound.accepts(&account)
+        {
+            self.log.end(outcome::ERROR, 1);
+            return Step::MissingReference(bound.kind);
         }
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
         }
         let removed = privacy::headers(&mut headers);
         self.log.this().losses.extend(removed);
+        if target == Protocol::Responses && self.protocol == Protocol::Responses && path == "/responses" {
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
         let request = upstream_uri(&url, why == REPLAY, &mut headers).map(|uri| {
@@ -847,15 +942,14 @@ impl Flow {
             && target == Protocol::Responses
             && Cloud::of(&channel.preset).is_none()
             && !self.rewritten
+            && self.bound.as_ref().is_none_or(|bound| bound.kind != Kind::Response || bound.owner.socket.is_some())
             && self.log.record().req.operation == operation::GENERATE
             && self.log.compacts().is_none()
             && (self.streaming() || self.collect);
         // Codex 登录账号的 HTTP 接口不认 `previous_response_id`。AxonHub 走 HTTP 时直接删掉；我们不删，
         // 客户端可能只发了新增内容，删了会答非所问还照样扣费，回错误让它重发全量。
-        let continues = account.kind == AccountKind::Codex
-            && target == Protocol::Responses
-            && self.log.record().req.operation == operation::GENERATE
-            && self.upload.scan.continues();
+        let needs_socket = self.bound.as_ref().is_some_and(|bound| bound.owner.socket.is_some()
+            || bound.kind == Kind::Response && account.kind == AccountKind::Codex);
         let sent = match ready {
             Err(message) => Err((Lost::Connect, message)),
             Ok((client, request)) => {
@@ -867,11 +961,7 @@ impl Flow {
                 } else {
                     Ok(Sent::Http(request))
                 } {
-                    Ok(Sent::Http(_)) if continues => {
-                        self.clock.resume();
-                        self.log.end(outcome::ERROR, 1);
-                        return Step::NoContinuation;
-                    }
+                    Ok(Sent::Http(_)) if needs_socket => Ok(Sent::NoContinuation),
                     Ok(Sent::Http(request)) => self.response(&client, request).await.map(Sent::Answered),
                     other => other,
                 };
@@ -879,18 +969,22 @@ impl Flow {
                 sent
             }
         };
-        let (head, source) = match sent {
-            Ok(Sent::Socket(head, live)) => (*head, Source::Socket(live)),
+        let (head, source, binding) = match sent {
+            Ok(Sent::Socket(head, live, binding)) => (*head, Source::Socket(live), binding),
             Ok(Sent::Answered(response)) => {
                 let (head, body) = response.into_parts();
-                (head, Source::Http(body))
+                (head, Source::Http(body), None)
             }
             Ok(Sent::Http(_)) => unreachable!("sent above"),
+            Ok(Sent::NoContinuation) => {
+                self.log.end(outcome::ERROR, 1);
+                return Step::MissingReference(Kind::Response);
+            }
             Err((lost, message)) => {
                 return self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await;
             }
         };
-        self.receive(head, source, pipe).await
+        self.receive(head, source, pipe, binding).await
     }
 
     /// 握手失败或能确认未执行时才退回 HTTP。时间和空间 O(请求体 + 首条消息)。
@@ -925,11 +1019,15 @@ impl Flow {
             }
         };
         let req = &self.log.record().req;
-        let session = req.facts.session;
+        let required = self.bound.as_ref().and_then(|bound| bound.owner.socket);
+        let session = required.map_or_else(|| {
+            if req.facts.session == 0 && self.scope.is_some() { req.id } else { req.facts.session }
+        }, |bound| bound.session);
         // 每轮都变的头不进键，否则永远复用不上。换凭据、改代理会换键，旧连接空闲到期关掉。
         let key = (session != 0).then(|| {
             let mut hasher = DefaultHasher::new();
             (url, proxy, &*req.client, session).hash(&mut hasher);
+            self.scope.hash(&mut hasher);
             let names = [
                 "authorization",
                 "chatgpt-account-id",
@@ -945,7 +1043,13 @@ impl Flow {
             (account, hasher.finish())
         });
         // 101 的头属于整条连接，复用时是旧的，不带。
-        let mut idle = key.and_then(|key| pool.take(key));
+        if required.is_some_and(|bound| Some(bound.key) != key) {
+            return Ok(Sent::NoContinuation);
+        }
+        let mut idle = key.and_then(|key| pool.take(key, required.map(|bound| bound.id)));
+        if required.is_some() && idle.is_none() {
+            return Ok(Sent::NoContinuation);
+        }
         // 上游说找不到要续的回复时，只用全量再发一次。
         let mut resend = false;
         let (mut headers, live) = loop {
@@ -988,6 +1092,9 @@ impl Flow {
                 // 旧连接已经坏了，什么都没写，换新连接发一次。
                 Ok(false) => {
                     self.log.this().head_send = HeaderSend::NotSent;
+                    if required.is_some() {
+                        return Ok(Sent::NoContinuation);
+                    }
                     if reused {
                         continue;
                     }
@@ -1004,7 +1111,7 @@ impl Flow {
             this.upstream_ws = true;
             this.ws_conn = live.id();
             // 等第一条消息的期限和 `hold` 等首个事件的一样。
-            let got = before(end, live.first(delta)).await;
+            let got = before(end, live.first()).await;
             match got {
                 Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
                 Ok(Err(e)) => {
@@ -1021,7 +1128,10 @@ impl Flow {
                     return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
                 }
                 // 这条连接不再用，下一轮开新的，自然是全量。
-                Ok(Ok(None)) if delta && live.lost() => {
+                Ok(Ok(None)) if (required.is_some() || delta) && live.lost() => {
+                    if required.is_some() {
+                        return Ok(Sent::NoContinuation);
+                    }
                     self.log.this().head_send = HeaderSend::NotSent;
                     resend = true;
                 }
@@ -1034,7 +1144,8 @@ impl Flow {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         let mut head = Response::new(()).into_parts().0;
         head.headers = headers;
-        Ok(Sent::Socket(Box::new(head), Box::new(live)))
+        let binding = key.map(|key| ws::Binding { key, id: live.id(), session });
+        Ok(Sent::Socket(Box::new(head), Box::new(live), binding))
     }
 
     /// 放弃 WebSocket 改走 HTTP，记下原因，冷却一会儿。
@@ -1113,7 +1224,7 @@ impl Flow {
         }
     }
 
-    async fn receive(&mut self, mut head: Parts, source: Source, pipe: Pipe) -> Step {
+    async fn receive(&mut self, mut head: Parts, source: Source, pipe: Pipe, binding: Option<ws::Binding>) -> Step {
         let status = head.status.as_u16();
         let this = self.log.this();
         this.status = status;
@@ -1149,6 +1260,9 @@ impl Flow {
             return self.fail(seen, Some(answer), message).await;
         }
 
+        if let Some(scope) = self.scope {
+            answer.publish = self.log.publisher(self.engine.references.clone(), scope, binding);
+        }
         self.clock.pause();
         let held = self.hold(&mut answer).await;
         self.clock.resume();
@@ -1176,6 +1290,7 @@ impl Flow {
                 if let Err(message) = answer.convert_body() {
                     return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
                 }
+                answer.publish_body();
                 self.log.this().losses.extend(answer.take_losses());
                 self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
             }
@@ -1192,14 +1307,19 @@ impl Flow {
                     self.log.keep(tap.into_events());
                 }
                 answer.source = None;
+                if let Err(message) = ended {
+                    self.log.end(outcome::ERROR, 1);
+                    return Step::Reject(StatusCode::BAD_GATEWAY, message);
+                }
+                let retry = self.snapshot.config.retry_empty && self.bound.is_none()
+                    && !self.log.this().upstream_ws && !self.no_replay;
+                if !retry && !answer.sse {
+                    answer.publish_body();
+                }
                 if let Err(step) = self.end(outcome::EMPTY, 0) {
                     return step;
                 }
-                if let Err(message) = ended {
-                    self.lost = Some((StatusCode::BAD_GATEWAY, message));
-                    return Step::Stop;
-                }
-                if self.snapshot.config.retry_empty && !self.no_replay {
+                if retry {
                     self.log.this().rule = classify(&Seen { lost: Some(Lost::Empty), ..self.seen() }).rule;
                     self.empty = Some(answer);
                     return Step::Next;
@@ -1239,14 +1359,23 @@ impl Flow {
     /// 扣住响应，直到能判定提交还是换人。
     async fn hold(&mut self, answer: &mut Answer) -> Held {
         let header = |name: HeaderName| answer.head.headers.get(name).map(HeaderValue::as_bytes);
+        let compacting = self.rewritten || self.log.compacts() == Some(CompactKind::Remote);
         if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
-                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect => Held::Commit,
+                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect
+                    && (!compacting || answer.publish.is_none()) =>
+                {
+                    if let Some(publish) = answer.publish.take() {
+                        publish.warn(Said::new("attempt.reply_compressed"));
+                    }
+                    Held::Commit
+                }
                 _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed")),
             };
         }
         let target = self.log.this().protocol;
+        let explicit_end = matches!(target, Protocol::Messages | Protocol::Responses);
         if header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream")) {
             self.open_stream(answer, target);
         }
@@ -1254,6 +1383,7 @@ impl Flow {
         if answer.sse && matches!(answer.pipe, Pipe::Convert(_)) && !self.streaming() {
             self.collect = true;
         }
+        let needs_whole = self.collect || compacting;
         let mut heard = None;
         let mut total = 0;
         let mut waiting = None;
@@ -1304,7 +1434,7 @@ impl Flow {
                         Err(message) => return Held::Lost(Lost::Undecodable, message),
                     }
                     let tap = answer.tap.as_ref();
-                    if tap.is_some_and(Tap::finished) {
+                    if tap.is_some_and(|tap| tap.ended() || !explicit_end && tap.finished()) {
                         return Held::Empty;
                     }
                     let lost = if heard.is_some() { Lost::Preamble } else { Lost::Timeout };
@@ -1345,6 +1475,14 @@ impl Flow {
                 waiting = None;
             }
             total += chunk.len();
+            if total > MAX_WHOLE {
+                if needs_whole || !answer.sse && matches!(answer.pipe, Pipe::Convert(_)) {
+                    return Held::Lost(Lost::Undecodable, Said::new("attempt.whole_reply_large"));
+                }
+                if !answer.sse && let Some(publish) = answer.publish.take() {
+                    publish.warn(Said::new("attempt.whole_reply_large"));
+                }
+            }
             if answer.sse {
                 if let Err(message) = answer.feed(chunk, &mut self.log) {
                     return Held::Lost(Lost::Undecodable, message);
@@ -1356,7 +1494,7 @@ impl Flow {
                 self.log.first_content();
                 answer.ready.push_back(chunk);
             }
-            if total > MAX_WHOLE && matches!(answer.pipe, Pipe::Direct) && !self.rewritten && !self.collect {
+            if total > MAX_WHOLE && matches!(answer.pipe, Pipe::Direct) {
                 if !answer.sse {
                     self.engine.app.notices.raise("warn", "usage_unknown", Said::new("notice.usage_unknown"));
                 }
@@ -1495,6 +1633,8 @@ impl Flow {
             decision.next = Next::Stop;
             self.empty = None;
             self.error = None;
+        } else if self.bound.is_some() || self.log.this().upstream_ws {
+            decision.next = Next::Stop;
         } else if decision.next == Next::UnknownOnce && self.unknown {
             self.empty = None;
             self.error = None;
@@ -1822,6 +1962,9 @@ impl Flow {
         }
         if let Some((status, message)) = self.lost.take() {
             return reject(self.log, status, message);
+        }
+        if let Some(bound) = self.bound {
+            return missing_reference(self.log, bound.kind);
         }
         let RequestRecord { req, skipped, .. } = self.log.record();
         let status = route.refusal(req, &self.snapshot.plugins, now);
