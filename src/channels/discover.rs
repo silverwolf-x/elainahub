@@ -32,6 +32,7 @@ mod embedded {
 #[serde(rename_all = "kebab-case")]
 pub enum AuthHeader {
     Bearer,
+    Bedrock,
     XApiKey,
     XGoogApiKey,
 }
@@ -462,7 +463,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     let mantle = preset.is_some_and(|p| p.id == "bedrock");
     let official = preset.filter(|p| !matches!(p.prefix(Protocol::Chat), "" | "off"));
     let v1 = official.map_or_else(|| format!("{base}/v1/models"), |p| format!("{}/models", p.prefix(Protocol::Chat)));
-    let list_protocol = if official.is_some_and(|p| p.auth_header == Some(AuthHeader::Bearer)) {
+    let list_protocol = if official.is_some_and(|p| matches!(p.auth_header, Some(AuthHeader::Bearer | AuthHeader::Bedrock))) {
         Protocol::Chat
     } else {
         Protocol::Messages

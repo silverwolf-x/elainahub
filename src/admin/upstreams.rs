@@ -174,12 +174,12 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
         return Err(Failure::bad(Said::new("error.login_unsupported").with("name", name)));
     }
     check_keys(&login, &fields)?;
-    let explicit_cloud_chat = Cloud::of(&id).is_some()
-        && fields.get("endpoints").and_then(|value| value.get("chat"))
-            .and_then(Value::as_str).is_some_and(|url| url != "off");
+    let explicit_cloud_endpoint = Cloud::of(&id).is_some()
+        && fields.get("endpoints").and_then(Value::as_object)
+            .is_some_and(|ends| ends.values().any(|value| value.as_str().is_some_and(|url| url != "off")));
     fields.insert("channel".into(), id.as_str().into());
     fields.entry("name").or_insert_with(|| name.into());
-    if !explicit_cloud_chat {
+    if !explicit_cloud_endpoint {
         fields.entry("base_url").or_insert_with(|| preset.base_url.as_str().into());
     }
     let mut made = add(app, fields)?;

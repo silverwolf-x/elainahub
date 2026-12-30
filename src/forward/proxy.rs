@@ -20,6 +20,7 @@ use memchr::memmem;
 use tokio::time::{Instant, timeout_at};
 
 use crate::accounts::client_login::Login;
+use crate::channels::cloud::{Cloud, NativeRequest};
 use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
 use crate::forward::outgoing::{
@@ -268,6 +269,7 @@ pub(crate) async fn forward(
         auto_cache: false,
         padded_for: None,
         sealed: false,
+        cloud_body: None,
         rewritten: false,
         collect: false,
         missing: None,
@@ -503,6 +505,7 @@ struct Flow {
     padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
     sealed: bool,
+    cloud_body: Option<Result<NativeRequest, &'static str>>,
     /// 这一次把旧写法的压缩请求改成了新写法。
     rewritten: bool,
     /// 客户端要整段回复，这一次却只能向上游要流，收完再合成。
@@ -617,6 +620,22 @@ impl Flow {
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         let target = pick.protocol;
+        if target != Protocol::Chat
+            && let Some(cloud) = Cloud::of(&channel.preset)
+        {
+            if self.method != Method::POST {
+                return Step::Reject(StatusCode::METHOD_NOT_ALLOWED, Said::new("attempt.cloud_native_operation"));
+            }
+            let upload = &self.upload;
+            let body = self.cloud_body.get_or_insert_with(|| NativeRequest::read(target, &upload.whole()));
+            let checked = match body {
+                Ok(body) => body.check(cloud, target),
+                Err(why) => Err(*why),
+            };
+            if let Err(why) = checked {
+                return Step::Reject(StatusCode::BAD_REQUEST, Said::new(why));
+            }
+        }
         let started_ms = now_ms();
         let first = *self.first.get_or_insert(account.id);
         // 同协议的 Codex 客户端本来就合要求，不为它读整个正文。
@@ -734,6 +753,7 @@ impl Flow {
         let ready = app.upstreams.for_account(&channel, &account, &self.snapshot.config.proxy).and_then(|client| Ok((client, request?)));
         let socket = channel.websocket
             && target == Protocol::Responses
+            && Cloud::of(&channel.preset).is_none()
             && !self.rewritten
             && self.log.record().req.operation == operation::GENERATE
             && self.log.compacts().is_none()

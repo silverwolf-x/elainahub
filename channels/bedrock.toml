@@ -3,7 +3,7 @@ id = "bedrock"
 name = "Amazon Bedrock (Mantle)"
 base_url = "https://bedrock-mantle.us-east-1.api.aws"
 hosts = ["bedrock-mantle.us-east-1.api.aws"]
-auth_header = "bearer"
+auth_header = "bedrock"
 
 [endpoints]
 chat = "https://bedrock-mantle.us-east-1.api.aws/v1"
