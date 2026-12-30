@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { untracked, View, windowSize } from "nsh";
+import { View, windowSize } from "nsh";
 import { inputOf, paceOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, protocolTone, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
@@ -34,8 +34,10 @@ export function Status(props: { row: Row }) {
   const look = () => ({ ...RESULT[props.row.result], text: code() ? String(code()) : RESULT[props.row.result].text, ...(code() >= 400 ? { tone: T.level.status(code()) as Tone } : {}) });
   const kind = () => (code() ? "status" : "result");
   const value = () => (code() ? String(code()) : props.row.result);
+  const ended = () => props.row.awaiting_record;
+  const liveText = () => t(ended() ? "requests.awaiting_record" : props.row.stream && props.row.ttft_ms != null ? "requests.outputting" : "requests.running");
   return (
-    <If when={!props.row.flying} else={<Mini icon="spin" tone="blue" text={t("requests.running")} tip={t("requests.running")} />}>
+    <If when={!props.row.flying} else={<Mini shrink icon={ended() ? "duration" : "spin"} tone={ended() ? "muted" : "blue"} text={liveText()} tip={`${liveText()} · ${t(props.row.stream ? "ui.stream" : "ui.sync")}`} />}>
       <View class="shrink-0"><Tap label={only(kind(), value(), look().text)} onPress={() => { opened.set(null); toggle(kind(), value()); }}><Icon name={look().icon} size="sm" tone={look().tone} /><Label size="xs" tone={look().tone} text={look().text} /></Tap></View>
     </If>
   );
@@ -93,15 +95,13 @@ const channelOf = (row: Row) => row.channel || t("requests.no_channel");
 const wire = (id: Row["protocol"], ws: boolean): PillSpec & { tip: string } => ({ ...protocolPill(id), tone: protocolTone(id, ws), tip: [protocolPill(id).tip, ws && t("ui.over_ws")].filter(Boolean).join("\n") });
 const direct = (row: Row) => wire(row.protocol, row.upstream_ws && !converted(row));
 
-/** 会话列默认显不显示：默认的列 938、它 52、侧栏和边 242，加起来放得下就显示。只在打开网页时按窗口宽算一次，拖窗口不变；用户自己开关过的以列设置为准。 */
-const roomy = untracked(windowSize).width >= 1232;
 /** 一列只放一件事，列名就是它的名字；相关的小字在第二行。平常宽度加起来 938 以内（会话另算），窗口 1180 宽时不用横着滚，中英文都是。改宽度前先加一遍。 */
 export const columns: Column<Row>[] = [
   { key: "time", get title() { return t("requests.time"); }, get width() { return T.wide(100, 104); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
       <View class="flex-row items-center gap-1.5"><Status row={row()} /><Tries row={row()} /></View>
     ) },
-  { key: "session", get title() { return t("requests.session"); }, width: 52, hidden: !roomy, hint: (row) => (row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id")),
+  { key: "session", get title() { return t("requests.session"); }, width: 52, get hidden() { return windowSize().width < 1232; }, hint: (row) => (row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id")),
     press: (row) => (row.session ? toggle("session", row.session) : open(row.id)),
     cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} /> },
   { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(95, 100); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),

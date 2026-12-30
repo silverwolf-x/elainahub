@@ -8,7 +8,7 @@ import { Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterT
 import { Cached, card, columns, RESULT, short } from "./requests/cells";
 import { CostBreakdown, COST_FILTERS, costName } from "./requests/Cost";
 import { Detail } from "./requests/Detail";
-import { active, all, at, auto, busy, change, clear, custom, filtered, inside, jump, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, refreshCosts, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, totals, turnTo, waiting } from "./requests/state";
+import { active, all, at, auto, busy, change, clear, custom, filtered, inside, jump, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, refreshCosts, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, totals, totalsProblem, turnTo, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
@@ -84,6 +84,7 @@ function Tally() {
   return (
     <View role="group" accessibilityLabel={t("requests.filtered_sum")} class="flex-row flex-wrap items-center gap-x-5">
       <Label size="xs" strong text={t("requests.filtered_sum")} />
+      <If when={totalsProblem()}>{(error) => <StateMark icon="warn" tone="yellow" text={t(totals() ? "requests.totals_stale" : "requests.totals_failed")} tip={error()} />}</If>
       <Figure name={t("nav.requests")} value={totals() && T.count(totals()!.count)}>
         <If when={totals()?.failed}>{(n) => <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(n())} tip={t("common.failed_n", { n: n() })} /></Tap>}</If>
       </Figure>
@@ -193,6 +194,7 @@ export function Requests() {
       <If when={tight() ? stretch() : ""}>{(text) => <Label size="xs" tone="muted" text={text()} />}</If>
       <Filters />
       <Tally />
+      <If when={problem()}>{(error) => <StateMark icon="warn" tone="yellow" text={t("requests.load_failed")} tip={error()} />}</If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
         <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>

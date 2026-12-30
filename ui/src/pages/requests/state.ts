@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal, Storage } from "nsh";
-import { getTotals, listen, listRequests, online, type RequestQuery, type RequestSort, type Row, type Totals, why } from "../../api";
+import { Failure, getTotals, listen, listRequests, online, readRequestLog, type RequestQuery, type RequestSort, type Row, type Totals, why } from "../../api";
 import { paced } from "../../pace";
 import { route, setQuery } from "../../shell/routes";
 import { type Range, span } from "../../span";
@@ -55,6 +55,7 @@ export const pages = () => Math.max(1, Math.ceil((totals()?.count ?? 0) / size()
 
 export const all = signal<Row[]>([]);
 export const totals = signal<Totals | null>(null);
+export const totalsProblem = signal("");
 export const phase = signal<"loading" | "ready" | "failed">("loading");
 export const problem = signal("");
 export const busy = signal(false);
@@ -64,17 +65,12 @@ export const inside = signal(false);
 /** 有人指着表格、在看下面的行或开着抽屉时，新来的先不插，免得行跳走。mark 是停住时最上面那条。 */
 export const mark = signal<number | null>(null);
 
-/** 进行中的请求。结束了的留几秒，等数据库里同一编号的行换掉它。 */
+/** 实时行结束后冻结耗时，等数据库里同一编号的行换掉它。 */
 type Flight = { row: Row; since: number; ended: number };
 export const flying = signal(new Map<number, Flight>());
 export const now = signal(Date.now());
 let ticking: ReturnType<typeof setInterval> | undefined;
-function tick() {
-  const at = Date.now();
-  const left = [...flying()].filter(([, one]) => !one.ended || at - one.ended < 5000);
-  batch(() => { now.set(at); if (left.length < flying().size) flying.set(new Map(left)); });
-  if (!left.length) { clearInterval(ticking); ticking = undefined; }
-}
+const tick = () => now.set(Date.now());
 const NO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0, reasoning: 0 } as Row["usage"];
 const BLANK = { key: "", client: "", upstream_model: "", reported_model: "", model_mismatch: false, upstream_ws: false, effort: null, effort_sent: null, tier: null, tier_used: null, session: null, result: "ok", status: 0, aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, gen_reason: null, usage: NO_USAGE, origin: "client", plugin: "", cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
 // 连接本来就一直开着（横幅要用），在途表在这里记，切到请求页时马上就有。
@@ -85,9 +81,20 @@ listen((event, data) => {
   const next = new Map(flying());
   for (const row of rows) next.set(row.id, { row: { ...BLANK, ...row }, since: at - row.duration_ms, ended: 0 });
   const alive = new Set(ids);
-  for (const [id, one] of next) if (!one.ended && !alive.has(id)) next.set(id, { ...one, ended: at });
+  let finished = false;
+  for (const [id, one] of next) {
+    if (alive.has(id)) continue;
+    if (saved().has(id) || route().page !== "requests" || !matches(one.row)) {
+      next.delete(id);
+    } else if (!one.ended) {
+      next.set(id, { ...one, row: { ...one.row, awaiting_record: true }, ended: at });
+      finished = true;
+    }
+  }
   batch(() => { now.set(at); flying.set(next); });
-  if (next.size) ticking ??= setInterval(tick, 500);
+  if (ids.length) ticking ??= setInterval(tick, 500);
+  else { clearInterval(ticking); ticking = undefined; }
+  if (finished) list.later();
 });
 /** 进行中的行只认这几种筛选；带着别的条件时不知道它算不算，就不显示。翻到后面也不显示。 */
 function matches(row: Row) {
@@ -96,7 +103,17 @@ function matches(row: Row) {
   return (!channel || channel === String(row.channel_id)) && (!account || account === String(row.account_id)) && (!model || model === row.model) && (!protocol || protocol === row.protocol);
 }
 const saved = computed(() => new Set(all().map((row) => row.id)));
-/** 同一编号只有一行：数据库里有了就用数据库的。停住时多出来的新行也在里面，放开就只剩一页。O(行数)。 */
+
+function showPage(items: Row[], keep: boolean) {
+  const got = new Set(items.map((row) => row.id));
+  const next = new Map(flying());
+  for (const [id, one] of next) if (one.ended && got.has(id)) next.delete(id);
+  batch(() => {
+    all.set(keep ? items.concat(all().filter((row) => !got.has(row.id))) : items);
+    if (next.size !== flying().size) flying.set(next);
+  });
+}
+/** 同一编号只有一行：数据库里有了就用数据库的。实时行按编号混排。 */
 export const merged = computed(() => {
   const list = mark() === null ? all().slice(0, size()) : all();
   const live = [...flying().values()].filter((one) => !saved().has(one.row.id) && matches(one.row)).sort((a, b) => a.row.id - b.row.id);
@@ -137,84 +154,101 @@ function filter(): RequestQuery {
   const { since, until } = custom() ?? { since: span((range || "today") as Range).from };
   return { ...rest, origin: own ? undefined : "external", since: since || undefined, until };
 }
-const fetchPage = () => listRequests({ ...filter(), limit: size(), offset: (at() - 1) * size(), upto: pin(), sort: query().sort as RequestSort || undefined, asc: query().asc ? "1" : undefined });
+const fetchPage = () => readRequestLog((signal) => listRequests({ ...filter(), limit: size(), offset: (at() - 1) * size(), upto: pin(), sort: query().sort as RequestSort || undefined, asc: query().asc ? "1" : undefined }, signal));
 /** 筛选或钉住的编号变了合计才要重算，换排序、在后面几页里翻不用。 */
 export const filtered = computed(() => JSON.stringify({ ...query(), sort: "", asc: "", page: "", upto: pin() }));
 /** 手上的合计是哪组条件的。 */
 let counted = "";
+let sumTurn = 0;
 /** 地址里的页超过最后一页：落到最后一页。 */
 function clamp() {
   if (counted === filtered() && at() > pages()) turnTo(pages(), "replace");
 }
 
 let turn = 0;
+let loadedPage = "";
 /** 条件或页变了：重新取这一页。旧的行留着，取到了再换，然后滚到 y。 */
 export async function reload(y = 0) {
   const mine = ++turn;
+  const page = JSON.stringify([query(), size()]);
   if (phase() === "failed") phase.set("loading");
   busy.set(true);
   try {
     // 地址里只写了页没写钉在哪：钉在现在最新的那条，地址变了会再取。
     const lost = at() > 1 && !pin();
-    const [items, latest] = await Promise.all([lost ? [] : fetchPage(), lost || (at() === 1 && !newest()) ? listRequests({ limit: 1 }) : []]);
+    const [items, latest] = await Promise.all([lost ? [] : fetchPage(), lost || (at() === 1 && !newest()) ? readRequestLog((signal) => listRequests({ limit: 1 }, signal)) : []]);
     if (mine !== turn) return;
     if (latest.length) edge = latest[0].id;
     if (lost) return latest.length ? setQuery({ ...query(), upto: String(edge) }, "replace") : change({}, "replace");
-    batch(() => { all.set(items); phase.set("ready"); busy.set(false); });
+    loadedPage = page;
+    batch(() => { showPage(items, false); phase.set("ready"); busy.set(false); problem.set(""); });
     release(y);
     clamp();
   } catch (error) {
     if (mine !== turn) return;
-    batch(() => { phase.set("failed"); busy.set(false); problem.set(why(error)); });
+    batch(() => {
+      if (page !== loadedPage) phase.set("failed");
+      busy.set(false);
+      problem.set(why(error));
+    });
+    if (timedOut(error)) list.later();
   }
 }
 /** 合计单独取：上百万条时它比列表慢，不拖着列表等。 */
 export async function sum() {
   const mine = filtered();
-  if (mine !== counted) totals.set(null);
+  const revision = ++sumTurn;
+  if (mine !== counted) {
+    counted = "";
+    batch(() => { totals.set(null); totalsProblem.set(""); });
+  }
   try {
     const got = await getTotals({ ...filter(), upto: pin() });
-    if (mine !== filtered()) return;
+    if (revision !== sumTurn || mine !== filtered()) return;
     counted = mine;
-    totals.set(got);
+    batch(() => { totals.set(got); totalsProblem.set(""); });
     clamp();
     if (pin()) news.later();
   } catch (error) {
-    if (mine !== filtered()) return;
-    // 旧的合计对不上新的条件，宁可空着。
-    totals.set(null);
-    if (phase() === "ready") complain(error);
+    if (revision !== sumTurn || mine !== filtered()) return;
+    totalsProblem.set(why(error));
+    if (timedOut(error)) count.later();
   }
 }
+const timedOut = (error: unknown) => error instanceof Failure && error.code === "timeout";
 /** 断线另有提示，连上会再取；连着还出错就说出来。 */
 const missed = (error: unknown) => { if (online()) complain(error); else console.warn("refresh", error); };
 /** 有新请求，由服务器筛和算。断线重连也走这里，漏掉的一起补上。 */
 const list = paced(async () => {
+  if (route().page !== "requests") return;
+  if (busy()) return;
+  if (phase() === "failed" || problem()) return reload();
   if (phase() !== "ready" || !newest() || at() > 1) return;
   const mine = turn;
   try {
     const items = await fetchPage();
     if (mine !== turn) return;
-    if (mark() === null) return all.set(items);
-    // 停住时正在看的行不能少，新的接在前面。
-    const got = new Set(items.map((row) => row.id));
-    all.update((old) => items.concat(old.filter((row) => !got.has(row.id))));
+    showPage(items, mark() !== null);
   } catch (error) {
+    if (mine !== turn) return;
     missed(error);
+    if (timedOut(error)) list.later();
   }
-}, 500);
-const count = paced(sum, 500);
+}, 500, 5000);
+const count = paced(async () => { if (route().page === "requests") await sum(); }, 500, 5000);
 /** 后面几页的列表和合计都钉着，只数多了几条。 */
 const news = paced(async () => {
   const key = filtered();
-  if (!pin() || counted !== key) return;
+  if (route().page !== "requests" || !pin() || counted !== key) return;
   try {
     const got = await getTotals(filter());
     if (key === filtered()) fresh.set({ key, n: Math.max(0, got.count - (totals()?.count ?? got.count)) });
   } catch (error) {
+    if (key !== filtered()) return;
     missed(error);
+    if (timedOut(error)) news.later();
   }
-}, 500);
+}, 500, 5000);
 export function refresh() {
   if (at() > 1) return news.later();
   list.later();

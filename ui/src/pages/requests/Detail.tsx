@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
-import { type Bill, type Detail as Full, getRequest, inputOf, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
+import { type Bill, type Detail as Full, Failure, getRequest, inputOf, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, protocolPill, SearchField, Section, Segments, Select, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
@@ -164,20 +164,22 @@ export function Detail() {
   const live = computed(() => { const one = inflight(); return !!one && !one.ended; });
   // tries 大于 0：刚结束的那一条可能还没写进库，没取到就再取几次。
   const load = async (id: number, part: Part, tries: number) => {
+    const selection = opened();
     failed.set("");
     try {
       const got = await getRequest(id);
-      if (opened()?.id !== id) return;
+      if (opened() !== selection) return;
       full.set(got);
       // 一次尝试都没有时，原因只写在最上面的概要里，不能滚过去。
       show(part === "tries" && !got.tries.length ? "top" : part);
     } catch (error) {
-      if (opened()?.id !== id) return;
-      if (tries > 0) setTimeout(() => { if (opened()?.id === id) void load(id, part, tries - 1); }, 500);
-      else failed.set(why(error));
+      if (opened() !== selection) return;
+      if (tries > 0 && error instanceof Failure && error.status === 404) {
+        setTimeout(() => { if (opened() === selection) void load(id, part, tries - 1); }, 500);
+      } else failed.set(why(error));
     }
   };
-  // 只跟 opened 走：load 里同步读到的别的信号不该让它重跑。
+  // 切换记录或实时行结束时读取详情，加载过程中的信号不触发重取。
   effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); headerAttempt.set(null); if (now && !busy) void load(now.id, now.part, inflight() ? 6 : 0); }); });
   const row = (): Row | null => full() ?? merged().find((one) => one.id === opened()?.id) ?? inflight()?.row ?? null;
   const beside = (by: number) => { const at = rows().findIndex((one) => one.id === opened()?.id); return at < 0 ? undefined : rows()[at + by]; };
