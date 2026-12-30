@@ -2,10 +2,10 @@ name: ci
 
 # 线上只编译，测试在本机（.github/scripts/test-local.mjs）。每种事件最多跑一个任务。见 docs/ci.md。
 on:
-  # 草稿不编：转成“可以合并”（ready_for_review）时编一次，之后的推送照编。
+  # 开 PR 和推送都不建运行。转正式就是“现在要编”，由 land.mjs 发起，编一次。
   pull_request:
     branches: [dev, main]
-    types: [opened, reopened, ready_for_review, synchronize]
+    types: [ready_for_review]
   push:
     branches: [main]
     tags: ["v*"]
@@ -31,13 +31,13 @@ defaults:
     shell: bash
 
 jobs:
-  # 非草稿 PR 和手动运行编译并传产物。合进 main 后依赖或编译环境变了，编同样的 Rust，把缓存存给之后的 PR。
+  # PR 和手动运行编译并传产物。合进 main 后依赖或编译环境变了，编同样的 Rust，把缓存存给之后的 PR。
   # PR 只读得到自己目标分支和 main 的缓存。
   # main 的分支规则按名字要求这个检查通过。改名要连仓库设置里的规则一起改；PR 不能加路径过滤，没跑就合不了。
   build:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'pull_request' && !github.event.pull_request.draft ||
+      github.event_name == 'pull_request' ||
       github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 30
@@ -88,23 +88,23 @@ jobs:
           path: dist/reuse/ui
           digest-mismatch: error
       - &toolchain
-        if: steps.inputs.outputs.rust_changed != 'false'
+        if: steps.sources.outputs.rust_changed != 'false'
         uses: dtolnay/rust-toolchain@stable
       # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，合并后才会重存。
       - &lock
         name: Resolve dependencies
-        if: steps.inputs.outputs.rust_changed != 'false'
+        if: steps.sources.outputs.rust_changed != 'false'
         run: cargo generate-lockfile
       # 只缓存依赖。本仓库的 crate 每次重编（cache-workspace-crates 默认 false），改了的代码不会用到旧产物。
       # shared-key 让两个任务用同一份缓存。
       - &cache
-        if: steps.inputs.outputs.rust_changed != 'false'
+        if: steps.sources.outputs.rust_changed != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: build
           save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !inputs.test_build }}
       - name: Build rust ${{ steps.inputs.outputs.rust_key }}
-        if: steps.inputs.outputs.rust_changed != 'false' && !inputs.test_build
+        if: steps.sources.outputs.rust_changed != 'false' && !inputs.test_build
         run: bash .github/scripts/check.sh job_build
       - name: Test build
         if: inputs.test_build
@@ -121,10 +121,10 @@ jobs:
       # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
       - &nsh
         name: Install NSH
-        if: steps.inputs.outputs.ui_changed == 'true' || github.ref_type == 'tag'
+        if: steps.sources.outputs.ui_changed == 'true' || github.ref_type == 'tag'
         uses: native-shell/setup-nsh@v1
       - name: Build ui ${{ steps.inputs.outputs.ui_key }}
-        if: steps.inputs.outputs.ui_changed == 'true'
+        if: steps.sources.outputs.ui_changed == 'true'
         run: bash .github/scripts/ui.sh
       - name: Assemble build
         if: steps.inputs.outcome == 'success'

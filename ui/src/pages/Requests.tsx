@@ -88,7 +88,7 @@ function Tally() {
       <Figure name={t("nav.requests")} value={totals() && T.count(totals()!.count)}>
         <If when={totals()?.failed}>{(n) => <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(n())} tip={t("common.failed_n", { n: n() })} /></Tap>}</If>
       </Figure>
-      <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.list_price")}>
+      <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.cost_note")}>
         <If when={totals()?.compactions}>{(n) => <Tap label={`${compactions()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={compactions()} /></Tap>}</If>
       </Figure>
       <CostBreakdown counts={totals()?.cost_counts ?? {}} onPick={(state) => toggle("cost_state", state)} />

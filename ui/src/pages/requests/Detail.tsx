@@ -250,7 +250,7 @@ export function Detail() {
             </If>
           </Section>
           <PluginViews slot="request" subject={full().id} />
-          <Section title={t("common.cost")} note={t("requests.cost_note")} tall={windowSize().height - 150} ref={(view) => (places.cost = view)}
+          <Section title={t("common.cost")} note={t("common.cost_note")} tall={windowSize().height - 150} ref={(view) => (places.cost = view)}
             actions={<If when={full().can_reprice}><Button size="sm" variant="ghost" icon="refresh" text={t("requests.reprice")} busy={repricing().has(full().id)} onPress={() => void reprice(full().id)} /></If>}>
             <If when={used(full()) || full().bill.length} else={<Label tone="muted" text={t("requests.no_usage")} />}>
               <Each of={full().bill} key={(bill) => bill.seq}>{(bill) => (

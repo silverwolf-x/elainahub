@@ -33,7 +33,7 @@ function numbers(channel: Channel): StatItem[] {
   const see = (hint: string, sort = "") => (now?.requests ? { hint, press: () => toRequests({ ...mine, sort }) } : {});
   return [
     { key: "count", ...see(t("common.see_today")), label: t("channels.requests_today"), icon: "requests", value: T.count(now?.requests ?? 0), note: now?.requests ? <If when={now.errors}><Jump label={t("board.see_failed")} query={{ ...mine, ...FAILURES }}><Mini icon="bad" tone="red" text={T.count(now.errors)} tip={t("board.see_failed")} /></Jump></If> : undefined },
-    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
+    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("channels.cost_today"), icon: "cost", tip: t("common.cost_note"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
       note: now ? <CostBreakdown counts={now.cost_counts} listed={now.cost_listed} onPick={(state) =>
         toRequests({ ...mine, since: String(Math.floor(midnight() / HOUR) * HOUR), cost_state: state })} /> : undefined },
     { key: "rate", ...see(t("common.see_today")), label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },

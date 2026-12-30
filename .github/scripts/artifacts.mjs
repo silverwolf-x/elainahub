@@ -100,10 +100,7 @@ function plan() {
   const compile = Object.fromEntries(components.map((name) => [name, checkout.keys[name] !== base?.keys[name]]));
   mkdirSync("dist", { recursive: true });
   writeJson("dist/build-inputs.json", { checkout: checkout.sha, head, keys: checkout.keys, compile });
-  for (const name of components) {
-    output(`${name}_key`, checkout.keys[name]);
-    output(`${name}_changed`, compile[name]);
-  }
+  for (const name of components) output(`${name}_key`, checkout.keys[name]);
 }
 
 async function* pages(path, field) {
@@ -128,7 +125,8 @@ function isFresh(value, now) {
 const stepName = (name, key) => `Build ${name} ${key}`;
 
 async function findSources() {
-  const { keys, compile } = json("dist/build-inputs.json");
+  const inputs = json("dist/build-inputs.json");
+  const { keys, compile } = inputs;
   const missing = new Set(components.filter((name) => !compile[name]));
   const sources = {};
   if (missing.size) {
@@ -152,7 +150,8 @@ async function findSources() {
         if (item.name === "build") { artifact = item; break; }
       }
       if (!artifact || artifact.expired || !isFresh(artifact.created_at, now) || !(Date.parse(artifact.expires_at) > now)) {
-        throw new Error(`运行 ${run.id} 的 ${matched.join("、")} 输入匹配，但 build 产物缺失或已过期`);
+        console.log(`运行 ${run.id} 的 ${matched.join("、")} 输入匹配，但 build 产物缺失或已过期，接着找`);
+        continue;
       }
       if (!/^sha256:[a-f0-9]{64}$/.test(artifact.digest)) {
         throw new Error(`运行 ${run.id} 的 build 产物 ${artifact.id} 缺少有效的 SHA-256`);
@@ -165,11 +164,14 @@ async function findSources() {
       }
       if (!missing.size) break;
     }
-    if (missing.size) {
-      throw new Error(`最近 7 天没有同仓成功构建的配套组件：${[...missing].map((name) => `${name} (${keys[name]})`).join("、")}`);
-    }
   }
+  for (const name of missing) {
+    compile[name] = true;
+    console.log(`没有可复用的 ${name}，改为现编`);
+  }
+  writeJson("dist/build-inputs.json", inputs);
   writeJson("dist/build-sources.json", sources);
+  for (const name of components) output(`${name}_changed`, compile[name]);
 }
 
 function validateContents(dir, manifest) {

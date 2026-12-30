@@ -8,7 +8,8 @@ use bytes::Bytes;
 use elaina_plugin::{operation, outcome};
 use hyper::HeaderMap;
 use memchr::memmem;
-use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -330,6 +331,106 @@ object!(Tokens {
     "candidatesTokenCount" => candidates_count: u64,
     "thoughtsTokenCount" => thoughts_count: u64,
 });
+
+object!(InteractionCounts {
+    "total_input_tokens" => input: u64,
+    "total_cached_tokens" => cached: u64,
+    "total_tool_use_tokens" => tool: u64,
+    "total_output_tokens" => output: u64,
+    "total_thought_tokens" => thoughts: u64,
+});
+
+object!(InteractionMetadata {
+    "total_usage" => total: InteractionCounts,
+});
+
+#[derive(Deserialize)]
+pub(crate) struct Interaction {
+    pub(crate) id: Option<String>,
+    pub(crate) status: Option<String>,
+    usage: Option<Lax<InteractionCounts>>,
+    service_tier: Option<Lax<String>>,
+}
+
+impl Interaction {
+    pub(crate) fn observe(self, report: &mut InteractionUsage, finish: Option<&'static str>) {
+        report.observe(self.usage.and_then(|u| u.0), finish);
+        if let Some(Lax(Some(tier))) = self.service_tier {
+            report.tier = Some(tier);
+        }
+    }
+
+    pub(crate) fn finish(&self) -> Option<&'static str> {
+        match self.status.as_deref()? {
+            "completed" => Some("completed"),
+            "requires_action" => Some("requires_action"),
+            "requires_continuation" => Some("requires_continuation"),
+            "cancelled" => Some("cancelled"),
+            "failed" => Some("failed"),
+            "incomplete" => Some("incomplete"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct InteractionEvent {
+    pub(crate) event_type: Option<String>,
+    pub(crate) interaction: Option<Interaction>,
+    usage: Option<Lax<InteractionCounts>>,
+    metadata: Option<Lax<InteractionMetadata>>,
+}
+
+impl InteractionEvent {
+    pub(crate) fn observe(self, report: &mut InteractionUsage, delta: bool, finish: Option<&'static str>) {
+        let counts = if delta {
+            self.metadata.and_then(|m| m.0?.total)
+        } else {
+            self.usage.and_then(|u| u.0)
+        };
+        report.observe(counts, finish);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InteractionUsage {
+    usage: Usage,
+    state: UsageState,
+    finish: Option<&'static str>,
+    cached: Option<u64>,
+    thoughts: Option<u64>,
+    tier: Option<String>,
+}
+
+impl InteractionUsage {
+    fn observe(&mut self, counts: Option<InteractionCounts>, finish: Option<&'static str>) {
+        self.finish = finish.or(self.finish);
+        let Some(InteractionCounts { input, cached, tool, output, thoughts }) = counts else { return };
+        if [input, cached, tool, output, thoughts].iter().all(Option::is_none) {
+            return;
+        }
+        // 官方样例推断：输入含缓存，输出与思考分列。工具提示词独立于输入的证据较弱，沿用 generateContent 计费口径。
+        let input = u128::from(input.unwrap_or(0)) + u128::from(tool.unwrap_or(0));
+        self.usage = Usage {
+            input: input.saturating_sub(u128::from(cached.unwrap_or(0))).min(u128::from(u64::MAX)) as u64,
+            cache_read: cached.unwrap_or(0),
+            output: output.unwrap_or(0).saturating_add(thoughts.unwrap_or(0)),
+            reasoning: thoughts.unwrap_or(0),
+            ..Usage::default()
+        };
+        self.cached = cached;
+        self.thoughts = thoughts;
+        self.state = if finish.is_some() { UsageState::Complete } else { UsageState::Partial };
+    }
+}
+
+fn interaction_body_usage(data: &[u8]) -> Result<InteractionUsage, serde_json::Error> {
+    let interaction = serde_json::from_slice::<Interaction>(data)?;
+    let mut report = InteractionUsage::default();
+    let finish = interaction.finish();
+    interaction.observe(&mut report, finish);
+    Ok(report)
+}
 
 object!(Details {
     "cached_tokens" => cached: u64,
@@ -774,6 +875,33 @@ fn read(t: &Try) -> Found {
     let mut found = Found::default();
     // 要了 identity 却收到压缩体时读不了，不当成坏 JSON。
     if (200..300).contains(&t.status) && (t.timing.decoded || !compressed(&t.res_headers)) {
+        if let Some(observed) = &t.interaction {
+            let captured;
+            let report = if let [body] = t.events.as_slice() {
+                captured = match interaction_body_usage(body) {
+                    Ok(usage) => usage,
+                    Err(error) => {
+                        if !t.partial {
+                            log::warn!("交互正文的用量无法解析，位置 {}:{}", error.line(), error.column());
+                            found.unread = 1;
+                        }
+                        return found;
+                    }
+                };
+                &captured
+            } else {
+                observed.as_ref()
+            };
+            found.usage = report.usage;
+            found.any_usage = report.state != UsageState::Missing;
+            found.final_usage = report.state == UsageState::Complete && !t.partial;
+            found.final_output = found.final_usage.then_some(report.usage.output);
+            found.cache_read = report.cached;
+            found.reasoning = report.thoughts;
+            found.finish = report.finish.map(str::to_owned);
+            found.tier.clone_from(&report.tier);
+            return found;
+        }
         t.events.iter().for_each(|event| found.slice(event));
     }
     // Anthropic 的总数不含压缩那几轮。哪天含了，就不再加。

@@ -31,7 +31,7 @@ const facts = computed(() => {
   const cache = cacheOf(totals()), first = firstOf(totals());
   return {
     tokens: fact(t("board.total_tokens"), tokensOf, T.count),
-    cost: fact(t("common.cost"), (sum) => sum.cost_known ? sum.cost : null, T.money, { hint: `${t("common.list_price")}\n${t("common.see_costly")}`, sort: "cost" }),
+    cost: fact(t("common.cost"), (sum) => sum.cost_known ? sum.cost : null, T.money, { hint: `${t("common.cost_note")}\n${t("common.see_costly")}`, sort: "cost" }),
     count: fact(t("nav.requests"), (sum) => sum.requests, T.count),
     ok: fact(t("board.success"), okRate, rate, { unit: "%" }),
     first: fact(t("common.ttft"), firstOf, (ms) => (ms / 1000).toFixed(1), { unit: " s", tone: calm(T.level.first(first)), hint: t("common.see_slow"), sort: "ttft" }),
