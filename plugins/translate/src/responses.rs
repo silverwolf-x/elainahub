@@ -30,6 +30,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         _ => return Err("Responses include must be an array".to_owned()),
     };
     let top = body.take("top_logprobs").as_ref().map(logprobs::count).transpose()?;
+    let tool_limit = body.take("max_tool_calls").as_ref().map(search::limit).transpose()?;
     let mut request = Request {
         max_tokens: body.take("max_output_tokens").and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
@@ -69,6 +70,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     // 历史里搜出来的工具接在后面，声明过的次序不变。
     read_tools(body.list("tools"), &mut request, context)?;
+    if let Some(limit) = tool_limit {
+        if let Some(search) = &mut request.search {
+            search.max_uses = Some(search.max_uses.map_or(limit, |per_tool| per_tool.min(limit)));
+        } else {
+            context.losses.add("max_tool_calls");
+        }
+    }
     match body.take("input").map(|n| n.kind) {
         Some(Kind::Text(text)) => push(&mut request.messages, Role::User, vec![Part::Text(Block::new(text))]),
         Some(Kind::List(items)) => {
@@ -438,7 +446,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         });
         if !request.tools.is_empty() || request.search.is_some() {
             if let Some(limit) = request.search.as_ref().and_then(|s| s.max_uses) {
-                o.raw("max_tool_calls", limit);
+                o.put("max_tool_calls", limit);
             }
             o.list("tools", |l| {
                 for tool in &request.tools {

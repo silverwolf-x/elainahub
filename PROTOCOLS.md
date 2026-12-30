@@ -61,7 +61,7 @@
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
 | 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
 | 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
-| 联网搜索的转换 | 接收 Chat web_search_options、Responses web_search、Messages web_search_*、Gemini googleSearch。价表支持且未标厂商时，仅强制或唯一工具为搜索才尝试。无法遵守域名限制、无法执行纯搜索 Messages 时换候选。OpenAI API 写 max_tool_calls，Codex 登录、未知中转和 Gemini 记次数损失。Gemini 用 googleSearch，强制选择记损失 | 部分实测 | #153 7d5cbd4 假上游验证四种客户端流式、非流式和回放。评审后次数、强制选择及中转策略的验证记录见 PR。search.rs settle |
+| 联网搜索的转换 | 接收 Chat web_search_options、Responses web_search、Messages web_search_*、Gemini googleSearch。价表支持且未标厂商时，仅强制或唯一工具为搜索才尝试。无法遵守域名限制、无法执行纯搜索 Messages 时换候选。单一搜索工具的正整数上限在 Responses 的 max_tool_calls 和 Messages 的 max_uses 间转换。Codex 登录、未知 Responses 中转及 Gemini 无法保证此上限时拒绝候选。Gemini 的强制选择记损失。 | 源码核对 | #153 7d5cbd4 实测旧转换，[Responses 上限](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_create_params.py)、[Messages 上限](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/web_search_tool_20250305_param.py) |
 
 ## 3. 回复怎么转
 
@@ -231,7 +231,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 ## 9. 没做的和没验证的
 
 没做：
-- Chat 客户端只能收 annotations，不向 Chat 上游推测搜索专用型号。Gemini 不混用函数和搜索。没有价表能力、仅缓存搜索或未知渠道混用可选搜索时，按原厂工具策略处理。打开网页、页内查找不转成搜索。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，无法写上限的渠道可能多次搜索。
+- Chat 客户端只能收 annotations，不向 Chat 上游推测搜索专用型号。Gemini 不混用函数和搜索。没有价表能力、仅缓存搜索或未知渠道混用可选搜索时，按原厂工具策略处理。打开网页、页内查找不转成搜索。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，转换只映射可保留的搜索工具。超限时的上游错误内容及按次费用还需核对。
 - Claude 搜索单独收费，[官方价格](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)为每千次 10 美元，另计 Token。跨协议转 Claude 默认关闭。费用插件只收到 Token，未计搜索次数。跨协议遇到 pause_turn 保留正文并按未完成收尾，记录停止原因损失，不自动续跑。未验证真实厂商、计费或客户端对无密文引用的处理。
 - Claude 客户端收图（另有人在做）。
 - 切换中转站后旧思考签名让官方 Claude 回 400：现在靠去掉思考重试和固定标记，没专门实测。

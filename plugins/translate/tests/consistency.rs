@@ -1050,6 +1050,13 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
     let error = kit.open((RESPONSES, CHAT), "m", false, &body.to_string()).err();
     same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
+    let body = json!({"input": "hi", "tools": [{"type": "web_search"}], "max_tool_calls": 2});
+    let error = kit.open((RESPONSES, CHAT), "m", false, &body.to_string()).err();
+    same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
+    let body = json!({"messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": "2"}]});
+    let error = kit.open((MESSAGES, RESPONSES), "m", false, &body.to_string()).err();
+    same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
     // 分了组的工具，点名时没写组。
     let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "function", "name": "add"},
         "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});

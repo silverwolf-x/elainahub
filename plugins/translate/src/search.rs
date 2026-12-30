@@ -21,7 +21,7 @@ pub struct Search<'a> {
     /// 客户端写的类型，记丢失和报错用。
     pub kind: Text<'a>,
     pub name: Text<'a>,
-    pub max_uses: Option<&'a str>,
+    pub max_uses: Option<u64>,
     allowed: Option<&'a str>,
     blocked: Option<&'a str>,
     location: Option<Node<'a>>,
@@ -59,7 +59,7 @@ impl<'a> Search<'a> {
         };
         let allowed = domains(&["allowed_domains"])?;
         let blocked = domains(&["blocked_domains", "excludeDomains", "exclude_domains"])?;
-        let max_uses = tool.take("max_uses").map(|n| n.raw);
+        let max_uses = tool.take("max_uses").as_ref().map(limit).transpose()?;
         let location = tool.take("user_location").filter(Node::is_object);
         losses.rest("tools[].filters.", filters);
         losses.rest("tools[].", tool);
@@ -94,9 +94,10 @@ impl<'a> Search<'a> {
         list.object(|o| {
             o.str("type", CLAUDE[0]);
             o.str("name", "web_search");
-            for (key, value) in
-                [("max_uses", self.max_uses), ("allowed_domains", self.allowed), ("blocked_domains", self.blocked)]
-            {
+            if let Some(limit) = self.max_uses {
+                o.put("max_uses", limit);
+            }
+            for (key, value) in [("allowed_domains", self.allowed), ("blocked_domains", self.blocked)] {
                 if let Some(value) = value {
                     o.raw(key, value);
                 }
@@ -113,7 +114,12 @@ impl<'a> Search<'a> {
     }
 }
 
-/// 搜索范围不能放宽。次数和强制选择尽量表达。时间 O(工具数)，额外空间 O(1)。
+pub fn limit(node: &Node<'_>) -> Result<u64, String> {
+    node.raw.parse::<u64>().ok().filter(|limit| *limit > 0)
+        .ok_or_else(|| elaina_plugin::said!("search_limits").to_string())
+}
+
+/// 保留搜索范围和次数上限。时间 O(工具数)，额外空间 O(1)。
 pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8) -> Result<(), String> {
     let Some(search) = &mut request.search else { return Ok(()) };
     if matches!(request.tool_choice, Some(Choice::None)) {
@@ -141,17 +147,15 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
             && search.allowed.is_none() && search.blocked.is_none(),
         _ => false,
     };
+    let caps_search = upstream == protocol::MESSAGES
+        || (upstream == protocol::RESPONSES && vendor == Some("openai") && context.quirk("codex_login") != Some(true));
+    if search.max_uses.is_some() && (!can || !caps_search) {
+        return Err(elaina_plugin::said!("search_limits").to_string());
+    }
     if can {
         if upstream == protocol::GEMINI && forced {
             context.losses.add("tool_choice");
             request.tool_choice = None;
-        }
-        // Codex 登录后端不收 max_tool_calls，未知中转也不能假定支持它。
-        if upstream != protocol::MESSAGES
-            && (vendor != Some("openai") || context.quirk("codex_login") == Some(true))
-            && search.max_uses.take().is_some()
-        {
-            context.losses.add("tools[].max_uses");
         }
         return Ok(());
     }
