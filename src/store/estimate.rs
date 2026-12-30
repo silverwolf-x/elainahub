@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use super::sqlite::{Db, Value::{Int, Text}};
 use super::{Shared, Store, lock};
-use crate::types::QuotaWindow;
+use crate::types::{AccountKind, AccountView, QuotaWindow};
 
 const KEEP: usize = 10;
 const LEVELS: usize = 128;
@@ -27,7 +27,6 @@ struct Level {
     last: i64,
     used: f64,
     reset: i64,
-    broken: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -54,28 +53,43 @@ fn hours(w: &QuotaWindow) -> Option<i64> {
     }
 }
 
+fn same_window(a: i64, b: i64) -> bool {
+    a.abs_diff(b) < 300_000
+}
+
 impl Store {
-    pub(crate) fn quota_totals(&self, id: u32, tier: &str, windows: &mut [QuotaWindow]) {
+    pub(crate) fn quota_totals(&self, views: &mut [AccountView]) {
         let totals = lock(&self.shared.estimates);
-        for w in windows {
-            let Some(h) = hours(w) else { continue };
-            let own = totals.get(&(id, h)).filter(|v| v.tier == tier);
-            let lower = own.map_or(0.0, |v| v.value);
-            let (value, source) = if own.is_some_and(|v| v.estimated) {
-                (lower, "estimate")
-            } else if !tier.ends_with(':') && let Some(peer) = totals.iter()
-                .filter(|((_, duration), v)| *duration == h && v.tier == tier && v.estimated)
-                .map(|(_, v)| v).max_by_key(|v| v.seen)
-                && peer.value > lower
-            {
-                (peer.value, "borrowed")
-            } else if lower > 0.0 {
-                (lower, "lower")
-            } else {
-                (0.0, "pending")
-            };
-            w.total_usd = (value > 0.0).then_some(value);
-            w.quota_source = Some(source.into());
+        let mut peers: HashMap<(&str, i64), &Total> = HashMap::new();
+        for (&(_, h), total) in totals.iter() {
+            if total.estimated && !total.tier.ends_with(':') {
+                let best = peers.entry((total.tier.as_str(), h)).or_insert(total);
+                if total.seen > best.seen {
+                    *best = total;
+                }
+            }
+        }
+        for view in views {
+            if !matches!(view.kind, AccountKind::Claude | AccountKind::Codex) { continue; }
+            let tier = format!("{:?}:{}", view.kind, view.plan);
+            for w in &mut view.windows {
+                let Some(h) = hours(w) else { continue };
+                let own = totals.get(&(view.id, h)).filter(|v| v.tier == tier);
+                let lower = own.map_or(0.0, |v| v.value);
+                let (value, source) = if own.is_some_and(|v| v.estimated) {
+                    (lower, "estimate")
+                } else if let Some(peer) = peers.get(&(tier.as_str(), h))
+                    && peer.value > lower
+                {
+                    (peer.value, "borrowed")
+                } else if lower > 0.0 {
+                    (lower, "lower")
+                } else {
+                    (0.0, "pending")
+                };
+                w.total_usd = (value > 0.0).then_some(value);
+                w.quota_source = Some(source.into());
+            }
         }
     }
 
@@ -83,7 +97,7 @@ impl Store {
         let Some(h) = hours(w) else { return };
         let tier = tier.to_owned();
         let level = Level { first: w.seen_at_ms, last: w.seen_at_ms, used: w.used_percent,
-            reset: w.reset_at_ms, broken: false };
+            reset: w.reset_at_ms };
         let shared = self.shared.clone();
         lock(&self.shared.queue).jobs.push_back(Box::new(move |result| {
             match result {
@@ -129,8 +143,13 @@ impl Shared {
 
     fn calculate(&self, db: &Db, id: u32, h: i64, tier: String, reading: Option<Level>) {
         match History::update(db, id, h, &tier, reading) {
-            Ok(history) => {
-                lock(&self.estimates).insert((id, h), history.total(tier));
+            Ok((history, recomputed)) => {
+                let mut totals = lock(&self.estimates);
+                if !recomputed && let Some(total) = totals.get_mut(&(id, h)).filter(|v| v.tier == tier) {
+                    total.seen = history.seen();
+                } else {
+                    totals.insert((id, h), history.total(tier));
+                }
             }
             Err(e) => log::warn!("额度估算失败 {id}/{h}h: {e}"),
         }
@@ -138,29 +157,29 @@ impl Shared {
 }
 
 impl History {
+    fn seen(&self) -> i64 {
+        self.levels.last().map_or(0, |v| v.last)
+    }
+
     fn total(&self, tier: String) -> Total {
         let (cost, rise) = self.segments.iter().fold((0.0, 0.0), |(c, d), &(_, fee, delta)| (c + fee, d + delta));
         let value = if rise > 0.0 { self.lower.max(100.0 * cost / rise) } else { self.lower };
-        Total { tier, value, estimated: rise > 0.0, seen: self.levels.last().map_or(0, |v| v.last) }
+        Total { tier, value, estimated: rise > 0.0, seen: self.seen() }
     }
 
-    fn update(db: &Db, id: u32, h: i64, tier: &str, reading: Option<Level>) -> Result<Self, Box<dyn std::error::Error>> {
+    fn update(db: &Db, id: u32, h: i64, tier: &str, reading: Option<Level>) -> Result<(Self, bool), Box<dyn std::error::Error>> {
         let account = Int(id.into());
         let old = db.rows("SELECT history FROM quota_history WHERE account=?1 AND hours=?2 AND tier=?3",
             &[account, Int(h), Text(tier)], |r| r.text(0))?.pop();
         let mut history: Self = old.as_deref().map(serde_json::from_str::<Self>).transpose()?.unwrap_or_default();
+        let mut recompute = true;
         if let Some(next) = reading {
             let levels = &mut history.levels;
             if levels.last().is_some_and(|prev| next.first <= prev.last) {
-                return Ok(history);
+                return Ok((history, false));
             }
-            if let Some(prev) = levels.last_mut() && next.reset == prev.reset && next.used == prev.used {
-                if !prev.broken {
-                    prev.broken = db.int("SELECT NOT EXISTS (SELECT 1 FROM (SELECT cost_state,cost_nano FROM request INDEXED BY request_finished
-                        WHERE account_id=?1 AND ((id >> 10) + duration_ms)>?2
-                        AND ((id >> 10) + duration_ms)<=?3 LIMIT ?4) WHERE cost_state=0 AND cost_nano>0)",
-                        &[account, Int(prev.last), Int(next.last), Int(REQUESTS as i64)])? != 0;
-                }
+            if let Some(prev) = levels.last_mut() && same_window(next.reset, prev.reset) && next.used == prev.used {
+                recompute = false;
                 prev.last = next.last;
             } else {
                 if levels.len() == LEVELS {
@@ -169,13 +188,15 @@ impl History {
                 levels.push(next);
             }
         }
-        history.recompute(db, id)?;
+        if recompute {
+            history.recompute(db, id)?;
+        }
         let data = serde_json::to_string(&history)?;
         if old.as_deref() != Some(data.as_str()) {
             db.run("INSERT OR REPLACE INTO quota_history VALUES (?1,?2,?3,?4)",
                 &[account, Int(h), Text(tier), Text(&data)])?;
         }
-        Ok(history)
+        Ok((history, recompute))
     }
 
     fn recompute(&mut self, db: &Db, id: u32) -> Result<(), super::sqlite::DbError> {
@@ -206,12 +227,12 @@ impl History {
             if i > 0 {
                 let prev = &levels[i - 1];
                 let delta = level.used - prev.used;
-                valid &= !missing && prev.first >= cutoff && level.reset == prev.reset
+                valid &= !missing && prev.first >= cutoff && same_window(level.reset, prev.reset)
                     && level.reset > level.first && delta > 0.0 && level.used < 100.0;
                 if missing && prev.first >= cutoff {
                     self.segments.retain(|s| s.0 != level.first && levels.get(i + 1).is_none_or(|next| s.0 != next.first));
                 }
-                if valid && anchor && !prev.broken {
+                if valid && anchor {
                     self.segments.retain(|s| s.0 != level.first);
                     self.segments.push((level.first, cost, delta));
                 }
@@ -228,7 +249,7 @@ impl History {
             let mut sum = 0.0;
             for j in (0..=i).rev() {
                 let earlier = &levels[j];
-                if earlier.reset != level.reset || (j < i && earlier.used > levels[j + 1].used) { break; }
+                if !same_window(earlier.reset, level.reset) || (j < i && earlier.used > levels[j + 1].used) { break; }
                 sum += safe[j];
                 self.lower = self.lower.max(100.0 * WEIGHT * sum / (level.used - earlier.used + STEP));
             }

@@ -4,6 +4,7 @@
 
 mod clean;
 pub mod cost;
+mod estimate;
 pub(crate) mod ledger;
 pub(crate) mod mask;
 mod owed;
@@ -12,7 +13,6 @@ mod query;
 pub mod redact;
 pub mod sqlite;
 mod writer;
-mod estimate;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;

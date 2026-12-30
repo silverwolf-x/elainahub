@@ -434,10 +434,13 @@ pub enum AccountStatus {
 /// 上游自报的一个额度窗口。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
+    /// 整份窗口额度折合的美元金额。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_usd: Option<f64>,
+    /// 金额来源标明自估、借值、下界或待估。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_source: Option<String>,
+    /// 上游报告的已用百分数，统一保留六位小数。
     #[serde(skip)]
     pub used_percent: f64,
     /// `5h`、`7d`，或上游给的名字。

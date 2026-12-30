@@ -38,9 +38,11 @@ pub(crate) fn label(minutes: i64) -> Option<String> {
     }
 }
 
-/// 比例换成千分比。不是有限的非负数就不认。
-pub(crate) fn permille(share: f64) -> Option<u16> {
-    (share.is_finite() && share >= 0.0).then(|| (share * 1000.0).round().min(1000.0) as u16)
+/// 百分数统一保留六位小数，同时生成界面使用的千分比。
+pub(super) fn usage(percent: f64) -> Option<(f64, u16)> {
+    let rounded = (percent * 1_000_000.0).round() / 1_000_000.0;
+    (rounded.is_finite() && percent >= 0.0)
+        .then(|| (rounded, (percent * 10.0).round().min(1000.0) as u16))
 }
 
 /// Unix 秒换成毫秒。2001 年以前和 2286 年以后的不认。
@@ -55,7 +57,7 @@ pub(super) fn read(headers: &HeaderMap, now_ms: i64) -> (Vec<QuotaWindow>, u32) 
     let text = |name: &HeaderName| headers.get(name).map(|v| v.to_str().unwrap_or_default().trim());
     let mut push = |label: String, used: &str, scale: f64, reset: Option<&str>| {
         let Some((used_percent, used_permille)) = used.parse::<f64>().ok()
-            .and_then(|v| Some((v * (100.0 / scale), permille(v / scale)?))) else {
+            .and_then(|v| usage(v * (100.0 / scale))) else {
             bad += 1;
             return;
         };

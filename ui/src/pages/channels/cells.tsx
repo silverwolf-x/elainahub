@@ -367,9 +367,11 @@ function quotaWindow(account: Account, window: QuotaWindow, available: boolean, 
   const ahead = even === null ? 0 : used - even;
   const total = window.total_usd;
   const source = window.quota_source;
+  const digits = total != null && total < 10 ? 1 : 0;
+  const scale = digits ? 10 : 1;
   const amount = !source ? "" : total == null ? t("channels.quota_pending")
-    : source === "lower" ? `≥ $${Math.floor(total * 100) / 100}`
-    : t("channels.quota_estimate", { total: Math.round(total * 100) / 100 });
+    : source === "lower" ? `≥ $${(Math.floor(total * scale) / scale).toFixed(digits)}`
+    : t("channels.quota_estimate", { total: total.toFixed(digits) });
   return { account, amount, source, label: window.label, used, even, ahead, left, reset: window.reset_at_ms, tone,
     fast: available && even !== null && ahead >= 100 && used >= even * 1.25 } as const;
 }

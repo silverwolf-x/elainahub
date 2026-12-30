@@ -1443,11 +1443,7 @@ impl Pool {
         let mine = channel.accounts.iter().filter_map(|a| accounts.get(&a.id));
         let mut views: Vec<AccountView> = mine.map(|a| a.view(&gates, now_ms)).collect();
         if let Some(store) = self.0.quota_store.get() {
-            for view in &mut views {
-                if matches!(view.kind, AccountKind::Claude | AccountKind::Codex) {
-                    store.quota_totals(view.id, &format!("{:?}:{}", view.kind, view.plan), &mut view.windows);
-                }
-            }
+            store.quota_totals(&mut views);
         }
         // 稳定排序，同优先级照配置里的先后。
         views.sort_by_key(|v| v.priority);
