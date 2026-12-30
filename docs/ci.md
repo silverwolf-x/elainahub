@@ -6,18 +6,26 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 
 | 触发 | 任务 | 做什么 |
 |---|---|---|
-| 发往 `dev` 或 main 的 PR，不是草稿（转正式，或正式后再推送） | `build` | 只改了文档就失败。按改动分流（见下），传产物 `build`（留 7 天）和 `ui`（留 30 天） |
+| 发往 dev 或 main 的 PR，不是草稿（转正式，或正式后再推送） | `build` | 只改了文档就失败。按组件输入分流，上传一份 `build`，保留 7 天 |
 | 草稿 PR | 无 | `build` 显示“跳过” |
 | 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，缓存名变了才存，不传产物 |
-| 手动，任何分支：`gh workflow run ci.yml --ref 分支名` | `build` | Rust 和界面都编，传产物 `build` 和 `ui`。只有 `dev` 和 main 存缓存 |
+| 手动，任何分支运行 `gh workflow run ci.yml --ref 分支名` | `build` | 编 Rust 和界面，上传一份 `build`。只有 dev 和 main 存缓存 |
 | 手动，带 `-f test_build=true` | `build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（留 7 天）。不存缓存，不发布 |
 | 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
 - 平时推送不编译（合进 `dev` 也不编）。GitHub 把跳过的必需检查当成通过，草稿本身合不了；`gh pr ready` 之后等新的 `build` 显示成功再合，它出现之前页面上还是上一次的“跳过”。转正式后还要改，先 `gh pr ready --undo`。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。PR 的最后一个提交不要写 `[skip ci]`。
-- `build` 按 PR 改到的文件分流：只改 `ui/` 和文档时不恢复 Rust 缓存、不跑 cargo；改了 `ui/`、`ci.yml` 或 `ui.sh` 才打包界面（`ui.sh`：`nsh check`、`build`、`test`、`package` 打网页和托盘面板，打包时 `CARGO=none`）。NSH 用官方的 `native-shell/setup-nsh` 装最新正式版。
+- PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。界面用官方 `native-shell/setup-nsh` 安装 NSH，再打包网页和托盘面板，打包时设 `CARGO=none`。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
+
+## 配套产物
+
+`build` 包含主程序、测试程序、`tests.json`、测试用的 `sample.dll`、`ui/`、`tray/` 和 `manifest.json`。清单记录检出提交和 PR head、输入键、管理 API 方法和 DTO 的源码摘要、SDK ABI，以及每个组件实际用的工具链和依赖解析记录。Rust 附上编译时的 `Cargo.lock`，界面记录 NSH 版本和已安装组件。除清单自身外，每个文件都有 SHA-256。组包和本机验收还检查 `ui/index.html` 及其 `nsh-app` 数据引用的本地资源，包括首屏生成的 HTML 和样式压缩副本。
+
+输入未变时，从最近 7 天内同仓成功编出该组件的 CI 运行取回整份源产物。GitHub 下载动作按产物 ID 下载并校验归档摘要。组包器重算输入键，核对来源 ABI 和复用文件的摘要。任何缺件、过期或校验失败都会终止组包。每个复用组件保留原工具链、运行、尝试次数及源产物 ID。本次新编的组件记录本次运行和尝试次数，产物 ID 在上传后由 GitHub 分配。缺少可复用产物时，默认的手动运行可以全量组包。
+
+回滚时使用之前的整包。标签运行每次全量编译发布版并生成便携包和安装包。网关启动时从随包界面加载摘要，并在 `GET /api/session` 和 `live` 的 `hello` 里返回。网页以自己加载的界面为准，重连后看到不同摘要时刷新一次。会话存储不可用时，刷新标记随地址保留，直到页面加载了该版本。
 
 ## 版本号
 
@@ -37,7 +45,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 ```
 
-它下载那次运行的 `build` 产物到 `tmp/local-运行号`，`ui` 产物放进其中的 `ui/`；缺哪一半会说明（没有 `build` 就不跑测试）。然后每个测试单独一个进程、一个接一个跑，和该提交源码里的 `#[test]` 对名字，有失败或漏跑就退出 1。不启动主程序，`LOCALAPPDATA`、`TEMP` 等都指进这个目录。全部通过才合并。
+脚本在 `tmp/` 下创建以运行号开头的目录，下载并校验完整的 `build`。缺件、摘要错配或清单和运行对不上时退出。校验通过后逐个运行测试程序，并和清单中实际检出提交的 `#[test]` 对名字。有失败或漏跑时退出 1。测试程序的 `LOCALAPPDATA` 和 `TEMP` 指向临时目录。
 
 - `tests/` 里的测试编成一个程序 `it`（`tests/main.rs`），加文件要在那里登记。
 - 没有单元测试的目标在清单里写 `test = false`、`bench = false`，往里加 `#[test]` 时编译会失败。
@@ -49,7 +57,7 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 
 ## 公用动作和缓存
 
-检出、工具链、依赖缓存、分流分别是 `actions/checkout`、`dtolnay/rust-toolchain@stable`、`Swatinem/rust-cache`、`dorny/paths-filter`。工具链和依赖每次取最新版。只缓存依赖，本仓库的 crate 每次重编；cargo 按内容判断新旧（`-Zchecksum-freshness`）还只有 nightly 有。
+检出、工具链和依赖缓存用 `actions/checkout`、`dtolnay/rust-toolchain@stable` 和 `Swatinem/rust-cache`。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，配套产物按组件输入键查找。
 
 缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR、标签和功能分支只读。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
 
@@ -64,7 +72,7 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 ## 发新版
 
 1. 版本号放进发版前最后一个功能 PR，不单独开 PR。全量测试用这个 PR 的产物做。
-2. 开 `dev` 到 main 的 PR。它的 `build` 会用最新的工具链和依赖编一遍，没通过先修。`dev` 和测过的代码一样就不重测。
+2. 开 dev 到 main 的 PR。等 `build` 组包成功。dev 和测过的代码一样就不重测。
 3. 用普通 merge 合并，合并提交就是新版本的提交：`gh pr merge 号 --merge --subject "release: v版本号"`。标签打在这个提交上，等 `release` 建出草稿。
 4. 下载草稿里的便携包，解到项目的 `tmp/` 里在本机测，测完删掉。
 5. 通过后公开草稿：`gh release edit 标签名 --draft=false`。
