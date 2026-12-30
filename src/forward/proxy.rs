@@ -13,8 +13,7 @@ use elaina_plugin::{agent, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
-    LOCATION, RETRY_AFTER,
+    ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
 };
 use hyper_util::client::legacy::connect::capture_connection;
 use hyper::http::response::Parts;
@@ -26,7 +25,7 @@ use crate::accounts::client_login::Login;
 use crate::channels::cloud::{Cloud, NativeRequest};
 use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
-use crate::forward::encoding::Decoded;
+use crate::forward::encoding::encoded;
 use crate::forward::multipart::Multipart;
 use crate::forward::native::{Api, SearchReply};
 use crate::forward::outgoing::{
@@ -1197,9 +1196,6 @@ impl Flow {
         }
         let removed = privacy::headers(&mut headers);
         self.log.this().losses.extend(removed);
-        if target == Protocol::Responses && self.protocol == Protocol::Responses && path == "/responses" {
-            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
         let request = upstream_uri(&url, why == REPLAY, &mut headers).map(|uri| {
@@ -1581,20 +1577,8 @@ impl Flow {
         }
         // 客户端会带着网关密钥和对话内容去跳转的地址，所以只留在日志里。
         head.headers.remove(LOCATION);
-        let sse = head.headers.get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
-        if head.status.is_success()
-            && (sse || self.streaming() || matches!(pipe, Pipe::Convert(_)) || self.rewritten || self.collect)
-            && let Some(coding) = head.headers.get(CONTENT_ENCODING)
-                .filter(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
-            && let Source::Http(body) = source
-        {
-            let Some(decoded) = Decoded::new(coding.as_bytes(), body) else {
-                return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::new("attempt.reply_compressed")).await;
-            };
-            source = Source::Decoded(Box::new(decoded));
-            self.log.this().timing.decoded = true;
-            head.headers.remove(CONTENT_ENCODING);
-            head.headers.remove(CONTENT_LENGTH);
+        if let Source::Http(body) = source {
+            source = self.log.decode(&mut head, body);
         }
         let mut answer = Box::new(Answer::new(head, source, pipe));
         if !answer.head.status.is_success() {
@@ -1707,10 +1691,11 @@ impl Flow {
     /// 扣住响应，直到能判定提交还是换人。
     async fn hold(&mut self, answer: &mut Answer) -> Held {
         let header = |name: HeaderName| answer.head.headers.get(name).map(HeaderValue::as_bytes);
-        let encoded = header(CONTENT_ENCODING).is_some_and(|v| !v.eq_ignore_ascii_case(b"identity"));
+        let encoded = encoded(&answer.head.headers);
+        let event_stream = header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream"));
         let compacting = self.rewritten || self.log.compacts() == Some(CompactKind::Remote);
-        if encoded && (!matches!(answer.pipe, Pipe::Direct) || self.log.early() || self.rewritten || self.collect
-            || self.api == Some(Api::AlphaSearch) || compacting && answer.publish.is_some()) {
+        if encoded && (event_stream || self.streaming() || !matches!(answer.pipe, Pipe::Direct) || self.log.early()
+            || self.rewritten || self.collect || self.api == Some(Api::AlphaSearch) || compacting && answer.publish.is_some()) {
             return Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed"));
         }
         if encoded && let Some(publish) = answer.publish.take() {
@@ -1718,7 +1703,6 @@ impl Flow {
         }
         let target = self.log.this().protocol;
         let explicit_end = matches!(target, Protocol::Messages | Protocol::Responses);
-        let event_stream = !encoded && header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream"));
         if self.api == Some(Api::AiSdk) && !event_stream {
             return Held::Lost(Lost::Undecodable, Said::new("error.ai_sdk_reply"));
         }

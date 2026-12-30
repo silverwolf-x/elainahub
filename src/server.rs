@@ -236,9 +236,7 @@ fn client_of<'a>(snapshot: &'a Snapshot, key: &[u8]) -> Option<&'a Client> {
 }
 
 fn is_credential(name: &str) -> bool {
-    name.starts_with("x-elaina-")
-        || name == "chatgpt-account-id"
-        || name != "idempotency-key" && redact::is_secret(name)
+    name == "chatgpt-account-id" || redact::is_secret(name)
 }
 
 /// 把所有凭据移出 `headers`。以后任何转发和记录都从没有凭据的头出发，忘了删也不会漏。

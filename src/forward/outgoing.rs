@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::accounts::oauth;
 use crate::channels::discover;
 use crate::config::Channel;
+use crate::forward::encoding;
 use crate::said::Said;
 use crate::types::{AccountKind, Protocol, WebSearchSupport};
 
@@ -134,7 +135,7 @@ pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> HeaderMap {
         }
         out.append(name.clone(), value.clone());
     }
-    out.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    out.insert(ACCEPT_ENCODING, encoding::accepted(client));
     out
 }
 

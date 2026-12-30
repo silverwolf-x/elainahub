@@ -38,10 +38,11 @@ const RUNNING: &str = "running";
 const MAX_PAIRS: usize = 4096;
 /// 一个头名下值的种类超过它，就当作会变的头，值不再进字典。
 const MAX_VALUES: usize = 16;
-const MAX_PAIR_VALUE: usize = 256;
+/// 和 `redact::MAX_VALUE` 截断后的长度相当，内容安全策略这类每次都一样的长值也只存一份。
+const MAX_PAIR_VALUE: usize = 1100;
 const VOLATILE: [&str; 8] =
     ["date", "age", "etag", "expires", "last-modified", "content-length", "cf-ray", "traceparent"];
-const VOLATILE_PARTS: [&str; 5] = ["request-id", "trace", "remaining", "reset", "processing"];
+const VOLATILE_PARTS: [&str; 7] = ["request-id", "session", "thread", "trace", "remaining", "reset", "processing"];
 
 /// 表的版本。改了 `SCHEMA` 就加一：版本不同的库改名留存，另建新的，不升级。
 const VERSION: i64 = 7;

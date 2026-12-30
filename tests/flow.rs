@@ -52,6 +52,8 @@ const KEEPALIVE: &str = "data: {\"type\":\"keepalive\"}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
 const NOTE: &str = "plain-note";
+/// 网关和客户端都没见过的密钥，只能靠样子认。值是编的。
+const UNSEEN: &str = "sk-made-up-0f9e8d7c6b5a";
 const LIMITED_STATE: &str = "turn-limited-fixture";
 const LIMITED_COOKIE: &str = "sid=limited-fixture";
 const SECRET_NAMES: [&str; 30] = [
@@ -176,10 +178,23 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         for name in SECRET_NAMES.into_iter().filter(|_| from_client) {
                             response.headers_mut().append(name, CANARY.parse().expect("header"));
                         }
+                        // 名字看不出是密钥，网关也没见过，值的样子是密钥。转义过的也算。
+                        response.headers_mut().insert("x-hint", UNSEEN.parse().expect("header"));
+                        response.headers_mut().insert("x-link", format!("/next?q=%22{UNSEEN}").parse().expect("header"));
                         // 名字看不出是密钥，但值里有网关知道的密钥。
                         response.headers_mut().insert("x-echo", "got sk-upstream-good".parse().expect("header"));
                         *response.body_mut() = Full::new(Bytes::from_static(SSE.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    }
+                    // 客户端肯收 zstd 时压缩了再回，错误正文也一样。
+                    if parts.headers.get("accept-encoding").is_some_and(|v| v.to_str().is_ok_and(|v| v.contains("zstd"))) {
+                        let (mut head, body) = response.into_parts();
+                        let body = body.collect().await.expect("reply").to_bytes();
+                        let mut packed = vec![0; zstd_safe::compress_bound(body.len())];
+                        let len = zstd_safe::compress(&mut packed[..], &body, 3).expect("zstd");
+                        packed.truncate(len);
+                        head.headers.insert("content-encoding", "zstd".parse().expect("header"));
+                        response = Response::from_parts(head, Full::new(packed.into()));
                     }
                     seen.lock().expect("lock").push(Seen {
                         path,
@@ -334,9 +349,11 @@ fn failover_stream_usage_and_restart() {
     let mut headers = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
     headers.push(("anthropic-beta", "oauth-2025-04-20,context-1m"));
     headers.extend(SECRET_NAMES[1..].iter().map(|name| (*name, CANARY)));
-    // 白名单以外的头保留名字，值只记字节数。
+    // 不是凭据的头存原值。
     // 以前只有 Codex 的会话头才认，别的客户端的两场对话会混成一场。
     headers.extend([("x-note", NOTE), ("x-leak", CANARY), ("session_id", "talk-7")]);
+    // 只向上游要网关会解的。回复压缩过，换路、内容、用量和下面的记录都要和不压缩时一样。
+    headers.push(("accept-encoding", "br, zstd;q=0.9, gzip;q=0"));
     let (status, received) = api.send("POST", &format!("{base}/v1/messages"), &headers, sent.clone());
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
@@ -347,6 +364,7 @@ fn failover_stream_usage_and_restart() {
         let good = &seen[3];
         assert_eq!(good.body, sent.replace("my-alias", "real-model"));
         assert!(good.headers.contains("sk-upstream-good"));
+        assert!(good.headers.contains(r#""accept-encoding": "zstd;q=0.9""#), "{}", good.headers);
         assert!(!seen.iter().any(|s| s.headers.contains(&key)));
         // 会话状态只能给签发它的账号，换了渠道就不能带过去。
         // 客户端自己的登录谁都拿不到，除非渠道用的就是它。
@@ -391,13 +409,16 @@ fn failover_stream_usage_and_restart() {
     assert_eq!(tries[3]["channel_id"], second["id"]);
     let req_headers = detail["req_headers"].as_array().expect("request headers");
     let note = req_headers.iter().find(|header| header[0] == "x-note").expect("x-note");
-    assert_eq!(note[1], "•••• (10 B)");
+    assert_eq!(note[1], NOTE);
+    let returned = tries[3]["res_headers"].as_array().expect("response headers");
+    for (name, value) in [("x-hint", "•••• (23 B)"), ("x-link", "•••• (34 B)"), ("x-api-key", "•••• (17 B)")] {
+        assert!(returned.contains(&json!([name, value])), "{name}: {returned:?}");
+    }
     let shown = detail.to_string();
     for real in ["content-length", "\"host\"", "authorization"] {
         assert!(shown.contains(real), "{real}");
     }
-    assert!(!shown.contains(NOTE), "x-note 原值出现在详情里");
-    assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good"));
+    assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good") && !shown.contains(UNSEEN));
     let session = check(items);
     for (path, count) in [
         (format!("session={session}&model=my-alias"), 1),
@@ -670,7 +691,8 @@ fn failover_stream_usage_and_restart() {
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]}]});
         for (url, ask) in [(&responses, converted), (&messages, direct)] {
             let before = seen.lock().expect("lock").len();
-            let (status, body) = api.send("POST", url, &headers, ask.to_string());
+            // 错误正文压缩过也要认得出来。
+            let (status, body) = api.send("POST", url, &[headers[0], ("accept-encoding", "zstd")], ask.to_string());
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
             let seen = seen.lock().expect("lock");
             assert_eq!(seen.len() - before, 2);
@@ -821,9 +843,8 @@ fn failover_stream_usage_and_restart() {
     assert_eq!(failed_bill.get("usd"), Some(&Value::Null), "{detail}");
 
     gateway.shutdown();
-    for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
+    for secret in [CANARY, UNSEEN, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");
     }
-    assert!(!contains(&dir, NOTE.as_bytes()), "x-note 原值落盘了");
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }

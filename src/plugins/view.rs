@@ -8,13 +8,8 @@ use hyper::HeaderMap;
 
 use crate::secrets::Secrets;
 use crate::store::parse::{HeaderList, Parsed, ParsedTry};
+use crate::store::redact::is_secret;
 use crate::types::{AttemptState, RequestState, Usage, UsageState};
-
-/// 名字像凭据的头，插件看不到。和落盘脱敏用同一条规则。
-pub(super) fn is_credential(name: &str) -> bool {
-    ["key", "auth", "authorization", "token"].iter().any(|end| name.ends_with(end))
-        || ["secret", "password", "signature", "cookie"].iter().any(|part| name.contains(part))
-}
 
 /// 给插件看的一组头。读到哪个查哪个，插件不读就没有开销。
 pub struct Shown<'a> {
@@ -33,7 +28,7 @@ impl<'a> Shown<'a> {
     }
 
     fn allows(&self, name: &str, value: &[u8]) -> bool {
-        !is_credential(name) && self.known.is_none_or(|known| !known.found_in(&String::from_utf8_lossy(value)))
+        !is_secret(name) && self.known.is_none_or(|known| !known.found_in(&String::from_utf8_lossy(value)))
     }
 }
 

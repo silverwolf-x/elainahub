@@ -19,11 +19,12 @@ use tokio::io::split;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::forward::encoding::encoded;
 use crate::forward::outgoing::{HOP_BY_HOP, outgoing_headers, upstream_uri, wire_headers};
 use crate::forward::privacy;
 use crate::forward::proxy::{Call, Engine, read_error, reject, reject_missing_model};
 use crate::forward::references::{BindError, Bound, Kind, Owner, REALTIME_TTL, Session};
-use crate::forward::relay::{Answer, Log, Pipe, Source};
+use crate::forward::relay::{Answer, Log, Pipe};
 use crate::forward::upload::{SendBody, UploadReadError, wait};
 use crate::forward::upstream::{HttpClient, explain, permanent_connect_error, unwritten};
 use crate::forward::ws;
@@ -331,8 +332,10 @@ async fn read_failure(log: &mut Log, response: Response<Incoming>) -> (Answer, O
         head.headers.remove(name);
     }
     head.headers.remove(LOCATION);
-    let mut answer = Answer::new(head, Source::Http(body), Pipe::Direct);
-    let unread = if headers.get(CONTENT_ENCODING).is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity")) {
+    let source = log.decode(&mut head, body);
+    let compressed = encoded(&head.headers);
+    let mut answer = Answer::new(head, source, Pipe::Direct);
+    let unread = if compressed {
         Some(Said::new("error.session_response_encoding"))
     } else {
         read_error(&mut answer, log, None).await.or_else(|| answer.error_cut.then(|| {

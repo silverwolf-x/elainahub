@@ -13,6 +13,7 @@ use hyper::{Response, StatusCode};
 use percent_encoding::percent_decode_str;
 use tokio::task::spawn_blocking;
 
+use crate::forward::encoding::refused;
 use crate::notice::Notices;
 use crate::said::Said;
 use crate::server::{Body, reply};
@@ -98,9 +99,8 @@ impl Site {
 fn accepts(headers: &HeaderMap, coding: &str) -> bool {
     let values = headers.get_all(ACCEPT_ENCODING).iter().filter_map(|value| value.to_str().ok());
     values.flat_map(|value| value.split(',')).any(|item| {
-        let mut parts = item.split(';');
-        parts.next().is_some_and(|name| name.trim().eq_ignore_ascii_case(coding))
-            && !parts.any(|part| matches!(part.trim(), "q=0" | "q=0.0" | "q=0.00" | "q=0.000"))
+        let (name, params) = item.split_once(';').unwrap_or((item, ""));
+        name.trim().eq_ignore_ascii_case(coding) && !refused(params)
     })
 }
 

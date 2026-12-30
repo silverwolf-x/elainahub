@@ -144,6 +144,15 @@ fn each_view(text: &str, mut look: impl FnMut(&View)) {
     }
 }
 
+/// 原文或任何一种解开的样子对得上。
+pub(super) fn any_view(text: &str, look: impl Fn(&[u8]) -> bool) -> bool {
+    let mut found = look(text.as_bytes());
+    if !found {
+        each_view(text, |view| found = found || look(&view.text));
+    }
+    found
+}
+
 fn is_short(known: &str) -> bool {
     known.chars().count() < SHORT
 }

@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::accounts::Account;
 use crate::config::Channel;
+use crate::forward::encoding::decode;
 use crate::forward::outgoing::outgoing_headers;
 use crate::forward::privacy;
 use crate::forward::upstream::explain;
@@ -126,10 +127,11 @@ async fn fetch(
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
     let response = app.upstreams.for_account(channel, account, &app.config().proxy)?.request(request).await.map_err(|e| explain(&e))?;
-    let (head, body) = response.into_parts();
+    let (mut head, body) = response.into_parts();
     if head.status != StatusCode::OK {
         return Err(Said::new("login.official_status").with("status", head.status.as_u16()));
     }
+    let body = decode(&mut head, body);
     let body = Limited::new(body, MAX_CATALOGUE).collect().await.map_err(|e| explain(&*e))?.to_bytes();
     let mut value: Value = serde_json::from_slice(&body).map_err(|_| Said::new("detect.not_json"))?;
     let models = value.get_mut("models").and_then(Value::as_array_mut).map(std::mem::take);

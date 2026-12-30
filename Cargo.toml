@@ -60,7 +60,7 @@ bytes = "1"
 codex-guard = { path = "plugins/codex-guard", optional = true }
 cost = { path = "plugins/cost", optional = true }
 elaina-plugin = { path = "sdk", features = ["clock"] }
-flate2 = "1"
+flate2 = "1.2"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
@@ -102,6 +102,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+zstd-safe = { version = "8.5", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"

@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Bill, type Detail as Full, Failure, getRequest, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Tap, type StatItem, type Tone, transportPill } from "../../ui";
+import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Switch, Tap, type StatItem, type Tone, transportPill } from "../../ui";
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
 import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
@@ -48,6 +48,11 @@ const DIFF = {
   removed: { sign: "−", label: "requests.headers_removed", box: "bg-destructive-soft", tone: "red" },
   same: { sign: "=", label: "requests.headers_same", box: "", tone: "muted" },
 } as const;
+/** 编号类的头：请求、会话、跟踪、组织和账号编号，还有来源地址。密钥在网关里就遮住了，不归它管。 */
+const ID_HEADER = /[-_]id$|session|thread|trace|affinity|organization|workspace|-project$|^cf-ray$|^cf-connecting-ip$|^x-real-ip$|^x-forwarded-for$|^baggage$/i;
+/** 截图和分享时不想露出编号就打开，复制的内容跟着变。只在这次打开的页面里有效。 */
+const hideIds = signal(false);
+const shown = (name: string, value: string) => hideIds() && ID_HEADER.test(name) ? "••••" : value;
 type Change = { name: string; before: string | null; after: string | null; kind: keyof typeof DIFF };
 
 function compare(before: Pair[], after: Pair[] | null) {
@@ -113,10 +118,10 @@ function HeaderDiff(props: { block: HeaderBlock }) {
         <View class={`gap-1 px-2.5 py-1 ${windowSize().width < 520 ? "" : "flex-row items-start gap-2"} ${DIFF[row().kind].box}`}>
           <View class={windowSize().width < 520 ? "" : "w-36 shrink-0"}><Label text={row().name} size="xs" mono wrap /></View>
           <View class="min-w-0 flex-1 flex-row items-start gap-1.5">
-            <Label text={row().before ?? "–"} size="xs" mono tone="muted" wrap grow />
+            <Label text={row().before === null ? "–" : shown(row().name, row().before!)} size="xs" mono tone="muted" wrap grow />
             <If when={row().kind !== "same"}>
               <Label text="→" size="xs" tone={DIFF[row().kind].tone} />
-              <Label text={row().after ?? "–"} size="xs" mono wrap grow strong />
+              <Label text={row().after === null ? "–" : shown(row().name, row().after!)} size="xs" mono wrap grow strong />
             </If>
           </View>
         </View>
@@ -232,7 +237,7 @@ function Comparison(props: { full: Full; attempt: Try; evidence: Evidence }) {
 }
 
 function asText(full: Full) {
-  const headers = (label: string, pairs: Pair[]) => [label, ...pairs.map(([key, value]) => key + ": " + value)].join("\n");
+  const headers = (label: string, pairs: Pair[]) => [label, ...pairs.map(([key, value]) => key + ": " + shown(key, value))].join("\n");
   return [
     `#${full.id}`, say(full.error),
     headers(t("requests.compare_client"), full.req_headers),
@@ -452,7 +457,7 @@ export function Detail() {
   return (
     <Drawer open={!!opened()} onClose={() => opened.set(null)} title={t("requests.detail")} note={opened() ? `#${opened()!.id}` : ""} contentClass="gap-3 px-5 pb-4"
       footer={<>
-        <If when={full()}>{(detail) => <CopyButton label={t("requests.copy_masked")} text={() => asText(detail())} />}</If>
+        <If when={full()}>{(detail) => <CopyButton label={t(hideIds() ? "requests.copy_no_ids" : "requests.copy_masked")} text={() => asText(detail())} />}</If>
         <If when={full()?.can_reprice}><Button size="sm" variant="ghost" icon="refresh" text={t("requests.reprice")} busy={repricing().has(full()!.id)} onPress={() => void reprice(full()!.id)} /></If>
         <View class="flex-1" />
         <Button size="sm" icon="up" text={t("requests.prev")} disabled={!beside(-1)} onPress={() => step(-1)} />
@@ -498,6 +503,10 @@ export function Detail() {
           <If when={detail().compact}>{(one) => <Mini icon="reasoning" tip={t("requests.compaction")} text={`${t("requests.compaction")} ${T.tokens(one().before)} → ${one().after == null ? "–" : T.tokens(one().after!)}`} />}</If>
           <If when={detail().cost_peak || detail().cost_over || !detail().bill.length || detail().bill.some((bill) => bill.usd !== 0)}><View class="gap-1" ref={(view: ViewRef) => (places.cost = view)}><Costs full={detail()} /></View></If>
           <If when={blocks().length}><View class="gap-3" style={{ minHeight: Math.max(0, windowSize().height - 150) }} ref={(view: ViewRef) => (places.head = view)}>
+            <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
+              <Label size="xs" tone="muted" wrap grow text={t("requests.headers_note")} />
+              <Switch on={hideIds()} label={t("requests.hide_ids_tip")} text={t("requests.hide_ids")} onChange={(on) => hideIds.set(on)} />
+            </View>
             <Each of={blocks()} key={(one) => one.id}>{(one) => <HeaderDiff block={one()} />}</Each>
           </View></If>
         </>

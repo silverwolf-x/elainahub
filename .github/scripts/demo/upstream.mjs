@@ -187,7 +187,16 @@ export function upgrade(req, socket, head, stop) {
   if (head.length) read(Buffer.alloc(0));
 }
 
+// 详情里要看到的几类头，值全是编的：公开说明、编号、长到会截断的策略、会遮住的凭据。
+const HEADERS={'x-robots-tag':'none','strict-transport-security':'max-age=31536000; includeSubDomains',vary:'Accept-Encoding',
+  'server-timing':'demo;dur=12','cf-cache-status':'DYNAMIC','anthropic-thinking-prefix-mismatch':'false',
+  'anthropic-organization-id':'demo-organization-01','anthropic-workspace-id':'demo-workspace-01',
+  traceresponse:'00-00000000000000000000000000000d00-000000000000d001-00',
+  'content-security-policy':"default-src 'self'; img-src "+Array.from({length:60},(_,i)=>'https://img'+i+'.example.com').join(' '),
+  'set-cookie':'demo=not-a-real-cookie'};
+
 export async function handle(req, res) {
+  for (const [name,value] of Object.entries(HEADERS)) res.setHeader(name,value);
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const body = Buffer.concat(chunks).toString();
