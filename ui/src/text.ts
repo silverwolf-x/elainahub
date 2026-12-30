@@ -104,7 +104,8 @@ export const level = {
 export function bands(kind: keyof typeof CUTS) {
   const show = (cut: number) => (kind === "cache" ? percent(cut) : kind === "speed" ? `${cut} t/s` : `${cut / 1000} s`);
   const [worse, better] = kind === "first" ? [">", "≤"] : ["<", "≥"];
-  return TIERS.map((tone, i) => `${t(`ui.tone_${tone}`)} ${i ? better : worse} ${show(CUTS[kind][Math.max(0, i - 1)])}`).join(" · ");
+  const ranges = TIERS.map((tone, i) => `${t(`ui.tone_${tone}`)} ${i ? better : worse} ${show(CUTS[kind][Math.max(0, i - 1)])}`).join(" · ");
+  return kind === "first" ? `${t("common.ttft_note")}\n${ranges}` : ranges;
 }
 
 export type AmountKind = "money" | "price" | "tokens" | "count" | "time" | "percent" | "ratio" | "speed";
