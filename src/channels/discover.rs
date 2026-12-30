@@ -456,9 +456,10 @@ fn listed(sent: &Sent) -> Option<Vec<String>> {
     sent.as_ref().ok().filter(|reply| reply.ok())?.json().as_ref().and_then(parse_models)
 }
 
-/// 优先问 Chat 模型列表，没拿到才尝试其他地址。已关闭 Gemini 的预设不探测 Gemini 模型列表。
+/// 优先问 Chat 模型列表。Bedrock Mantle 只使用官方模型列表地址。
 async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<ModelList, Broken> {
     let preset = known(base);
+    let mantle = preset.is_some_and(|p| p.id == "bedrock");
     let official = preset.filter(|p| !matches!(p.prefix(Protocol::Chat), "" | "off"));
     let v1 = official.map_or_else(|| format!("{base}/v1/models"), |p| format!("{}/models", p.prefix(Protocol::Chat)));
     let list_protocol = if official.is_some_and(|p| p.auth_header == Some(AuthHeader::Bearer)) {
@@ -479,6 +480,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     };
     let mut v1 = pin!(exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None));
     let mut others = pin!(async {
+        if mantle {
+            return (None, None);
+        }
         let gemini = async {
             if preset.is_some_and(|p| p.prefix(Protocol::Gemini) == "off") {
                 return None;
@@ -488,7 +492,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
             Some(exchange(client, Method::GET, &urls[2], headers, Bytes::new(), PROBE_TIMEOUT, None).await)
         };
         tokio::join!(
-            exchange(client, Method::GET, &urls[1], shared, Bytes::new(), PROBE_TIMEOUT, None),
+            async { Some(exchange(client, Method::GET, &urls[1], shared, Bytes::new(), PROBE_TIMEOUT, None).await) },
             gemini,
         )
     });
@@ -514,7 +518,10 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     };
     let mut unreachable = None;
     let mut forbidden = false;
-    for (sent, versioned) in [(v1, false), (bare, true)].into_iter().chain(v1beta.map(|sent| (sent, false))) {
+    for (sent, versioned) in std::iter::once((v1, false))
+        .chain(bare.map(|sent| (sent, true)))
+        .chain(v1beta.map(|sent| (sent, false)))
+    {
         let parsed = listed(&sent);
         let flaky;
         let problem = match sent {

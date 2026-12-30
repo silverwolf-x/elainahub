@@ -15,6 +15,7 @@ use super::{
     SiteConfig, SpendConfig, host,
 };
 use crate::accounts::import::refuse_admin_key;
+use crate::channels::cloud::Cloud;
 use crate::channels::discover;
 use crate::channels::names;
 use crate::said::Said;
@@ -322,11 +323,33 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         return Err(node.wrong("channel", say));
     }
     let found = cache.get(&id).cloned().unwrap_or_default();
+    let cloud = Cloud::of(&preset);
+    let endpoints = node.map("endpoints")?;
     let mut base_url = node.text("base_url")?;
-    if !base_url.is_empty() {
+    let mut cloud_manual = false;
+    if let Some(cloud) = cloud {
+        let chat = endpoints.get("chat").filter(|url| url.as_str() != "off");
+        if endpoints.iter().any(|(name, url)| name != "chat" && url != "off") {
+            return Err(node.wrong("endpoints", Said::new("config.cloud_chat_only")));
+        }
+        let endpoint = chat.map(|url| cloud.chat_prefix(url).map(|(prefix, _)| prefix))
+            .transpose().map_err(|why| node.wrong("endpoints", why))?;
+        if !base_url.is_empty() {
+            base_url = cloud.chat_prefix(&base_url).map_err(|why| node.wrong("base_url", why))?.0;
+            if endpoint.as_deref().is_some_and(|prefix| prefix != base_url.as_str()) {
+                return Err(node.wrong("endpoints", Said::new("config.cloud_address_conflict")));
+            }
+        } else {
+            base_url = endpoint.ok_or_else(|| node.wrong("base_url", Said::new("error.address_missing")))?;
+        }
+        cloud_manual = !cloud.discovers(&base_url) || endpoints.contains_key("chat");
+    } else if !base_url.is_empty() {
         base_url = discover::normalize(&base_url).map_err(|e| node.wrong("base_url", e))?.0;
     }
     let accounts: Vec<AccountConfig> = node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?;
+    if cloud.is_some() && accounts.iter().any(|account| account.kind != AccountKind::ApiKey) {
+        return Err(node.wrong("account", Said::new("config.cloud_key_only")));
+    }
     // 换成只用登录以后，以前拿密钥测到的就不算数了。
     let keyed = accounts.is_empty() || accounts.iter().any(|a| a.kind == AccountKind::ApiKey);
     let fresh = found.discovery.filter(|_| keyed && found.from == base_url);
@@ -339,9 +362,26 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         latency_ms: None,
         checked_at_ms: 0,
     });
-    for (name, url) in node.map("endpoints")? {
+    if cloud.is_some() {
+        discovery.base_url.clone_from(&base_url);
+        discovery.vendor.clone_from(&preset);
+        discovery.endpoints.retain(|e| !cloud_manual && e.protocol == Protocol::Chat && e.prefix == base_url);
+    }
+    if cloud_manual && !endpoints.contains_key("chat") {
+        discovery.endpoints.push(Endpoint {
+            protocol: Protocol::Chat,
+            status: Availability::Yes,
+            prefix: base_url.clone(),
+            reason: Said::new("detect.manual"),
+            manual: true,
+        });
+    }
+    for (name, url) in endpoints {
         let protocol: Protocol = serde_json::from_value(name.as_str().into())
             .map_err(|_| node.wrong("endpoints", Said::new("config.protocol_unknown").with("name", name.as_str())))?;
+        if cloud.is_some() && protocol != Protocol::Chat {
+            continue;
+        }
         let mut manual = |endpoint: Endpoint| match discovery.endpoints.iter_mut().find(|e| e.protocol == protocol) {
             Some(old) => *old = endpoint,
             None => discovery.endpoints.push(endpoint),
@@ -349,6 +389,10 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         let reason = Said::new("detect.manual");
         if url == "off" {
             manual(Endpoint { protocol, status: Availability::No, prefix: String::new(), reason, manual: true });
+            continue;
+        }
+        if cloud.is_some() {
+            manual(Endpoint { protocol, status: Availability::Yes, prefix: base_url.clone(), reason, manual: true });
             continue;
         }
         let bad = |why: Said| Said::new("config.endpoint_invalid").with("name", name.as_str()).with("why", why);
