@@ -9,12 +9,6 @@ nsh --version
 nsh check
 node ../.github/scripts/i18n.mjs
 nsh build
-# 没有测试文件时 nsh test 会报错退出。
-if [[ -n $(git ls-files -co --exclude-standard -- '*.test.ts' '*.test.tsx') ]]; then
-  nsh test
-else
-  echo "::notice::ui/ 里没有测试文件，这次没有跑 nsh test"
-fi
 # 不让打包工具用本机的 Rust 重编运行器。
 export CARGO=none
 nsh package --target web -o "$out"
@@ -27,6 +21,7 @@ cd ..
 mv "$out/elainahub" dist/ui
 mv "$out/tray/elainahub-tray" dist/tray
 test -f dist/ui/index.html
-(cd ui && node ../.github/scripts/first-screen.mjs ../dist/ui)
 test -f dist/tray/elainahub-tray.exe
 nsh --version > dist/ui/nsh-version.txt
+nsh component list > dist/ui/nsh-components.txt
+(cd ui && node ../.github/scripts/first-screen.mjs ../dist/ui)

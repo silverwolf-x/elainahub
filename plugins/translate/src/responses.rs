@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url, now};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, SearchStatus, Writer as Write, data_url, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, joined, push, source_of, write_url,
@@ -14,7 +14,7 @@ use crate::ir::{
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::{Name, qualified};
 use crate::search::{self, Search};
-use crate::{Context, chat, custom_tools, messages, models, signature};
+use crate::{Context, chat, custom_tools, logprobs, messages, models, signature};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -23,13 +23,21 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             return Err(elaina_plugin::said!("stored_chat", key = key).to_string());
         }
     }
-    body.skip(&["model", "stream", "stream_options", "include", "store"]);
+    body.skip(&["model", "stream", "stream_options", "store"]);
+    let include_scores = match body.take("include").map(|field| field.kind) {
+        Some(Kind::List(fields)) => fields.iter().any(|field| field.text() == Some(logprobs::INCLUDE)),
+        None => false,
+        _ => return Err("Responses include must be an array".to_owned()),
+    };
+    let top = body.take("top_logprobs").as_ref().map(logprobs::count).transpose()?;
+    let tool_limit = body.take("max_tool_calls").as_ref().map(search::limit).transpose()?;
     let mut request = Request {
         max_tokens: body.take("max_output_tokens").and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
         top_p: body.take("top_p").map(|n| n.raw),
         parallel: body.take("parallel_tool_calls").and_then(|n| n.as_bool()),
         tier: body.text("service_tier"),
+        logprobs: top.or_else(|| include_scores.then_some(0)),
         ..Request::default()
     };
     request.cache_key = body.text("prompt_cache_key");
@@ -61,7 +69,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("text.", text);
     }
     // 历史里搜出来的工具接在后面，声明过的次序不变。
-    read_tools(body.list("tools"), &mut request, context)?;
+    read_tools(body.list("tools"), &mut request, context, "tools")?;
+    if let Some(limit) = tool_limit {
+        if let Some(search) = &mut request.search {
+            search.max_uses = Some(search.max_uses.map_or(limit, |per_tool| per_tool.min(limit)));
+        } else {
+            context.losses.add("max_tool_calls");
+        }
+    }
     match body.take("input").map(|n| n.kind) {
         Some(Kind::Text(text)) => push(&mut request.messages, Role::User, vec![Part::Text(Block::new(text))]),
         Some(Kind::List(items)) => {
@@ -74,20 +89,22 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     // 同一个工具会被搜出来好几次。
     let mut seen = HashSet::new();
     request.tools.retain(|tool| seen.insert((tool.namespace.clone(), tool.name.clone())));
-    request.tool_choice = body.take("tool_choice").and_then(|node| chat::allowed(node, &mut request));
+    request.tool_choice = body.take("tool_choice").map(|node| chat::allowed(node, &mut request)).transpose()?.flatten();
     context.losses.rest("", body);
     Ok(request)
 }
 
-fn read_tools<'a>(tools: Vec<Node<'a>>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
+fn read_tools<'a>(
+    tools: Vec<Node<'a>>, request: &mut Request<'a>, context: &mut Context<'_>, path: &str,
+) -> Result<(), String> {
     for mut tool in tools.into_iter().filter_map(Node::into_fields) {
         if tool.0.iter().any(|(k, v)| k == "type" && v.text() == Some("namespace")) {
             let space = tool.text("name").unwrap_or_default();
             for inner in tool.list("tools").into_iter().filter_map(Node::into_fields) {
-                read_tool(inner, Some(space.clone()), request, context)?;
+                read_tool(inner, Some(space.clone()), request, context, path)?;
             }
         } else {
-            read_tool(tool, None, request, context)?;
+            read_tool(tool, None, request, context, path)?;
         }
     }
     Ok(())
@@ -98,11 +115,18 @@ fn read_tool<'a>(
     namespace: Option<Text<'a>>,
     request: &mut Request<'a>,
     context: &mut Context<'_>,
+    path: &str,
 ) -> Result<(), String> {
     let kind = tool.text("type").unwrap_or_default();
-    // `web_search`、`web_search_preview` 和带日期的版本。
-    if kind.starts_with("web_search") {
-        return Search::read(request, kind, tool, &mut context.losses);
+    if kind == "web_search" || kind.starts_with("web_search_") {
+        if path != "tools" || namespace.is_some() {
+            context.losses.add(&format!("{path}[].{kind}"));
+            return Ok(());
+        }
+        if search::responses_kind(&kind) {
+            return Search::read(request, tool, &mut context.losses);
+        }
+        return Err(elaina_plugin::said!("search_version", kind = kind.as_ref()).to_string());
     }
     let form = Form::of_tool(&kind, &tool).filter(|f| *f == Form::Function || context.settings.custom_tools);
     let Some(form) = form else {
@@ -141,7 +165,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
     let (role, parts) = match &*kind {
         "message" => {
             let role = item.text("role").unwrap_or_default();
-            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context));
+            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context))?;
             match &*role {
                 "system" => (Role::System, parts),
                 "developer" => (Role::Developer, parts),
@@ -206,7 +230,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
                 // 每条命令的 stdout、stderr 和退出码。
                 Some(Node { raw, .. }) if kind == "shell_call_output" => vec![Part::Text(Block::new(raw))],
-                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context)),
+                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context))?,
                 None if kind == "apply_patch_call_output" => {
                     vec![Part::Text(Block::new(status.clone().unwrap_or("completed".into())))]
                 }
@@ -225,7 +249,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         // 搜到的工具从这一轮起可以用。
         "tool_search_output" => {
             let from = request.tools.len();
-            read_tools(item.list("tools"), request, context)?;
+            read_tools(item.list("tools"), request, context, "input[].tools")?;
             let names: Vec<Text<'a>> = request.tools[from..]
                 .iter()
                 .map(|tool| qualified(tool.namespace.as_deref(), tool.name.clone()))
@@ -238,7 +262,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         }
         // Codex 对有的模型把工具放在这里，不放在 tools 里。
         "additional_tools" => {
-            read_tools(item.list("tools"), request, context)?;
+            read_tools(item.list("tools"), request, context, "input[].tools")?;
             item.skip(&["role"]);
             (Role::User, Vec::new())
         }
@@ -260,7 +284,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         }
         "web_search_call" => {
             let action = item.take("action");
-            let text = search::call_history(action.as_ref());
+            let text = search::call_history(action.as_ref(), status.as_deref());
             (Role::Assistant, vec![Part::Text(Block::new(text))])
         }
         "compaction" | "compaction_summary" | "context_compaction" => {
@@ -286,7 +310,7 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     fields.skip(&["annotations", "logprobs"]);
     let part = match &*kind {
         "input_text" | "output_text" | "text" => Part::Text(Block::new(fields.text("text").filter(|t| !t.is_empty())?)),
-        "refusal" => Part::Text(Block::new(fields.text("refusal")?)),
+        "refusal" => Part::Refusal(Block::new(fields.text("refusal")?)),
         "input_image" | "output_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
             let source = source_of(fields.text("image_url")?);
             Part::Media(Media { seal: None, image: true, source, name: None, detail: fields.text("detail"), cache: None })
@@ -330,6 +354,10 @@ fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
             o.str("type", kind);
             o.str("text", &block.text);
         }),
+        Part::Refusal(block) => list.object(|o| {
+            o.str("type", "refusal");
+            o.str("refusal", &block.text);
+        }),
         Part::Media(media) => write_media(list, media),
         _ => {}
     }
@@ -338,12 +366,12 @@ fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
 fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
     let role = message.role.name();
     let kind = if message.role == Role::Assistant { "output_text" } else { "input_text" };
-    let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Media(_));
+    let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Refusal(_) | Part::Media(_));
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
         match &group[0] {
             Part::Missing(_) => unreachable!("fit_media"),
-            Part::Text(_) | Part::Media(_) => list.object(|o| {
+            Part::Text(_) | Part::Refusal(_) | Part::Media(_) => list.object(|o| {
                 o.str("type", "message");
                 o.str("role", role);
                 o.list("content", |l| group.iter().for_each(|p| write_content(l, p, kind)));
@@ -427,7 +455,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         });
         if !request.tools.is_empty() || request.search.is_some() {
             if let Some(limit) = request.search.as_ref().and_then(|s| s.max_uses) {
-                o.raw("max_tool_calls", limit);
+                o.put("max_tool_calls", limit);
             }
             o.list("tools", |l| {
                 for tool in &request.tools {
@@ -449,12 +477,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 }
             });
             match &request.tool_choice {
-                Some(Choice::Tool(name))
-                    if request.search.as_ref().is_some_and(|s| s.name == *name)
-                        && !request.tools.iter().any(|t| t.name == *name) =>
-                {
-                    o.object("tool_choice", |o| o.str("type", "web_search"));
-                }
+                Some(Choice::Search) => o.object("tool_choice", |o| o.str("type", "web_search")),
                 Some(Choice::Tool(name)) => o.object("tool_choice", |o| {
                     o.str("type", "function");
                     o.str("name", name);
@@ -507,13 +530,19 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         // 搜索结果的链接需要显式请求。
         let sources = request.search.is_some();
-        if sealed || sources {
+        if let Some(top) = request.logprobs {
+            o.put("top_logprobs", top);
+        }
+        if sealed || sources || request.logprobs.is_some() {
             o.list("include", |l| {
                 if sealed {
                     l.str("reasoning.encrypted_content");
                 }
                 if sources {
                     l.str("web_search_call.action.sources");
+                }
+                if request.logprobs.is_some() {
+                    l.str(logprobs::INCLUDE);
                 }
             });
         }
@@ -551,6 +580,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         cache_read: nested(["input_tokens_details", "cached_tokens"]),
         cache_write: nested(["input_tokens_details", "cache_write_tokens"]),
         reasoning: nested(["output_tokens_details", "reasoning_tokens"]),
+        ..Usage::default()
     }
 }
 
@@ -723,13 +753,33 @@ impl Upstream {
         match item.str("type").unwrap_or_default() {
             "message" => {
                 for (at, part) in (0..).zip(item.list("content")) {
-                    if let Some(text) = part.str("text").or(part.str("refusal")) {
-                        self.text((index, at), text, true, flow)?;
+                    let key = (index, at);
+                    let text = part.str("text").or(part.str("refusal"));
+                    if flow.is_complete_body() {
+                        if part.str("type") == Some("refusal") {
+                            self.current_text = None;
+                            flow.refusal(part.get("refusal").and_then(Node::text).ok_or("Responses refusal part has no refusal string")?);
+                            continue;
+                        }
+                        let text = text.unwrap_or_default();
+                        flow.logprobs(part.get("logprobs"), !text.is_empty())?;
+                        self.current_text = Some(key);
+                        flow.text_boundary();
+                        flow.text(text);
+                    } else if let Some(text) = text {
+                        self.text(key, text, true, flow)?;
                     }
-                    self.annotations((index, at), part, flow);
+                    self.annotations(key, part, flow);
                 }
             }
             "web_search_call" => self.searches.item(item, flow),
+            "image_generation_call" if flow.is_complete_body() => {
+                let data = item.str("result").filter(|_| matches!(item.str("status"), None | Some("completed")))
+                    .ok_or_else(|| item.at(&["error", "message"]).and_then(Node::text)
+                        .unwrap_or("Responses did not return a completed image").to_owned())?;
+                let mime = image_mime(data).ok_or("Responses returned an unknown image format")?;
+                flow.image(&format!("data:{mime};base64,{data}"))?;
+            }
             "reasoning" => {
                 let thought = self.thoughts.entry(index).or_default();
                 if thought.done || thought.final_seal.is_some() {
@@ -801,6 +851,19 @@ impl Upstream {
             _ => {}
         }
         Ok(())
+    }
+}
+
+fn image_mime(base64: &str) -> Option<&'static str> {
+    let bytes = messages::decoded_bytes(base64.get(..16)?)?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|tag| tag == b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
     }
 }
 
@@ -985,8 +1048,9 @@ impl Reader for Upstream {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
-    WebSearch { failed: bool },
+    WebSearch(SearchStatus),
     Message,
+    Refusal,
     Reasoning,
     /// 画出来的图，`text` 是转义过的 base64。
     Image,
@@ -1010,8 +1074,8 @@ struct Item {
 impl Item {
     fn new(shape: Shape, ids: &mut Ids) -> Item {
         let prefix = match shape {
-            Shape::WebSearch { .. } => "ws_elaina:",
-            Shape::Message => "msg_",
+            Shape::WebSearch(_) => "ws_elaina:",
+            Shape::Message | Shape::Refusal => "msg_",
             Shape::Reasoning => "rs_",
             Shape::Image => "ig_",
             Shape::Call(Form::Function) => "fc_",
@@ -1026,7 +1090,7 @@ impl Item {
     }
 
     fn search(found: &crate::flow::Searched, ids: &mut Ids) -> Item {
-        let mut item = Item::new(Shape::WebSearch { failed: found.failed }, ids);
+        let mut item = Item::new(Shape::WebSearch(found.status), ids);
         json::object(&mut item.text, |o| {
             o.str("type", "search");
             search::input(o, found);
@@ -1054,25 +1118,28 @@ impl Item {
         item
     }
 
-    fn write(&self, o: &mut Object<'_>, done: bool) {
+    fn write(&self, o: &mut Object<'_>, done: bool, logprobs: Option<&str>) {
         let kind = match self.shape {
-            Shape::WebSearch { .. } => "web_search_call",
-            Shape::Message => "message",
+            Shape::WebSearch(_) => "web_search_call",
+            Shape::Message | Shape::Refusal => "message",
             Shape::Reasoning => "reasoning",
             Shape::Image => "image_generation_call",
             Shape::Call(form) => form.item(),
         };
         o.str("id", &self.id);
         o.str("type", kind);
-        if done && matches!(self.shape, Shape::WebSearch { failed: true }) {
-            o.str("status", "failed");
-        } else if self.shape != Shape::Reasoning {
-            o.str("status", if done { "completed" } else { "in_progress" });
+        match self.shape {
+            Shape::WebSearch(SearchStatus::Failed) if done => o.str("status", "failed"),
+            Shape::WebSearch(SearchStatus::Incomplete) if done => o.str("status", "incomplete"),
+            Shape::Reasoning => {}
+            _ => o.str("status", if done { "completed" } else { "in_progress" }),
         }
         match self.shape {
-            Shape::WebSearch { .. } => {
+            Shape::WebSearch(_) => {
                 if done {
                     o.raw("action", &self.text);
+                } else {
+                    o.object("action", |o| o.str("type", "search"));
                 }
             }
             Shape::Image => {
@@ -1080,11 +1147,24 @@ impl Item {
                     o.escaped("result", &self.text);
                 }
             }
-            Shape::Message => {
+            Shape::Message | Shape::Refusal => {
                 o.str("role", "assistant");
                 o.list("content", |l| {
                     if done {
-                        l.object(|o| write_part(o, &self.text, &self.cites));
+                        l.object(|o| {
+                            if self.shape == Shape::Refusal {
+                                o.str("type", "refusal");
+                                o.escaped("refusal", &self.text);
+                            } else {
+                                write_part(o, &self.text, &self.cites);
+                                if let Some(tokens) = logprobs {
+                                    let out = o.key("logprobs");
+                                    out.push('[');
+                                    out.push_str(tokens);
+                                    out.push(']');
+                                }
+                            }
+                        });
                     }
                 });
             }
@@ -1254,7 +1334,7 @@ impl Client {
         let index = self.index;
         self.emit("response.output_item.added", out, |o| {
             o.put("output_index", index);
-            o.object("item", |o| item.write(o, false));
+            o.object("item", |o| item.write(o, false, None));
         });
         if item.shape == Shape::Message {
             self.about("response.content_part.added", &item.id, out, |o| {
@@ -1313,17 +1393,17 @@ impl Client {
             Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
             }
-            Shape::Reasoning | Shape::Image | Shape::Call(_) | Shape::WebSearch { .. } => {}
+            Shape::Reasoning | Shape::Refusal | Shape::Image | Shape::Call(_) | Shape::WebSearch(_) => {}
         }
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
             o.put("output_index", index);
-            o.object("item", |o| item.write(o, true));
+            o.object("item", |o| item.write(o, true, None));
         });
         if index > 0 {
             self.output.push(',');
         }
-        json::object(&mut self.output, |o| item.write(o, true));
+        json::object(&mut self.output, |o| item.write(o, true, None));
         self.index += 1;
     }
 
@@ -1369,9 +1449,9 @@ impl Write for Client {
         let item = Item::search(found, &mut self.ids);
         let id = item.id.clone();
         self.begin(item, out);
-        self.about("response.web_search_call.in_progress", &id, out, |_| {});
-        self.about("response.web_search_call.searching", &id, out, |_| {});
-        if !found.failed {
+        if found.status == SearchStatus::Completed {
+            self.about("response.web_search_call.in_progress", &id, out, |_| {});
+            self.about("response.web_search_call.searching", &id, out, |_| {});
             self.about("response.web_search_call.completed", &id, out, |_| {});
         }
         self.close(out);
@@ -1479,6 +1559,11 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 json::escape(&mut item.text, text);
                 item
             }
+            Piece::Refusal(text) => {
+                let mut item = Item::new(Shape::Refusal, ids);
+                json::escape(&mut item.text, text);
+                item
+            }
             Piece::Image(url) => {
                 let mut item = Item::new(Shape::Image, ids);
                 json::escape(&mut item.text, data_url(url).map_or("", |(_, data)| data));
@@ -1503,12 +1588,12 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         if !output.is_empty() {
             output.push(',');
         }
-        json::object(&mut output, |o| item.write(o, true));
+        json::object(&mut output, |o| item.write(o, true, answer.logprobs.as_deref()));
     }
     // 一个输出项都没有时给一条空消息，客户端按 `output[0]` 取正文（同 AxonHub）。
-    if output.is_empty() {
+    if output.is_empty() && answer.stop != Stop::Refusal {
         let item = Item::new(Shape::Message, ids);
-        json::object(&mut output, |o| item.write(o, true));
+        json::object(&mut output, |o| item.write(o, true, None));
     }
     let id = ids.next("resp_");
     let head = Head { id: &id, model: &answer.model, tier: &answer.tier, created: now(), status: status_of(answer.stop), output: &output };

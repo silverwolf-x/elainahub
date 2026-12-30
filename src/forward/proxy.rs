@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
 use elaina_plugin::{agent, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -322,6 +323,7 @@ pub(crate) async fn forward(
         stripped: None,
         uncached: false,
         auto_cache: false,
+        no_replay: false,
         padded_for: None,
         sealed: false,
         rewritten: false,
@@ -565,6 +567,8 @@ struct Flow {
     uncached: bool,
     /// 本次转换实际添加了自动缓存标记。
     auto_cache: bool,
+    /// 本次转换可能发出按次计费的操作。
+    no_replay: bool,
     /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
     padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
@@ -691,6 +695,7 @@ impl Flow {
 
     async fn attempt(&mut self, pick: Pick, why: &'static str) -> Step {
         self.auto_cache = false;
+        self.no_replay = false;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         if let Some(bound) = &self.bound
@@ -769,7 +774,7 @@ impl Flow {
         }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
         self.collect = streams && !self.streaming();
-        let (mut path, body, pipe) = match apart(self.upload.size() as usize, || self.outgoing_body(&channel, target, &model_sent, forced)) {
+        let (mut path, body, pipe) = match apart(self.upload.size() as usize, || self.outgoing_body(&channel, &prefix, target, &model_sent, forced)) {
             Ok(prepared) => prepared,
             Err(Unsendable::NoThinkingChange) => {
                 return self.end(outcome::ERROR, 47).err().unwrap_or(Step::Stop);
@@ -891,7 +896,7 @@ impl Flow {
         };
         let pool = self.engine.app.upstreams.sockets.clone();
         // 正文推断的会话可能跨对话相同，只允许显式会话头触发自动续接。
-        let track = self.log.kind() == AccountKind::Codex
+        let track = !self.no_replay && self.log.kind() == AccountKind::Codex
             && self.log.record().req.operation == operation::GENERATE
             && scan::session_header(&self.log.record().req.headers).is_some();
         let skip = if pool.cooling(account, url) {
@@ -997,6 +1002,10 @@ impl Flow {
                 Ok(Err(e)) => {
                     let detail = self.log.masked(e.to_string());
                     return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", detail)));
+                }
+                Ok(Ok(Some(why))) if self.no_replay => {
+                    let detail = self.log.masked(why);
+                    return Err((Lost::Preamble, Said::new("attempt.stream_broken").with("detail", detail)));
                 }
                 // 上游明说没做，同一账号改走 HTTP。原因在落盘时遮凭据。
                 Ok(Ok(Some(why))) => {
@@ -1174,7 +1183,8 @@ impl Flow {
                     self.log.end(outcome::ERROR, 1);
                     return Step::Reject(StatusCode::BAD_GATEWAY, message);
                 }
-                let retry = self.snapshot.config.retry_empty && self.bound.is_none() && !self.log.this().upstream_ws;
+                let retry = self.snapshot.config.retry_empty && self.bound.is_none()
+                    && !self.log.this().upstream_ws && !self.no_replay;
                 if !retry && !answer.sse {
                     answer.publish_body();
                 }
@@ -1491,10 +1501,13 @@ impl Flow {
     /// 这次尝试没有成。定下编号、冷却和下一步。
     async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, mut message: Said) -> Step {
         let mut decision = classify(&seen);
-        if self.bound.is_some() || self.log.this().upstream_ws {
+        if self.no_replay && !matches!(seen.lost, Some(Lost::Convert | Lost::Connect | Lost::Reused)) {
             decision.next = Next::Stop;
-        }
-        if decision.next == Next::UnknownOnce && self.unknown {
+            self.empty = None;
+            self.error = None;
+        } else if self.bound.is_some() || self.log.this().upstream_ws {
+            decision.next = Next::Stop;
+        } else if decision.next == Next::UnknownOnce && self.unknown {
             self.empty = None;
             self.error = None;
         }
@@ -1535,7 +1548,7 @@ impl Flow {
             decision = classify(&Seen { stripped: true, sealed: self.sealed, ..seen });
             self.log.this().rule = decision.rule;
         }
-        if decision.rule == 46 {
+        if decision.rule == 46 && decision.next != Next::Stop {
             self.lost = Some((StatusCode::BAD_REQUEST, Said::new("attempt.sealed")));
             // 剥之前存下的上游原话，不能盖过这一句。
             self.error = None;
@@ -1624,6 +1637,7 @@ impl Flow {
     fn outgoing_body(
         &mut self,
         channel: &Channel,
+        prefix: &str,
         target: Protocol,
         model: &str,
         forced: Option<&Forced>,
@@ -1649,15 +1663,18 @@ impl Flow {
         {
             let whole = self.latest();
             if !same || memmem::find(&whole, b"elaina:").is_some() {
-                let stream = self.log.record().req.stream;
+                let kind = self.log.kind();
                 let req = &self.log.record().req;
-                let quirks = quirks(channel, !self.uncached, forced.is_some());
+                let stream = req.stream;
+                let web_search = if same { None } else { channel.web_search(target, prefix, model, kind) };
+                let quirks = quirks(channel, !self.uncached, forced.is_some(), web_search);
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };
                 match converter.open(&opening) {
                     Ok((mut body, mut conversion)) => {
-                        self.auto_cache = conversion.auto_cache && !same && target == Protocol::Messages;
+                        self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
+                        self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same;
                         if !same && target == Protocol::Messages
                             && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
                         {

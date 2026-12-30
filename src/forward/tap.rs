@@ -11,7 +11,7 @@ use memchr::{memchr, memmem};
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
-use crate::forward::scan::{filled, member};
+use crate::forward::scan::{filled, items, member};
 use crate::types::Protocol;
 
 /// 日志里一个事件或正文最多留这么多。更长的留头尾两段。
@@ -393,7 +393,11 @@ pub fn compacted_body(body: &[u8]) -> bool {
 /// 有的中转只在最后一个事件里给出全部内容。
 fn output_filled(data: &[u8]) -> bool {
     let response = member(data, "response").unwrap_or(data);
-    member(response, "output").is_some_and(|output| any_filled(output, &RESPONSES_TEXT))
+    member(response, "output").is_some_and(|output| {
+        any_filled(output, &RESPONSES_TEXT)
+            || has(output, "\"web_search_call\"")
+                && items(output).into_iter().any(|item| text_of(item, "type") == b"web_search_call")
+    })
 }
 
 fn chat(data: &[u8], hold: bool, first: bool) -> Look {
@@ -784,8 +788,9 @@ pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
     let first = value.get(0).unwrap_or(&value);
     if !first["error"].is_null() || first["type"] == "error" {
         Reply::Failed
-    } else if matches!(first["status"].as_str(), Some("queued" | "in_progress")) {
-        // Responses 的后台任务，内容以后才有。
+    } else if (protocol == Protocol::Messages && first["content"].as_array().is_some_and(|blocks| {
+        blocks.iter().any(|block| block["type"] == "web_search_tool_result")
+    })) || matches!(first["status"].as_str(), Some("queued" | "in_progress")) {
         Reply::Good
     } else {
         Reply::Empty

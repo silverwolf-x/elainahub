@@ -279,6 +279,16 @@ API 密钥；Codex 和 Claude 账号登录（`src/accounts/oauth.rs`，自动刷
 
 插件 `translate`。清单的 `converts` 列出支持的方向，每对只能有一个插件管。渠道有客户端用的接口就原样转发，没有才挑一个转换；渠道的 `endpoints` 写 `off` 可以关掉一个接口。转不了按 R14 换账号。签名、推理回传、自定义工具、缓存断点和丢失报告见 [plans/12](plans/12-translate-parts.md)。
 
+跨协议使用原生联网搜索时，选路确定渠道、端点前缀、协议和最终上游模型。Messages API Key 候选可以使用同前缀 `/models` 中该模型的 `capabilities.server_tools.web_search.supported`。探测只读已有模型列表的能力字段。管理员也可在对应的 `[[upstream]]` 下填入已确认的能力。`prefix` 使用实际端点前缀，`models` 的键使用别名改写后的上游模型名。
+
+```toml
+[upstream.web_search.messages]
+prefix = "https://example.com/v1"
+models = { "upstream-model" = true, "other-model" = false }
+```
+
+任一匹配的 `false` 优先，缺声明时为未知。旧缓存或返回简略模型列表的兼容站通常需要补充配置。Responses 和 Gemini 用相同配置结构，协议键分别为 `responses` 和 `gemini`。模型的能力声明仍可能受上游组织设置限制。转换插件的 `claude_search` 许可转到 Messages 的付费搜索，`paid_search` 许可转到 Responses 或 Gemini 的付费搜索，两项默认关闭。客户端声明、渠道能力、工具限制及付费许可均满足时才写入搜索工具。声明且允许的搜索无法转换时走 R14。同协议使用原生直通。
+
 ## 13. 往返头记录
 
 四个方向的头都记录：客户端到网关、网关到上游、上游到网关、网关到客户端。流内带的头另存一节。存储在 `headers` 和 `header_pair` 表（`src/store/writer.rs`）。
