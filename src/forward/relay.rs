@@ -30,7 +30,7 @@ use crate::forward::proxy::generates;
 use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::session::jobs::{Events, Terminal};
-use crate::forward::tap::{Event, MAX_EVENT, Tap, type_of};
+use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Tap, type_of};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -740,7 +740,7 @@ impl Answer {
             self.ready.extend(pieces);
         }
         if self.restore.is_some() && matches!(self.pipe, Pipe::Direct)
-            && (if whole == 0 { self.tail_bytes + chunk.len() } else { chunk.len() - whole }) > MAX_EVENT
+            && (if whole == 0 { self.tail_bytes + chunk.len() } else { chunk.len() - whole }) > MAX_WIRE_EVENT
         {
             return Err(Said::new("attempt.whole_reply_large"));
         }
