@@ -146,7 +146,7 @@ export function marksOf(channel: Channel): Mark[] {
   const print = printOf(channel);
   if (print?.verdict === "mismatch") add("print", "fingerprint", "red", t("channels.mark_mismatch"), VERDICT.mismatch.text(print.model, print.first), true);
   const guard = guardMark(channel.accounts);
-  if (guard) out.push(guard);
+  if (guard) out.splice(out.findIndex((mark) => mark.bad) + 1, 0, guard);
   const rate = channel.accounts.find((one) => one.balance?.rate != null)?.balance?.rate;
   if (rate != null && rate !== 1) add("rate", "ratio", "muted", `${t("channels.multiplier")} ×${rate}`, t("channels.multiplier"));
   const extra = extraOf(channel);

@@ -128,7 +128,7 @@ function comparisons(full: Full, attempt?: Try) {
     { name: t("requests.effort"), values: [effort(full.effort), effort(sent?.effort_sent), effort(attempt?.effort_reported)] },
     ...(tierValues.some(Boolean) ? [{ name: t("requests.tier"), values: tierValues, tier }] : []),
     { name: "top_p", values: [null, sent?.top_p_sent == null ? null : String(sent.top_p_sent), attempt?.top_p_reported == null ? null : String(attempt.top_p_reported)] },
-    { name: t("requests.compare_protocol"), values: [protocol(full.protocol), protocol(sent?.protocol), null] },
+    { name: t("common.api"), values: [protocol(full.protocol), protocol(sent?.protocol), null] },
   ];
   return rows.map((row) => {
     const [client, sent, returned] = row.values;

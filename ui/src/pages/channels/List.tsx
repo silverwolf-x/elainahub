@@ -322,7 +322,7 @@ function Quota(props: { account?: Account; accounts?: Account[]; balance: JSX.El
         </View>
       </If>
     }>{(account) => <Windows account={account()} compact={!props.card} />}</If>
-    <View class="items-end">{props.balance}</View>
+    <View class={`gap-0.5 ${props.card ? "items-end" : "items-start"}`}>{props.balance}</View>
   </View>;
 }
 /** 宽屏的一行，每种行共用这一套列。 */
@@ -482,13 +482,13 @@ function SiteRow(props: { row: string }) {
     </>
   );
   const balance = () => (
-    <If when={part().main} else={<Left accounts={[]} hasWindows={part().list.some((one) => one.accounts.some((account) => account.windows.length))} />}>
-      <View class="items-end gap-0.5">
-        <If when={priced(site()) || !site().why.balance}><Left accounts={sharedQuota(site().id)} hasWindows={part().list.some((one) => one.accounts.some((account) => account.windows.length))} /></If>
+    <>
+      <If when={priced(site()) || !site().why.balance}><Left accounts={sharedQuota(site().id)} shared hasWindows={part().list.some((one) => one.accounts.some((account) => account.windows.length))} /></If>
+      <If when={part().main}>
         <If when={stuck(site())}><SiteStep site={site()} /></If>
         <If when={site().why.balance === "site.not_checked"}><Label size="xs" tone="muted" text={t("channels.checking_balance")} tip={say({ key: "site.not_checked" })} /></If>
-      </View>
-    </If>
+      </If>
+    </>
   );
   const used = computed(() => part().list.reduce((sum, one) => { const usage = usageOf(one.id); return { usd: usage?.cost_usd == null ? sum.usd : (sum.usd ?? 0) + usage.cost_usd, n: sum.n + (usage?.requests ?? 0) }; }, { usd: null as number | null, n: 0 }));
   const tools = () => (
