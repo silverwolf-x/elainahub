@@ -627,15 +627,23 @@ impl Upstream {
         } else if let Some(text) = part.get("text") {
             flow.seal_from(Some("text"), seal, false);
             flow.text(text.text().unwrap_or_default());
-        } else if let Some(blob) = part.get("inlineData").or_else(|| part.get("inline_data"))
-            && let Some(data) = blob.str("data")
-            && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type")).filter(|m| m.starts_with("image/"))
-        {
-            flow.seal_from(Some("image"), seal, false);
-            flow.image(&format!("data:{mime};base64,{data}"));
-        } else if let Kind::Object(fields) = &part.kind {
-            for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
-                flow.losses.add(&format!("candidates[].content.parts[].{kind}"));
+        } else {
+            if let Some(blob) = part.get("inlineData").or_else(|| part.get("inline_data"))
+                && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type"))
+            {
+                if mime.starts_with("image/") && let Some(data) = blob.str("data") {
+                    flow.seal_from(Some("image"), seal, false);
+                    flow.image(&format!("data:{mime};base64,{data}"));
+                    return Ok(());
+                }
+                if flow.is_complete_body() && mime.starts_with("audio/") {
+                    return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
+                }
+            }
+            if let Kind::Object(fields) = &part.kind {
+                for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
+                    flow.losses.add(&format!("candidates[].content.parts[].{kind}"));
+                }
             }
         }
         Ok(())

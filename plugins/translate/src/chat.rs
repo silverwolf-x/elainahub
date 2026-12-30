@@ -285,10 +285,11 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
         "input_audio" => {
             let mut audio = fields.fields("input_audio")?;
             let mime = match &*audio.text("format")? {
-                "mp3" => "audio/mpeg".into(),
-                format => format!("audio/{format}").into(),
+                "mp3" => "audio/mpeg",
+                "wav" => "audio/wav",
+                _ => return Some(Part::Missing("audio")),
             };
-            let source = Source::Data { mime, data: audio.text("data")? };
+            let source = Source::Data { mime: mime.into(), data: audio.text("data")? };
             Part::Media(Media { seal: None, image: false, source, name: None, detail: None, cache })
         }
         "video_url" => {
@@ -309,15 +310,17 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
 }
 
 fn write_media(list: &mut List<'_>, media: &Media<'_>) {
-    list.object(|o| match (&media.source, media.image) {
-        (Source::Data { mime, data }, _) if media.kind_av() == Some("audio") => {
+    if let (Some(format), Source::Data { data, .. }) = (media.chat_audio_format(), &media.source) {
+        list.object(|o| {
             o.str("type", "input_audio");
             o.object("input_audio", |o| {
                 o.str("data", data);
-                let format = mime.trim_start_matches("audio/").trim_start_matches("x-");
-                o.str("format", if format == "mpeg" { "mp3" } else { format });
+                o.str("format", format);
             });
-        }
+        });
+        return;
+    }
+    list.object(|o| match (&media.source, media.image) {
         (source, _) if media.kind_av() == Some("video") => {
             o.str("type", "video_url");
             o.object("video_url", |o| write_url(o.key("url"), source));
@@ -1024,7 +1027,10 @@ impl Upstream {
                 None => flow.losses.add("response.annotations"),
             }
         }
-        if message.get("audio").is_some_and(|a| !matches!(a.kind, Kind::Null)) {
+        if message.get("audio").is_some() {
+            if flow.is_complete_body() {
+                return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
+            }
             flow.losses.add("response.audio");
         }
         // OpenRouter 画的图。

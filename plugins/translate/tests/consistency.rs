@@ -788,6 +788,18 @@ fn losses_are_told(kit: &Kit) -> Check {
     let turn = kit.open((MESSAGES, MESSAGES), "b", false, raw)?;
     same!(turn.raw, raw.replace("\"a\"", "\"b\""));
     same!(turn.losses, Vec::<String>::new());
+    let mut audio = json!({"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/mpeg","data":"SUQz"}}]}]});
+    let turn = kit.open((GEMINI, CHAT), "m", false, &audio.to_string())?;
+    same!(turn.sent["messages"][0]["content"][0]["input_audio"], json!({"format":"mp3","data":"SUQz"}));
+    audio["contents"][0]["parts"][0]["inlineData"]["mimeType"] = json!("audio/flac");
+    holds!(kit.open((GEMINI, CHAT), "m", false, &audio.to_string()).is_err(), "Chat 不支持 FLAC");
+    let audio = json!({"messages":[{"role":"user","content":"hi"}],"modalities":["text","audio"],
+        "audio":{"format":"wav","voice":"alloy"}}).to_string();
+    holds!(kit.open((CHAT, GEMINI), "m", false, &audio).is_err(), "跨协议请求不得静默关闭音频输出");
+    let mut turn = kit.open((GEMINI, CHAT), "m", false, &ask(GEMINI))?;
+    let audio = json!({"choices":[{"message":{"audio":{"id":"audio_1","expires_at":100,"data":"UklGRg==","transcript":"hi"}},
+        "finish_reason":"stop"}]});
+    holds!(turn.whole(&audio).is_err(), "无法保留音频转写时必须明确报错");
     let strict = Kit::new(&json!({"strict": true, "loss_report": false}));
     let body = json!({"messages": [{"role": "user", "content": "hi"}], "seed": 7});
     holds!(

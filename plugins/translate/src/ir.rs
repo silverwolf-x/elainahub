@@ -148,6 +148,18 @@ pub struct Media<'a> {
 }
 
 impl Media<'_> {
+    pub fn chat_audio_format(&self) -> Option<&'static str> {
+        let Source::Data { mime, .. } = &self.source else { return None };
+        let mime = mime.split(';').next()?.trim();
+        if ["audio/wav", "audio/x-wav"].iter().any(|kind| mime.eq_ignore_ascii_case(kind)) {
+            Some("wav")
+        } else if ["audio/mpeg", "audio/mp3"].iter().any(|kind| mime.eq_ignore_ascii_case(kind)) {
+            Some("mp3")
+        } else {
+            None
+        }
+    }
+
     /// 声明的 MIME 优先，缺省时才看扩展名。
     pub fn kind_av(&self) -> Option<&'static str> {
         match &self.source {

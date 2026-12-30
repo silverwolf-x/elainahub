@@ -36,6 +36,7 @@ cached_content = { zh = "cachedContent 引用了 Google 侧缓存，无法转换
 candidate_count = { zh = "格式转换不支持 candidateCount 大于 1", en = "candidateCount above 1 cannot be converted" }
 system_only = { zh = "只有系统提示词，没有对话消息", en = "Only a system prompt, no conversation message" }
 unsupported_media = { zh = "目标协议无法保留这条消息的附件，请改用原生渠道或移除附件", en = "The target protocol cannot preserve this attachment. Use a native channel or remove the attachment" }
+audio_output_unsupported = { zh = "跨协议转换无法保留原厂音频输出格式及转写字段", en = "Cross-protocol conversion cannot preserve the upstream audio format and transcript fields" }
 convert_attachment_image = { zh = "【此处原有图片，当前模型无法接收。】", en = "[The current model cannot receive the image originally attached here.]" }
 convert_attachment_file = { zh = "【此处原有文件，当前模型无法接收。】", en = "[The current model cannot receive the file originally attached here.]" }
 convert_attachment_audio = { zh = "【此处原有音频，当前模型无法接收。】", en = "[The current model cannot receive the audio originally attached here.]" }

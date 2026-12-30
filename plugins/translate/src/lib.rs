@@ -355,6 +355,7 @@ fn fit_media(
                 let allowed = role == Role::User || role == Role::Assistant && target == protocol::GEMINI;
                 let mut decoded = None;
                 let fits = allowed && !empty && (media.image || match (target, &media.source) {
+                    (protocol::CHAT, _) if av == Some("audio") => media.chat_audio_format().is_some(),
                     (protocol::CHAT, Source::Url(..)) => av == Some("video"),
                     (protocol::RESPONSES | protocol::MESSAGES, _) if av.is_some() => false,
                     (protocol::MESSAGES, Source::Data { mime, data }) if mime != "application/pdf" => {
@@ -546,6 +547,17 @@ impl Plugin for Translate {
             out.bytes(clean.as_bytes());
             report(&mut losses, settings.loss_report, out);
             return Ok(Convert::Same(client));
+        }
+        let audio = |list: &[Node<'_>]| list.iter().any(|mode| mode.text().is_some_and(|mode| mode.eq_ignore_ascii_case("audio")));
+        let audio_output = match client {
+            protocol::CHAT => body.get("audio").is_some() || audio(body.list("modalities")),
+            protocol::GEMINI => ["generationConfig", "generation_config"].iter().filter_map(|key| body.get(key)).any(|config| {
+                audio(config.list("responseModalities")) || audio(config.list("response_modalities"))
+            }),
+            _ => false,
+        };
+        if audio_output {
+            return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
         }
         let mut request = match client {
             protocol::RESPONSES => responses::read(body, &mut context),
