@@ -1,5 +1,5 @@
-//! 渠道预设，和按地址加密钥认出上游的协议、模型。不在请求路径上。
-use std::collections::BTreeMap;
+//! 渠道预设与上游协议、模型探测。
+use std::collections::{BTreeMap, HashMap};
 use std::pin::pin;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -21,7 +21,9 @@ use crate::routing::rules;
 use crate::said::{self, Said};
 use crate::store::ledger::{self, Payer};
 use crate::store::parse::usage_of;
-use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState};
+use crate::types::{
+    AccountKind, Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState, WebSearchModels,
+};
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/presets.rs"));
@@ -32,11 +34,12 @@ mod embedded {
 #[serde(rename_all = "kebab-case")]
 pub enum AuthHeader {
     Bearer,
+    Bedrock,
     XApiKey,
     XGoogApiKey,
 }
 
-/// 每种协议的完整前缀。空串表示没有这种接口。
+/// 每种协议的完整前缀。空串沿用自动探测，`off` 跳过探测。
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Prefixes {
@@ -177,7 +180,9 @@ pub fn presets() -> &'static [Preset] {
 }
 
 pub fn preset(id: &str) -> Option<&'static Preset> {
-    presets().iter().find(|p| p.id == id)
+    static BY_ID: OnceLock<HashMap<&'static str, &'static Preset>> = OnceLock::new();
+    let by_id = BY_ID.get_or_init(|| presets().iter().map(|preset| (preset.id.as_str(), preset)).collect());
+    by_id.get(id).copied()
 }
 
 const BODY_CAP: usize = 4 * 1024 * 1024;
@@ -280,13 +285,14 @@ pub(crate) struct Failure {
     connect: bool,
     /// 没连上是因为这个代理。
     proxy: Option<String>,
+    pub(crate) status: u16,
     pub(crate) message: Said,
 }
 
 type Sent = Result<Reply, Failure>;
 
 fn bad_url() -> Failure {
-    Failure { connect: false, proxy: None, message: Said::new("detect.address_chars") }
+    Failure { connect: false, proxy: None, status: 0, message: Said::new("detect.address_chars") }
 }
 
 /// 花钱的要带 `log`。
@@ -307,7 +313,7 @@ pub(crate) async fn exchange(
     *request.headers_mut() = headers;
     let got = ledger::send(client, request, limit, BODY_CAP, log).await;
     if let Some(message) = got.error {
-        return Err(Failure { connect: got.unreachable, proxy: got.proxy, message });
+        return Err(Failure { connect: got.unreachable, proxy: got.proxy, status: got.status, message });
     }
     let content_type = got.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let (truncated, latency_ms) = (!got.whole, got.head_ms);
@@ -388,17 +394,23 @@ fn ends_with_version(base: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn parse_models(value: &Value) -> Option<Vec<String>> {
+fn parse_models(value: &Value, prefix: &str) -> Option<(Vec<String>, Option<WebSearchModels>)> {
     let list = value.get("data").or_else(|| value.get("models")).unwrap_or(value).as_array()?;
-    Some(
-        list.iter()
-            .filter_map(|item| {
-                item.as_str()
-                    .or_else(|| ["id", "name", "slug"].iter().find_map(|k| item.get(k).and_then(Value::as_str)))
-            })
-            .map(|id| id.strip_prefix("models/").unwrap_or(id).to_owned())
-            .collect(),
-    )
+    let mut models = Vec::new();
+    let mut search: BTreeMap<String, bool> = BTreeMap::new();
+    for item in list {
+        let id = item.as_str().or_else(|| ["id", "name", "slug"].iter().find_map(|k| item.get(k).and_then(Value::as_str)));
+        let Some(id) = id else { continue };
+        if item.get("type").and_then(Value::as_str) == Some("model")
+            && item.get("id").and_then(Value::as_str) == Some(id)
+            && let Some(supported) = item.pointer("/capabilities/server_tools/web_search/supported").and_then(Value::as_bool)
+        {
+            search.entry(id.to_owned()).and_modify(|known| *known &= supported).or_insert(supported);
+        }
+        models.push(id.strip_prefix("models/").unwrap_or(id).to_owned());
+    }
+    let search = (!search.is_empty()).then(|| WebSearchModels { prefix: prefix.to_owned(), models: search });
+    Some((models, search))
 }
 
 /// 没检测成的原因。
@@ -440,6 +452,7 @@ fn add(all: &mut Vec<Said>, one: Said) {
 
 struct ModelList {
     models: Vec<String>,
+    messages_web_search: Option<WebSearchModels>,
     versioned: bool,
     problem: Option<Said>,
     /// 列表没拿到，但只是暂时的：超时、限流或上游出错。
@@ -450,21 +463,27 @@ struct ModelList {
     responded: bool,
 }
 
-fn listed(sent: &Sent) -> Option<Vec<String>> {
-    sent.as_ref().ok().filter(|reply| reply.ok())?.json().as_ref().and_then(parse_models)
+fn listed(sent: &Sent, url: &str) -> Option<(Vec<String>, Option<WebSearchModels>)> {
+    let value = sent.as_ref().ok().filter(|reply| reply.ok())?.json()?;
+    parse_models(&value, url.strip_suffix("/models")?)
 }
 
-/// 先问 `/v1/models`，它给了列表就用它。没给，或 `LIST_WAIT` 内没答，才同时问另外两个地址。
+/// 优先问 Chat 模型列表。Bedrock Mantle 只使用官方模型列表地址。
 async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<ModelList, Broken> {
-    let shared = auth_headers(Protocol::Messages, key);
-    // Google rejects an API key sent as a Bearer token, so its path gets its own header only.
-    let google = auth_headers(Protocol::Gemini, key);
-    // 有的服务商把版本号放在别处，预设里写着。
-    let v1 = known(base).map(|p| p.prefix(Protocol::Chat)).filter(|prefix| !prefix.is_empty());
-    let v1 = v1.map_or_else(|| format!("{base}/v1/models"), |prefix| format!("{prefix}/models"));
+    let preset = known(base);
+    let mantle = preset.is_some_and(|p| p.id == "bedrock");
+    let official = preset.filter(|p| !matches!(p.prefix(Protocol::Chat), "" | "off"));
+    let v1 = official.map_or_else(|| format!("{base}/v1/models"), |p| format!("{}/models", p.prefix(Protocol::Chat)));
+    let list_protocol = if official.is_some_and(|p| matches!(p.auth_header, Some(AuthHeader::Bearer | AuthHeader::Bedrock))) {
+        Protocol::Chat
+    } else {
+        Protocol::Messages
+    };
+    let shared = auth_headers(list_protocol, key);
     let urls = [v1, format!("{base}/models"), format!("{base}/v1beta/models")];
     let mut out = ModelList {
         models: Vec::new(),
+        messages_web_search: None,
         versioned: ends_with_version(base),
         problem: None,
         flaky: None,
@@ -474,9 +493,20 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     };
     let mut v1 = pin!(exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None));
     let mut others = pin!(async {
+        if mantle {
+            return (None, None);
+        }
+        let gemini = async {
+            if preset.is_some_and(|p| p.prefix(Protocol::Gemini) == "off") {
+                return None;
+            }
+            // Google 拒绝用 Bearer 传 API key。
+            let headers = auth_headers(Protocol::Gemini, key);
+            Some(exchange(client, Method::GET, &urls[2], headers, Bytes::new(), PROBE_TIMEOUT, None).await)
+        };
         tokio::join!(
-            exchange(client, Method::GET, &urls[1], shared, Bytes::new(), PROBE_TIMEOUT, None),
-            exchange(client, Method::GET, &urls[2], google, Bytes::new(), PROBE_TIMEOUT, None),
+            async { Some(exchange(client, Method::GET, &urls[1], shared, Bytes::new(), PROBE_TIMEOUT, None).await) },
+            gemini,
         )
     });
     let mut early = None;
@@ -489,8 +519,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
             }
         },
     };
-    if let Some(models) = listed(&v1) {
+    if let Some((models, web_search)) = listed(&v1, &urls[0]) {
         out.models = models;
+        out.messages_web_search = web_search;
         out.versioned = false;
         out.responded = true;
         return Ok(out);
@@ -501,8 +532,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     };
     let mut unreachable = None;
     let mut forbidden = false;
-    for (sent, versioned) in [(v1, false), (bare, true), (v1beta, false)] {
-        let parsed = listed(&sent);
+    for (sent, versioned, url) in [(Some(v1), false, &urls[0]), (bare, true, &urls[1]), (v1beta, false, &urls[2])] {
+        let Some(sent) = sent else { continue };
+        let parsed = listed(&sent, url);
         let flaky;
         let problem = match sent {
             Ok(reply) => {
@@ -512,8 +544,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
                 }
                 forbidden |= reply.status == 403;
                 flaky = matches!(reply.status, 408 | 429 | 500 | 502..=599);
-                if let Some(models) = parsed {
+                if let Some((models, web_search)) = parsed {
                     out.models = models;
+                    out.messages_web_search = web_search;
                     out.versioned = versioned;
                     out.problem = None;
                     out.flaky = None;
@@ -659,8 +692,10 @@ fn prefixes(protocol: Protocol, base: &str, versioned: bool) -> Vec<String> {
     if ignores_effort(protocol, base) {
         return Vec::new();
     }
-    if let Some(prefix) = known(base).map(|p| p.prefix(protocol)).filter(|prefix| !prefix.is_empty()) {
-        return vec![prefix.to_owned()];
+    match known(base).map(|p| p.prefix(protocol)).unwrap_or_default() {
+        "" => {}
+        "off" => return Vec::new(),
+        prefix => return vec![prefix.to_owned()],
     }
     let openai = if versioned { "" } else { "/v1" };
     match protocol {
@@ -805,7 +840,7 @@ pub(crate) async fn ask(
         // 生成探测按上游正文判错，避免把拒绝合成空回答并恢复账号。插件代发仍拿原始响应。
         let rule = log.this().rule;
         if rule != 0 && sent.is_ok() {
-            sent = Err(Failure { connect: false, proxy: None, message: Said::rule(rule) });
+            sent = Err(Failure { connect: false, proxy: None, status: 0, message: Said::rule(rule) });
         } else if let Ok(reply) = &mut sent
             && reply.ok()
             && forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true))
@@ -1105,6 +1140,7 @@ pub(crate) async fn discover(
             vendor: vendor(&host, models).to_owned(),
             endpoints: resolved.iter().map(|r| r.endpoint.clone()).collect(),
             models: models.clone(),
+            messages_web_search: list.messages_web_search.clone(),
             quota: Vec::new(),
             latency_ms: None,
             checked_at_ms: now_ms(),
@@ -1160,6 +1196,7 @@ pub(crate) async fn discover(
         vendor,
         endpoints: resolved.into_iter().map(|r| r.endpoint).collect(),
         models: list.models,
+        messages_web_search: list.messages_web_search,
         quota,
         latency_ms,
         checked_at_ms: now_ms(),

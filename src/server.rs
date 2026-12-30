@@ -12,7 +12,7 @@ use elaina_plugin::{agent, operation};
 use http_body_util::Full;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{
-    AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
+    ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
 };
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
@@ -28,8 +28,10 @@ use tokio::sync::{mpsc, watch};
 use crate::accounts::client_login::Login;
 use crate::admin::webui::Site;
 use crate::config::Role;
+use crate::forward::native::Api;
 use crate::forward::proxy::{Call, Engine};
-use crate::forward::relay::{KEEPALIVE, Relay};
+use crate::forward::relay::Relay;
+use crate::forward::session;
 use crate::said::Said;
 use crate::store::next_id;
 use crate::types::{Protocol, ReqFacts, RequestState};
@@ -39,10 +41,12 @@ use crate::{accounts::client_login, admin, forward::proxy, store::redact};
 const ANTHROPIC_BETA: &str = "anthropic-beta";
 const HOST_REFUSED: &str = "error.host_refused";
 
-/// 只有排队提前提交的流持有未完成的转发。丢弃正文会一起取消它。
+/// 提前提交的响应体持有原转发任务。丢弃正文会一起取消它。
 pub(crate) struct Waiting {
-    task: Pin<Box<dyn Future<Output = Body> + Send>>,
+    task: Pin<Box<dyn Future<Output = Response<Body>> + Send>>,
     ping: Bytes,
+    started: bool,
+    interval: Duration,
     next: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -54,8 +58,12 @@ pub(crate) enum Body {
 }
 
 impl Body {
-    pub(crate) fn waiting(ping: Bytes, task: impl Future<Output = Body> + Send + 'static) -> Self {
-        Self::Waiting(Box::new(Waiting { task: Box::pin(task), ping, next: None }))
+    pub(crate) fn waiting(
+        ping: Bytes,
+        interval: Duration,
+        task: Pin<Box<dyn Future<Output = Response<Body>> + Send>>,
+    ) -> Self {
+        Self::Waiting(Box::new(Waiting { task, ping, started: false, interval, next: None }))
     }
 
     pub(crate) fn empty() -> Body {
@@ -71,18 +79,22 @@ impl HttpBody for Body {
         let body = self.get_mut();
         match body {
             Body::Waiting(wait) => {
-                if let Some(next) = &mut wait.next {
-                    if let Poll::Ready(ready) = wait.task.as_mut().poll(cx) {
-                        *body = ready;
-                        return Pin::new(body).poll_frame(cx);
+                if !wait.started {
+                    wait.started = true;
+                    if !wait.interval.is_zero() {
+                        wait.next = Some(Box::pin(tokio::time::sleep(wait.interval)));
                     }
-                    if next.as_mut().poll(cx).is_pending() {
-                        return Poll::Pending;
-                    }
-                    next.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE);
-                } else {
-                    wait.next = Some(Box::pin(tokio::time::sleep(KEEPALIVE)));
+                    return Poll::Ready(Some(Ok(Frame::data(wait.ping.clone()))));
                 }
+                if let Poll::Ready(ready) = wait.task.as_mut().poll(cx) {
+                    *body = ready.into_body();
+                    return Pin::new(body).poll_frame(cx);
+                }
+                let Some(next) = &mut wait.next else { return Poll::Pending };
+                if next.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                next.as_mut().reset(tokio::time::Instant::now() + wait.interval);
                 Poll::Ready(Some(Ok(Frame::data(wait.ping.clone()))))
             }
             Body::Full(full) => Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {}))),
@@ -173,10 +185,14 @@ fn protocol_of(path: &str) -> Option<(Protocol, &str)> {
         let target = rest.strip_prefix("/models/")?;
         return target.contains(':').then_some((Protocol::Gemini, rest));
     }
-    let rest = path.strip_prefix("/v1").filter(|r| r.starts_with('/')).unwrap_or(path);
+    let rest = match path {
+        "/jina/v1/rerank" => "/rerank",
+        "/typesafe/v1/systemone" => "/systemone",
+        _ => path.strip_prefix("/v1").filter(|r| r.starts_with('/')).unwrap_or(path),
+    };
     let under = |base: &str| rest.strip_prefix(base).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'));
     // 向量和图片没有自己的协议，走 Chat 的地址，原样转发。
-    if matches!(rest, "/chat/completions" | "/embeddings" | "/images/generations") {
+    if matches!(rest, "/chat/completions" | "/embeddings" | "/images/generations" | "/realtime") || Api::of(rest).is_some() {
         Some((Protocol::Chat, rest))
     } else if under("/responses") {
         Some((Protocol::Responses, rest))
@@ -354,11 +370,15 @@ pub(crate) fn plugin_reply(plugin: crate::plugins::Reply) -> Response<Body> {
     response
 }
 
-async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Response<Body> {
+async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, alive: mpsc::Sender<()>) -> Response<Body> {
+    let start = tokio::time::Instant::now();
+    let live = matches!(request.uri().path(), "/v1/realtime" | "/realtime")
+        .then(|| hyper::upgrade::on(&mut request));
     let (parts, body) = request.into_parts();
     let (method, uri, mut headers) = (parts.method, parts.uri, parts.headers);
     let lists_models = method == Method::GET && matches!(uri.path(), "/v1/models" | "/models");
-    let target = protocol_of(uri.path());
+    let job = session::jobs::Target::parse(uri.path());
+    let target = job.as_ref().map(|job| (job.protocol(), job.path)).or_else(|| protocol_of(uri.path()));
     let protocol = target.map_or(Protocol::Chat, |(protocol, _)| protocol);
     let snapshot = engine.app.snapshot();
     let refuse = |status, key| error_reply(protocol, status, &Said::new(key).text(&snapshot.config.language));
@@ -377,11 +397,17 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     if client.config.role != Role::Inference {
         return refuse(StatusCode::FORBIDDEN, "error.detector_infer");
     }
+    if method != Method::POST && target.is_some_and(|(_, path)| Api::of(path).is_some()) {
+        let mut response = refuse(StatusCode::METHOD_NOT_ALLOWED, "error.native_method");
+        response.headers_mut().insert(ALLOW, HeaderValue::from_static("POST"));
+        return response;
+    }
     let (credentials, login) = take_credentials(&mut headers, &snapshot);
     let agent = agent_of(&headers);
     let query = uri.query().unwrap_or_default().split('&').filter(|p| !p.starts_with("key="));
     let call = Call {
         id,
+        start,
         client,
         protocol,
         agent,
@@ -395,13 +421,19 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     if lists_models {
         return list_models(&engine.app, &snapshot, call).await;
     }
+    if let Some(upgrade) = live {
+        return session::realtime(engine, &snapshot, call, body, upgrade, alive).await;
+    }
+    if let Some(job) = job {
+        return session::jobs::forward(engine, &snapshot, call, job, body).await;
+    }
     proxy::forward(engine, &snapshot, call, body).await
 }
 
-async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, loopback: bool) -> Response<Body> {
+async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, loopback: bool, alive: mpsc::Sender<()>) -> Response<Body> {
     let path = request.uri().path();
     if path.starts_with("/api/") {
-        return admin::handle(engine.app.clone(), request, loopback).await;
+        return admin::handle(engine.app.clone(), request, loopback, site.digest.as_deref()).await;
     }
     if request.method() == Method::GET {
         let config = engine.app.config();
@@ -413,17 +445,22 @@ async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, lo
             return page;
         }
     }
-    infer(engine, next_id(), request).await
+    infer(engine, next_id(), request, alive).await
 }
 
 pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: watch::Receiver<bool>) {
     let site = Arc::new(Site::load(&app.notices));
     let engine = Arc::new(Engine::new(app, stopped.clone()));
     let (alive, mut drained) = mpsc::channel::<()>(1);
+    let mut cleanup = tokio::time::interval(Duration::from_secs(60));
     let mut failing = false;
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
+            _ = cleanup.tick() => {
+                engine.references.sweep();
+                continue;
+            }
             _ = stopped.changed() => break,
         };
         let (stream, peer) = match accepted {
@@ -449,13 +486,15 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
         let alive = alive.clone();
         let mut stopped = stopped.clone();
         tokio::spawn(async move {
+            let serving = alive.clone();
             let service = service_fn(move |request| {
                 let engine = engine.clone();
                 let site = site.clone();
-                async move { Ok::<_, Infallible>(route(&engine, &site, request, loopback).await) }
+                let alive = serving.clone();
+                async move { Ok::<_, Infallible>(route(&engine, &site, request, loopback, alive).await) }
             });
             // 不给 hyper 定时器：它会在空闲 30 秒后关掉客户端的长连接。
-            let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+            let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades();
             let mut connection = std::pin::pin!(connection);
             // 连接级错误基本是客户端断开，请求记录里已经标记 aborted。
             tokio::select! {

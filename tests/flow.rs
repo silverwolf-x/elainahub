@@ -39,6 +39,7 @@ event: response.completed\n\
 data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":5}}}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
+const NOTE: &str = "plain-note";
 const SECRET_NAMES: [&str; 30] = [
     "authorization",
     "proxy-authorization",
@@ -93,7 +94,7 @@ struct Seen {
 /// 慢上游收到请求和测试放行，两个信号。
 type Gate = Arc<[Notify; 2]>;
 
-async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate) {
+async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate, response_id: &'static str) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
         let (seen, gate) = (seen.clone(), gate.clone());
@@ -130,7 +131,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         // 不会压缩的上游当成普通对话回答。
                         let plain = body.windows(7).any(|w| w == br#""plain""#);
                         let kind = if plain { "function_call" } else { "compaction" };
-                        *response.body_mut() = Full::new(COMPACTED.replace("compaction", kind).into());
+                        let reply = COMPACTED.replace("compaction", kind).replacen("r1", response_id, 1);
+                        *response.body_mut() = Full::new(reply.into());
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.starts_with("/bad/") {
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
@@ -249,13 +251,13 @@ fn failover_stream_usage_and_restart() {
     let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let mock = format!("http://{}", listener.local_addr().expect("addr"));
     let gate = Gate::default();
-    api.rt.spawn(upstream(seen.clone(), listener, gate.clone()));
+    api.rt.spawn(upstream(seen.clone(), listener, gate.clone(), "r1"));
     // Codex 账号固定走官方地址，这里换成另一个假上游。单独的端口，免得别的渠道也被当成官方的。
     let codex = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let address = codex.local_addr().expect("addr");
     // SAFETY: CI 让每个测试各占一个进程，运行时的线程都还没有读过环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", format!("http://{address}")) };
-    api.rt.spawn(upstream(seen.clone(), codex, gate.clone()));
+    api.rt.spawn(upstream(seen.clone(), codex, gate.clone(), "r2"));
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);
@@ -298,18 +300,19 @@ fn failover_stream_usage_and_restart() {
     let mut headers = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
     headers.push(("anthropic-beta", "oauth-2025-04-20,context-1m"));
     headers.extend(SECRET_NAMES[1..].iter().map(|name| (*name, CANARY)));
-    // 不认识的头现在存原值：普通值要查得到，夹着密钥的照样不能落盘。
+    // 白名单以外的头保留名字，值只记字节数。
     // 以前只有 Codex 的会话头才认，别的客户端的两场对话会混成一场。
-    headers.extend([("x-note", "plain-note"), ("x-leak", CANARY), ("session_id", "talk-7")]);
+    headers.extend([("x-note", NOTE), ("x-leak", CANARY), ("session_id", "talk-7")]);
     let (status, received) = api.send("POST", &format!("{base}/v1/messages"), &headers, sent.clone());
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
     {
         let seen = seen.lock().expect("lock");
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[1].path, "/good/v1/messages");
-        assert_eq!(seen[1].body, sent.replace("my-alias", "real-model"));
-        assert!(seen[1].headers.contains("sk-upstream-good"));
+        let paths: Vec<_> = seen.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["/bad/v1/messages", "/bad/v1/messages", "/bad/v1/messages", "/good/v1/messages"]);
+        let good = &seen[3];
+        assert_eq!(good.body, sent.replace("my-alias", "real-model"));
+        assert!(good.headers.contains("sk-upstream-good"));
         assert!(!seen.iter().any(|s| s.headers.contains(&key)));
         // 会话状态只能给签发它的账号，换了渠道就不能带过去。
         // 客户端自己的登录谁都拿不到，除非渠道用的就是它。
@@ -318,8 +321,8 @@ fn failover_stream_usage_and_restart() {
         }
         // 编译进了 turnstate，来历不明的状态第一次就不带。
         assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "turnstate")));
-        assert!(!seen[1].headers.contains("x-codex-turn-state"));
-        assert!(seen[1].headers.contains("context-1m"));
+        assert!(!good.headers.contains("x-codex-turn-state"));
+        assert!(good.headers.contains("context-1m"));
     }
 
     let check = |items: Vec<Value>| {
@@ -327,7 +330,7 @@ fn failover_stream_usage_and_restart() {
         let r = &items[0];
         assert_eq!(r["model"], "my-alias");
         assert_eq!(r["status"], 200);
-        assert_eq!(r["attempts"], 2);
+        assert_eq!(r["attempts"], 4);
         assert_eq!(r["aborted"], false);
         assert_eq!(r["model_mismatch"], false);
         assert_eq!(r["usage"]["input"], 11);
@@ -337,10 +340,28 @@ fn failover_stream_usage_and_restart() {
     };
     let items = api.records(&gateway);
     let path = format!("/api/requests/{}", items[0]["id"]);
-    let shown = api.admin(&gateway, "GET", &path, json!(null)).to_string();
-    for real in ["plain-note", "content-length", "\"host\"", "authorization"] {
+    let detail = api.admin(&gateway, "GET", &path, json!(null));
+    let tries = detail["tries"].as_array().expect("tries");
+    assert_eq!(tries.len(), 4);
+    for (index, attempt) in tries.iter().enumerate() {
+        assert_eq!(attempt["seq"], index + 1);
+        assert!(attempt["started_ms"].is_number());
+        assert_eq!(attempt["status"], 200);
+    }
+    for attempt in &tries[..3] {
+        assert_eq!(attempt["channel_id"], first["id"]);
+        assert!(attempt["error"].to_string().contains("busy"));
+        assert_eq!(attempt["usage"]["input"], 1);
+    }
+    assert_eq!(tries[3]["channel_id"], second["id"]);
+    let req_headers = detail["req_headers"].as_array().expect("request headers");
+    let note = req_headers.iter().find(|header| header[0] == "x-note").expect("x-note");
+    assert_eq!(note[1], "•••• (10 B)");
+    let shown = detail.to_string();
+    for real in ["content-length", "\"host\"", "authorization"] {
         assert!(shown.contains(real), "{real}");
     }
+    assert!(!shown.contains(NOTE), "x-note 原值出现在详情里");
     assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good"));
     let session = check(items);
     for (path, count) in [
@@ -508,6 +529,51 @@ fn failover_stream_usage_and_restart() {
             assert!(got.headers.contains(key), "{key}");
         }
     }
+    #[cfg(feature = "translate")]
+    {
+        let [bad, good] = ["bad", "good"].map(|name| {
+            let prefix = format!("{mock}/{name}/search/v1");
+            let mut one = channel(prefix.clone());
+            one["discovery"]["models"] = json!(["search-origin"]);
+            one["aliases"] = json!({"search-alias": "search-origin"});
+            one["discovery"]["messages_web_search"] = json!({
+                "prefix": if name == "good" { prefix.clone() } else { format!("{prefix}/other") },
+                "models": {"search-origin": true}
+            });
+            api.admin(&gateway, "POST", "/api/upstreams", one)["id"].clone()
+        });
+        api.set(&gateway, "/feature/translate/claude_search", &json!(true));
+        let good_search = format!("/upstream/{good}/web_search");
+        api.set(&gateway, &good_search, &json!({
+            "messages": {"prefix": format!("{mock}/good/search/v1"), "models": {"search-origin": false}}
+        }));
+        let ask = json!({"model": "search-alias", "input": "hi", "stream": true,
+            "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
+        let talk = [headers[0], ("session_id", "search-route")];
+        let before = seen.lock().expect("lock").len();
+        assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 400);
+        assert_eq!(seen.lock().expect("lock").len(), before);
+        // 移除配置的否定后，只有同前缀的发现记录能放行。
+        api.set(&gateway, &good_search, &Value::Null);
+        assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 200);
+        {
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len() - before, 1);
+            assert_eq!(seen[before].path, "/good/search/v1/messages");
+            let body: Value = serde_json::from_str(&seen[before].body).expect("json");
+            assert_eq!(body["model"], "search-origin");
+            assert_eq!(body["tools"][1]["type"], "web_search_20250305");
+        }
+        api.set(&gateway, &format!("/upstream/{bad}/web_search"), &json!({
+            "messages": {"prefix": format!("{mock}/bad/search/v1"), "models": {"search-origin": true}}
+        }));
+        let talk = [headers[0], ("session_id", "search-error")];
+        let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
+        assert_eq!(status, 529, "{}", String::from_utf8_lossy(&body));
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 2);
+        assert_eq!(seen[before + 1].path, "/bad/search/v1/messages");
+    }
     // `stream` 排在大段正文后面：网关曾当成非流式回一段 JSON，客户端一直重发，每次都计费。
     let made = api.admin(&gateway, "POST", "/api/upstreams", json!({"preset": "codex", "login": "oauth"}));
     let account = json!({"type": "codex", "access_token": "a", "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"});
@@ -521,5 +587,6 @@ fn failover_stream_usage_and_restart() {
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");
     }
+    assert!(!contains(&dir, NOTE.as_bytes()), "x-note 原值落盘了");
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }

@@ -14,8 +14,10 @@ use hyper::StatusCode;
 use crate::accounts::queue::Ticket;
 
 use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit, op_of};
+use crate::channels::cloud::{Cloud, cloudflare_response_model};
 use crate::channels::names::{Names, is_marked};
 use crate::config::{Channel, Config, ModelConfig};
+use crate::forward::references::Owner;
 use crate::plugins::{Advice, Plugins};
 use crate::routing::sticky::Sticky;
 use crate::said::Said;
@@ -23,19 +25,37 @@ use crate::types::{AccountKind, Availability, Next, Protocol, RequestState, Stra
 use crate::{accounts::oauth, channels::discover, now_ms, routing::rules};
 
 #[derive(Default)]
-pub(crate) struct Tried(Vec<u64>);
+pub(crate) struct Tried {
+    excluded: Vec<u64>,
+    unsent: Vec<u64>,
+}
 
 impl Tried {
     fn contains(&self, slot: u32) -> bool {
-        self.0.get(slot as usize / 64).is_some_and(|word| word & (1 << (slot % 64)) != 0)
+        let index = slot as usize / 64;
+        let word = self.excluded.get(index).copied().unwrap_or_default()
+            | self.unsent.get(index).copied().unwrap_or_default();
+        word & (1 << (slot % 64)) != 0
     }
 
-    pub fn insert(&mut self, slot: u32) {
+    fn is_empty(&self) -> bool {
+        self.excluded.is_empty() && self.unsent.is_empty()
+    }
+
+    pub fn insert(&mut self, slot: u32, unsent: bool) {
+        let bits = if unsent { &mut self.unsent } else { &mut self.excluded };
         let index = slot as usize / 64;
-        if index >= self.0.len() {
-            self.0.resize(index + 1, 0);
+        if index >= bits.len() {
+            bits.resize(index + 1, 0);
         }
-        self.0[index] |= 1 << (slot % 64);
+        bits[index] |= 1 << (slot % 64);
+    }
+
+    /// 新一轮只重新纳入确认未发送的候选，保留其余排除决定。
+    pub fn restart(&mut self) -> bool {
+        let restart = !self.unsent.is_empty();
+        self.unsent.clear();
+        restart
     }
 }
 /// 跳过的原因里唯一能靠启用插件解决的。
@@ -92,11 +112,9 @@ pub struct Pick {
     pub guard: InFlight,
 }
 
-/// 仅在等名额时消耗提交倒计时。跨 HTTP 提交保留票据，不重新排队。
 #[derive(Default)]
 pub(crate) struct Queue {
     ticket: Option<Ticket>,
-    pub commit_after: Option<Duration>,
     recovery: Option<Instant>,
 }
 
@@ -175,6 +193,43 @@ fn official_model(from: Protocol, model: &str) -> bool {
     official_preset(from).is_some_and(|p| p.login_models.iter().any(|start| model.starts_with(start.as_str())))
 }
 
+fn request_block(
+    req: &RequestState, lane: &Lane, seat: &Seat, model: &str, native_from: Option<Protocol>, has_unbound_reference: bool,
+) -> Option<&'static str> {
+    if native_from.is_some_and(|from| seat.protocol != from || seat.account.kind != AccountKind::ApiKey) {
+        return Some("attempt.not_convertible");
+    }
+    let session = native_from.is_some() && crate::forward::session::is_native(&req.path);
+    if (session || seat.protocol != Protocol::Chat) && let Some(cloud) = Cloud::of(&lane.channel.preset) {
+        if session {
+            return Some("attempt.cloud_native_operation");
+        }
+        if has_unbound_reference {
+            return Some("attempt.cloud_reference");
+        }
+        let generate = match seat.protocol {
+            Protocol::Responses => req.path == "/responses",
+            Protocol::Messages => req.path == "/messages",
+            Protocol::Gemini => req.path.starts_with("/models/")
+                && (req.path.ends_with(":generateContent") || req.path.ends_with(":streamGenerateContent"))
+                && !matches!(model, "" | "." | "..")
+                && model.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')),
+            Protocol::Chat => false,
+        };
+        if !generate {
+            return Some("attempt.cloud_native_operation");
+        }
+        if cloud == Cloud::Cloudflare && (req.stream || !cloudflare_response_model(model)) {
+            return Some("attempt.cloudflare_responses");
+        }
+    }
+    if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
+        return Some("attempt.login_missing");
+    }
+    (seat.account.kind != AccountKind::ApiKey && !lane.listed && !official_model(seat.protocol, model))
+        .then_some("attempt.login_model")
+}
+
 impl Lane {
     /// 发给上游的名字：客户端要的强度有带后缀的写法就用它，否则是 `rename`。
     fn upstream(&self, req: &RequestState) -> Option<&Arc<str>> {
@@ -248,10 +303,17 @@ impl Lane {
     }
 }
 
+fn native_api(req: &RequestState) -> bool {
+    crate::forward::session::is_native(&req.path)
+        || req.protocol == Protocol::Chat && crate::forward::native::Api::of(&req.path).is_some()
+}
+
 /// 一次选择的条件。
 struct Ask<'a, C> {
     req: &'a RequestState,
+    native_api: bool,
     tried: &'a Tried,
+    owner: Option<&'a Owner>,
     ticket: u64,
     now_ms: i64,
     /// 能不能把请求转成这个协议。
@@ -291,29 +353,51 @@ impl Route {
         self.lanes.iter().flat_map(|lane| lane.seats.iter()).any(|seat| seat.protocol != self.from)
     }
 
+    pub(crate) fn sole_reference_owner(&self, req: &RequestState) -> Option<Owner> {
+        let native_from = native_api(req).then_some(self.from);
+        let mut sole: Option<&Seat> = None;
+        for lane in &self.lanes {
+            let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
+            for seat in &*lane.seats {
+                if seat.protocol != self.from || seat.account.is_stopped()
+                    || request_block(req, lane, seat, model, native_from, true).is_some()
+                {
+                    continue;
+                }
+                if sole.is_some_and(|other| !Arc::ptr_eq(&other.account, &seat.account)) {
+                    return None;
+                }
+                sole = sole.or(Some(seat));
+            }
+        }
+        sole.map(|seat| Owner::route(&seat.account, &seat.prefix, seat.protocol, req.login))
+    }
+
     /// 只在选不到时登记。仅队首为 RPM 定时，其余等待交接或状态变化。
     pub(crate) async fn pick(
         &self,
         req: &RequestState,
         tried: &Tried,
+        owner: Option<&Owner>,
         plugins: &Plugins,
         skipped: &mut Vec<(u32, Said)>,
         left: Option<Duration>,
         queue: &mut Queue,
-    ) -> Option<Result<Pick, i64>> {
-        let Queue { ticket, commit_after, recovery } = queue;
+    ) -> Result<Pick, i64> {
+        let Queue { ticket, recovery } = queue;
         let end = left.map(|d| Instant::now() + d);
+        let native_api = native_api(req);
         loop {
             let now = now_ms();
             let ask = Ask {
-                req, tried, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
+                req, native_api, tried, owner, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
                 converts: |to| plugins.converter(self.from, to).is_some(),
             };
             let mut scratch = SCRATCH.take();
             let result = self.choose(&ask, skipped, &mut scratch, |seen| plugins.pick(req, seen));
             SCRATCH.set(scratch);
-            let Err(until) = result else { return Some(result) };
-            if until == 0 { return Some(Err(0)) }
+            let Err(until) = result else { return result };
+            if until == 0 { return Err(0) }
             let mut wanted = HashMap::new();
             let mut minute = None;
             let mut cool = None;
@@ -349,10 +433,8 @@ impl Route {
                 let cutoff = *recovery.get_or_insert_with(|| now + RECOVERY);
                 now + *d <= cutoff && end.is_none_or(|at| now + *d <= at)
             });
-            if !queued && soon.is_none() { return Some(Err(cool.unwrap_or(until))) }
-            let start = Instant::now();
-            let commit = commit_after.filter(|d| queued && end.is_none_or(|at| start + *d < at));
-            let timer = minute.map(delay).into_iter().chain(soon).chain(commit).min();
+            if !queued && soon.is_none() { return Err(cool.unwrap_or(until)) }
+            let timer = minute.map(delay).into_iter().chain(soon).min();
             match timer {
                 Some(d) => tokio::select! {
                     () = t.wake.notified() => {}
@@ -360,19 +442,12 @@ impl Route {
                 },
                 None => t.wake.notified().await,
             }
-            if let Some(left) = commit {
-                let remaining = left.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    *commit_after = None;
-                    return None;
-                }
-                *commit_after = Some(remaining);
-            }
         }
     }
 
     /// 按判定表的下一步，把同一个地址（`Next::Route` 时还要同一个模型）的候选都算作试过。
-    pub(crate) fn exclude(&self, slot: u32, next: Next, tried: &mut Tried) {
+    pub(crate) fn exclude(&self, slot: u32, next: Next, tried: &mut Tried, unsent: bool) {
+        tried.insert(slot, unsent);
         let whole = match next {
             Next::Endpoint => true,
             Next::Route => false,
@@ -384,7 +459,7 @@ impl Route {
         for other in self.lanes.iter().filter(|other| whole || other.rename == lane.rename) {
             for (at, seat) in other.seats.iter().enumerate() {
                 if Arc::ptr_eq(&seat.gate, gate) {
-                    tried.insert(other.slot(at));
+                    tried.insert(other.slot(at), unsent);
                 }
             }
         }
@@ -393,16 +468,13 @@ impl Route {
     /// 现在能不能用它。`guess` 时只越过 R31 以外的推算冷却。
     fn skip<C: Fn(Protocol) -> bool>(&self, ask: &Ask<'_, C>, lane: &Lane, seat: &Seat, guess: bool) -> Option<Skip> {
         let (req, now_ms) = (ask.req, ask.now_ms);
+        if ask.owner.is_some_and(|owner| !owner.matches(&seat.account, &seat.prefix, seat.protocol, req.login)) {
+            return Some(Skip::Never("attempt.reference_account"));
+        }
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
-        if seat.account.kind != AccountKind::ApiKey {
-            // 存着的登录给任何客户端用；客户端自带的登录只能用请求里带来的。
-            if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
-                return Some(Skip::Never("attempt.login_missing"));
-            }
-            if !lane.listed && !official_model(seat.protocol, model) {
-                return Some(Skip::Never("attempt.login_model"));
-            }
+        if let Some(reason) = request_block(req, lane, seat, model, ask.native_api.then_some(self.from), false) {
+            return Some(Skip::Never(reason));
         }
         if seat.protocol != self.from {
             if req.operation != operation::GENERATE {
@@ -426,7 +498,10 @@ impl Route {
 
     /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的渠道里只剩名单上的账号。
     fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
-        let ask = Ask { req, tried: &Tried::default(), ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let ask = Ask {
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, now_ms,
+            converts: |to| plugins.converter(self.from, to).is_some(),
+        };
         for lane in &self.lanes {
             let usable = |seat: &&Seat| self.skip(&ask, lane, seat, false).is_none();
             let mut open: Vec<&Seat> = lane.seats.iter().filter(usable).collect();
@@ -446,14 +521,17 @@ impl Route {
     /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
     /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
-        let ask = Ask { req, tried: &Tried::default(), ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let ask = Ask {
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, now_ms,
+            converts: |to| plugins.converter(self.from, to).is_some(),
+        };
         let (mut limited, mut login, mut other) = (false, false, false);
         for lane in &self.lanes {
             for seat in lane.seats.iter() {
                 match self.skip(&ask, lane, seat, false) {
                     Some(Skip::Never(_)) => {
                         let own = seat.account.kind == AccountKind::ClientLogin;
-                        login |= own && req.login == 0;
+                        login |= !ask.native_api && own && req.login == 0;
                     }
                     Some(Skip::Account(Unfit::Busy(_) | Unfit::Minute(_))) => limited = true,
                     Some(Skip::Gate(b) | Skip::Account(Unfit::Cooling(b))) if (20..=23).contains(&b.rule) => {
@@ -491,8 +569,8 @@ impl Route {
         scratch: &mut Scratch,
         advise: impl Fn(&[Candidate]) -> Advice,
     ) -> Result<Pick, i64> {
-        let first = ask.tried.0.is_empty() && skipped.is_empty();
-        let bound = ask.tried.0.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
+        let first = ask.tried.is_empty() && skipped.is_empty();
+        let bound = ask.tried.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
         // 记下原因和找会话上次的账号共用这一遍。
         let mut kept: Option<(&Lane, usize)> = None;
         if first || bound.is_some() {
@@ -659,7 +737,7 @@ impl Source {
             _ => discover::preset(&self.channel.preset)?.prefix(protocol),
         };
         let prefix = prefix.trim_end_matches('/');
-        (!prefix.is_empty()).then(|| prefix.into())
+        (!matches!(prefix, "" | "off")).then(|| prefix.into())
     }
 
     /// `vendor` 的模型不该发给这个渠道：它是另一家官方的地址。中转和认不出厂商的模型不算。
@@ -699,7 +777,9 @@ impl Source {
             Chat => &[Responses, Messages, Gemini],
             Gemini => &[Responses, Messages, Chat],
         };
-        let mut all = std::iter::once(&from).chain(others);
+        let cloud = Cloud::of(&self.channel.preset).is_some();
+        let mut all = std::iter::once(&from).chain(others)
+            .filter(|p| !cloud || **p == from || **p == Chat);
         let target = all.find_map(|protocol| Some((*protocol, self.prefix(*protocol)?)));
         let seat = |account: &Arc<Account>| {
             let (protocol, prefix) = match account.kind {

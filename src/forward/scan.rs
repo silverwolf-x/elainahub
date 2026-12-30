@@ -1,4 +1,5 @@
 //! 请求正文和响应事件的扫描。只找需要的字段，不建 JSON 树。
+use std::borrow::Cow;
 use std::ops::Range;
 
 use elaina_plugin::{class, operation};
@@ -6,8 +7,9 @@ use hyper::HeaderMap;
 use memchr::{memchr2, memmem};
 use serde_json::Value;
 
+use crate::forward::references::{Kind, MAX_ID_BYTES, MAX_IDS, Reference};
 use crate::secrets::Secrets;
-use crate::types::{CompactKind, ReqFacts, RequestState};
+use crate::types::{CompactKind, Protocol, ReqFacts, RequestState};
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
@@ -53,29 +55,28 @@ fn value_end(b: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-/// 数组里每一项的原文。不是数组就是空的。
-pub(crate) fn items(array: &[u8]) -> Vec<&[u8]> {
-    let mut found = Vec::new();
-    if array.first() != Some(&b'[') {
-        return found;
-    }
-    let mut i = skip_ws(array, 1);
-    while array.get(i).is_some_and(|b| *b != b']') {
-        let Some(end) = value_end(array, i) else { break };
-        found.push(array[i..end].trim_ascii_end());
-        i = skip_ws(array, end);
-        if array.get(i) != Some(&b',') {
-            break;
+pub(crate) fn array_items(array: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = (array.first() == Some(&b'[')).then(|| skip_ws(array, 1));
+    std::iter::from_fn(move || {
+        let i = at.take()?;
+        if *array.get(i)? == b']' {
+            return None;
         }
-        i = skip_ws(array, i + 1);
-    }
-    found
+        let end = value_end(array, i)?;
+        let next = skip_ws(array, end);
+        at = (array.get(next) == Some(&b',')).then(|| skip_ws(array, next + 1));
+        Some(array[i..end].trim_ascii_end())
+    })
+}
+
+pub(crate) fn items(array: &[u8]) -> Vec<&[u8]> {
+    array_items(array).collect()
 }
 
 /// 文字类字段最多看这么多字节。算会话和前缀都只用开头。
 const CAP: usize = 4096;
-/// 比它长的键不是我们要找的。
-const LONGEST_KEY: usize = 64;
+/// 引用和隐私字段的键可能把每个字母都写成 \uNNNN。
+const LONGEST_KEY: usize = 6 * b"previous_response_id".len();
 const MAX_DEPTH: usize = 8;
 
 /// 压缩请求里，最后一条用户消息或系统提示词的一段用它开头。只比开头：用户贴的日志里也可能有这句话。
@@ -177,8 +178,14 @@ enum Slot {
     UserId,
     Role,
     Metadata,
-    /// `previous_response_id`，只记有没有。
+    ClientMetadata,
     Previous,
+    File,
+    Cache,
+    Tools,
+    Tool,
+    Container,
+    Files,
     /// 装着强度的对象。
     Reasoning,
     Generation,
@@ -197,12 +204,15 @@ impl Slot {
             (Slot::Root, key) if key.eq_ignore_ascii_case(b"model") => Slot::Model,
             (Slot::Root, b"stream") => Slot::Stream,
             (Slot::Root, b"previous_response_id") => Slot::Previous,
+            (Slot::Root, b"cachedContent" | b"cached_content") => Slot::Cache,
+            (Slot::Root, b"tools") => Slot::Tools,
             (Slot::Root, b"reasoning_effort") => Slot::Effort,
             // Anthropic 的快速模式写在 `speed` 里。
             (Slot::Root, b"service_tier" | b"speed") => Slot::Tier,
             (Slot::Root, b"top_p") => Slot::TopP,
             (Slot::Root, b"prompt_cache_key") => Slot::CacheKey,
             (Slot::Root, b"metadata") => Slot::Metadata,
+            (Slot::Root, b"client_metadata") => Slot::ClientMetadata,
             (Slot::Root, b"reasoning" | b"output_config") => Slot::Reasoning,
             (Slot::Root, b"generationConfig" | b"generation_config") => Slot::Generation,
             (Slot::Root, b"system" | b"instructions" | b"systemInstruction" | b"system_instruction") => Slot::System,
@@ -214,6 +224,9 @@ impl Slot {
             (Slot::System, b"text" | b"content" | b"parts") => Slot::System,
             (Slot::Message, b"role") => Slot::Role,
             (Slot::Message, b"type") => Slot::ItemType,
+            (Slot::Message | Slot::Text, b"file_id") => Slot::File,
+            (Slot::Tool, b"container") => Slot::Container,
+            (Slot::Container, b"file_ids") => Slot::Files,
             (Slot::Message, b"text" | b"content" | b"parts") | (Slot::Text, b"text") => Slot::Text,
             _ => Slot::Skip,
         }
@@ -222,6 +235,8 @@ impl Slot {
     fn element(self) -> Slot {
         match self {
             Slot::Messages => Slot::Message,
+            Slot::Tools => Slot::Tool,
+            Slot::Files => Slot::File,
             Slot::System | Slot::Text => self,
             _ => Slot::Skip,
         }
@@ -229,8 +244,9 @@ impl Slot {
 
     fn opens(self, object: bool) -> bool {
         match self {
-            Slot::Root | Slot::Metadata | Slot::Reasoning | Slot::Generation | Slot::Message => object,
-            Slot::Messages => !object,
+            Slot::Root | Slot::Metadata | Slot::Reasoning | Slot::Generation | Slot::Message | Slot::Tool
+            | Slot::Container => object,
+            Slot::Messages | Slot::Tools | Slot::Files => !object,
             Slot::System | Slot::Text => true,
             _ => false,
         }
@@ -272,8 +288,11 @@ pub struct Scan {
     ignore_model: bool,
     model: Option<(String, Range<usize>)>,
     stream: bool,
-    /// 正文续接上一次回复。
-    continues: bool,
+    reference_protocol: Option<Protocol>,
+    references: Vec<Reference>,
+    codex_metadata: bool,
+    billing_candidate: bool,
+    messages_user: bool,
     effort: Option<Box<str>>,
     tier: Option<Box<str>>,
     top_p: Option<f64>,
@@ -317,6 +336,11 @@ impl Scan {
         Scan { slot: Slot::Root, ignore_model, ..Scan::default() }
     }
 
+    pub(super) fn with_references(mut self, protocol: Protocol) -> Self {
+        self.reference_protocol = Some(protocol);
+        self
+    }
+
     /// 模型名，以及它在正文里的字节范围（不含引号）。
     pub fn model(&self) -> Option<&(String, Range<usize>)> {
         self.model.as_ref()
@@ -326,9 +350,20 @@ impl Scan {
         self.stream
     }
 
-    /// 最外层有不是 `null` 的 `previous_response_id`。
-    pub fn continues(&self) -> bool {
-        self.continues
+    pub(super) fn references(&self) -> &[Reference] {
+        &self.references
+    }
+
+    pub(super) fn codex_metadata(&self) -> bool {
+        self.codex_metadata
+    }
+
+    pub(super) fn billing_candidate(&self) -> bool {
+        self.billing_candidate
+    }
+
+    pub(super) fn messages_user(&self) -> bool {
+        self.messages_user
     }
 
     /// 出错表示这个请求不能转发，返回给人看的原因。JSON 有别的毛病时静静停下，交给上游去说。
@@ -442,7 +477,9 @@ impl Scan {
 
     fn open(&mut self, object: bool) -> Result<(), &'static str> {
         self.model_is_text()?;
-        self.continues |= self.slot == Slot::Previous;
+        if self.reference_kind().is_some() || object && self.slot == Slot::Files {
+            return Err("attempt.bad_reference");
+        }
         if self.slot == Slot::Message {
             self.trigger = false;
         }
@@ -502,6 +539,11 @@ impl Scan {
         } else {
             parent.child(&self.text)
         };
+        if self.slot == Slot::Tools && self.reference_protocol != Some(Protocol::Responses) {
+            self.slot = Slot::Skip;
+        }
+        self.codex_metadata |= self.slot == Slot::ClientMetadata;
+        self.messages_user |= self.slot == Slot::UserId;
         // 重复的强度或外层对象以最后一次为准，包括 null 和不含强度的对象。
         if matches!(self.slot, Slot::Effort | Slot::Reasoning | Slot::Generation) {
             self.effort = None;
@@ -524,14 +566,31 @@ impl Scan {
         serde_json::from_slice(&[b"\"", &self.text[..], b"\""].concat()).ok()
     }
 
+    fn reference_kind(&self) -> Option<Kind> {
+        match (self.reference_protocol, self.slot) {
+            (Some(Protocol::Responses), Slot::Previous) => Some(Kind::Response),
+            (Some(Protocol::Responses), Slot::File) => Some(Kind::File),
+            (Some(Protocol::Gemini), Slot::Cache) => Some(Kind::GeminiCache),
+            _ => None,
+        }
+    }
+
     /// `end` 是闭引号的位置。
     fn string(&mut self, end: usize) -> Result<(), &'static str> {
+        if let Some(kind) = self.reference_kind() {
+            let id = self.decoded().filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES)
+                .ok_or("attempt.bad_reference")?;
+            if self.references.len() == MAX_IDS || kind != Kind::File && self.references.iter().any(|(k, _)| *k == kind) {
+                return Err("attempt.bad_reference");
+            }
+            self.references.push((kind, id.into()));
+            return Ok(());
+        }
         match self.slot {
             Slot::Model => {
                 let name = self.decoded().ok_or("attempt.model_bad_text")?;
                 self.model = Some((name, self.start..end));
             }
-            Slot::Previous => self.continues = true,
             Slot::Effort => self.effort = self.decoded().map(String::into_boxed_str),
             // 两个都写时，要了快速的算数。
             Slot::Tier if self.tier.as_deref() != Some("fast") => self.tier = self.decoded().map(String::into_boxed_str),
@@ -540,6 +599,7 @@ impl Scan {
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
             Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
             Slot::System => {
+                self.billing_candidate |= self.text.len() == CAP || super::privacy::might_have_billing(&self.text);
                 self.told |= compacting(&self.text);
                 push_capped(&mut self.system, &self.text);
             }
@@ -563,9 +623,11 @@ impl Scan {
 
     fn scalar(&mut self) -> Result<(), &'static str> {
         self.model_is_text()?;
+        if self.reference_kind().is_some() && self.text != b"null" {
+            return Err("attempt.bad_reference");
+        }
         match self.slot {
             Slot::Stream => self.stream = self.text == b"true",
-            Slot::Previous => self.continues = self.text != b"null",
             Slot::TopP => self.top_p = std::str::from_utf8(&self.text).ok().and_then(|t| t.parse().ok()),
             _ => {}
         }
@@ -623,14 +685,35 @@ pub fn effort(body: &[u8]) -> Option<Box<str>> {
 
 /// 客户端在头里带来的会话编号，不管是什么客户端。只读，不改头。O(头的个数 + 元数据长度)，不分配。
 pub fn session_header(headers: &HeaderMap) -> Option<&[u8]> {
-    const FIRST: [&str; 4] = ["ah-trace-id", "x-claude-code-session-id", "session-id", "session_id"];
-    const OPENCODE: [&str; 2] = ["x-opencode-session", "x-session-affinity"];
-    let get = |name: &&str| headers.get(*name).map(|v| v.as_bytes().trim_ascii()).filter(|v| !v.is_empty());
     let codex = || {
         let id = member(headers.get("x-codex-turn-metadata")?.as_bytes(), "session_id")?;
         id.strip_prefix(b"\"")?.strip_suffix(b"\"").filter(|id| !id.is_empty())
     };
-    FIRST.iter().find_map(get).or_else(codex).or_else(|| OPENCODE.iter().find_map(get))
+    SESSION_HEADERS.iter().find_map(|name| session_value(headers, name))
+        .or_else(codex)
+        .or_else(|| SESSION_FALLBACKS.iter().find_map(|name| session_value(headers, name)))
+}
+
+const SESSION_HEADERS: [&str; 4] = ["ah-trace-id", "x-claude-code-session-id", "session-id", "session_id"];
+const SESSION_FALLBACKS: [&str; 2] = ["x-opencode-session", "x-session-affinity"];
+
+fn session_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a [u8]> {
+    headers.get(name).map(|v| v.as_bytes().trim_ascii()).filter(|v| !v.is_empty())
+}
+
+pub(super) fn cache_session(req: &RequestState) -> Option<Cow<'_, [u8]>> {
+    let headers = &req.headers;
+    if req.class != class::SUBAGENT {
+        return SESSION_HEADERS.iter().chain(&SESSION_FALLBACKS)
+            .filter(|name| !super::privacy::PRIVATE_HEADERS.contains(name))
+            .find_map(|name| session_value(headers, name))
+            .map(Cow::Borrowed);
+    }
+    let child = session_value(headers, "x-claude-code-agent-id")?;
+    let prefix = b"subagent:";
+    (child.len() <= 64 - prefix.len()
+        && child.iter().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(byte)))
+        .then(|| Cow::Owned([prefix.as_slice(), child].concat()))
 }
 
 /// 正文还没收时就知道的事实。
@@ -674,6 +757,70 @@ pub fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
             return None;
         }
     }
+}
+
+/// 在已验证的 JSON 对象里改写或删除指定成员。出现重复键时删除所有匹配项。
+pub(super) fn rewrite_member(
+    raw: &[u8], key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, ()> {
+    let open = skip_ws(raw, 0);
+    if raw.get(open) != Some(&b'{') {
+        return Err(());
+    }
+    let mut at = skip_ws(raw, open + 1);
+    let mut found = None;
+    let mut duplicate = false;
+    let mut kept = Vec::new();
+    while raw.get(at) != Some(&b'}') {
+        if raw.get(at) != Some(&b'"') {
+            return Err(());
+        }
+        let end = string_end(raw, at).ok_or(())?;
+        let name = &raw[at + 1..end];
+        let matches = if name.contains(&b'\\') {
+            serde_json::from_slice::<String>(&raw[at..=end]).map_err(|_| ())? == key
+        } else {
+            name == key.as_bytes()
+        };
+        let colon = skip_ws(raw, end + 1);
+        if raw.get(colon) != Some(&b':') {
+            return Err(());
+        }
+        let start = skip_ws(raw, colon + 1);
+        let stop = value_end(raw, start).ok_or(())?;
+        let (prefix, value) = (&raw[at..start], raw[start..stop].trim_ascii_end());
+        if matches {
+            duplicate |= found.is_some();
+            found.get_or_insert((kept.len(), prefix, value));
+        } else {
+            kept.push((prefix, value));
+        }
+        at = skip_ws(raw, stop);
+        match raw.get(at) {
+            Some(b',') => at = skip_ws(raw, at + 1),
+            Some(b'}') => break,
+            _ => return Err(()),
+        }
+    }
+    let Some((index, prefix, value)) = found else { return Ok(None) };
+    let replacement = if duplicate { None } else { project(value) };
+    if let Some(replacement) = replacement.as_deref() {
+        if replacement == value {
+            return Ok(None);
+        }
+        kept.insert(index, (prefix, replacement));
+    }
+    let mut body = Vec::with_capacity(raw.len());
+    body.extend_from_slice(&raw[..=open]);
+    for (index, (prefix, value)) in kept.into_iter().enumerate() {
+        if index != 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(prefix);
+        body.extend_from_slice(value);
+    }
+    body.extend_from_slice(&raw[at..]);
+    Ok(Some(body))
 }
 
 /// 去掉 Responses 请求里带加密内容的推理条目，其余字节不动。没有可去的返回 `None`。

@@ -43,7 +43,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      pull-requests: read
+      actions: read
     env: &env
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -52,58 +52,60 @@ jobs:
       CARGO_BUILD_WARNINGS: deny
       # PR 分支的提交，别的事件里为空。版本号带的是它，见 check.sh 的 version。
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      # 手动运行没有分流结果，Rust 和界面都编、都传。只编测试版时除外。
-      FULL: ${{ github.event_name == 'workflow_dispatch' && !inputs.test_build }}
     steps:
-      # 一个文件要匹配某条正向规则、又不匹配任何 ! 规则才算数。改名的文件新旧路径都算。
-      # 只在 PR 上有输出。别的事件里 != 'false' 成立，== 'true' 不成立，下面的条件靠这个区分。
-      - uses: dorny/paths-filter@v4
-        id: changes
-        if: github.event_name == 'pull_request'
-        with:
-          predicate-quantifier: some-with-excludes
-          filters: |
-            code: ['**', '!docs/**', '!**/*.md']
-            rust: ['**', '!ui/*', '!ui/src/**', '!ui/locales/app.*', '!docs/**', '!**/*.md']
-            ui: ['ui/**', '.github/workflows/ci.yml', '.github/scripts/ui.sh']
-      # dev 和 main 只收功能，规则见 AGENTS.md。
-      - if: steps.changes.outputs.code == 'false'
-        run: |
-          echo "::error::这个 PR 只改了文档。把它并进相关的功能 PR，不单独合并。"
-          exit 1
-      # 版本号要数标签之后的提交：取全部提交和标签，旧的目录树和文件不取。
+      # 版本号要完整历史和标签，组件键要检出和首父提交的树。旧文件内容按需取。
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
-          filter: tree:0
+          filter: blob:none
+      - name: Identify component inputs
+        id: inputs
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' && !inputs.test_build
+        run: node .github/scripts/artifacts.mjs plan
+      - name: Find matching builds
+        id: sources
+        if: steps.inputs.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/artifacts.mjs find
+      - name: Download matching Rust component
+        if: steps.sources.outputs.rust_artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.sources.outputs.rust_run }}
+          artifact-ids: ${{ steps.sources.outputs.rust_artifact }}
+          path: dist/reuse/rust
+          digest-mismatch: error
+      - name: Download matching UI component
+        if: steps.sources.outputs.ui_artifact != '' && steps.sources.outputs.ui_artifact != steps.sources.outputs.rust_artifact
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.sources.outputs.ui_run }}
+          artifact-ids: ${{ steps.sources.outputs.ui_artifact }}
+          path: dist/reuse/ui
+          digest-mismatch: error
       - &toolchain
-        if: steps.changes.outputs.rust != 'false'
+        if: steps.inputs.outputs.rust_changed != 'false'
         uses: dtolnay/rust-toolchain@stable
       # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，合并后才会重存。
       - &lock
         name: Resolve dependencies
-        if: steps.changes.outputs.rust != 'false'
+        if: steps.inputs.outputs.rust_changed != 'false'
         run: cargo generate-lockfile
       # 只缓存依赖。本仓库的 crate 每次重编（cache-workspace-crates 默认 false），改了的代码不会用到旧产物。
       # shared-key 让两个任务用同一份缓存。
       - &cache
-        if: steps.changes.outputs.rust != 'false'
+        if: steps.inputs.outputs.rust_changed != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: build
           save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !inputs.test_build }}
-      - name: Compile
-        if: steps.changes.outputs.rust != 'false' && !inputs.test_build
+      - name: Build rust ${{ steps.inputs.outputs.rust_key }}
+        if: steps.inputs.outputs.rust_changed != 'false' && !inputs.test_build
         run: bash .github/scripts/check.sh job_build
-      - uses: actions/upload-artifact@v7
-        if: steps.changes.outputs.rust == 'true' || env.FULL == 'true'
-        with:
-          name: build
-          path: dist/build
-          retention-days: 7
-          overwrite: true
-          if-no-files-found: error
       - name: Test build
         if: inputs.test_build
         run: bash .github/scripts/check.sh job_exe
@@ -119,20 +121,21 @@ jobs:
       # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
       - &nsh
         name: Install NSH
-        if: steps.changes.outputs.ui == 'true' || env.FULL == 'true' || github.ref_type == 'tag'
+        if: steps.inputs.outputs.ui_changed == 'true' || github.ref_type == 'tag'
         uses: native-shell/setup-nsh@v1
-      - &ui
-        name: Package the UI
-        if: steps.changes.outputs.ui == 'true' || env.FULL == 'true' || github.ref_type == 'tag'
+      - name: Build ui ${{ steps.inputs.outputs.ui_key }}
+        if: steps.inputs.outputs.ui_changed == 'true'
         run: bash .github/scripts/ui.sh
+      - name: Assemble build
+        if: steps.inputs.outcome == 'success'
+        run: node .github/scripts/artifacts.mjs assemble
       - uses: actions/upload-artifact@v7
-        if: steps.changes.outputs.ui == 'true' || env.FULL == 'true'
+        if: steps.inputs.outcome == 'success'
         with:
-          name: ui
-          path: |
-            dist/ui
-            dist/tray
-          retention-days: 30
+          name: build
+          path: dist/bundle
+          retention-days: 7
+          include-hidden-files: true
           overwrite: true
           if-no-files-found: error
 
@@ -175,7 +178,8 @@ jobs:
             tr -d '\r' > dist/external.txt
           test -s dist/external.txt
       - *nsh
-      - *ui
+      - name: Package the UI
+        run: bash .github/scripts/ui.sh
       - name: Program
         run: bash .github/scripts/check.sh job_exe
       - name: Plugin DLLs

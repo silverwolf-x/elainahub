@@ -1,0 +1,4 @@
+# https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/
+id = "cloudflare"
+name = "Cloudflare Workers AI"
+auth_header = "bearer"

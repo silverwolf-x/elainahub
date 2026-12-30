@@ -55,7 +55,7 @@ const Change = (props: { value: number | null }) => <Text class={`text-right tex
 const columns: Column<Group>[] = [
   { key: "name", get title() { return t("common.name"); }, width: 188, share: 2, sort: title, cell: (row) => <Name row={row()} /> },
   { key: "share", get title() { return t("board.share"); }, get width() { return windowSize().width < 1400 ? 116 : 180; }, sort: share, cell: (row) => <Share row={row()} /> },
-  { key: "cost", get title() { return t("common.cost"); }, icon: "cost", width: 100, sort: (row) => row.cost, amount: { kind: "money", value: (row) => row.cost, strong: true } },
+  { key: "cost", get title() { return t("common.cost"); }, icon: "cost", width: 100, sort: (row) => row.cost_known ? row.cost : null, amount: { kind: "money", value: (row) => row.cost_known ? row.cost : null, strong: true } },
   { key: "change", get title() { return t("board.change"); }, get note() { return t("board.change_note"); }, width: 80, align: "end", sort: change, cell: (row) => <Change value={change(row())} /> },
   { key: "requests", get title() { return t("nav.requests"); }, icon: "requests", width: 80, sort: (row) => row.requests, amount: { kind: "count", value: (row) => row.requests } },
   { key: "tokens", get title() { return t("common.tokens"); }, icon: "tokens", width: 84, sort: tokensOf, amount: { kind: "tokens", value: tokensOf } },
@@ -75,7 +75,7 @@ export function Rank() {
         <DataTable label={t("board.ranking")} rows={found()} columns={columns} sort={{ key: "cost", asc: false }} onRow={(row) => see(row)}
           card={(row) => (
             <View class="gap-1.5">
-              <View class="flex-row items-center justify-between gap-3"><Name row={row()} /><Amount strong kind="money" value={row().cost} /></View>
+              <View class="flex-row items-center justify-between gap-3"><Name row={row()} /><Amount strong kind="money" value={row().cost_known ? row().cost : null} /></View>
               <Share row={row()} />
               <Text class="text-xs tabular-nums text-muted-foreground">{t("board.row_counts", { n: T.count(row().requests), failed: T.count(row().errors) })}</Text>
             </View>
