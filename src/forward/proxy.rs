@@ -42,7 +42,7 @@ use crate::forward::upload::{SendBody, Unread, Upload, UploadReadError};
 use crate::forward::upstream::{HttpClient, explain, first_proxy, permanent_connect_error, unwritten};
 use crate::forward::{compact, ws};
 use crate::plugins::{BodyEdit, BodyStates, Opening};
-use crate::routing::route::{CLOSED, Pick, Queue, Route, Tried, bare};
+use crate::routing::route::{CLOSED, Pick, PickError, Queue, Route, Tried, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
 use crate::server::{Body, coded_reply, json_reply};
@@ -352,7 +352,6 @@ pub(crate) async fn forward(
         }
         return reject_missing_model(log, app, &snapshot, true);
     };
-    log.named();
     let req = &log.record().req;
     if let Some(kind) = reference {
         let selected = match bound {
@@ -808,7 +807,7 @@ impl Flow {
                         let why = pick.why;
                         (pick, why)
                     }
-                    Err(earliest) => {
+                    Err(error) => {
                         if self.engine.stopped.has_changed().unwrap_or(true) {
                             return shutting_down(self.log);
                         }
@@ -817,11 +816,16 @@ impl Flow {
                         {
                             return missing_reference(self.log, kind);
                         }
+                        if matches!(error, PickError::LoginModel) && self.sent == 0 {
+                            return reject_missing_model(self.log, &self.engine.app, &self.snapshot, true);
+                        }
                         if retry_by.is_some() && self.tried.restart() {
                             retry_at = restart_at.take();
                             continue;
                         }
-                        until = earliest;
+                        if let PickError::Unavailable(earliest) = error {
+                            until = earliest;
+                        }
                         break;
                     }
                 },
@@ -895,19 +899,26 @@ impl Flow {
     }
 
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
-    async fn choose(&mut self, route: &Route, send_by: Option<Instant>) -> Result<Pick, i64> {
+    async fn choose(&mut self, route: &Route, send_by: Option<Instant>) -> Result<Pick, PickError> {
         self.clock.pause();
-        let RequestRecord { req, skipped, .. } = self.log.record();
+        let (record, flight, secrets) = self.log.routing();
+        let RequestRecord { req, skipped, credentials, .. } = record;
+        let first = self.first.is_none();
+        let named = |req: &RequestState| {
+            if first {
+                flight.named(req, credentials, secrets);
+            }
+        };
         let mut stop = self.engine.stopped.clone();
         let owner = self.bound.as_ref().map(|bound| &bound.owner);
-        let picking = route.pick(req, &self.tried, owner, &self.snapshot.plugins, skipped, self.left, &mut self.queue);
+        let picking = route.pick(req, &self.tried, owner, &self.snapshot.plugins, skipped, self.left, &mut self.queue, named);
         let picked = tokio::select! {
             biased;
-            _ = stop.changed() => Err(0),
+            _ = stop.changed() => Err(PickError::Unavailable(0)),
             result = before(send_by, crate::forward::upload::wait(&mut self.left, picking)) => {
                 match result {
                     Ok(Some(pick)) => pick,
-                    Ok(None) | Err(_) => Err(0),
+                    Ok(None) | Err(_) => Err(PickError::Unavailable(0)),
                 }
             },
         };

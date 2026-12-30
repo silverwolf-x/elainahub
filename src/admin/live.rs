@@ -23,7 +23,7 @@ use crate::secrets::Secrets;
 use crate::server::Body;
 use crate::store::parse::MAX_NAME;
 use crate::store::redact::{self, Known};
-use crate::types::{AccountView, Check, Origin, Protocol, RequestRecord};
+use crate::types::{AccountView, Check, Origin, Protocol, RequestRecord, RequestState};
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
 const TICK: Duration = Duration::from_millis(250);
@@ -120,10 +120,9 @@ impl Flights {
 }
 
 impl Flight {
-    pub(crate) fn named(&self, record: &RequestRecord, secrets: &Secrets) {
-        let req = &record.req;
+    pub(crate) fn named(&self, req: &RequestState, credentials: &hyper::HeaderMap, secrets: &Secrets) {
         let effort = req.facts.effort.as_deref().filter(|_| req.complete).map(|value| {
-            let known = Known::new(secrets, [&req.headers, &record.credentials]);
+            let known = Known::new(secrets, [&req.headers, credentials]);
             redact::text(value.to_owned(), &known, MAX_NAME)
         });
         let session = (req.complete && req.facts.session_known).then_some(req.facts.session);
