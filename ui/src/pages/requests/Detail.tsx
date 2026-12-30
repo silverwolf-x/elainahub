@@ -2,8 +2,9 @@ import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Bill, type Detail as Full, Failure, getRequest, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Icon, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Tap, type StatItem, type Tone, transportPill } from "../../ui";
+import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Tap, type StatItem, type Tone, transportPill } from "../../ui";
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
+import { word } from "../plugins/data";
 import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, reload, rows, sum } from "./state";
 import { costName } from "./Cost";
@@ -144,8 +145,9 @@ function requestViews(list: ViewGot[]) {
       if (!field || !seq) return true;
       const items = evidence.get(seq) ?? new Map();
       const value = read("reported");
-      const hint = one.id === "codex-guard" ? say(row[columns.get("detail") ?? -1] as Parameters<typeof say>[0]) : table.columns[columns.get("field") ?? -1]?.values?.[raw];
-      const description = typeof hint === "string" ? hint : "";
+      const description = one.id === "codex-guard"
+        ? say(row[columns.get("detail") ?? -1] as Parameters<typeof say>[0])
+        : word(one.id, `value_field_${raw}`, table.columns[columns.get("field") ?? -1]?.values?.[raw]) || raw;
       const previous = items.get(field);
       items.set(field, { value: previous?.value || value, hint: [previous?.hint, description || value].filter(Boolean).join("\n") });
       evidence.set(seq, items);
@@ -214,7 +216,7 @@ function Comparison(props: { full: Full; attempt: Try; evidence: Evidence }) {
                 const hint = () => warn() ? [t("requests.compare_warning"), row().hint].filter(Boolean).join("\n")
                   : same() ? t("requests.compare_same", { value: value()! }) : value() ?? t("requests.compare_empty");
                 return <View class={COMPARE_CELL}><View class="min-w-0 flex-row items-start gap-1">
-                  <If when={warn()}><Icon name="warn" size="sm" tone="yellow" label={hint()} /></If>
+                  <If when={warn()}><Mini icon="warn" tone="yellow" tip={hint()} /></If>
                   <Label text={same() && !warn() ? "=" : value() ?? "–"} size="xs" tone={warn() ? "yellow" : "default"} wrap tip={hint()} />
                 </View></View>;
               }}</Each>
@@ -249,54 +251,59 @@ function asText(full: Full) {
 
 function phases(one: Try, stream: boolean) {
   const timing = one.timing;
-  const duration = Math.max(0, timing?.upstream_end_ms ?? one.duration_ms);
-  const first = stream ? Math.min(duration, timing?.first_content_ms ?? one.ttft_ms ?? 0) : 0;
-  const end = stream ? Math.min(duration, Math.max(first, timing?.last_output_ms ?? duration)) : duration;
-  return { first, output: end - first, tail: duration - end };
+  const duration = Math.max(0, one.duration_ms);
+  const sent = timing?.sent_ms;
+  const firstContent = sent != null && timing?.first_content_ms != null ? timing.first_content_ms - sent : one.ttft_ms ?? 0;
+  const lastOutput = sent != null && timing?.last_output_ms != null ? timing.last_output_ms - sent : duration;
+  const first = stream ? Math.min(duration, Math.max(0, firstContent)) : 0;
+  const end = stream ? Math.min(duration, Math.max(first, lastOutput)) : duration;
+  return { duration, first, output: end - first, tail: duration - end };
 }
 
 function summary(row: Row, attempt?: Try): StatItem[] {
   const speed = speedOf(row);
   const first: StatItem = { key: "first", label: t("common.ttft"), icon: "firstToken",
-    value: whole(row) ? t("ui.sync") : row.ttft_ms == null ? "–" : T.duration(row.ttft_ms),
+    value: row.ttft_ms == null ? "–" : T.duration(row.ttft_ms),
     tone: row.ttft_ms == null ? "faint" : T.level.first(row.ttft_ms), tip: whole(row) ? t("requests.no_ttft") : T.bands("first") };
   const duration: StatItem = { key: "duration", label: t("requests.total"), icon: "duration", value: T.duration(row.duration_ms) };
   if (row.flying) return [...(row.ttft_ms == null ? [] : [first]), duration,
     ...(row.bytes ? [{ key: "bytes", label: t("requests.bytes_received"), icon: "input" as const, value: `${Math.ceil(row.bytes / 1024)} KB` }] : [])];
   const output = attempt ? phases(attempt, row.stream).output : row.gen_ms;
   return [first, { key: "output", label: t("common.output"), icon: "output", value: output ? T.duration(output) : "–",
-    note: speed == null ? undefined : <Label size="xs" tone={T.level.speed(speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> },
+    ...(speed == null ? {} : { note: <Label size="xs" tone={T.level.speed(speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
     duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd) }];
 }
 
 function timeline(full: Full, evidence?: Evidence) {
   const origin = full.tries.find((one) => one.started_ms != null)?.started_ms ?? 0;
   let cursor = 0, span = 0;
-  const groups: { one: Try; last: boolean; count: number; duration: number; error: string; model: string; fallback: string; runs: { start: number; end: number; parts: Parameters<typeof Segments>[0]["parts"]; hint: string }[] }[] = [];
+  const groups: { one: Try; last: boolean; count: number; duration: number; error: string; model: string; modelHint: string; fallback: string; runs: { start: number; end: number; parts: Parameters<typeof Segments>[0]["parts"]; hint: string }[] }[] = [];
   for (const one of full.tries) {
     const last = one === full.tries.at(-1);
     const ok = last && full.result === "ok";
     const start = one.started_ms == null ? cursor : Math.max(0, one.started_ms - origin);
-    cursor = start + one.duration_ms;
-    const { first, output, tail } = phases(one, full.stream);
-    const known = evidence?.get(one.seq)?.get("model")?.value;
+    const { duration, first, output, tail } = phases(one, full.stream);
+    const end = start + duration;
+    cursor = end;
+    const check = evidence?.get(one.seq)?.get("model");
+    const known = check?.value;
     const model = last ? "" : !one.model_matches_sent && one.model_last !== one.model_sent ? one.model_last ?? known ?? "" : known ?? "";
     const error = last && full.error ? "" : errorText(one.error || one.rule || "");
     const fallback = one.ws_fallback ? wsLine(one) : "";
     const previous = groups.at(-1);
     const group = !last && previous && previous.one.channel_id === one.channel_id && previous.one.account_id === one.account_id
       && previous.one.status === one.status && previous.error === error && previous.model === model && previous.fallback === fallback
-      ? previous : { one, last, count: 0, duration: 0, error, model, fallback, runs: [] };
+      ? previous : { one, last, count: 0, duration: 0, error, model, modelHint: "", fallback, runs: [] };
     group.count++;
-    group.duration += one.duration_ms;
+    group.duration += duration;
+    if (check?.hint && !group.modelHint.includes(check.hint)) group.modelHint = [group.modelHint, check.hint].filter(Boolean).join("\n");
     if (group !== previous) groups.push(group);
-    const end = ok ? start + first + output + tail : cursor;
     span = Math.max(span, end);
     const parts: Parameters<typeof Segments>[0]["parts"] = ok ? [
       { key: "first", size: first, tone: "default" }, { key: "output", size: output, tone: "blue" }, { key: "tail", size: tail, tone: "default" },
     ].filter((part) => part.size > 0) as Parameters<typeof Segments>[0]["parts"]
-      : [{ key: "failed", size: one.duration_ms, tone: one.status >= 500 ? "red" : "yellow" }];
-    const hint = ok ? t("requests.timeline_parts", { first: T.duration(first), output: T.duration(output), tail: T.duration(tail) }) : T.duration(one.duration_ms);
+      : [{ key: "failed", size: duration, tone: one.status >= 500 ? "red" : "yellow" }];
+    const hint = ok ? t("requests.timeline_parts", { first: T.duration(first), output: T.duration(output), tail: T.duration(tail) }) : T.duration(duration);
     if (end > start) group.runs.push({ start, end, parts, hint });
   }
   return { groups, span };
@@ -308,7 +315,7 @@ function Timeline(props: { data: ReturnType<typeof timeline>["groups"][number]; 
       <Each of={props.data.runs} key={(_, i) => i}>{(run, i) => (
         <>
           <View style={{ flexBasis: 0, flexGrow: Math.max(0, run().start - (props.data.runs[i() - 1]?.end ?? 0)) }} />
-          <View style={{ flexBasis: 0, flexGrow: run().end - run().start }}><Segments label={run().hint} hint={run().hint} minSegment={2} parts={run().parts} /></View>
+          <View class="min-w-0" style={{ flexBasis: 0, flexGrow: run().end - run().start }}><Segments label={run().hint} hint={run().hint} contiguous parts={run().parts} /></View>
         </>
       )}</Each>
       <View style={{ flexBasis: 0, flexGrow: Math.max(0, props.span - props.data.runs.at(-1)!.end) }} />
@@ -328,8 +335,8 @@ function Attempts(props: { full: Full; evidence: Evidence }) {
         <Where one={one()} size="xs" />
         <If when={one().why}><Pill text={say(one().why)} tip={t("requests.why_picked")} /></If>
         <View class="flex-1" />
-        <If when={group().model}><Mini icon="warn" tip={t("requests.compare_warning")} text={group().model} tone="yellow" /></If>
-        <Label size="xs" text={T.duration(group().duration)} />
+        <If when={group().model}><Mini icon="warn" tip={[t("requests.compare_warning"), group().modelHint].filter(Boolean).join("\n")} text={group().model} tone="yellow" /></If>
+        <Label size="xs" text={group().duration > 0 ? T.duration(group().duration) : "–"} />
       </View>
       <If when={group().error}><Label size="xs" wrap text={group().error} /></If>
       <If when={group().fallback}><Label size="xs" tone="yellow" wrap text={group().fallback} /></If>
@@ -341,14 +348,15 @@ function Attempts(props: { full: Full; evidence: Evidence }) {
 const COST_ICONS = { input: "input", cache_read: "cache", cache_write: "cacheWrite", cache_write_1h: "cacheWrite", output: "output" } as const;
 function Costs(props: { full: Full }) {
   const tries = computed(() => new Map(props.full.tries.map((one) => [one.seq, one])));
+  const billed = computed(() => props.full.bill.filter((bill) => bill.usd !== 0));
   const narrow = () => windowSize().width < 520;
   return <>
     <CostNotes row={props.full} detail />
     <If when={!props.full.bill.length}><Label size="xs" tone="yellow" wrap text={t("requests.bill_unknown")} /></If>
-    <Each of={props.full.bill} key={(bill) => bill.seq}>{(bill) => {
+    <Each of={billed()} key={(bill) => bill.seq}>{(bill) => {
       const usage = () => tries().get(bill().seq)?.usage ?? props.full.usage;
       return <View class="gap-1">
-        <If when={props.full.bill.length > 1}><View class="flex-row items-center gap-2"><Label strong grow text={tries().get(bill().seq)?.channel || t("requests.attempt_n", { n: bill().seq })} /><Amount kind="money" digits={4} value={bill().usd} /></View></If>
+        <If when={billed().length > 1}><View class="flex-row items-center gap-2"><Label strong grow text={tries().get(bill().seq)?.channel || t("requests.attempt_n", { n: bill().seq })} /><Amount kind="money" digits={4} value={bill().usd} /></View></If>
         <If when={bill().source === "manual"}><View class="flex-row"><Pill text={t("requests.price_manual")} /></View></If>
         <Each of={bill().lines.filter((one) => one.tokens > 0)} key={(one) => one.kind}>{(one) => (
           <View class={narrow() ? "gap-1 border-b border-line py-1" : "min-h-8 flex-row items-center border-b border-line"}>
@@ -435,7 +443,7 @@ export function Detail() {
   const step = (by: number) => { const next = beside(by); if (next) open(next.id); };
   const bare = () => full() !== null && !full()!.tries.length;
   return (
-    <Drawer open={!!opened()} onClose={() => opened.set(null)} title={t("requests.detail")} note={opened() ? `#${opened()!.id}` : ""}
+    <Drawer open={!!opened()} onClose={() => opened.set(null)} title={t("requests.detail")} note={opened() ? `#${opened()!.id}` : ""} contentClass="gap-3 px-5 pb-4"
       footer={<>
         <If when={full()}>{(detail) => <CopyButton label={t("requests.copy_masked")} text={() => asText(detail())} />}</If>
         <If when={full()?.can_reprice}><Button size="sm" variant="ghost" icon="refresh" text={t("requests.reprice")} busy={repricing().has(full()!.id)} onPress={() => void reprice(full()!.id)} /></If>
@@ -444,7 +452,7 @@ export function Detail() {
         <Button size="sm" icon="down" text={t("requests.next")} disabled={!beside(1)} onPress={() => step(1)} />
       </>}>
       <If when={row()}>{(row) => (
-        <View class="gap-2" ref={(view: ViewRef) => (places.top = view)}>
+        <View class="gap-2 pt-5" ref={(view: ViewRef) => (places.top = view)}>
           <View class="flex-row items-center gap-2">
             <If when={!bare()}><Brand name={modelBrand(row().model)} /><View class="min-w-0 flex-1 flex-row"><See kind="model" value={row().model} name={row().model}><Label text={row().model} size="base" strong wrap /></See></View></If>
             <Status row={row()} />
@@ -477,12 +485,12 @@ export function Detail() {
       <If when={!full() && !failed() && !live()}><Label tone="muted" text={t("requests.detail_loading")} /></If>
       <If when={full()?.tries.length ? full() : null}>{(detail) => (
         <>
-          <If when={detail().tries.length > 1}><View class="gap-2" ref={(view: ViewRef) => (places.tries = view)}><Attempts full={detail()} evidence={pluginRows().evidence} /></View></If>
+          <If when={detail().tries.length > 1}><View class="gap-3" ref={(view: ViewRef) => (places.tries = view)}><Attempts full={detail()} evidence={pluginRows().evidence} /></View></If>
           <Comparison full={detail()} attempt={detail().tries.at(-1)!} evidence={pluginRows().evidence} />
           <RequestPluginRows list={pluginRows().views} />
           <If when={detail().compact}>{(one) => <Mini icon="reasoning" tip={t("requests.compaction")} text={`${t("requests.compaction")} ${T.tokens(one().before)} → ${one().after == null ? "–" : T.tokens(one().after!)}`} />}</If>
-          <View class="gap-1" ref={(view: ViewRef) => (places.cost = view)}><Costs full={detail()} /></View>
-          <If when={blocks().length}><View class="gap-2" style={{ minHeight: Math.max(0, windowSize().height - 150) }} ref={(view: ViewRef) => (places.head = view)}>
+          <If when={detail().cost_peak || detail().cost_over || !detail().bill.length || detail().bill.some((bill) => bill.usd !== 0)}><View class="gap-1" ref={(view: ViewRef) => (places.cost = view)}><Costs full={detail()} /></View></If>
+          <If when={blocks().length}><View class="gap-3" style={{ minHeight: Math.max(0, windowSize().height - 150) }} ref={(view: ViewRef) => (places.head = view)}>
             <Each of={blocks()} key={(one) => one.id}>{(one) => <HeaderDiff block={one()} />}</Each>
           </View></If>
         </>

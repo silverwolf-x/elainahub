@@ -56,14 +56,14 @@ export function Confirm(props: { open: boolean; onClose: () => void; title: stri
 }
 
 /** 右边滑出的抽屉，看一条的详情。窄屏占满。ask 是里面有没存的：怎么关都只叫 onClose，由外面问过再关。 */
-export function Drawer(props: PanelProps & { ask?: boolean }) {
+export function Drawer(props: PanelProps & { ask?: boolean; contentClass?: string }) {
   const Toasts = useLayer(() => props.open);
   leaving(props);
   return (
     <Sheet open={props.open} closeOnEscape={!props.ask} closeOnBackdropPress={!props.ask} onCancel={() => { if (props.ask) props.onClose(); }} onOpenChange={({ open }) => { if (!open) props.onClose(); }} side="right" accessibilityLabel={props.title} backdropClass="bg-scrim"
       popupClass="h-full w-144 max-w-full border-l border-border bg-popover shadow-2xl">
       <Head title={props.title} note={props.note} onClose={props.onClose} />
-      <Scroll class="min-h-0 flex-1" contentClass="gap-3.5 px-5 py-4">{props.children}</Scroll>
+      <Scroll class="min-h-0 flex-1" contentClass={props.contentClass ?? "gap-3.5 px-5 py-4"}>{props.children}</Scroll>
       <If when={props.footer}><View class="flex-row justify-end gap-2 border-t border-line px-5 py-3">{props.footer}</View></If>
       <Toasts />
     </Sheet>
