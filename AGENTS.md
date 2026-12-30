@@ -38,7 +38,7 @@
   - 只改文档的提交和 PR 不进 `dev` 和 main，包括交接摘要、计划、研究记录、错别字和格式。文档跟着它说明的那个功能，放进同一个 PR。
   - 没有功能可跟的文档改动，留在分支上等下一个功能 PR，不单独开。
   - 不直接推 `dev` 和 main，不强制推送。
-  - squash 的正文是分支里每个提交的标题，一行一个，中间不空行，不附提交正文。GitHub 默认会空行，所以合并时自己给：`gh pr merge <号> --squash --subject "<标题> (#<号>)" --body "$(git log --reverse --format='* %s' origin/dev..HEAD | sed 's/ \[skip ci\]$//')"`。提交里带着的 `[skip ci]` 要去掉，留在正文里，进 main 的检查会被跳过。
+  - squash 的正文是分支里每个提交的标题，一行一个，中间不空行，不附提交正文。有做完的 issue，在标题后面另起一行写 `Closes #编号`。GitHub 默认会空行，所以合并时自己给：`gh pr merge <号> --squash --subject "<标题> (#<号>)" --body "$(git log --reverse --format='* %s' origin/dev..HEAD | sed 's/ \[skip ci\]$//')"`。提交里带着的 `[skip ci]` 要去掉，留在正文里，进 main 的检查会被跳过。
   - `ci.yml` 的 `build` 会让只改文档的 PR 失败，main 的分支规则会拒绝没通过它的合并和直接推送。不要绕过，也不要为了通过而顺手改一行代码。
 - **做深。** 开 PR 前查清根因、覆盖失败路径，不留“以后再说”。
 - **发布。** 用户下令之前不打标签、不发版本。标签编出来的先是草稿，本机测过便携版再公开。发版说明从提交标题自动生成，发布后再改。不兼容的提交标题加 `!`。
@@ -69,6 +69,7 @@
   - 收到第一个事件就退出，还要等就再跑一次；超时的退出码是 8。
   - 事件里没有详情，收到后再去读 PR。启动之前的变化收不到，所以跑起来以后先读一次 PR 现状。
 - **PR 正文。** 只写给人看的内容，不许混进命令输出和工具提示。`gh` 会往错误输出写一段 `hint: …`，读正文只取标准输出：`gh pr view <号> --json body --jq .body 2>/dev/null`，不然改完写回去就进了正文。写完再读一遍确认。
+- **关闭 issue。** 整个做完并验证过的 issue，在功能 PR 正文和合进 `dev` 的 squash 正文里都写 `Closes #编号`，一个一行。只做了一部分的写“部分解决 #编号”和还差什么，不写 `Closes`、`Fixes`、`Resolves`。合进 `dev` 时不会关，提交随发版进 `main` 才关。漏写的在发版 PR 正文里补。审 PR 时要查，该写没写的不合。
 - **界面只用 NSH。** 网页和托盘面板共用 `ui/` 一份 TSX，不再手写 HTML，网关不编译 NSH。
   - 动 `ui/` 之前先读官方 skills：`.claude/skills/nsh` 和 `.claude/skills/nsh-design-guides`，结构、控件、动效、收尾清单都照它做。更新用 `npx skills update`。
   - 改完先过 `nsh check`；`nsh build`、`nsh test` 和打包由 PR 跑，下载产物再看截图。只改界面的 PR 不编 Rust。
