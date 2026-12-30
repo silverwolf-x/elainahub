@@ -19,7 +19,7 @@ use elaina_plugin::{
 use serde_json::{Value as Json, json};
 
 use merge::merge;
-use prices::{Manual, Price, Terms, date, find, priced};
+use prices::{Manual, Price, Terms, date, find, priced, today};
 use table::{Rates, Table, Tier, Why, why};
 
 /// 联不上网时用的那份。
@@ -75,7 +75,7 @@ struct Cost {
 
 fn settings(text: &str) -> Result<Manual, String> {
     let all: Json = serde_json::from_str(text).map_err(|e| elaina_plugin::said!("settings_bad", detail = e.to_string()).to_string())?;
-    Manual::parse(&all["prices"])
+    Manual::parse(&all["prices"], &all["alpha_search_prices"])
 }
 
 /// FNV-1a。同一种单价算出同一个编号，不用先查最大编号。文字前面带长度，不知道的价和 0 不一样。
@@ -158,20 +158,56 @@ impl Cost {
     /// 记下用到的单价，返回编号。每次都按主键查：库坏了会换成空的，记在内存里就再也不写了。
     fn price_id(&self, model: &str, price: &Price, time_ms: i64, out: &Out) -> Result<i64, String> {
         let id = fingerprint(model, price);
+        let dollars = |v: u64| v as f64 / 1e6;
+        let r = &price.rates;
+        self.store_price(id, time_ms, model, &price.source, out, || json!({
+            "in": dollars(r.input), "read": r.read.map(dollars), "write": r.write.map(dollars),
+            "write_1h": r.write_1h.map(dollars), "out": dollars(r.output), "note": price.note,
+        }))
+    }
+
+    fn store_price(
+        &self, id: i64, time_ms: i64, model: &str, source: &str, out: &Out, rates: impl FnOnce() -> Json,
+    ) -> Result<i64, String> {
         let mut found = false;
         self.host.select("SELECT id FROM ft_cost_price WHERE id = ?1", &[id.into()], |_| found = true)?;
         if !found {
-            let dollars = |v: u64| v as f64 / 1e6;
-            let r = &price.rates;
-            let rates = json!({
-                "in": dollars(r.input), "read": r.read.map(dollars), "write": r.write.map(dollars),
-                "write_1h": r.write_1h.map(dollars), "out": dollars(r.output), "note": price.note,
-            })
-            .to_string();
-            let row = [id.into(), time_ms.into(), model.into(), (&*price.source).into(), rates.as_str().into()];
+            let rates = rates().to_string();
+            let row = [id.into(), time_ms.into(), model.into(), source.into(), rates.as_str().into()];
             out.row("price", &row);
         }
         Ok(id)
+    }
+
+    fn search(&self, manual: &Manual, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
+        let (seq, channel, count) = if view.detail_lost > 0 {
+            (0, view.channel, view.detail_lost)
+        } else if let Some(last) = view.tries.items().last()
+            && elaina_plugin::search_billed(last.status, last.rule, view.outcome)
+        {
+            (last.seq, last.channel, 1)
+        } else {
+            return Ok(());
+        };
+        let (amount, price, state) = match manual.search(channel) {
+            None => (None, None, State::Unpriced),
+            Some(rate) => {
+                let total = u128::from(rate) * u128::from(count);
+                let amount = i64::try_from(total).ok();
+                let state = if amount.is_some() { State::Exact } else { State::Capped };
+                let kind = "/alpha/search";
+                let note = if view.late() { format!("late own {}", today()) } else { String::new() };
+                let rates = Rates { input: rate, output: 0, read: None, write: None, write_1h: None };
+                let snap = Price { rates, source: "manual".into(), note };
+                let price = self.store_price(fingerprint(kind, &snap), view.time_ms, kind, &snap.source, out, || {
+                    json!({ "per_call": rate as f64 / 1e9, "note": snap.note })
+                })?;
+                (Some(amount.unwrap_or(i64::MAX)), Some(price), state)
+            }
+        };
+        let id = view.request.id;
+        out.row("", &[(id >> 10).into(), id.into(), seq.into(), amount.into(), price.into(), (state as u8).into()]);
+        Ok(())
     }
 
     /// 算一笔，记一行。`prices` 是这笔账取的那一份手写价和价表：认名字和查价用同一份，中途换表也不会串。
@@ -287,6 +323,11 @@ impl Plugin for Cost {
     fn record(&self, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
         let (manual, table) = (self.manual.get(), self.table.get());
         let prices: (&Manual, &Table) = (&manual, &table);
+        match view.request.operation {
+            operation::ALPHA_SEARCH => return self.search(&manual, view, out),
+            operation::MODERATION => return Ok(()),
+            _ => {}
+        }
         if view.detail_lost > 0 {
             let model = view.request.model.text().unwrap_or_default();
             // 合起来的用量超过长上下文的门槛，不说明单个请求超过。档位也不知道。都按标准价。

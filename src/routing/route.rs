@@ -194,8 +194,11 @@ fn official_model(from: Protocol, model: &str) -> bool {
 }
 
 fn request_block(
-    req: &RequestState, lane: &Lane, seat: &Seat, model: &str, has_unbound_reference: bool,
+    req: &RequestState, lane: &Lane, seat: &Seat, model: &str, native_from: Option<Protocol>, has_unbound_reference: bool,
 ) -> Option<&'static str> {
+    if native_from.is_some_and(|from| seat.protocol != from || seat.account.kind != AccountKind::ApiKey) {
+        return Some("attempt.not_convertible");
+    }
     if seat.protocol != Protocol::Chat && let Some(cloud) = Cloud::of(&lane.channel.preset) {
         if has_unbound_reference {
             return Some("attempt.cloud_reference");
@@ -296,9 +299,14 @@ impl Lane {
     }
 }
 
+fn native_api(req: &RequestState) -> bool {
+    req.protocol == Protocol::Chat && crate::forward::native::Api::of(&req.path).is_some()
+}
+
 /// 一次选择的条件。
 struct Ask<'a, C> {
     req: &'a RequestState,
+    native_api: bool,
     tried: &'a Tried,
     owner: Option<&'a Owner>,
     ticket: u64,
@@ -341,12 +349,13 @@ impl Route {
     }
 
     pub(crate) fn sole_reference_owner(&self, req: &RequestState) -> Option<Owner> {
+        let native_from = native_api(req).then_some(self.from);
         let mut sole: Option<&Seat> = None;
         for lane in &self.lanes {
             let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
             for seat in &*lane.seats {
                 if seat.protocol != self.from || seat.account.is_stopped()
-                    || request_block(req, lane, seat, model, true).is_some()
+                    || request_block(req, lane, seat, model, native_from, true).is_some()
                 {
                     continue;
                 }
@@ -372,10 +381,11 @@ impl Route {
     ) -> Result<Pick, i64> {
         let Queue { ticket, recovery } = queue;
         let end = left.map(|d| Instant::now() + d);
+        let native_api = native_api(req);
         loop {
             let now = now_ms();
             let ask = Ask {
-                req, tried, owner, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
+                req, native_api, tried, owner, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
                 converts: |to| plugins.converter(self.from, to).is_some(),
             };
             let mut scratch = SCRATCH.take();
@@ -458,7 +468,7 @@ impl Route {
         }
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
-        if let Some(reason) = request_block(req, lane, seat, model, false) {
+        if let Some(reason) = request_block(req, lane, seat, model, ask.native_api.then_some(self.from), false) {
             return Some(Skip::Never(reason));
         }
         if seat.protocol != self.from {
@@ -483,7 +493,10 @@ impl Route {
 
     /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的渠道里只剩名单上的账号。
     fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
-        let ask = Ask { req, tried: &Tried::default(), owner: None, ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let ask = Ask {
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, now_ms,
+            converts: |to| plugins.converter(self.from, to).is_some(),
+        };
         for lane in &self.lanes {
             let usable = |seat: &&Seat| self.skip(&ask, lane, seat, false).is_none();
             let mut open: Vec<&Seat> = lane.seats.iter().filter(usable).collect();
@@ -503,14 +516,17 @@ impl Route {
     /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
     /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
-        let ask = Ask { req, tried: &Tried::default(), owner: None, ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let ask = Ask {
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, now_ms,
+            converts: |to| plugins.converter(self.from, to).is_some(),
+        };
         let (mut limited, mut login, mut other) = (false, false, false);
         for lane in &self.lanes {
             for seat in lane.seats.iter() {
                 match self.skip(&ask, lane, seat, false) {
                     Some(Skip::Never(_)) => {
                         let own = seat.account.kind == AccountKind::ClientLogin;
-                        login |= own && req.login == 0;
+                        login |= !ask.native_api && own && req.login == 0;
                     }
                     Some(Skip::Account(Unfit::Busy(_) | Unfit::Minute(_))) => limited = true,
                     Some(Skip::Gate(b) | Skip::Account(Unfit::Cooling(b))) if (20..=23).contains(&b.rule) => {

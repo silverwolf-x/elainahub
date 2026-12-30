@@ -191,14 +191,17 @@ fn unresolved(host: &str) -> DialError {
     DialError::Unavailable(Said::new("upstream.unresolved").with("host", host))
 }
 
-pub(crate) fn rejected_destination(error: &(dyn Error + 'static)) -> bool {
+pub(crate) fn permanent_connect_error(error: &(dyn Error + 'static)) -> bool {
     if let Some(error) = error.downcast_ref::<DialError>() {
         return matches!(error, DialError::Rejected(_));
     }
-    if let Some(error) = error.downcast_ref::<io::Error>() {
-        return error.get_ref().is_some_and(|inner| rejected_destination(inner));
+    if let Some(error) = error.downcast_ref::<rustls::Error>() {
+        return matches!(error, rustls::Error::InvalidCertificate(_));
     }
-    error.source().is_some_and(rejected_destination)
+    if let Some(error) = error.downcast_ref::<io::Error>() {
+        return error.get_ref().is_some_and(|inner| permanent_connect_error(inner));
+    }
+    error.source().is_some_and(permanent_connect_error)
 }
 
 fn metadata(host: &str) -> DialError {

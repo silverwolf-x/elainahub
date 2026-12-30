@@ -1,6 +1,7 @@
 //! 花费。钱由 `cost` 插件算好，每次尝试一行，存在它自己的表里。写线程在同一个事务里把它加进请求那一行和小时汇总，
 //! 列表、合计、排序和看板只读那两处。只有账单的算式还读插件的表。
 //! 用户开着花费插件却出错没算成的，记在主程序的 `unbilled` 里，算作没有价格，补算后再加（见 `owed.rs`）。
+use elaina_plugin::operation;
 use serde::Serialize;
 use serde_json::{Value as Json, json};
 
@@ -17,8 +18,6 @@ const UNPRICED: i64 = 2;
 const UNKNOWN: i64 = 3;
 const CACHE_GUESSED: i64 = 4;
 const CAPPED: i64 = 5;
-/// 插件会计价的操作：生成和压缩。别的不花钱。
-const PRICED: &str = "r.operation IN (0, 2)";
 
 /// 数字是 `request.cost_state` 存的。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
@@ -177,16 +176,14 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
     if !plugins.prices_wanted() || !made(db)? {
         return Ok(Vec::new());
     }
-    let sql = format!(
-        "SELECT a.seq, {PRICED}, c.seq, c.cost_nano, c.state, p.source, p.rates,
+    let sql = "SELECT a.seq, r.operation, c.seq, c.cost_nano, c.state, p.source, p.rates,
            a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
            EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
            a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
            a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1)
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
-         LEFT JOIN ft_cost_price p ON p.id = c.price_id WHERE a.request_id = ?1 ORDER BY a.seq"
-    );
+         LEFT JOIN ft_cost_price p ON p.id = c.price_id WHERE a.request_id = ?1 ORDER BY a.seq";
     let id = Value::Int(i64::try_from(id).unwrap_or(i64::MAX));
     let bad = |e: serde_json::Error| DbError::new(1, Said::new("error.db.price").with("detail", e.to_string()));
     let owed = if plugins.prices_running() {
@@ -194,20 +191,26 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
     } else {
         "bill.stopped"
     };
-    let all = db.rows(&sql, &[id], |r| {
+    let all = db.rows(sql, &[id], |r| {
         let mut one = json!({ "seq": r.int(0), "state": CostState::Off, "usd": null, "source": r.text(5),
             "note": [], "lines": [] });
         if r.is_null(2) {
+            let billed = match r.int(1) as u8 {
+                operation::ALPHA_SEARCH => r.int(18) != 0
+                    && elaina_plugin::search_billed(r.int(13) as u16, r.int(14) as u8, r.int(17) as u8),
+                operation::GENERATE | operation::COMPACT => elaina_plugin::billed(
+                    r.int(13) as u16,
+                    r.int(14) as u8,
+                    !r.is_null(15),
+                    r.int(16) != state_code(UsageState::Missing),
+                ),
+                _ => false,
+            };
             if r.int(12) != 0 {
                 one["state"] = json!(CostState::Unpriced);
                 one["pending"] = true.into();
                 one["note"] = json!([Said::new(owed)]);
-            } else if r.int(1) == 0 || !elaina_plugin::billed(
-                r.int(13) as u16,
-                r.int(14) as u8,
-                !r.is_null(15),
-                r.int(16) != state_code(UsageState::Missing),
-            ) {
+            } else if !billed {
                 one["state"] = json!(CostState::Ok);
                 one["usd"] = 0.0.into();
                 one["note"] = json!([Said::new("bill.free")]);
@@ -240,9 +243,13 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
             CAPPED => note.push(Said::new("bill.capped")),
             _ => {}
         }
-        match lines([7, 8, 9, 10, 11].map(|at| r.int(at)), &rates, stored) {
-            Some(lines) => one["lines"] = lines.into(),
-            None => note.push(Said::new("bill.mismatch")),
+        if let Some(rate) = rates["per_call"].as_f64() {
+            note.push(Said::new("bill.per_call").with("usd", rate));
+        } else {
+            match lines([7, 8, 9, 10, 11].map(|at| r.int(at)), &rates, stored) {
+                Some(lines) => one["lines"] = lines.into(),
+                None => note.push(Said::new("bill.mismatch")),
+            }
         }
         if r.text(5) == "manual" {
             one["source"] = "".into();

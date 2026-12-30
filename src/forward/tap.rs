@@ -11,6 +11,7 @@ use memchr::{memchr, memmem};
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
+use crate::forward::native::Api;
 use crate::forward::scan::{array_items, filled, member};
 use crate::types::Protocol;
 
@@ -450,7 +451,7 @@ pub fn compacted_body(body: &[u8]) -> bool {
     member(response, "output").is_some_and(compacted)
 }
 
-fn chat(data: &[u8], first: bool) -> Look {
+fn chat(data: &[u8], first: bool, completion: bool) -> Look {
     if data == b"[DONE]" {
         return Look { finished: true, ended: true, ..QUIET };
     }
@@ -468,6 +469,10 @@ fn chat(data: &[u8], first: bool) -> Look {
     let mut finished = false;
     for choice in array_items(choices) {
         finished |= filled(choice, b"\"finish_reason\"") == Some(true);
+        if completion {
+            output.text |= any_filled(choice, &[b"\"text\""]);
+            continue;
+        }
         let delta = member(choice, "delta").or_else(|| member(choice, "message")).unwrap_or_default();
         output.merge(Output {
             text: any_filled(delta, &[b"\"content\"", b"\"refusal\""]) || any_filled(choice, &[b"\"text\""]),
@@ -478,6 +483,23 @@ fn chat(data: &[u8], first: bool) -> Look {
     }
     let keep = if first || finished { Keep::Yes } else { Keep::Usage };
     Look { output, finished, blocked: finished && moderated(Protocol::Chat, data), keep, ..QUIET }
+}
+
+fn media(api: Api, kind: &[u8], data: &[u8]) -> Look {
+    let (change, end) = match api {
+        Api::ImageEdit => (&b"image_edit.partial_image"[..], &b"image_edit.completed"[..]),
+        Api::Transcription => (&b"transcript.text.delta"[..], &b"transcript.text.done"[..]),
+        Api::Speech => (&b"speech.audio.delta"[..], &b"speech.audio.done"[..]),
+        _ => return QUIET,
+    };
+    if kind == b"error" || is_error(data) {
+        return Look { failed: true, ..QUIET };
+    }
+    let ended = kind == end || data == b"[DONE]";
+    let transcription = api == Api::Transcription;
+    let content = kind == change || kind == end || transcription && kind == b"transcript.text.segment";
+    let output = Output { text: transcription && content, media: !transcription && content, ..Output::default() };
+    Look { output, finished: ended, ended, keep: Keep::Usage, ..QUIET }
 }
 
 fn gemini(data: &[u8], first: bool) -> Look {
@@ -519,6 +541,7 @@ pub enum Gate {
 struct Watch {
     created: bool,
     protocol: Protocol,
+    api: Option<Api>,
     events: usize,
     bytes: usize,
     content: bool,
@@ -579,7 +602,17 @@ impl Watch {
                 responses(kind, event.data, hold)
             }
             Protocol::Chat if matches!(kind, b"ping" | b"keepalive") => QUIET,
-            Protocol::Chat => chat(event.data, first),
+            Protocol::Chat => match self.api {
+                Some(Api::AiSdk) if event.name == b"error"
+                    || member(event.data, "error").is_some_and(|error| error != b"null") => {
+                    Look { failed: true, ..QUIET }
+                }
+                Some(Api::AiSdk) => chat(event.data.trim_ascii(), first, false),
+                Some(api @ (Api::ImageEdit | Api::Transcription | Api::Speech)) => {
+                    media(api, kind, event.data)
+                }
+                _ => chat(event.data, first, self.api == Some(Api::Completion)),
+            },
             Protocol::Gemini => gemini(event.data, first),
         };
         let look = if self.invalid_terminal { Look { failed: true, keep: Keep::Yes, ..QUIET } } else { look };
@@ -750,12 +783,17 @@ pub struct Tap {
 
 impl Tap {
     pub fn new(protocol: Protocol) -> Tap {
+        Self::for_api(protocol, None)
+    }
+
+    pub(crate) fn for_api(protocol: Protocol, api: Option<Api>) -> Tap {
         Tap {
             frames: Framing::Sse(Frames::new(MAX_WIRE_EVENT)),
             oversized: false,
             watch: Watch {
                 created: false,
                 protocol,
+                api,
                 events: 0,
                 bytes: 0,
                 content: false,
