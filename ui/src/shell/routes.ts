@@ -66,7 +66,7 @@ export const below = computed(() => { const under = stack.routes().at(-2); retur
 export const back = () => stack.pop();
 /** 地址栏跟着最上面那页走。退回来以后也要写：直接打开的渠道，下面那页在历史里还没有自己的地址。 */
 export const follow = () => { if (hash(UrlScheme.url()) !== top()()) UrlScheme.setUrl(top()()); };
-/** 每个地址滚到过哪。前进后退回来接着看，点进去的从头看。 */
+/** 每个地址滚到过哪。侧栏切换和浏览器前进后退接着看，换条件、排序或新开渠道从头看。 */
 const offsets = new Map<string, number>();
 export const offsetOf = (spot: Spot) => ({ from: () => offsets.get(spot()) ?? 0, save: (y: number) => void offsets.set(spot(), y) });
 /** 从头打开一个地址。 */
@@ -102,7 +102,7 @@ UrlScheme.on("change", ({ url }) => {
 UrlScheme.on("open", ({ url }) => { if (hash(url) !== top()()) stack.push(signal(hash(url))); });
 
 const adding = (spot: Spot) => { const { page, args } = read(spot()); return page === "channels" && args[0] === "new"; };
-/** 去一页。已经叠着的就退回到它；一个渠道、添加渠道叠上去；其余的是侧栏里的页，整叠换掉。 */
+/** 去一页。已经叠着的就退回到它；一个渠道、添加渠道叠上去；切侧栏时换掉整叠，保留滚动位置。 */
 export const go = (page: PageId, ...args: string[]) => clean(() => {
   const address = link(page, ...args);
   const now = stack.routes();
@@ -112,7 +112,7 @@ export const go = (page: PageId, ...args: string[]) => clean(() => {
     return follow();
   }
   if (page !== "channels" || !args[0]) {
-    offsets.delete(address);
+    if (args.length) offsets.delete(address);
     stack.popToRoot();
     now[0].set(address);
     UrlScheme.setUrl(address, { history: "push" });
@@ -120,6 +120,7 @@ export const go = (page: PageId, ...args: string[]) => clean(() => {
   else if (adding(top()) && args[0] !== "new") {
     // 加完了，添加的页不留在下面。
     batch(() => {
+      offsets.delete(address);
       stack.setRoutes([...now.filter((spot) => !adding(spot)), signal(address)]);
       UrlScheme.setUrl(address);
     });
