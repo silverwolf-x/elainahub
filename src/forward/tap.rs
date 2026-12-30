@@ -250,8 +250,12 @@ struct Output {
 }
 
 impl Output {
+    fn answer(self) -> bool {
+        self.text || self.tool || self.media
+    }
+
     fn any(self) -> bool {
-        self.text || self.reasoning || self.tool || self.media
+        self.reasoning || self.answer()
     }
 
     fn merge(&mut self, other: Self) {
@@ -265,6 +269,7 @@ impl Output {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Progress {
     pub(crate) blocks: u8,
+    pub(crate) answers: u8,
     pub(crate) text: bool,
     pub(crate) uncertain: bool,
     pub(crate) hidden: bool,
@@ -625,9 +630,9 @@ impl Watch {
         if !self.ended && look.output.any() {
             self.content = true;
             self.progress.blocks = (self.progress.blocks + 1).min(2);
+            self.progress.answers = (self.progress.answers + u8::from(look.output.answer())).min(2);
             self.progress.text |= look.output.text;
         }
-        self.progress.uncertain |= look.unknown || !event.cut.is_empty();
         if look.unknown && self.unknown.is_none() {
             let kind = if kind.is_empty() { b"(missing)".as_slice() } else { kind };
             self.unknown = Some(String::from_utf8_lossy(&kind[..kind.len().min(96)]).into_owned().into_boxed_str());

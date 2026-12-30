@@ -268,7 +268,7 @@ function summary(row: Row, attempt?: Try): StatItem[] {
   const duration: StatItem = { key: "duration", label: t("requests.total"), icon: "duration", value: T.duration(row.duration_ms) };
   if (row.flying) return [...(row.ttft_ms == null ? [] : [first]), duration,
     ...(row.bytes ? [{ key: "bytes", label: t("requests.bytes_received"), icon: "input" as const, value: `${Math.ceil(row.bytes / 1024)} KB` }] : [])];
-  const output = row.stream && (attempt ? phases(attempt, true).output : row.gen_ms);
+  const output = row.stream && (row.gen_ms || (attempt ? phases(attempt, true).output : 0));
   return [first, { key: "output", label: t("common.output"), icon: "output", value: output ? T.duration(output) : "–",
     ...(speed == null ? {} : { note: <Label size="xs" tone={T.level.speed(speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
     duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd) }];
