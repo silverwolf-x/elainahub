@@ -736,7 +736,8 @@ fn failover_stream_usage_and_restart() {
     // Claude 登录账号被上游明确限定用途：只停这次请求并带回原话，不刷新、不换号、不冷却；同一状态码的其他原因和别家账号照旧。
     {
         let channel_id = api.admin(&gateway, "POST", "/api/upstreams", json!({"preset": "anthropic", "login": "oauth"}))["id"].clone();
-        let login = json!({"type": "claude", "access_token": "a", "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"});
+        // 刷新令牌全局只有一个主人，用它自己的，别和上面的 Codex 账号撞上。
+        let login = json!({"type": "claude", "access_token": "claude-a", "refresh_token": "claude-r", "expired": "2099-01-01T00:00:00Z"});
         let added = api.admin(&gateway, "POST", &format!("/api/upstreams/{channel_id}/import"), json!({"content": login.to_string()}));
         let claude = added["added"][0].as_u64().expect("claude account");
         let model = "claude-haiku-5-5";
