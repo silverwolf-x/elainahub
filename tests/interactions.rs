@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use elainahub::Gateway;
 use elainahub::forward::upstream::{HttpClient, http_client};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::BodyExt;
+use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -16,6 +16,37 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
+
+const LONG: &str = "gemini-3.1-pro-preview";
+const START: &str = "event: interaction.created\ndata: {\"interaction\":{\"id\":\"late\",\"usage\":{\"total_input_tokens\":100}}}\n\n";
+const END: &str = "event: interaction.completed\ndata: {\"interaction\":{\"id\":\"late\"}}\n\n";
+const RESULT: &str = "event: interaction.completed\ndata: {\"interaction\":{\"id\":\"late\",\"service_tier\":\"priority\",\"usage\":{\"total_input_tokens\":210000,\"total_output_tokens\":10}}}\n\n";
+
+/// 让查询拿到终态后，创建流仍然超过 700ms 才入库。
+struct Reply {
+    first: Option<Bytes>,
+    delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Body for Reply {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>)
+        -> std::task::Poll<Option<Result<Frame<Bytes>, Infallible>>>
+    {
+        use std::task::Poll;
+        if let Some(bytes) = self.first.take() {
+            return Poll::Ready(Some(Ok(Frame::data(bytes))));
+        }
+        if let Some(delay) = &mut self.delay {
+            std::task::ready!(delay.as_mut().poll(cx));
+            self.delay = None;
+            return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(END.as_bytes())))));
+        }
+        Poll::Ready(None)
+    }
+}
 
 /// 内嵌价表里的价：每百万 token 输入 0.3、缓存读 0.03、输出 2.5 美元。
 const MODEL: &str = "gemini-3.5-flash-lite";
@@ -70,15 +101,22 @@ async fn upstream(listener: TcpListener) {
                 let body = body.collect().await.expect("body").to_bytes();
                 let path = parts.uri.path().to_owned();
                 let reply = match (parts.method.as_str(), path.as_str()) {
+                    ("POST", "/v1beta/interactions") if body.windows(LONG.len()).any(|w| w == LONG.as_bytes()) => START,
+                    ("GET", "/v1beta/interactions/late") => RESULT,
+                    ("GET", "/v1beta/interactions/int_two") if parts.headers.contains_key("x-wrong-id") => DONE_ONE,
                     ("POST", "/v1beta/interactions") if body.windows(MODEL.len()).any(|w| w == MODEL.as_bytes()) => CREATED_ONE,
                     ("POST", "/v1beta/interactions") => CREATED_TWO,
                     ("GET", "/v1beta/interactions/int_one") => DONE_ONE,
                     ("GET", "/v1beta/interactions/int_two") => FAILED_TWO,
                     _ => r#"{"error":"unknown"}"#,
                 };
-                let mut response = Response::new(Full::new(Bytes::from(reply)));
+                let mut response = Response::new(Reply {
+                    first: Some(Bytes::from(reply)),
+                    delay: (reply == START).then(|| Box::pin(tokio::time::sleep(Duration::from_millis(1200)))),
+                });
                 *response.status_mut() = StatusCode::OK;
-                response.headers_mut().insert("content-type", "application/json".parse().expect("header"));
+                let mime = if reply.starts_with("event:") { "text/event-stream" } else { "application/json" };
+                response.headers_mut().insert("content-type", mime.parse().expect("header"));
                 Ok::<_, Infallible>(response)
             });
             // 客户端连接关掉就算了。
@@ -93,7 +131,7 @@ fn channel(base: String) -> Value {
         "base_url": base,
         "key": "sk-upstream-good",
         "discovery": {
-            "base_url": base, "vendor": "other", "models": [MODEL, FAILED], "quota": [],
+            "base_url": base, "vendor": "other", "models": [MODEL, FAILED, LONG], "quota": [],
             "latency_ms": null, "checked_at_ms": 0,
             "endpoints": [{"protocol": "gemini", "status": "yes", "prefix": base, "reason": {"key": "detect.manual", "args": {}}}]
         }
@@ -265,5 +303,43 @@ fn cost_of_a_finished_background_task_goes_back_to_the_request_that_created_it()
     let totals = api.admin(&gateway, "GET", "/api/requests/totals?origin=client", json!(null));
     assert_eq!(totals["count"], json!(5), "{totals}");
     assert_eq!(totals["cost_counts"], json!({"ok": 4, "unknown": 1}), "{totals}");
+    let wrong = [("authorization", bearer.as_str()), ("x-wrong-id", "1")];
+    let (status, _) = api.send("GET", &format!("{base}/v1beta/interactions/int_two"), &wrong, String::new());
+    assert_eq!(status, 502);
+
+    // 创建和查询两次都故障，欠账只能保留终态那一份。解除故障后按实际 priority 长档补算。
+    let db = elainahub::store::sqlite::Db::open(&dir.join("telemetry.db"), false).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    db.exec("CREATE TRIGGER broken BEFORE INSERT ON ft_cost BEGIN SELECT RAISE(ABORT, 'broken'); END").unwrap();
+    let request = Request::post(format!("{base}/v1beta/interactions"))
+        .header("authorization", &bearer).header("content-type", "application/json")
+        .body(Bytes::from(json!({"model":LONG,"store":true,"stream":true}).to_string()).into()).unwrap();
+    let mut body = api.rt.block_on(async { api.client.request(request).await.unwrap().into_body() });
+    let frame = api.rt.block_on(body.frame()).unwrap().unwrap().into_data().unwrap();
+    assert!(String::from_utf8_lossy(&frame).contains("late"));
+    let (status, answer) = api.send("GET", &format!("{base}/v1beta/interactions/late"), &headers, String::new());
+    assert_eq!((status, answer.as_ref()), (200, RESULT.as_bytes()));
+    api.rt.block_on(body.collect()).unwrap();
+    let wait = |sql: &str, expected| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let actual = db.int(sql, &[]).unwrap();
+            if actual == expected { break }
+            assert!(Instant::now() < deadline, "{sql}: {actual}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    wait("SELECT count(*) FROM attempt a JOIN attempt_cost_input i USING(request_id,seq)
+        WHERE a.model_sent='gemini-3.1-pro-preview' AND a.in_uncached=210000 AND a.tier_reported='priority'
+        AND a.usage_state=0 AND i.context=210000", 1);
+    wait("SELECT count(*) FROM unbilled WHERE detail LIKE '%210000%' AND detail LIKE '%priority%'", 1);
+    wait("SELECT count(*) FROM unbilled", 1);
+    db.exec("DROP TRIGGER broken").unwrap();
+    api.admin(&gateway, "POST", "/api/storage/clean", json!({}));
+    wait("SELECT count(*) FROM unbilled", 0);
+    // 210000 × 7.2 + 10 × 32.4，按纳美元存储。
+    wait("SELECT count(*) FROM request WHERE in_uncached=210000 AND cost_nano=1512324000", 1);
+    wait("SELECT sum(in_uncached) FROM usage_hourly", 211000);
+    drop(db);
     gateway.shutdown();
 }

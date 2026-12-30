@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -26,7 +27,7 @@ use crate::routing::rules::Lost;
 use crate::said::Said;
 use crate::server::{Body, error_reply};
 use crate::store::interaction::Backfill;
-use crate::store::parse::{Interaction, InteractionEvent};
+use crate::store::parse::{Interaction, InteractionEvent, InteractionUsage};
 use crate::types::{HeaderSend, Protocol, Transport, Try};
 use crate::{Snapshot, now_ms, sha256};
 
@@ -158,15 +159,26 @@ pub(in crate::forward) enum Terminal {
     Incomplete,
 }
 
+/// 查询的旁路用量绝不写入查询尝试本身。
+struct Query {
+    id: Arc<str>,
+    target: u64,
+    store: crate::store::Store,
+    plugins: Arc<crate::plugins::Plugins>,
+    usage: InteractionUsage,
+    identified: bool,
+}
+
 pub(crate) struct Events {
+    query: Option<Query>,
     frames: Frames,
     created: Option<String>,
     pub(in crate::forward) terminal: Option<Terminal>,
 }
 
 impl Events {
-    fn new() -> Self {
-        Self { frames: Frames::new(PREAMBLE_LIMIT), created: None, terminal: None }
+    fn new(query: Option<Query>) -> Self {
+        Self { query, frames: Frames::new(PREAMBLE_LIMIT), created: None, terminal: None }
     }
 
     pub(in crate::forward) fn unclosed(&self) -> bool {
@@ -174,7 +186,7 @@ impl Events {
     }
 
     pub(in crate::forward) fn feed(&mut self, chunk: &[u8], log: &mut Log) -> Result<usize, Said> {
-        let Self { frames, created, terminal } = self;
+        let Self { query, frames, created, terminal } = self;
         if terminal.is_some() {
             return Ok(0);
         }
@@ -216,11 +228,23 @@ impl Events {
                 invalid = Some(Said::new("attempt.invalid_terminal"));
                 return false;
             }
+            if let Some(query) = query {
+                for id in [value.interaction_id.as_deref(), value.interaction.as_ref().and_then(|v| v.id.as_deref())]
+                    .into_iter().flatten()
+                {
+                    if id != query.id.as_ref() {
+                        invalid = Some(Said::new("error.session_response"));
+                        return false;
+                    }
+                    query.identified = true;
+                }
+            }
+            let report = query.as_mut().map(|q| &mut q.usage).or_else(|| attempt.interaction.as_deref_mut());
             match kind {
                 b"interaction.created" if created.is_none() => {
                     if let Some(mut interaction) = value.interaction {
                         *created = interaction.id.take();
-                        if let Some(report) = &mut attempt.interaction {
+                        if let Some(report) = report {
                             interaction.observe(report, None);
                         }
                     }
@@ -243,20 +267,30 @@ impl Events {
                             None
                         }
                     };
-                    if finish.is_some() && let (Some(interaction), Some(report)) = (value.interaction, &mut attempt.interaction) {
-                        interaction.observe(report, finish);
+                    if let Some(report) = report {
+                        let mut value = value;
+                        let interaction = value.interaction.take();
+                        value.observe(report, false, finish);
+                        if let Some(interaction) = interaction {
+                            interaction.observe(report, finish);
+                        }
                     }
                 }
                 b"interaction.cancelled" => {
                     *terminal = Some(Terminal::Canceled);
-                    if let Some(report) = &mut attempt.interaction {
+                    if let Some(report) = report {
+                        let mut value = value;
+                        let interaction = value.interaction.take();
                         value.observe(report, false, Some("cancelled"));
+                        if let Some(interaction) = interaction {
+                            interaction.observe(report, Some("cancelled"));
+                        }
                     }
                 }
                 b"interaction.status_update" | b"step.stop" | b"step.delta" => {
                     let delta = kind == b"step.delta";
                     content |= delta;
-                    if let Some(report) = &mut attempt.interaction {
+                    if let Some(report) = report {
                         value.observe(report, delta, None);
                     }
                 }
@@ -267,6 +301,9 @@ impl Events {
         });
         if content {
             log.first_content();
+        }
+        if invalid.is_none() && terminal.is_some() && let Some(query) = query.take() && query.identified {
+            backfill(query);
         }
         invalid.map_or(Ok(whole), Err)
     }
@@ -512,6 +549,14 @@ pub(crate) async fn forward(
     if creating && !video {
         log.this().interaction = Some(Box::default());
     }
+    let query = match (&reference, &bound) {
+        (Some((_, id)), Some(bound)) if querying && bound.owner.request_id != 0 => Some(Query {
+            id: id.clone(), target: bound.owner.request_id,
+            store: engine.app.store.clone(), plugins: snapshot.plugins.clone(),
+            usage: InteractionUsage::default(), identified: false,
+        }),
+        _ => None,
+    };
     if !sse {
         if let Some(place) = reservation {
             let bytes = match json_bytes(body, JSON_LIMIT).await {
@@ -548,8 +593,17 @@ pub(crate) async fn forward(
                     StatusCode::GATEWAY_TIMEOUT
                 } else { StatusCode::BAD_GATEWAY }, why),
             };
-            let created = bound.as_ref().map_or(0, |bound| bound.owner.request_id);
-            backfill(engine, snapshot, created, &bytes);
+            if let Some(mut query) = query {
+                let Ok(interaction) = serde_json::from_slice::<Interaction>(&bytes) else {
+                    return bad_reply(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response"));
+                };
+                if interaction.id.as_deref() != Some(query.id.as_ref()) {
+                    return bad_reply(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response"));
+                }
+                let finish = interaction.finish();
+                interaction.observe(&mut query.usage, finish);
+                backfill(query);
+            }
             head.headers.remove(CONTENT_LENGTH);
             return complete(log, head, bytes);
         }
@@ -564,7 +618,7 @@ pub(crate) async fn forward(
     }
     let mut answer = Answer::new(head, body, Pipe::Direct);
     answer.sse = sse;
-    answer.interactions = sse.then(|| Box::new(Events::new()));
+    answer.interactions = sse.then(|| Box::new(Events::new(query)));
     answer.interaction_body = (creating && !video && !sse).then(Default::default);
     if let Some(place) = reservation {
         let preamble = async {
@@ -729,21 +783,16 @@ fn complete(mut log: Log, head: hyper::http::response::Parts, bytes: Bytes) -> R
 }
 
 /// 客户端查到后台的交互任务结束时，把用量和费用补回创建它的那条请求。
-/// 查多少次都只补一次：库里已经有用量的创建请求不改。查到的用量不计在查询自己身上。
-fn backfill(engine: &Engine, snapshot: &Snapshot, target: u64, bytes: &[u8]) {
-    if target == 0 {
-        return;
-    }
-    let Ok(interaction) = serde_json::from_slice::<Interaction>(bytes) else { return };
-    let Some(usage) = interaction.finished() else { return };
-    let (store, plugins) = (engine.app.store.clone(), snapshot.plugins.clone());
+fn backfill(query: Query) {
+    let Query { target, usage, store, plugins, .. } = query;
+    let Some((usage, tier)) = usage.finished() else { return };
     tokio::spawn(async move {
         // 创建那条请求可能还在写进库，过一会儿再补。
-        for wait in [0_u64, 200, 500] {
+        for wait in [0_u64, 200, 500, 1000, 2000, 4000, 8000] {
             if wait != 0 {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
-            match store.backfill(plugins.clone(), target, usage) {
+            match store.backfill(plugins.clone(), target, usage, tier.clone()) {
                 Ok(Backfill::Missing) => {}
                 Ok(_) => return,
                 Err(why) => {

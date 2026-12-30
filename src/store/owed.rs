@@ -49,12 +49,8 @@ struct Owed {
 
 /// 每次要计费的尝试一行；丢了明细的合成一行。O(尝试数)。
 pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError> {
-    let mut add = tx.cached("INSERT INTO unbilled (request_id, seq, detail) VALUES (?1,?2,?3)")?;
-    let mut add = |owed: &Owed| {
-        let detail = serde_json::to_string(owed)
-            .map_err(|e| DbError::new(1, Said::new("error.db.usage_write").with("detail", e.to_string())))?;
-        add.run(&[Value::Int(p.id as i64), Value::Int(owed.seq.into()), Value::Text(&detail)])
-    };
+    let mut insert = tx.cached("INSERT INTO unbilled (request_id, seq, detail) VALUES (?1,?2,?3)")?;
+    let mut add = |owed: &Owed| save(&mut insert, p.id as i64, owed);
     let cell = Cell::from(key);
     if p.detail_lost > 0 {
         return add(&Owed {
@@ -101,6 +97,12 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
             cell: cell.clone(),
         })
     })
+}
+
+fn save(insert: &mut super::sqlite::Stmt<'_>, request: i64, owed: &Owed) -> Result<(), DbError> {
+    let detail = serde_json::to_string(owed)
+        .map_err(|e| DbError::new(1, Said::new("error.db.usage_write").with("detail", e.to_string())))?;
+    insert.run(&[Value::Int(request), Value::Int(owed.seq.into()), Value::Text(&detail)])
 }
 
 /// 还原成只有这一次尝试的记录。
@@ -162,7 +164,7 @@ fn attempt(owed: &Owed) -> ParsedTry {
     }
 }
 
-fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<Option<Vec<PluginError>>, DbError> {
+pub(super) fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, backfill: bool) -> Result<Option<Vec<PluginError>>, DbError> {
     let Some(before) = cost::of(tx, request as u64)? else { return Ok(None) };
     let sql = format!("SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
@@ -199,6 +201,22 @@ fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<Option<V
     })?;
     let Some(first) = rows.first() else { return Ok(None) };
     let got = plugins.price(&restore_request(request, first, &rows[1..], plugins), tx);
+    if backfill && (got.unbilled || !plugins.prices_wanted()) {
+        // 终态用量不能因为价格插件暂时不可用而回滚；旧费用和旧快照均不能再使用。
+        if !tx.in_transaction() {
+            return Err(DbError::new(13, Said::new("error.db.rolled_back")));
+        }
+        tx.run("DELETE FROM unbilled WHERE request_id = ?1", &[Value::Int(request)])?;
+        if got.unbilled {
+            let mut insert = tx.cached("INSERT INTO unbilled (request_id, seq, detail) VALUES (?1,?2,?3)")?;
+            for row in &rows {
+                save(&mut insert, request, row)?;
+            }
+        }
+        let now = cost::settled(tx, request, true, false, false)?;
+        cost::replace(tx, request, &first.cell, request_hour(request), 1, 1, before, now)?;
+        return Ok(Some(got.errors));
+    }
     if got.unbilled {
         let why = got.errors.into_iter().next()
             .map_or_else(|| Said::new("error.db.no_plugin"), |e| crate::plugins::said(&e.plugin, &e.reason));
@@ -210,7 +228,7 @@ fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<Option<V
 
 impl Store {
     pub(crate) fn reprice(&self, plugins: Arc<Plugins>, id: u64) -> Result<bool, DbError> {
-        let Some(errors) = self.write(move |tx| reprice(tx, &plugins, id as i64))? else { return Ok(false) };
+        let Some(errors) = self.write(move |tx| reprice(tx, &plugins, id as i64, false))? else { return Ok(false) };
         self.shared.report_plugins(errors);
         let shared = self.shared.clone();
         self.write(move |tx| {
