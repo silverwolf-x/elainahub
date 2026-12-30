@@ -32,7 +32,15 @@ pub(super) async fn read(
         log::warn!("视频上传暂存失败（{:?}）", error.kind());
         (StatusCode::INSUFFICIENT_STORAGE, Said::new("error.video_spool"))
     };
-    let boundary = multer::parse_boundary(content_type).map_err(|_| invalid())?;
+    let parse = |error: multer::Error| {
+        if let multer::Error::StreamReadFailed(error) = &error {
+            let kind = error.downcast_ref::<io::Error>().map_or(io::ErrorKind::Other, io::Error::kind);
+            return disk(kind.into());
+        }
+        log::warn!("视频 multipart 解析失败（{:?}）", std::mem::discriminant(&error));
+        invalid()
+    };
+    let boundary = multer::parse_boundary(content_type).map_err(parse)?;
     if boundary.is_empty() || boundary.len() > 70 {
         return Err(invalid());
     }
@@ -53,7 +61,10 @@ pub(super) async fn read(
         let frame = timeout(IDLE, body.frame()).await
             .map_err(|_| (StatusCode::REQUEST_TIMEOUT, Said::new("attempt.body_cut")))?;
         let Some(frame) = frame else { break };
-        let frame = frame.map_err(|_| (StatusCode::BAD_REQUEST, Said::new("error.session_body")))?;
+        let frame = frame.map_err(|error| {
+            log::warn!("读取视频上传时断开：{error}");
+            (StatusCode::BAD_REQUEST, Said::new("attempt.body_cut"))
+        })?;
         let Ok(bytes) = frame.into_data() else { continue };
         length += bytes.len() as u64;
         if length > limit {
@@ -69,15 +80,24 @@ pub(super) async fn read(
     let limits = multer::SizeLimit::new().whole_stream(limit).per_header(16 * 1024).for_field("model", MODEL_LIMIT as u64);
     let mut multipart = multer::Multipart::with_constraints(stream, boundary, multer::Constraints::new().size_limit(limits));
     let mut model = None;
-    while let Some(field) = multipart.next_field().await.map_err(|_| invalid())? {
+    while let Some(field) = multipart.next_field().await.map_err(parse)? {
+        if field.name() == Some("client_metadata") {
+            return Err((StatusCode::BAD_REQUEST, Said::new("error.private_metadata").with("field", "client_metadata")));
+        }
         if field.name() != Some("model") {
             continue;
         }
         if model.is_some() || field.file_name().is_some() {
             return Err(invalid());
         }
-        let value = field.bytes().await.map_err(|_| invalid())?;
-        let value = std::str::from_utf8(&value).ok().filter(|value| !value.is_empty()).ok_or_else(invalid)?;
+        let value = field.bytes().await.map_err(parse)?;
+        let value = std::str::from_utf8(&value).map_err(|error| {
+            log::warn!("视频 multipart 的模型字段不是 UTF-8，位置 {}", error.valid_up_to());
+            invalid()
+        })?;
+        if value.is_empty() {
+            return Err(invalid());
+        }
         model = Some(value.to_owned());
     }
     drop(multipart);

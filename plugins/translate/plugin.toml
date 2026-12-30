@@ -13,13 +13,19 @@ converts = [
     "responses>chat", "responses>messages", "responses>gemini",
     "messages>chat", "messages>responses", "messages>gemini",
     "gemini>chat", "gemini>responses", "gemini>messages",
+    "chat>chat", # 只改写需要适配的厂商 Chat 请求。
     # 同协议：只去掉我们写进历史的签名标记。
     "messages>messages", "responses>responses", "gemini>gemini",
 ]
 
 [text]
 losses_bad = { zh = "丢失字段列表解析失败：%{detail}", en = "Cannot read the list of losses: %{detail}" }
-search_limits = { zh = "该渠道不支持所需的联网搜索或域名限制。请检查搜索配置或切换渠道，转到 Claude 还需开启付费搜索", en = "This channel cannot perform the requested web search or enforce its domain filters. Check the search settings or switch channels. Claude requires paid search to be enabled." }
+search_limits = { zh = "该渠道的协议无法保留所需的联网搜索工具、选择或限制", en = "This channel's protocol cannot preserve the requested web search tool, choice, or limits" }
+search_version = { zh = "无法转换联网搜索工具版本 %{kind}，请使用原生渠道", en = "Cannot convert web search tool version %{kind}. Use a native route" }
+search_not_declared = { zh = "工具选择指定了联网搜索，但请求没有声明搜索工具", en = "Tool choice selects web search, but the request does not declare it" }
+search_payment = { zh = "当前目标的跨协议付费搜索许可未开启（%{setting}）", en = "Paid web search is disabled for this conversion (%{setting})" }
+search_unknown = { zh = "当前端点和模型的联网搜索能力未确认。请使用支持原生搜索的渠道，或在确认后填写该端点的 web_search 配置", en = "Web search support for this endpoint and model is unknown. Use a native search route or configure web_search after confirming support" }
+search_denied = { zh = "当前端点和模型明确不支持联网搜索（来源 %{source}）", en = "Web search is explicitly unsupported for this endpoint and model (source %{source})" }
 tool_unrunnable = { zh = "工具 %{kind} 在格式转换后无法执行。请使用原生渠道，或在“接口格式转换”设置中选择“移除后继续”", en = "Tool %{kind} cannot run after conversion. Use a native channel, or select “Remove tools” in the API format conversion settings" }
 quirk_bad = { zh = "渠道兼容性规则：%{detail}", en = "Channel quirk: %{detail}" }
 not_object = { zh = "请求体不是 JSON 对象", en = "The body is not a JSON object" }
@@ -36,6 +42,8 @@ cached_content = { zh = "cachedContent 引用了 Google 侧缓存，无法转换
 candidate_count = { zh = "格式转换不支持 candidateCount 大于 1", en = "candidateCount above 1 cannot be converted" }
 system_only = { zh = "只有系统提示词，没有对话消息", en = "Only a system prompt, no conversation message" }
 unsupported_media = { zh = "目标协议无法保留这条消息的附件，请改用原生渠道或移除附件", en = "The target protocol cannot preserve this attachment. Use a native channel or remove the attachment" }
+audio_output_unsupported = { zh = "跨协议转换无法保留原厂音频输出格式及转写字段", en = "Cross-protocol conversion cannot preserve the upstream audio format and transcript fields" }
+image_output_unsupported = { zh = "目标协议无法保留上游完整回复中的图片", en = "The target protocol cannot preserve the image in the upstream reply" }
 convert_attachment_image = { zh = "【此处原有图片，当前模型无法接收。】", en = "[The current model cannot receive the image originally attached here.]" }
 convert_attachment_file = { zh = "【此处原有文件，当前模型无法接收。】", en = "[The current model cannot receive the file originally attached here.]" }
 convert_attachment_audio = { zh = "【此处原有音频，当前模型无法接收。】", en = "[The current model cannot receive the audio originally attached here.]" }
@@ -51,6 +59,7 @@ no_choices = { zh = "上游响应缺少 choices", en = "The upstream response ha
 bad_json = { zh = "JSON 无效：%{detail}", en = "Not valid JSON: %{detail}" }
 too_deep = { zh = "JSON 嵌套超过 %{max} 层", en = "JSON is nested more than %{max} levels" }
 late_arguments = { zh = "上游在工具调用结束后仍发送参数", en = "The upstream sent arguments after the tool call ended" }
+strict_loss = { zh = "严格转换无法保留字段：%{fields}", en = "Strict conversion cannot preserve these fields: %{fields}" }
 
 [[table]]
 columns = ["time_ms int", "request int", "seq int", "path text", "channel int", "model text"]
@@ -142,11 +151,23 @@ default = false
 label = { zh = "允许跨协议请求使用 Claude 联网搜索（每千次 10 美元，另计 Token）", en = "Allow Claude web search for converted requests ($10 per 1,000 searches plus tokens)" }
 
 [[setting]]
+key = "paid_search"
+type = "bool"
+default = false
+label = { zh = "允许跨协议请求在 Responses 或 Gemini 上游使用可能按次收费的原生联网搜索", en = "Allow native web search that may incur per-search charges when converting to Responses or Gemini" }
+
+[[setting]]
+key = "strict"
+type = "bool"
+default = false
+label = { zh = "跨协议转换丢失已识别字段时，拒绝发送请求或返回完整回复。", en = "Reject cross-protocol requests and complete replies when conversion detects field loss." }
+
+[[setting]]
 key = "hosted_tools"
 type = "choice"
 choices = ["refuse", "drop"]
 default = "drop"
-label = { zh = "原厂专属工具处理方式（移除后继续：记入丢失字段；切换渠道：均不支持时报错）", en = "Handling of vendor-only tools (Remove tools: listed as lost fields; Switch channel: fails if no channel supports them)" }
+label = { zh = "原厂专属工具处理方式，联网搜索单独校验（移除后继续：记入丢失字段；切换渠道：均不支持时报错）", en = "Handling of vendor-only tools, with web search checked separately (Remove tools: listed as lost fields; Switch channel: fails if no channel supports them)" }
 
 [[setting]]
 key = "max_tokens"

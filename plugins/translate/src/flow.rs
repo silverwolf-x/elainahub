@@ -9,8 +9,10 @@ use crate::carry;
 use crate::custom_tools::{Decoder, Form};
 use crate::ir::{Losses, Stop, Usage};
 use crate::json::{self, Kind, Node, Object};
+use crate::logprobs::Scores;
 use crate::names::{Name, Names};
 use crate::signature;
+use crate::token_details::TokenDetails;
 
 /// 读上游的响应。
 pub trait Reader: Send {
@@ -56,20 +58,30 @@ impl Cite {
     }
 }
 
-/// 上游做过的一次联网搜索。
+/// 上游报告的一次联网搜索及其结果状态。
 #[derive(Clone)]
 pub struct Searched {
     pub id: String,
     pub queries: Vec<String>,
     /// 网址和标题。
     pub sources: Vec<(String, String)>,
-    pub failed: bool,
+    pub status: SearchStatus,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SearchStatus {
+    Completed,
+    Failed,
+    Incomplete,
 }
 
 /// 按客户端的协议写。每个方法都把字节追加到 `out`。块一个一个来，不会交错。
 pub trait Writer: Send {
     fn start(&mut self, id: &str, model: &str, out: &mut String);
     fn text(&mut self, text: &str, out: &mut String);
+    fn refusal(&mut self, text: &str, out: &mut String) {
+        self.text(text, out);
+    }
     fn text_boundary(&mut self, _out: &mut String) {}
     fn thinking(&mut self, text: &str, out: &mut String);
     /// 一张图，data URL 或网址。只有放得下它的客户端协议才会收到，见 `Flow::image`。
@@ -87,6 +99,7 @@ pub trait Writer: Send {
     fn call_end(&mut self, out: &mut String);
     fn finish(&mut self, stop: Stop, usage: &Usage, out: &mut String);
     fn error(&mut self, message: &str, code: &str, out: &mut String);
+    fn logprobs(&mut self, _tokens: String) {}
     /// 上游回报的服务层级。Chat、Responses 客户端原样带回（sub2api、agentgateway 都这么做），别的不写。
     fn tier(&mut self, _tier: &str) {}
 }
@@ -138,6 +151,7 @@ enum Waiting {
     Call { slot: u64, id: String, name: String, args: String, ended: bool, seal: String },
     Boundary,
     Text(String),
+    Refusal(String),
     Image(String),
     Cite(Cite),
     Search(Searched),
@@ -162,7 +176,7 @@ fn without_empty_pages(args: &str) -> Cow<'_, str> {
 pub struct Flow {
     client: u8,
     upstream: u8,
-    vendor: String,
+    pub(crate) vendor: String,
     /// 上游没说模型名时用它。
     model: String,
     writer: Box<dyn Writer>,
@@ -176,6 +190,10 @@ pub struct Flow {
     /// 上游给的错误码，空串是没给。
     code: String,
     stop: Option<Stop>,
+    complete_body: bool,
+    refused: bool,
+    expect_logprobs: bool,
+    scores: Scores,
     begun: bool,
     finished: bool,
     called: bool,
@@ -197,6 +215,7 @@ pub struct Setup {
     pub vendor: String,
     pub model: String,
     pub names: Names,
+    pub logprobs: bool,
     pub keep_seals: bool,
     pub carry: bool,
     pub losses: Losses,
@@ -206,7 +225,7 @@ pub struct Setup {
 
 impl Flow {
     pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
-        let Setup { seed, client, upstream, vendor, model, names, keep_seals, carry, losses, hide } = setup;
+        let Setup { seed, client, upstream, vendor, model, names, logprobs, keep_seals, carry, losses, hide } = setup;
         Flow {
             client,
             upstream,
@@ -222,6 +241,10 @@ impl Flow {
             usage: Usage::default(),
             code: String::new(),
             stop: None,
+            complete_body: false,
+            refused: false,
+            expect_logprobs: logprobs,
+            scores: Scores::default(),
             begun: false,
             finished: false,
             called: false,
@@ -238,6 +261,30 @@ impl Flow {
     /// 收到不是流的整个正文，改成攒好再一次写出。
     pub fn whole(&mut self, writer: Box<dyn Writer>) {
         self.writer = writer;
+        self.complete_body = true;
+    }
+
+    pub fn is_complete_body(&self) -> bool {
+        self.complete_body
+    }
+
+    pub fn expects_logprobs(&self) -> bool {
+        self.expect_logprobs
+    }
+
+    pub fn logprobs(&mut self, scores: Option<&Node<'_>>, has_text: bool) -> Result<(), String> {
+        self.scores.read(scores, has_text, self.expect_logprobs, self.client)
+    }
+
+    pub fn token_details(&mut self, input: TokenDetails, output: TokenDetails) {
+        match self.client {
+            protocol::CHAT if output.has_images() => self.losses.add("response.usage.output.image_tokens"),
+            protocol::CHAT | protocol::GEMINI => {}
+            _ if !input.is_empty() || !output.is_empty() => self.losses.add("response.usage.token_modalities"),
+            _ => {}
+        }
+        self.usage.input_details = input;
+        self.usage.output_details = output;
     }
 
     pub fn tier(&mut self, tier: Option<&str>) {
@@ -249,12 +296,6 @@ impl Flow {
     pub fn finished(&self) -> bool {
         self.finished
     }
-
-    /// 这个槽位正在写的参数是不是还没写完。
-    pub fn partial(&self, slot: u64) -> bool {
-        self.open.as_ref().is_some_and(|o| o.slot == slot && o.shape.started && !o.shape.whole())
-    }
-
 
     /// 上游说过它为什么停。
     pub fn stopped(&self) -> bool {
@@ -283,21 +324,41 @@ impl Flow {
         self.writer.text(text, &mut self.out);
     }
 
+    pub fn refusal(&mut self, text: &str) {
+        if !self.complete_body {
+            self.text(text);
+        } else if !self.queued(|| Waiting::Refusal(text.to_owned())) {
+            self.end_thought();
+            if std::mem::replace(&mut self.refused, true) && self.client != protocol::RESPONSES {
+                self.losses.add("response.refusal.blocks");
+            }
+            self.writer.refusal(text, &mut self.out);
+        }
+    }
+
     /// 画出来的图走客户端协议自己的图片位置。不写进正文：下一轮会当文字发回来按 Token 计费。
     /// 时间和空间 O(图的长度)。
-    pub fn image(&mut self, url: &str) {
+    pub fn image(&mut self, url: &str) -> Result<(), String> {
+        let embedded = data_url(url);
         let fits = match self.client {
-            protocol::CHAT => true,
-            protocol::RESPONSES | protocol::GEMINI => data_url(url).is_some(),
+            protocol::CHAT => !self.complete_body || embedded.is_some() || url.starts_with("https://") || url.starts_with("http://"),
+            protocol::RESPONSES | protocol::GEMINI => embedded.is_some(),
             _ => false,
         };
-        if !fits {
+        if !fits || self.complete_body && embedded.is_some_and(|(mime, data)| !mime.starts_with("image/") || data.is_empty()) {
+            if self.complete_body {
+                return Err(elaina_plugin::said!("image_output_unsupported").to_string());
+            }
             self.losses.add("response.images");
-            return;
+            return Ok(());
         }
-        if self.queued(|| Waiting::Image(url.to_owned())) {
-            return;
+        if !self.queued(|| Waiting::Image(url.to_owned())) {
+            self.write_image(url);
         }
+        Ok(())
+    }
+
+    fn write_image(&mut self, url: &str) {
         self.end_thought();
         self.writer.image(url, &mut self.out);
     }
@@ -319,6 +380,7 @@ impl Flow {
         if self.queued(|| Waiting::Search(found.clone())) {
             return;
         }
+        self.start("", "");
         self.end_thought();
         self.writer.searched(&found, &mut self.out);
     }
@@ -381,7 +443,7 @@ impl Flow {
 
     /// 时间均摊 O(参数总长度 + 事件数)，空间 O(并行排队的内容)。单调用直接写出。
     pub fn signed_call(&mut self, slot: u64, id: &str, name: &str, seal: &str) {
-        while self.open.as_ref().is_some_and(|o| o.shape.whole()) {
+        while self.upstream != protocol::RESPONSES && self.open.as_ref().is_some_and(|o| o.shape.whole()) {
             self.close();
             self.drain();
         }
@@ -429,7 +491,7 @@ impl Flow {
         }
         if let Some(open) = self.open.as_ref().filter(|o| o.slot == slot) {
             // 百炼在参数写完后再发一个 `{}`，接上去就不是 JSON 了。
-            if !(open.shape.whole() && text.trim() == "{}") {
+            if !(self.upstream == protocol::CHAT && open.shape.whole() && text.trim() == "{}") {
                 self.write_args(text);
             }
             return Ok(());
@@ -491,7 +553,7 @@ impl Flow {
 
     /// 工具调用还没写完时，后来的内容先排队。参数已经完整的可以先关上。
     fn queued(&mut self, item: impl FnOnce() -> Waiting) -> bool {
-        while self.open.as_ref().is_some_and(|o| o.empty || o.shape.whole()) {
+        while self.upstream != protocol::RESPONSES && self.open.as_ref().is_some_and(|o| o.empty || o.shape.whole()) {
             self.close();
             self.drain();
         }
@@ -511,7 +573,8 @@ impl Flow {
             match next {
                 Waiting::Boundary => self.text_boundary(),
                 Waiting::Text(text) => self.text(&text),
-                Waiting::Image(url) => self.image(&url),
+                Waiting::Refusal(text) => self.refusal(&text),
+                Waiting::Image(url) => self.write_image(&url),
                 Waiting::Cite(cite) => self.cite(cite),
                 Waiting::Search(found) => self.searched(found),
                 Waiting::Thinking(text) => self.thinking(&text),
@@ -520,7 +583,9 @@ impl Flow {
                     self.positions.remove(&slot);
                     self.signed_call(slot, &id, &name, &seal);
                     self.write_args(&args);
-                    if ended || !self.waiting.is_empty() && self.open.as_ref().is_some_and(|o| o.shape.whole()) {
+                    if ended || self.upstream != protocol::RESPONSES && !self.waiting.is_empty()
+                        && self.open.as_ref().is_some_and(|o| o.shape.whole())
+                    {
                         self.close();
                     }
                 }
@@ -553,7 +618,13 @@ impl Flow {
             Stop::End if self.called => Stop::ToolUse,
             stop => stop,
         };
+        if self.refused && stop != Stop::Refusal && matches!(self.client, protocol::MESSAGES | protocol::GEMINI) {
+            self.losses.add("response.refusal.finish_reason");
+        }
         self.finished = true;
+        if let Some(tokens) = std::mem::take(&mut self.scores).into_tokens() {
+            self.writer.logprobs(tokens);
+        }
         self.writer.finish(stop, &self.usage, &mut self.out);
     }
 
@@ -608,6 +679,7 @@ impl Ids {
 /// 一次写完的响应里的一块。
 pub enum Piece {
     Text(String, std::ops::Range<usize>),
+    Refusal(String),
     Image(String),
     Search(Searched),
     Thinking { text: String, seal: Option<String> },
@@ -623,6 +695,21 @@ pub struct Answer {
     pub usage: Usage,
     pub tier: String,
     pub cites: Vec<Cite>,
+    pub logprobs: Option<String>,
+}
+
+impl Answer {
+    pub fn refusal(&self) -> Option<String> {
+        let mut parts = self.pieces.iter().filter_map(|piece| match piece {
+            Piece::Refusal(text) => Some(text.as_str()),
+            _ => None,
+        });
+        let mut text = parts.next()?.to_owned();
+        for part in parts {
+            text.push_str(part);
+        }
+        Some(text)
+    }
 }
 
 /// 非流式：先攒着，结束时一次写出。
@@ -642,6 +729,10 @@ impl Collector {
 }
 
 impl Writer for Collector {
+    fn logprobs(&mut self, tokens: String) {
+        self.answer.logprobs = Some(tokens);
+    }
+
     fn tier(&mut self, tier: &str) {
         tier.clone_into(&mut self.answer.tier);
     }
@@ -662,6 +753,10 @@ impl Writer for Collector {
             _ => self.answer.pieces.push(Piece::Text(text.to_owned(), at..at)),
         }
         self.boundary = false;
+    }
+
+    fn refusal(&mut self, text: &str, _out: &mut String) {
+        self.answer.pieces.push(Piece::Refusal(text.to_owned()));
     }
 
     fn image(&mut self, url: &str, _out: &mut String) {

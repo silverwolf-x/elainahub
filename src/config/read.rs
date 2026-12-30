@@ -15,11 +15,12 @@ use super::{
     SiteConfig, SpendConfig, host,
 };
 use crate::accounts::import::refuse_admin_key;
+use crate::channels::cloud::Cloud;
 use crate::channels::discover;
 use crate::channels::names;
 use crate::said::Said;
 use crate::store::redact::HeaderRules;
-use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig};
+use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig, WebSearchModels};
 
 /// 配置哪里不对。
 #[derive(Clone, Debug)]
@@ -303,6 +304,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "strategy",
         "sticky",
         "websocket",
+        "web_search",
         "stream_timeout",
         "first_timeout",
         "proxy",
@@ -322,11 +324,47 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         return Err(node.wrong("channel", say));
     }
     let found = cache.get(&id).cloned().unwrap_or_default();
+    let cloud = Cloud::of(&preset);
+    let mut endpoints = node.map("endpoints")?;
     let mut base_url = node.text("base_url")?;
-    if !base_url.is_empty() {
+    let mut cloud_manual = false;
+    if let Some(cloud) = cloud {
+        let has_base = !base_url.is_empty();
+        if has_base {
+            base_url = cloud.chat_prefix(&base_url).map_err(|why| node.wrong("base_url", why))?.0;
+        }
+        for (name, url) in &mut endpoints {
+            if url == "off" {
+                continue;
+            }
+            let protocol: Protocol = serde_json::from_value(name.as_str().into())
+                .map_err(|_| node.wrong("endpoints", Said::new("config.protocol_unknown").with("name", name.as_str())))?;
+            if !cloud.supports(protocol) {
+                return Err(node.wrong("endpoints", Said::new("config.cloud_protocol").with("name", name.as_str())));
+            }
+            let address = cloud.address(protocol, url).map_err(|why| node.wrong("endpoints", why))?;
+            if base_url.is_empty() {
+                base_url = address.base;
+            } else if base_url != address.base {
+                return Err(node.wrong("endpoints", Said::new("config.cloud_address_conflict")));
+            }
+            *url = address.prefix;
+        }
+        if base_url.is_empty() {
+            return Err(node.wrong("base_url", Said::new("error.address_missing")));
+        }
+        if !has_base {
+            endpoints.entry("chat".into()).or_insert_with(|| "off".into());
+        }
+        cloud_manual = !cloud.discovers(&base_url) || endpoints.contains_key("chat")
+            || endpoints.values().any(|url| url != "off");
+    } else if !base_url.is_empty() {
         base_url = discover::normalize(&base_url).map_err(|e| node.wrong("base_url", e))?.0;
     }
     let accounts: Vec<AccountConfig> = node.rows("account")?.iter().map(|a| account(a, secret)).collect::<Result<_, _>>()?;
+    if cloud.is_some() && accounts.iter().any(|account| account.kind != AccountKind::ApiKey) {
+        return Err(node.wrong("account", Said::new("config.cloud_key_only")));
+    }
     // 换成只用登录以后，以前拿密钥测到的就不算数了。
     let keyed = accounts.is_empty() || accounts.iter().any(|a| a.kind == AccountKind::ApiKey);
     let fresh = found.discovery.filter(|_| keyed && found.from == base_url);
@@ -335,11 +373,26 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         vendor: "other".into(),
         endpoints: Vec::new(),
         models: Vec::new(),
+        messages_web_search: None,
         quota: Vec::new(),
         latency_ms: None,
         checked_at_ms: 0,
     });
-    for (name, url) in node.map("endpoints")? {
+    if cloud.is_some() {
+        discovery.base_url.clone_from(&base_url);
+        discovery.vendor.clone_from(&preset);
+        discovery.endpoints.retain(|e| !cloud_manual && e.protocol == Protocol::Chat && e.prefix == base_url);
+    }
+    if cloud_manual && !endpoints.contains_key("chat") {
+        discovery.endpoints.push(Endpoint {
+            protocol: Protocol::Chat,
+            status: Availability::Yes,
+            prefix: base_url.clone(),
+            reason: Said::new("detect.manual"),
+            manual: true,
+        });
+    }
+    for (name, url) in endpoints {
         let protocol: Protocol = serde_json::from_value(name.as_str().into())
             .map_err(|_| node.wrong("endpoints", Said::new("config.protocol_unknown").with("name", name.as_str())))?;
         let mut manual = |endpoint: Endpoint| match discovery.endpoints.iter_mut().find(|e| e.protocol == protocol) {
@@ -349,6 +402,10 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         let reason = Said::new("detect.manual");
         if url == "off" {
             manual(Endpoint { protocol, status: Availability::No, prefix: String::new(), reason, manual: true });
+            continue;
+        }
+        if cloud.is_some() {
+            manual(Endpoint { protocol, status: Availability::Yes, prefix: url, reason, manual: true });
             continue;
         }
         let bad = |why: Said| Said::new("config.endpoint_invalid").with("name", name.as_str()).with("why", why);
@@ -428,8 +485,27 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         spend,
         base_url,
         discovery,
+        web_search: web_search(node)?,
         hidden: found.hidden,
     })
+}
+
+fn web_search(node: &Node<'_>) -> Result<BTreeMap<Protocol, WebSearchModels>, Problem> {
+    let Some(search) = node.child("web_search")? else { return Ok(BTreeMap::new()) };
+    let mut protocols = BTreeMap::new();
+    for (name, _) in search.table.iter() {
+        let protocol: Protocol = serde_json::from_value(name.into())
+            .map_err(|_| search.wrong(name, Said::new("config.protocol_unknown").with("name", name)))?;
+        let Some(entry) = search.child(name)? else { continue };
+        entry.known(&["prefix", "models"]);
+        let address = entry.required("prefix")?;
+        let prefix = discover::normalize_endpoint(&address).map_err(|why| entry.wrong("prefix", why))?.0;
+        let models = entry.get("models", Said::new("config.need_map"), |item| {
+            item.as_table_like()?.iter().map(|(name, value)| Some((name.to_owned(), value.as_bool()?))).collect()
+        })?.unwrap_or_default();
+        protocols.insert(protocol, WebSearchModels { prefix, models });
+    }
+    Ok(protocols)
 }
 
 fn client(node: &Node<'_>) -> Result<ClientConfig, Problem> {
@@ -573,22 +649,11 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         config.update.auto = update.flag("auto")?.unwrap_or(true);
     }
     if let Some(node) = root.child("headers")? {
-        node.known(&["enabled", "keep_days", "unknown_response", "unknown_request", "record"]);
-        let show = |key: &str| match node.text(key)?.as_str() {
-            "" | "value" => Ok(true),
-            "length" => Ok(false),
-            _ => {
-                let say = Said::new("config.need_choice").with("options", &["value", "length"][..]);
-                Err(node.wrong(key, say.with("key", key)))
-            }
-        };
+        node.known(&["enabled", "keep_days"]);
         let usual = HeaderRules::default();
         config.headers = HeaderRules {
             enabled: node.flag("enabled")?.unwrap_or(true),
             keep_days: node.number("keep_days", usual.keep_days, 1..=3650)?,
-            show_unknown_response: show("unknown_response")?,
-            show_unknown_request: show("unknown_request")?,
-            record: node.list("record")?.unwrap_or_default().iter().map(|name| name.to_ascii_lowercase()).collect(),
         };
     }
     if let Some(storage) = root.child("storage")? {

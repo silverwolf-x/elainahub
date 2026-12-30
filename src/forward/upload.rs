@@ -319,9 +319,11 @@ impl HttpBody for SendBody {
                 Poll::Ready(Ok(())) if !buf.filled().is_empty() => buf.filled().len(),
                 Poll::Ready(result) => {
                     this.remaining = 0;
-                    return Poll::Ready(Some(Err(result.err().unwrap_or_else(|| {
+                    let error = result.err().unwrap_or_else(|| {
                         io::Error::new(io::ErrorKind::UnexpectedEof, "truncated video upload")
-                    }))));
+                    });
+                    log::warn!("读取视频暂存文件失败（{:?}）", error.kind());
+                    return Poll::Ready(Some(Err(error)));
                 }
             };
             this.remaining -= read as u64;

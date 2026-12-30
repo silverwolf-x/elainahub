@@ -22,9 +22,11 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
-use crate::forward::native::jobs::Events;
 use crate::forward::proxy::generates;
-use crate::forward::tap::{Frames, Tap};
+use crate::forward::references::{self, Publish};
+use crate::forward::scan::member;
+use crate::forward::session::jobs::{Events, Terminal};
+use crate::forward::tap::{Event, Tap, type_of};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -78,6 +80,7 @@ pub(crate) struct Log {
     committed: bool,
     /// 已发送网关排队响应头，但上游内容仍未交付，允许换候选。
     pub(crate) early: bool,
+    pub(crate) skip_request_body: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -89,7 +92,7 @@ impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
         let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
-        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, guesses: 0 }
+        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, skip_request_body: false, guesses: 0 }
     }
 
     pub(crate) fn record(&mut self) -> &mut RequestRecord {
@@ -119,6 +122,20 @@ impl Log {
         self.live.as_ref().map(|live| live.pick.account.clone())
     }
 
+    pub(super) fn publisher(&self, index: Arc<references::References>, scope: references::Scope,
+        socket: Option<ws::Binding>,
+    ) -> Option<Publish> {
+        let live = self.live.as_ref()?;
+        let req = &self.record.as_ref()?.req;
+        (live.pick.protocol == Protocol::Responses && req.protocol == Protocol::Responses && req.path == "/responses")
+            .then(|| Publish {
+                index,
+                scope,
+                owner: references::Owner::new(&live.pick, req.login, socket),
+                request_id: req.id,
+            })
+    }
+
     /// 当前渠道的流中断超时，取自请求开始时的配置快照。
     pub(crate) fn stream_timeout(&self) -> Duration {
         self.live.as_ref().map_or(IDLE, |live| Duration::from_secs(live.pick.channel.stream_timeout.into()))
@@ -135,11 +152,15 @@ impl Log {
 
     /// 响应头成功，但正文或流内事件报了错。内部探测只记录判定，不在这里操作号池。
     pub(crate) fn rejection(&mut self, error: &[u8]) -> Decision {
+        self.classify(rules::normalize(error), &HeaderMap::new(), error, None)
+    }
+
+    pub(super) fn classify(&mut self, status: u16, headers: &HeaderMap, body: &[u8], lost: Option<Lost>) -> Decision {
         classify(&Seen {
-            status: rules::normalize(error),
-            headers: &HeaderMap::new(),
-            body: error,
-            lost: None,
+            status,
+            headers,
+            body,
+            lost,
             op: self.record().req.operation,
             kind: self.kind(),
             now_ms: crate::now_ms(),
@@ -156,10 +177,19 @@ impl Log {
         self.record.as_deref()?.req.facts.compact
     }
 
+    pub(crate) fn prompt_rules_hit(&self) -> bool {
+        self.record.as_deref().is_some_and(|record| !record.body_rules.is_empty())
+    }
+
     /// 提交前就失败时，把请求正文留给要它的插件。
     pub(crate) fn keep_request(&mut self) {
         if let Some(upload) = &self.upload
             && let Some(record) = &mut self.record
+            && !self.skip_request_body
+            && record.body_rules.is_empty()
+            && !upload.scan.codex_metadata()
+            && !upload.scan.billing_candidate()
+            && !(record.req.protocol == Protocol::Messages && upload.scan.messages_user())
             && record.plugins.keeps_body()
         {
             record.body = upload.kept();
@@ -177,9 +207,9 @@ impl Log {
     }
 
     /// 在转换前记首字。内容和错误可能在同一块，提交也可能只是排队或超过暂存上限。
-    fn observe(&mut self, tap: &mut Tap, chunk: &Bytes) -> usize {
+    fn observe(&mut self, tap: &mut Tap, chunk: &Bytes, each: impl FnMut(&Event<'_>)) -> usize {
         let had_content = tap.content();
-        let whole = tap.feed(chunk);
+        let whole = tap.feed_events(chunk, each);
         if !had_content && tap.content() {
             self.first_content();
         }
@@ -272,9 +302,15 @@ impl Log {
 
     /// 给客户端看的文字里不能有任何凭据。
     pub(crate) fn masked(&mut self, text: String) -> String {
+        self.mask_error(text, MAX_ERROR)
+    }
+
+    pub(super) fn mask_error(&mut self, text: String, limit: usize) -> String {
         let app = self.app.clone();
         let record = self.record();
-        redact::text(text, &Known::new(&app.secrets, [&record.req.headers, &record.credentials]), MAX_ERROR)
+        let known = Known::new(&app.secrets, [&record.req.headers, &record.credentials])
+            .with_values(record.error_identifiers.as_deref().unwrap_or_default());
+        redact::text(text, &known, limit)
     }
 }
 
@@ -288,6 +324,13 @@ impl Drop for Log {
         self.app.flights.end(self.flight.id);
         let Some(mut record) = self.record.take() else { return };
         record.duration_ms = millis(self.start);
+        if !record.body_rules.is_empty() && !record.error_body.is_empty() {
+            record.error_body = Bytes::new();
+            record.error.get_or_insert_with(|| Said::new("attempt.private_error"));
+        }
+        if record.error_body.is_empty() && record.error.is_none() {
+            record.error_identifiers = None;
+        }
         let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。
         if let Ok(runtime) = Handle::try_current() {
@@ -320,7 +363,6 @@ pub(crate) enum Pipe {
 }
 
 pub(crate) struct Convert {
-    frames: Frames,
     conversion: Conversion,
     /// 出过错的转换不能再用。
     broken: bool,
@@ -330,7 +372,7 @@ pub(crate) struct Convert {
 
 impl Convert {
     pub(crate) fn new(conversion: Conversion, fallback: Option<Converter>) -> Convert {
-        Convert { frames: Frames::new(usize::MAX), conversion, broken: false, fallback }
+        Convert { conversion, broken: false, fallback }
     }
 
     fn event(&mut self, kind: u8, data: &[u8], out: &mut VecDeque<Bytes>) -> Result<(), Said> {
@@ -340,19 +382,6 @@ impl Convert {
         done
     }
 
-    fn feed(&mut self, chunk: &Bytes, out: &mut VecDeque<Bytes>) -> Result<(), Said> {
-        let mut pieces = Vec::new();
-        let mut done = Ok(());
-        let Convert { frames, conversion, broken, fallback } = self;
-        frames.feed(chunk, |e| {
-            if done.is_ok() {
-                let name = std::str::from_utf8(e.name).unwrap_or_default();
-                done = translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces);
-            }
-        });
-        out.extend(pieces);
-        done.inspect_err(|_| self.broken = true)
-    }
 }
 
 /// 转换一个事件。出错之后能改发原文就改发原文。
@@ -415,7 +444,7 @@ pub(crate) struct Answer {
     pub(crate) pipe: Pipe,
     /// 只有读得懂的 SSE 流才有。
     pub(crate) tap: Option<Tap>,
-    pub(crate) interactions: Option<Box<Events>>,
+    pub(super) interactions: Option<Box<Events>>,
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
@@ -425,6 +454,8 @@ pub(crate) struct Answer {
     tail_bytes: usize,
     /// 有一个事件只交出去了一半。
     torn: bool,
+    bad_frame: bool,
+    pub(super) publish: Option<Publish>,
     pub(crate) queued: bool,
     pub(crate) preamble: bool,
     in_comment: bool,
@@ -445,6 +476,8 @@ impl Answer {
             tail: Vec::new(),
             tail_bytes: 0,
             torn: false,
+            bad_frame: false,
+            publish: None,
             queued: false,
             preamble: true,
             in_comment: false,
@@ -483,16 +516,7 @@ impl Answer {
     }
 
     pub(crate) fn feed(&mut self, chunk: Bytes, log: &mut Log) -> Result<(), Said> {
-        let whole = if let Some(events) = &mut self.interactions {
-            events.feed(&chunk, log)
-        } else if let Some(tap) = &mut self.tap {
-            log.observe(tap, &chunk)
-        } else {
-            if !chunk.is_empty() {
-                log.first_content();
-            }
-            chunk.len()
-        };
+        let whole = self.inspect(&chunk, log)?;
         // WebSocket 不会自己收尾，终止事件由旁路认。
         if let (Some(Source::Socket(live)), Some(tap)) = (&mut self.source, &self.tap)
             && (tap.ended() || tap.failed().is_some())
@@ -500,13 +524,69 @@ impl Answer {
             // 没说完就停的回答，连接不再用。
             live.over(tap.failed().is_none() && !tap.incomplete());
         }
-        match &mut self.pipe {
-            Pipe::Direct => {
-                self.pass(chunk, whole);
-                Ok(())
+        if matches!(self.pipe, Pipe::Direct) {
+            let chunk = if self.interactions.as_ref().is_some_and(|events| events.terminal.is_some())
+                || self.tap.as_ref().is_some_and(|tap| tap.ended() || tap.failed().is_some())
+            {
+                chunk.slice(..whole)
+            } else {
+                chunk
+            };
+            self.pass(chunk, whole);
+            if whole != 0
+                && self.interactions.as_ref().is_some_and(|events| matches!(events.terminal, Some(Terminal::Failed(_))))
+            {
+                self.mask_interaction_error(log);
             }
-            Pipe::Convert(convert) => convert.feed(&chunk, &mut self.ready),
         }
+        Ok(())
+    }
+
+    fn inspect(&mut self, chunk: &Bytes, log: &mut Log) -> Result<usize, Said> {
+        if let Some(events) = &mut self.interactions {
+            let whole = events.feed(chunk, log)?;
+            let pending = if whole == 0 { self.tail_bytes + chunk.len() } else { chunk.len() - whole };
+            if events.terminal.is_none() && pending > MAX_TAIL {
+                return Err(Said::new("error.session_response_limit"));
+            }
+            return Ok(whole);
+        }
+        let Some(tap) = &mut self.tap else {
+            if !chunk.is_empty() {
+                log.first_content();
+            }
+            return Ok(chunk.len());
+        };
+        let mut pieces = Vec::new();
+        let mut result = Ok(());
+        let pipe = &mut self.pipe;
+        let publish = &mut self.publish;
+        let whole = log.observe(tap, chunk, |frame| {
+            if result.is_ok() && publish.is_some() && type_of(frame.name, frame.data) == b"response.completed"
+                && let Some(writer) = publish.take()
+            {
+                writer.response(member(frame.data, "response").unwrap_or_default(), true);
+            }
+            if result.is_ok() && let Pipe::Convert(convert) = &mut *pipe {
+                let name = std::str::from_utf8(frame.name)
+                    .map_err(|error| Said::new("error.detail").with("detail", error.to_string()));
+                result = name.and_then(|name| {
+                    translate(&mut convert.conversion, &mut convert.broken, &convert.fallback,
+                        (event::SSE, name, frame.data), &mut pieces)
+                });
+            }
+        });
+        if tap.oversized() {
+            self.bad_frame = true;
+            return Err(Said::new("error.detail").with("detail", "An upstream SSE event exceeds 8 MiB"));
+        }
+        if tap.invalid_terminal() {
+            self.bad_frame = true;
+            return Err(Said::new("attempt.invalid_terminal"));
+        }
+        self.ready.extend(pieces);
+        self.bad_frame |= result.is_err();
+        result.map(|()| whole)
     }
 
     /// 交出前 `whole` 个字节，剩下的等收完整个事件。不复制。
@@ -521,7 +601,7 @@ impl Answer {
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.torn || self.tail_bytes > MAX_TAIL && !self.queued {
+        if self.interactions.is_none() && (self.torn || self.tail_bytes > MAX_TAIL && !self.queued) {
             self.flush();
             self.torn = true;
         }
@@ -543,6 +623,12 @@ impl Answer {
         }
     }
 
+    fn mask_interaction_error(&mut self, log: &mut Log) {
+        let raw = self.ready.make_contiguous().concat();
+        let shown = log.mask_error(String::from_utf8_lossy(&raw).into_owned(), usize::MAX);
+        self.ready = VecDeque::from([shown.into()]);
+    }
+
     /// 已经收到、还没给客户端的开头几百字节，报错时用。
     pub(crate) fn heard(&self) -> Vec<u8> {
         self.ready.iter().chain(&self.tail).flat_map(|chunk| chunk.iter().copied()).take(MAX_ERROR).collect()
@@ -550,15 +636,19 @@ impl Answer {
 
     /// 上游关了流。最后一个事件没有空行收尾，但内容完整，就照样算数。返回有没有这样的事件。
     pub(crate) fn last_event(&mut self, log: &mut Log) -> Result<bool, Said> {
-        let Some(tap) = self.tap.as_mut().filter(|tap| tap.unclosed()) else { return Ok(false) };
+        if !self.tap.as_ref().is_some_and(Tap::unclosed)
+            && !self.interactions.as_ref().is_some_and(|events| events.terminal.is_none() && events.unclosed())
+        {
+            return Ok(false);
+        }
         let blank = Bytes::from_static(b"\n\n");
-        log.observe(tap, &blank);
-        match &mut self.pipe {
-            Pipe::Direct => {
-                self.flush();
-                self.torn = true;
+        if self.interactions.is_some() {
+            self.feed(blank, log)?;
+        } else {
+            let whole = self.inspect(&blank, log)?;
+            if matches!(self.pipe, Pipe::Direct) {
+                self.pass(blank.slice(..whole), whole);
             }
-            Pipe::Convert(convert) => convert.feed(&blank, &mut self.ready)?,
         }
         Ok(true)
     }
@@ -568,6 +658,15 @@ impl Answer {
         let Pipe::Convert(convert) = &mut self.pipe else { return Ok(()) };
         let body: Vec<Bytes> = self.ready.drain(..).collect();
         convert.event(event::BODY, &body.concat(), &mut self.ready)
+    }
+
+    pub(super) fn publish_body(&mut self) {
+        let Some(publish) = self.publish.take() else { return };
+        match self.ready.make_contiguous() {
+            [] => {}
+            [body] => publish.response(body, false),
+            chunks => publish.response(&chunks.concat(), false),
+        }
     }
 
     /// 上游正常结束：直通的把剩下的原样交出，转换的由插件收尾。
@@ -770,10 +869,10 @@ impl Relay {
     /// 看旁路有没有新发现。
     fn watch(&mut self) {
         if self.linger.is_none()
-            && let Some(terminal) = self.answer.interactions.as_ref().and_then(|events| events.terminal)
+            && let Some(terminal) = self.answer.interactions.as_ref().and_then(|events| events.terminal.as_ref())
         {
-            if terminal {
-                let headers = self.log.record().res_headers.clone();
+            if matches!(terminal, Terminal::Complete) {
+                let headers = self.log.this().res_headers.clone();
                 self.log.succeed(&headers);
             }
             self.linger = Some(Instant::now() + LINGER);
@@ -851,8 +950,11 @@ impl Relay {
 
     /// 这个协议的流是不是已经说完。
     fn done(&self) -> bool {
+        if self.answer.bad_frame {
+            return false;
+        }
         if let Some(events) = &self.answer.interactions {
-            return events.terminal == Some(true);
+            return matches!(events.terminal, Some(Terminal::Complete));
         }
         let Some(tap) = &self.answer.tap else { return false };
         let strict = matches!(self.upstream(), Protocol::Messages | Protocol::Responses);
@@ -865,20 +967,20 @@ impl Relay {
 
     /// 上游关了流。
     fn finish(&mut self) {
+        if let Err(e) = self.answer.last_event(&mut self.log) {
+            return self.cut(e);
+        }
         if let Some(events) = &self.answer.interactions {
             if events.terminal.is_none() {
                 return self.cut(Said::new("attempt.unfinished"));
             }
-            self.answer.tail.clear();
-        }
-        if let Err(e) = self.answer.last_event(&mut self.log) {
-            return self.cut(e);
+            self.watch();
         }
         if self.failed_inside() {
             return;
         }
         // 只缺 `[DONE]` 的中转很多，说过停下的原因就算说完。两样都没有，客户端分不清是断了还是答完了。
-        if self.answer.tap.as_ref().is_some_and(|tap| !tap.finished()) && self.marked() {
+        if self.answer.tap.is_some() && !self.done() && self.marked() {
             return self.cut(Said::new("attempt.unfinished"));
         }
         self.answer.source = None;
@@ -890,9 +992,24 @@ impl Relay {
 
     /// 上游自己在流里报了错。原文已经给了客户端。
     fn failed_inside(&mut self) -> bool {
-        if self.answer.interactions.as_ref().is_some_and(|events| events.terminal == Some(false)) {
+        if self.answer.bad_frame {
+            return false;
+        }
+        if let Some(terminal) = self.answer.interactions.as_ref().and_then(|events| events.terminal.as_ref()) {
+            let (outcome, rule, why) = match terminal {
+                Terminal::Complete => return false,
+                Terminal::Failed(error) => {
+                    let decision = self.log.rejection(error);
+                    self.log.punish(&decision);
+                    self.log.record().error_body = self.log.mask_error(
+                        String::from_utf8_lossy(error).into_owned(), usize::MAX).into();
+                    (outcome::INCOMPLETE, decision.rule, None)
+                }
+                Terminal::Canceled => (outcome::CANCELED, 0, None),
+                Terminal::Incomplete => (outcome::INCOMPLETE, 0, Some(Said::new("attempt.session_incomplete"))),
+            };
             self.answer.source = None;
-            self.settle(outcome::INCOMPLETE, 0, None);
+            self.settle(outcome, rule, why);
             return true;
         }
         let Some(error) = self.answer.tap.as_ref().and_then(Tap::failed).cloned() else { return false };
@@ -920,7 +1037,9 @@ impl Relay {
             return;
         }
         // 该说的都说完了，之后连接怎么断都不影响客户端。
-        if self.done() {
+        if !self.answer.bad_frame && (self.answer.tap.as_ref().is_some_and(Tap::ended)
+            || self.answer.interactions.is_some() && self.done())
+        {
             match self.answer.end() {
                 Ok(()) => return self.settle(outcome::OK, 0, None),
                 Err(error) => reason = error,
@@ -942,10 +1061,9 @@ impl Relay {
         });
         self.log.punish(&decision);
         let text = reason.text(&self.log.language());
-        let interactions = self.answer.interactions.is_some();
-        if self.answer.sse && !(interactions && self.answer.torn) {
+        if self.answer.sse {
             let message = self.log.masked(text.clone());
-            let native = if interactions {
+            let native = if self.answer.interactions.is_some() {
                 Events::cut_event(&message)
             } else {
                 cut_event(self.log.record().req.protocol, &message)
@@ -986,7 +1104,7 @@ impl Relay {
         }
         let losses = self.answer.take_losses();
         if !losses.is_empty() {
-            self.log.this().losses = losses;
+            self.log.this().losses.extend(losses);
         }
         // 已经定过结果的响应（错误正文、空回复）只是在把剩下的发完。
         if self.log.end(outcome, rule).is_some() {
@@ -1051,7 +1169,7 @@ impl Drop for Relay {
         if self.answer.source.is_none() || self.failed_inside() {
             return;
         }
-        if self.done() {
+        if !self.answer.bad_frame && self.answer.tap.as_ref().is_some_and(Tap::ended) {
             if let Some(Source::Http(body)) = self.answer.source.take()
                 && matches!(self.answer.head.version, hyper::Version::HTTP_10 | hyper::Version::HTTP_11)
                 && let Some(until) = self.linger

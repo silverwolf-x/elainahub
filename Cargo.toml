@@ -33,6 +33,7 @@ default = [
     "cost",
     "model-check",
     "model-fingerprint",
+    "prompt-rules",
     "scene",
     "translate",
     "turnstate",
@@ -45,6 +46,7 @@ cost = ["dep:cost"]
 model-check = ["dep:model-check"]
 model-fingerprint = ["dep:model-fingerprint"]
 notify = ["dep:notify"]
+prompt-rules = ["dep:prompt-rules"]
 sample = ["dep:sample"]
 scene = ["dep:scene"]
 translate = ["dep:translate"]
@@ -72,6 +74,7 @@ model-fingerprint = { path = "plugins/model-fingerprint", optional = true }
 multer = { version = "4.0.0-rc.2", default-features = false }
 notify = { path = "plugins/notify", optional = true }
 percent-encoding = "2"
+prompt-rules = { path = "plugins/prompt-rules", optional = true }
 regex-lite = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }

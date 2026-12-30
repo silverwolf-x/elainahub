@@ -1,0 +1,9 @@
+# https://inference-docs.cerebras.ai/api-reference/chat-completions
+id = "cerebras"
+name = "Cerebras"
+base_url = "https://api.cerebras.ai"
+hosts = ["api.cerebras.ai"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://api.cerebras.ai/v1"

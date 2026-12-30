@@ -1,0 +1,9 @@
+# https://docs.fireworks.ai/api-reference/post-chatcompletions
+id = "fireworks"
+name = "Fireworks AI"
+base_url = "https://api.fireworks.ai/inference/v1"
+hosts = ["api.fireworks.ai"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://api.fireworks.ai/inference/v1"

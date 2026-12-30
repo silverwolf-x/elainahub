@@ -11,11 +11,12 @@ use memchr::{memchr, memmem};
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
-use crate::forward::scan::{filled, member};
+use crate::forward::scan::{filled, items, member};
 use crate::types::Protocol;
 
 /// 日志里一个事件或正文最多留这么多。更长的留头尾两段。
 const MAX_EVENT: usize = 256 * 1024;
+const MAX_WIRE_EVENT: usize = 8 * 1024 * 1024;
 const LONG_HEAD: usize = 32 * 1024;
 const LONG_TAIL: usize = 64 * 1024;
 const MAX_KEPT: usize = 8;
@@ -98,12 +99,19 @@ impl Frames {
     }
 
     fn extend(&mut self, bytes: &[u8]) {
-        self.data.extend_from_slice(bytes);
-        if self.data.len() > self.limit {
+        if bytes.len() > self.limit.saturating_sub(self.data.len()) {
             if self.cut.is_empty() {
-                self.cut.extend_from_slice(&self.data[..LONG_HEAD.min(self.limit)]);
+                let head = LONG_HEAD.min(self.limit);
+                let have = self.data.len().min(head);
+                self.cut.extend_from_slice(&self.data[..have]);
+                self.cut.extend_from_slice(&bytes[..head - have]);
             }
-            self.data.drain(..self.data.len() - LONG_TAIL.min(self.limit));
+            let tail = LONG_TAIL.min(self.limit);
+            let kept = bytes.len().min(tail);
+            self.data.drain(..self.data.len().saturating_sub(tail - kept));
+            self.data.extend_from_slice(&bytes[bytes.len() - kept..]);
+        } else {
+            self.data.extend_from_slice(bytes);
         }
     }
 
@@ -115,8 +123,8 @@ impl Frames {
         self.extend(value);
     }
 
-    /// 每个完整的事件调用一次 `each`。返回这一块里到哪个字节为止都是完整的事件和注释。
-    pub fn feed(&mut self, chunk: &[u8], mut each: impl FnMut(&Event<'_>)) -> usize {
+    /// 每个完整的事件调用一次 `each`，返回 `false` 时停止。返回完整事件或注释的结束位置。
+    pub fn feed(&mut self, chunk: &[u8], mut each: impl FnMut(&Event<'_>) -> bool) -> usize {
         // 只有一行 data、又整行在这一块里，是最常见的情形，不复制。
         let mut here: Option<Range<usize>> = None;
         let (mut i, mut whole) = (0, 0);
@@ -130,8 +138,10 @@ impl Frames {
         }
         while let Some(n) = memchr(b'\n', &chunk[i..]) {
             let end = i + n;
+            if self.in_data || !self.line.is_empty() {
+                self.half_line(&chunk[i..end]);
+            }
             if self.in_data {
-                self.extend(&chunk[i..end]);
                 if self.data.last() == Some(&b'\r') {
                     self.data.pop();
                 }
@@ -139,15 +149,12 @@ impl Frames {
             } else {
                 let mut joined = mem::take(&mut self.line);
                 let here_only = joined.is_empty();
-                if !here_only {
-                    joined.extend_from_slice(&chunk[i..end]);
-                }
                 match parse_line(if here_only { &chunk[i..end] } else { &joined }) {
                     Line::Other if here.is_none() && !self.has_data && self.name.is_empty() => whole = end + 1,
                     Line::Other => {}
                     Line::Name(name) => {
                         self.name.clear();
-                        self.name.extend_from_slice(name);
+                        self.name.extend_from_slice(&name[..name.len().min(MAX_LINE)]);
                     }
                     Line::Data(value) if here_only && here.is_none() && !self.has_data => {
                         let start = value.as_ptr() as usize - chunk.as_ptr() as usize;
@@ -160,8 +167,10 @@ impl Frames {
                         self.append(value);
                     }
                     Line::Blank => {
-                        self.dispatch(chunk, here.take(), &mut each);
                         whole = end + 1;
+                        if !self.dispatch(chunk, here.take(), &mut each) {
+                            return whole;
+                        }
                     }
                 }
                 joined.clear();
@@ -188,19 +197,29 @@ impl Frames {
         }
         let known = self.line.len();
         if known < MAX_LINE {
-            self.line.extend_from_slice(rest);
-        }
-        if known > 0 && self.line.len() > 5 && self.line.starts_with(b"data:") {
-            let line = mem::take(&mut self.line);
-            self.half_line(&line);
+            if known > 0 && b"data:".starts_with(&self.line) {
+                let take = rest.len().min(6 - known);
+                self.line.extend_from_slice(&rest[..take]);
+                if self.line.len() > 5 && self.line.starts_with(b"data:") {
+                    let line = mem::take(&mut self.line);
+                    self.half_line(&line);
+                    self.extend(&rest[take..]);
+                    return;
+                }
+                self.line.extend_from_slice(&rest[take..rest.len().min(MAX_LINE - known)]);
+            } else {
+                self.line.extend_from_slice(&rest[..rest.len().min(MAX_LINE - known)]);
+            }
         }
     }
 
-    fn dispatch(&mut self, chunk: &[u8], here: Option<Range<usize>>, each: &mut impl FnMut(&Event<'_>)) {
-        if here.is_some() || self.has_data {
+    fn dispatch(&mut self, chunk: &[u8], here: Option<Range<usize>>, each: &mut impl FnMut(&Event<'_>) -> bool) -> bool {
+        let more = if here.is_some() || self.has_data {
             let data = here.clone().map_or(&self.data[..], |at| &chunk[at]);
-            each(&Event { name: &self.name, data, cut: &self.cut, at: here });
-        }
+            each(&Event { name: &self.name, data, cut: &self.cut, at: here })
+        } else {
+            true
+        };
         self.name.clear();
         self.cut.clear();
         self.has_data = false;
@@ -209,6 +228,7 @@ impl Frames {
         } else {
             self.data.clear();
         }
+        more
     }
 }
 
@@ -257,7 +277,7 @@ fn text_of<'a>(object: &'a [u8], key: &str) -> &'a [u8] {
     quoted.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")).unwrap_or_default()
 }
 
-fn type_of<'a>(name: &'a [u8], data: &'a [u8]) -> &'a [u8] {
+pub(super) fn type_of<'a>(name: &'a [u8], data: &'a [u8]) -> &'a [u8] {
     let front = data.strip_prefix(b"{\"type\":\"").or_else(|| data.strip_prefix(b"{\"type\": \""));
     if let Some(rest) = front
         && let Some(end) = memchr(b'"', rest)
@@ -269,6 +289,10 @@ fn type_of<'a>(name: &'a [u8], data: &'a [u8]) -> &'a [u8] {
 
 fn is_error(data: &[u8]) -> bool {
     member(data, "error").is_some_and(|e| e.starts_with(b"{") || e.starts_with(b"\""))
+}
+
+fn invalid_object(data: &[u8]) -> bool {
+    !data.trim_ascii_start().starts_with(b"{") || serde_json::from_slice::<IgnoredAny>(data).is_err()
 }
 
 const MESSAGES_TEXT: [&[u8]; 6] =
@@ -331,7 +355,9 @@ fn responses(kind: &[u8], data: &[u8], hold: bool, long: bool) -> Look {
         b"response.in_progress" | b"response.queued" | b"codex.rate_limits" | b"keepalive" => QUIET,
         b"response.completed" => Look { content: hold && (long || output_filled(data)), ..done },
         b"response.incomplete" => Look { content: hold && moderated(Protocol::Responses, data), ..done },
-        b"response.failed" | b"response.cancelled" => Look { failed: true, keep: Keep::Yes, ..QUIET },
+        b"response.failed" | b"response.cancelled" | b"response.canceled" => {
+            Look { failed: true, keep: Keep::Yes, ..QUIET }
+        }
         b"error" => Look { failed: true, ..QUIET },
         // 走 WebSocket 时有的上游报错不写类型。
         b"" if is_error(data) => Look { failed: true, ..QUIET },
@@ -367,7 +393,11 @@ pub fn compacted_body(body: &[u8]) -> bool {
 /// 有的中转只在最后一个事件里给出全部内容。
 fn output_filled(data: &[u8]) -> bool {
     let response = member(data, "response").unwrap_or(data);
-    member(response, "output").is_some_and(|output| any_filled(output, &RESPONSES_TEXT))
+    member(response, "output").is_some_and(|output| {
+        any_filled(output, &RESPONSES_TEXT)
+            || has(output, "\"web_search_call\"")
+                && items(output).into_iter().any(|item| text_of(item, "type") == b"web_search_call")
+    })
 }
 
 fn chat(data: &[u8], hold: bool, first: bool) -> Look {
@@ -425,6 +455,7 @@ struct Watch {
     headers: Option<HeaderMap>,
     /// 回答没说完就停了（`response.incomplete`）。
     incomplete: bool,
+    invalid_terminal: bool,
 }
 
 impl Watch {
@@ -434,14 +465,16 @@ impl Watch {
 
     fn see(&mut self, event: &Event<'_>, chunk: &Bytes) {
         self.events += 1;
-        if self.failed.is_some() {
-            return;
-        }
         let (hold, first) = (!self.content, self.kept.is_empty());
         // 太长的事件，类型写在切下来的开头里。
         let front = if event.cut.is_empty() { event.data } else { event.cut };
         let look = match self.protocol {
-            Protocol::Messages => messages(type_of(event.name, front), event.data, hold),
+            Protocol::Messages => {
+                let kind = type_of(event.name, front);
+                self.invalid_terminal |= kind == b"message_stop"
+                    && event.cut.is_empty() && invalid_object(event.data);
+                messages(kind, event.data, hold)
+            }
             Protocol::Responses => {
                 let kind = type_of(event.name, front);
                 self.created |= kind == b"response.created";
@@ -451,6 +484,14 @@ impl Watch {
                     self.headers = limit_headers(event.data);
                 }
                 self.incomplete |= kind == b"response.incomplete";
+                if matches!(kind, b"response.completed" | b"response.incomplete") && event.cut.is_empty() {
+                    let expected = if kind == b"response.completed" { &b"completed"[..] } else { &b"incomplete"[..] };
+                    self.invalid_terminal |= invalid_object(event.data)
+                        || member(event.data, "response").is_none_or(|reply| {
+                            let status = text_of(reply, "status");
+                            !reply.starts_with(b"{") || !status.is_empty() && status != expected || is_error(reply)
+                        });
+                }
                 self.compacted |= match kind {
                     b"response.output_item.added" | b"response.output_item.done" => compacted(front),
                     b"response.completed" => compacted_body(event.data),
@@ -461,6 +502,7 @@ impl Watch {
             Protocol::Chat => chat(event.data, hold, first),
             Protocol::Gemini => gemini(event.data, hold, first),
         };
+        let look = if self.invalid_terminal { Look { failed: true, keep: Keep::Yes, ..QUIET } } else { look };
         self.content |= look.content;
         self.finished |= look.finished;
         self.ended |= look.ended;
@@ -534,12 +576,14 @@ impl Watch {
 pub struct Tap {
     frames: Frames,
     watch: Watch,
+    oversized: bool,
 }
 
 impl Tap {
     pub fn new(protocol: Protocol) -> Tap {
         Tap {
-            frames: Frames::new(MAX_EVENT),
+            frames: Frames::new(MAX_WIRE_EVENT),
+            oversized: false,
             watch: Watch {
                 created: false,
                 protocol,
@@ -555,15 +599,43 @@ impl Tap {
                 partial: false,
                 headers: None,
                 incomplete: false,
+                invalid_terminal: false,
             },
         }
     }
 
     /// 返回值同 [`Frames::feed`]。
     pub fn feed(&mut self, chunk: &Bytes) -> usize {
-        let Tap { frames, watch } = self;
+        self.feed_events(chunk, |_| {})
+    }
+
+    pub(crate) fn feed_events(&mut self, chunk: &Bytes, mut each: impl FnMut(&Event<'_>)) -> usize {
+        let Tap { frames, watch, oversized } = self;
         watch.bytes += chunk.len();
-        frames.feed(chunk, |event| watch.see(event, chunk))
+        if *oversized || watch.ended || watch.failed.is_some() {
+            return 0;
+        }
+        let whole = frames.feed(chunk, |event| {
+            if !event.cut.is_empty() || event.data.len() > MAX_WIRE_EVENT {
+                *oversized = true;
+                return false;
+            }
+            watch.see(event, chunk);
+            if !watch.invalid_terminal {
+                each(event);
+            }
+            !watch.ended && watch.failed.is_none()
+        });
+        *oversized |= !frames.cut.is_empty();
+        whole
+    }
+
+    pub(crate) fn oversized(&self) -> bool {
+        self.oversized
+    }
+
+    pub(super) fn invalid_terminal(&self) -> bool {
+        self.watch.invalid_terminal
     }
 
     pub fn gate(&self) -> Gate {
@@ -694,6 +766,11 @@ pub enum Reply {
 
 /// 看一段完整的非流式回复。有内容时只搜几个字段；没有内容才解析 JSON。
 pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
+    if protocol == Protocol::Responses
+        && (matches!(text_of(body, "status"), b"failed" | b"cancelled" | b"canceled") || is_error(body))
+    {
+        return Reply::Failed;
+    }
     let good = match protocol {
         Protocol::Chat => any_filled(body, &CHAT_TEXT),
         // 压缩块的摘要在 `content` 里，和整个回复的内容同名，所以只看里面的。
@@ -711,8 +788,9 @@ pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
     let first = value.get(0).unwrap_or(&value);
     if !first["error"].is_null() || first["type"] == "error" {
         Reply::Failed
-    } else if matches!(first["status"].as_str(), Some("queued" | "in_progress")) {
-        // Responses 的后台任务，内容以后才有。
+    } else if (protocol == Protocol::Messages && first["content"].as_array().is_some_and(|blocks| {
+        blocks.iter().any(|block| block["type"] == "web_search_tool_result")
+    })) || matches!(first["status"].as_str(), Some("queued" | "in_progress")) {
         Reply::Good
     } else {
         Reply::Empty

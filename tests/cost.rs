@@ -20,7 +20,6 @@ use elainahub::secrets::Secrets;
 use elainahub::store::Store;
 use elainahub::store::cost::{self, CostState};
 use elainahub::store::parse::{Parsed, parse};
-use elainahub::store::redact::HeaderRules;
 use elainahub::store::sqlite::{Db, DbError};
 use elainahub::types::{
     CompactKind, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestSort, RequestState, RequestView, StorageConfig,
@@ -74,6 +73,8 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         why: "tier",
         body_bytes: 2,
         req_headers: HeaderMap::new(),
+        head_send: Default::default(),
+        ws_head: None,
         res_headers: HeaderMap::new(),
         events: events.iter().map(|e| Bytes::from_static(e.as_bytes())).collect(),
         partial: false,
@@ -372,7 +373,6 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // SAFETY: CI 让每个测试各占一个进程，这时还没有别的线程读环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", &base) };
     let secrets = Secrets::new().map(Arc::new).expect("secrets");
-    let rules = HeaderRules::default();
     let prices = json!({"by-hand": "3/15/0.3/3.75/6", "tiny": "0.0015/0.0025/0.0005"});
     let settings = json!({"prices": prices}).as_object().expect("object").clone();
     let feature = FeatureConfig { enabled: Some(true), settings, ..FeatureConfig::default() };
@@ -423,7 +423,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         let t = &mut r.tries[0];
         t.protocol = protocol;
         (t.events, t.partial) = tap.into_events();
-        let parsed = parse(r, &secrets, &rules);
+        let parsed = parse(r, &secrets);
         assert_eq!((parsed.usage.input, parsed.usage.output), (1000, 50));
         assert_eq!(parsed.usage_state, UsageState::Complete);
         assert_eq!(parsed.tries[0].facts.finish.as_deref(), Some(reason));
@@ -468,7 +468,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         ),
     ];
     for (n, (events, _)) in (0..).zip(samples) {
-        save(&parse(record(n, "by-hand", events, &plugins), &secrets, &rules));
+        save(&parse(record(n, "by-hand", events, &plugins), &secrets));
     }
     let costs = db.rows("SELECT cost_nano FROM ft_cost ORDER BY time_ms", &[], |r| r.int(0)).expect("costs");
     assert_eq!(costs, samples.map(|(_, nano)| nano));
@@ -480,12 +480,12 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(kept(), (4, total));
 
     // 查不到价是未知，不是 0。
-    save(&parse(record(9, "nobody-knows-this", samples[0].0, &plugins), &secrets, &rules));
+    save(&parse(record(9, "nobody-knows-this", samples[0].0, &plugins), &secrets));
     assert_eq!(db.int("SELECT count(*) FROM ft_cost WHERE cost_nano IS NULL AND state = 2", &[]).expect("null"), 1);
     assert_eq!(kept(), (5, total));
 
     // 一批没提交成会整批回滚，再写一次。只能算一次：又是 2670。
-    let again = parse(record(10, "by-hand", samples[0].0, &plugins), &secrets, &rules);
+    let again = parse(record(10, "by-hand", samples[0].0, &plugins), &secrets);
     let failed = db.transaction(|tx| {
         assert!(plugins.record(&again, tx).errors.is_empty());
         Err::<(), _>(DbError::new(13, Said::new("error.detail").with("detail", "磁盘满")))
@@ -497,7 +497,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(kept(), (6, total));
 
     // 队列满时只剩合起来的用量，钱照样要加上：1000×3 + 100×15 = 4500。
-    let mut lost = parse(record(HOUR as u64, "by-hand", &[], &plugins), &secrets, &rules);
+    let mut lost = parse(record(HOUR as u64, "by-hand", &[], &plugins), &secrets);
     lost.detail_lost = 7;
     lost.tries.clear();
     lost.usage = Usage { input: 1000, output: 100, ..Usage::default() };
@@ -508,7 +508,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // 中转的写法按官方名计价：claude-sonnet-4-6 也是 3/15/0.3。
     let mut relay = record(11, "[官转]claude-sonnet-4-6", samples[0].0, &plugins);
     relay.tries[0].official = Some("claude-sonnet-4-6".into());
-    save(&parse(relay, &secrets, &rules));
+    save(&parse(relay, &secrets));
     let last = "SELECT cost_nano FROM ft_cost WHERE seq > 0 ORDER BY time_ms DESC LIMIT 1";
     assert_eq!(db.int(last, &[]).expect("relay"), 2_670_000);
 
@@ -540,7 +540,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     moved.tries.push(Try { seq: 3, ..last });
     records.push(moved);
     let store = Store::open(&dir, secrets.clone()).expect("store");
-    store.configure(StorageConfig::default(), rules, plugins.clone());
+    store.configure(StorageConfig::default(), Default::default(), plugins.clone());
     let count = records.len();
     let held = records.remove(4);
     let id = held.req.id;

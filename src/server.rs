@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, watch};
 use crate::accounts::client_login::Login;
 use crate::admin::webui::Site;
 use crate::config::Role;
-use crate::forward::native;
+use crate::forward::session;
 use crate::forward::proxy::{Call, Engine};
 use crate::forward::relay::{KEEPALIVE, Relay};
 use crate::said::Said;
@@ -361,7 +361,7 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
     let (parts, body) = request.into_parts();
     let (method, uri, mut headers) = (parts.method, parts.uri, parts.headers);
     let lists_models = method == Method::GET && matches!(uri.path(), "/v1/models" | "/models");
-    let job = native::jobs::Target::parse(uri.path());
+    let job = session::jobs::Target::parse(uri.path());
     let target = job.as_ref().map(|job| (job.protocol(), job.path)).or_else(|| protocol_of(uri.path()));
     let protocol = target.map_or(Protocol::Chat, |(protocol, _)| protocol);
     let snapshot = engine.app.snapshot();
@@ -400,10 +400,10 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
         return list_models(&engine.app, &snapshot, call).await;
     }
     if let Some(upgrade) = live {
-        return native::realtime(engine, &snapshot, call, body, upgrade, alive).await;
+        return session::realtime(engine, &snapshot, call, body, upgrade, alive).await;
     }
     if let Some(job) = job {
-        return native::jobs::forward(engine, &snapshot, call, job, body).await;
+        return session::jobs::forward(engine, &snapshot, call, job, body).await;
     }
     proxy::forward(engine, &snapshot, call, body).await
 }
@@ -411,7 +411,7 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
 async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, loopback: bool, alive: mpsc::Sender<()>) -> Response<Body> {
     let path = request.uri().path();
     if path.starts_with("/api/") {
-        return admin::handle(engine.app.clone(), request, loopback).await;
+        return admin::handle(engine.app.clone(), request, loopback, site.digest.as_deref()).await;
     }
     if request.method() == Method::GET {
         let config = engine.app.config();
@@ -430,10 +430,15 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
     let site = Arc::new(Site::load(&app.notices));
     let engine = Arc::new(Engine::new(app, stopped.clone()));
     let (alive, mut drained) = mpsc::channel::<()>(1);
+    let mut cleanup = tokio::time::interval(Duration::from_secs(60));
     let mut failing = false;
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
+            _ = cleanup.tick() => {
+                engine.references.sweep();
+                continue;
+            }
             _ = stopped.changed() => break,
         };
         let (stream, peer) = match accepted {
