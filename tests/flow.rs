@@ -39,6 +39,7 @@ event: response.completed\n\
 data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":5}}}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
+const NOTE: &str = "plain-note";
 const SECRET_NAMES: [&str; 30] = [
     "authorization",
     "proxy-authorization",
@@ -299,9 +300,9 @@ fn failover_stream_usage_and_restart() {
     let mut headers = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
     headers.push(("anthropic-beta", "oauth-2025-04-20,context-1m"));
     headers.extend(SECRET_NAMES[1..].iter().map(|name| (*name, CANARY)));
-    // 不认识的头现在存原值：普通值要查得到，夹着密钥的照样不能落盘。
+    // 白名单以外的头保留名字，值只记字节数。
     // 以前只有 Codex 的会话头才认，别的客户端的两场对话会混成一场。
-    headers.extend([("x-note", "plain-note"), ("x-leak", CANARY), ("session_id", "talk-7")]);
+    headers.extend([("x-note", NOTE), ("x-leak", CANARY), ("session_id", "talk-7")]);
     let (status, received) = api.send("POST", &format!("{base}/v1/messages"), &headers, sent.clone());
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
@@ -353,10 +354,14 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(attempt["usage"]["input"], 1);
     }
     assert_eq!(tries[3]["channel_id"], second["id"]);
+    let req_headers = detail["req_headers"].as_array().expect("request headers");
+    let note = req_headers.iter().find(|header| header[0] == "x-note").expect("x-note");
+    assert_eq!(note[1], "•••• (10 B)");
     let shown = detail.to_string();
-    for real in ["plain-note", "content-length", "\"host\"", "authorization"] {
+    for real in ["content-length", "\"host\"", "authorization"] {
         assert!(shown.contains(real), "{real}");
     }
+    assert!(!shown.contains(NOTE), "x-note 原值出现在详情里");
     assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good"));
     let session = check(items);
     for (path, count) in [
@@ -582,5 +587,6 @@ fn failover_stream_usage_and_restart() {
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");
     }
+    assert!(!contains(&dir, NOTE.as_bytes()), "x-note 原值落盘了");
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }
