@@ -436,6 +436,10 @@ pub enum AccountStatus {
 pub struct QuotaWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_source: Option<String>,
+    #[serde(skip)]
+    pub used_percent: f64,
     /// `5h`、`7d`，或上游给的名字。
     pub label: String,
     pub used_permille: u16,

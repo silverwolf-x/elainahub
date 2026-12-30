@@ -54,7 +54,8 @@ pub(super) fn read(headers: &HeaderMap, now_ms: i64) -> (Vec<QuotaWindow>, u32) 
     let mut windows = Vec::new();
     let text = |name: &HeaderName| headers.get(name).map(|v| v.to_str().unwrap_or_default().trim());
     let mut push = |label: String, used: &str, scale: f64, reset: Option<&str>| {
-        let Some(used_permille) = used.parse::<f64>().ok().and_then(|v| permille(v / scale)) else {
+        let Some((used_percent, used_permille)) = used.parse::<f64>().ok()
+            .and_then(|v| Some((v * (100.0 / scale), permille(v / scale)?))) else {
             bad += 1;
             return;
         };
@@ -66,7 +67,7 @@ pub(super) fn read(headers: &HeaderMap, now_ms: i64) -> (Vec<QuotaWindow>, u32) 
                 0
             }
         };
-        windows.push(QuotaWindow { total_usd: None, label, used_permille, reset_at_ms, seen_at_ms: now_ms });
+        windows.push(QuotaWindow { total_usd: None, quota_source: None, used_percent, label, used_permille, reset_at_ms, seen_at_ms: now_ms });
     };
     for (name, used) in headers {
         let window = name.as_str().strip_prefix(CLAUDE).and_then(|rest| rest.strip_suffix("-utilization"));

@@ -312,7 +312,7 @@ function Movable(props: { row: string; name: string; label: string; open?: boole
 }
 function Quota(props: { account?: Account; accounts?: Account[]; balance: JSX.Element; card?: boolean }) {
   const accounts = () => props.accounts ?? [];
-  const estimated = () => accounts().length === 1 && accounts()[0]?.windows.some((w) => w.total_usd != null);
+  const estimated = () => accounts().length === 1 && accounts()[0]?.windows.some((w) => w.quota_source != null);
   const available = computed(() => windowsOf(accounts()));
   const visible = () => available().slice(0, props.card ? 3 : labels().length);
   return <View class="min-w-0 gap-0.5">

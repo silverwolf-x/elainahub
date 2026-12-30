@@ -85,4 +85,7 @@ try {
 
 | 账号窗口字段 | 账号表、抽屉和看板 |
 | --- | --- |
-| `label: "5h"`、`used_permille: 420`、`total_usd: 164`，重置时间未到 | 额度条下显示「≈$69 / $164」。悬停可见「按最近的请求估算，整份额度约 $164」。没有 `total_usd` 时不占金额行。 |
+| `quota_source: "estimate"`、`total_usd: 164` | 约 $164，悬停提示同时在别处使用会低估 |
+| `quota_source: "lower"`、`total_usd: 82` | ≥ $82 |
+| `quota_source: "borrowed"`、`total_usd: 164` | 约 $164，悬停说明参考同套餐账号 |
+| `quota_source: "pending"`，无金额 | 待估 |

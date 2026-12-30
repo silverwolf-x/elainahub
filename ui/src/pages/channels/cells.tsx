@@ -366,8 +366,11 @@ function quotaWindow(account: Account, window: QuotaWindow, available: boolean, 
   const tone: QuotaTone = available ? windowTone(used, 900) : "muted";
   const ahead = even === null ? 0 : used - even;
   const total = window.total_usd;
-  const amount = total == null ? "" : `≈$${Math.round(total * used / 1000)} / $${Math.round(total)}`;
-  return { account, amount, total, label: window.label, used, even, ahead, left, reset: window.reset_at_ms, tone,
+  const source = window.quota_source;
+  const amount = !source ? "" : total == null ? t("channels.quota_pending")
+    : source === "lower" ? `≥ $${Math.floor(total * 100) / 100}`
+    : t("channels.quota_estimate", { total: Math.round(total * 100) / 100 });
+  return { account, amount, source, label: window.label, used, even, ahead, left, reset: window.reset_at_ms, tone,
     fast: available && even !== null && ahead >= 100 && used >= even * 1.25 } as const;
 }
 type QuotaReading = ReturnType<typeof quotaWindow>;
@@ -381,7 +384,7 @@ export function quotaTip(one: QuotaReading) {
   const reset = one.left ? t("channels.resets_at", { when: resetTime(one.reset) })
     : t(one.reset > 0 ? "channels.quota_reset_passed" : "channels.reset_unknown");
   const title = `${T.accountName(one.account)} · ${fullName(one.label)} · ${t("channels.quota_value", { used })} · ${reset}`;
-  const estimate = one.total == null ? "" : t("channels.quota_estimate", { total: Math.round(one.total) });
+  const estimate = !one.amount ? "" : [one.amount, one.source === "borrowed" ? t("channels.quota_borrowed") : "", t("channels.quota_elsewhere")].filter(Boolean).join(" ");
   const state = one.tone === "muted" ? stateOf(one.account).text : "";
   if (one.even === null) return [title, estimate, state].filter(Boolean).join("\n");
   const gap = (Math.round(one.used) - Math.round(one.even)) / 10;

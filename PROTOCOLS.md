@@ -165,7 +165,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
 | 思考签名被拒 | 去掉历史思考在同一账号重试一次 | 已实测（假上游） | #147，src/routing/rules.rs |
 | DeepSeek 要求回传思考 | 补空块重试一次 | 已实测（假上游） | #148，src/routing/rules.rs |
-| 账号额度金额 | 写线程保存 Codex、Claude 整体窗口跳变，按请求完成时间和结算价估算，经账号视图推送 | 只读过代码 | src/store/estimate.rs |
+| 账号额度金额 | 写线程在读数和结算后按最近 10 段官方价与总涨幅估算整份额度，平读也算下界，历史可借自同套餐账号 | 只读过代码 | src/store/estimate.rs |
 | 限流和额度用完 | 换账号或换渠道，并让出问题的账号冷却 | 只读过代码 | src/routing/rules.rs |
 | 上游拒绝凭据 | 请求、查额度和渠道检测共用 R31。401 或 400、403 正文明示密钥失效（含 Gemini 的 `API_KEY_INVALID`）才记给被测账号。客户端自带的凭据由 R02 原样返回错误，不影响共享账号。首次冷却 5 分钟，连续 3 次停用。API 密钥提示已失效，Codex 和 Claude 登录提示重新登录，Claude 长期令牌提示重新生成。全部候选冷却也不越过 R31，503 提示“账号凭据已失效”并给出剩余秒数。成功、立即重试或更换凭据可恢复 | 只读过代码 | #172，routing/rules.rs、accounts/mod.rs、channels/discover.rs、routing/route.rs |
 | 登录刷新身份 | 刷新结果明确指向另一个已知工作区，或 Codex 的已知上游用户标识变化时，拒绝安装新凭据并记录刷新错误 | 源码核对 | #193，`accounts/oauth.rs`、`accounts/refresh.rs` |

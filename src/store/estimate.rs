@@ -1,22 +1,50 @@
+//! 写线程按官方价累计窗口涨幅。读数相同只延长这一档，账号视图只读内存。
 use std::collections::HashMap;
 
-use super::sqlite::{Db, DbError, Value::Int};
+use serde::{Deserialize, Serialize};
+use super::sqlite::{Db, Value::{Int, Text}};
 use super::{Shared, Store, lock};
 use crate::types::QuotaWindow;
 
-const POINTS: i64 = 3;
 const KEEP: usize = 10;
-const QUANTILE: f64 = 0.8;
-const BAND: (f64, f64) = (0.7, 1.5);
-const ROWS: i64 = POINTS * KEEP as i64 * 10 + 2;
+const LEVELS: usize = 128;
+const REQUESTS: usize = 4096;
+// 30 秒延迟和 0.8 权重都是模拟假设，未经真实上游验证。
+const LAG_MS: i64 = 30_000;
+const WEIGHT: f64 = 0.8;
+// Codex 实测整数点。Claude 未知，保守按整点留余量。
+const STEP: f64 = 1.0;
 
 pub(super) const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS quota_jump (
- account INTEGER, hours INTEGER, seen INTEGER, reset INTEGER, used INTEGER,
- previous INTEGER, delta INTEGER, PRIMARY KEY(account,hours,seen)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS quota_history (
+ account INTEGER, hours INTEGER, tier TEXT, history TEXT,
+ PRIMARY KEY(account,hours,tier)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS request_finished ON request(account_id, ((id >> 10) + duration_ms));";
 
-pub(super) type Totals = HashMap<(u32, i64), (i64, Option<f64>)>;
+#[derive(Serialize, Deserialize)]
+struct Level {
+    first: i64,
+    last: i64,
+    used: f64,
+    reset: i64,
+    broken: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct History {
+    levels: Vec<Level>,
+    segments: Vec<(i64, f64, f64)>,
+    lower: f64,
+}
+
+pub(super) struct Total {
+    tier: String,
+    seen: i64,
+    value: f64,
+    estimated: bool,
+}
+
+pub(super) type Totals = HashMap<(u32, i64), Total>;
 
 fn hours(w: &QuotaWindow) -> Option<i64> {
     match w.label.as_str() {
@@ -26,53 +54,41 @@ fn hours(w: &QuotaWindow) -> Option<i64> {
     }
 }
 
-fn estimate(segments: &[(f64, f64)]) -> Option<f64> {
-    let recent = &segments[segments.len().saturating_sub(KEEP)..];
-    let mut rates: Vec<_> = recent.iter().map(|(cost, points)| cost / points).collect();
-    rates.sort_unstable_by(f64::total_cmp);
-    if rates.is_empty() {
-        return None;
-    }
-    let reference = rates[(rates.len() as f64 * QUANTILE).ceil() as usize - 1];
-    let (mut sum, mut weight) = (0.0, 0.0);
-    for &(cost, points) in recent {
-        if (reference * BAND.0..=reference * BAND.1).contains(&(cost / points)) {
-            sum += cost;
-            weight += points;
-        }
-    }
-    (weight > 0.0).then(|| 100.0 * sum / weight)
-}
-
 impl Store {
-    pub(crate) fn quota_totals(&self, id: u32, windows: &mut [QuotaWindow]) {
+    pub(crate) fn quota_totals(&self, id: u32, tier: &str, windows: &mut [QuotaWindow]) {
         let totals = lock(&self.shared.estimates);
         for w in windows {
-            w.total_usd = hours(w).and_then(|h| totals.get(&(id, h))?.1);
+            let Some(h) = hours(w) else { continue };
+            let own = totals.get(&(id, h)).filter(|v| v.tier == tier);
+            let lower = own.map_or(0.0, |v| v.value);
+            let (value, source) = if own.is_some_and(|v| v.estimated) {
+                (lower, "estimate")
+            } else if !tier.ends_with(':') && let Some(peer) = totals.iter()
+                .filter(|((_, duration), v)| *duration == h && v.tier == tier && v.estimated)
+                .map(|(_, v)| v).max_by_key(|v| v.seen)
+                && peer.value > lower
+            {
+                (peer.value, "borrowed")
+            } else if lower > 0.0 {
+                (lower, "lower")
+            } else {
+                (0.0, "pending")
+            };
+            w.total_usd = (value > 0.0).then_some(value);
+            w.quota_source = Some(source.into());
         }
     }
 
-    pub(crate) fn quota_jump(&self, id: u32, old: &QuotaWindow, new: &QuotaWindow) {
-        let Some(h) = hours(new) else { return };
-        let (seen, previous, reset) = (new.seen_at_ms, old.seen_at_ms, new.reset_at_ms);
-        let used = i64::from(new.used_permille);
-        let delta = if reset == old.reset_at_ms && reset > seen && seen > previous {
-            used - i64::from(old.used_permille)
-        } else { 0 };
+    pub(crate) fn quota_reading(&self, id: u32, tier: &str, w: &QuotaWindow) {
+        let Some(h) = hours(w) else { return };
+        let tier = tier.to_owned();
+        let level = Level { first: w.seen_at_ms, last: w.seen_at_ms, used: w.used_percent,
+            reset: w.reset_at_ms, broken: false };
         let shared = self.shared.clone();
         lock(&self.shared.queue).jobs.push_back(Box::new(move |result| {
-            let saved = result.and_then(|db| {
-                db.transaction(|tx| {
-                    tx.run("INSERT OR REPLACE INTO quota_jump VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                        &[Int(id.into()), Int(h), Int(seen), Int(reset), Int(used), Int(previous), Int(delta)])?;
-                    tx.run("DELETE FROM quota_jump WHERE account=?1 AND hours=?2 AND seen <=
-                        (SELECT seen FROM quota_jump WHERE account=?1 AND hours=?2 ORDER BY seen DESC LIMIT 1 OFFSET ?3)",
-                        &[Int(id.into()), Int(h), Int(ROWS)])
-                })?;
-                shared.calculate(db, id, h)
-            });
-            if let Err(e) = saved {
-                log::warn!("额度跳变写入或估算失败 {id}/{h}h: {e}");
+            match result {
+                Ok(db) => shared.calculate(db, id, h, tier, Some(level)),
+                Err(e) => log::warn!("额度读数写入失败 {id}/{h}h: {e}"),
             }
         }));
         self.shared.wake.notify_one();
@@ -81,67 +97,144 @@ impl Store {
 
 impl Shared {
     pub(super) fn reload_quota(&self, db: &Db) {
-        let keys = db.rows("SELECT DISTINCT account,hours FROM quota_jump", &[], |r| (r.int(0) as u32, r.int(1)));
-        match keys {
-            Ok(keys) => {
-                for (id, h) in keys {
-                    if let Err(e) = self.calculate(db, id, h) {
-                        log::warn!("额度估算失败 {id}/{h}h: {e}");
+        match db.rows("SELECT account,hours,tier,history FROM quota_history", &[],
+            |r| (r.int(0) as u32, r.int(1), r.text(2), r.text(3))) {
+            Ok(rows) => {
+                let mut totals = Totals::new();
+                for (id, h, tier, data) in rows {
+                    match serde_json::from_str::<History>(&data) {
+                        Ok(history) => {
+                            let total = history.total(tier);
+                            if totals.get(&(id, h)).is_none_or(|old| old.seen < total.seen) {
+                                totals.insert((id, h), total);
+                            }
+                        }
+                        Err(e) => log::warn!("额度历史解析失败 {id}/{h}h: {e}"),
                     }
                 }
+                *lock(&self.estimates) = totals;
             }
-            Err(e) => log::warn!("读取额度跳变失败: {e}"),
+            Err(e) => log::warn!("读取额度历史失败: {e}"),
         }
     }
 
-    pub(super) fn refresh_quota(&self, db: &Db, id: u32, finished: i64) {
+    pub(super) fn refresh_quota(&self, db: &Db, id: u32) {
         for h in [5, 168] {
-            let late = lock(&self.estimates).get(&(id, h)).is_some_and(|v| finished <= v.0);
-            if late && let Err(e) = self.calculate(db, id, h) {
-                log::warn!("额度估算失败 {id}/{h}h: {e}");
+            let tier = lock(&self.estimates).get(&(id, h)).map(|v| v.tier.clone());
+            if let Some(tier) = tier {
+                self.calculate(db, id, h, tier, None);
             }
         }
     }
 
-    fn calculate(&self, db: &Db, id: u32, h: i64) -> Result<(), DbError> {
-        let jumps = db.rows("SELECT seen,reset,used,previous,delta FROM quota_jump
-            WHERE account=?1 AND hours=?2 ORDER BY seen", &[Int(id.into()), Int(h)],
-            |r| (r.int(0), r.int(1), r.int(2), r.int(3), r.int(4)))?;
-        let mut segments = Vec::new();
-        let mut anchor = None;
-        let (mut points, mut nano) = (0, 0.0);
-        for &(seen, reset, used, previous, delta) in &jumps {
-            if !(1..=10).contains(&delta) || used >= 1000 {
-                anchor = None;
-                continue;
+    fn calculate(&self, db: &Db, id: u32, h: i64, tier: String, reading: Option<Level>) {
+        match History::update(db, id, h, &tier, reading) {
+            Ok(history) => {
+                lock(&self.estimates).insert((id, h), history.total(tier));
             }
-            let start = anchor.map_or(previous, |(at, _, _)| at);
-            let mut rows = db.cached("SELECT sum(cost_nano), max(cost_state != 0 OR cost_nano IS NULL),
-                max(((id >> 10) + duration_ms) > ?4 AND cost_nano > 0 AND cost_state=0)
-                FROM request WHERE account_id=?1 AND ((id >> 10) + duration_ms) > ?2
-                AND ((id >> 10) + duration_ms) <= ?3")?;
-            rows.bind_all(&[Int(id.into()), Int(start), Int(seen), Int(previous)])?;
-            if !rows.step()? || rows.int(2) == 0 || rows.int(1) != 0 {
-                anchor = None;
-                continue;
+            Err(e) => log::warn!("额度估算失败 {id}/{h}h: {e}"),
+        }
+    }
+}
+
+impl History {
+    fn total(&self, tier: String) -> Total {
+        let (cost, rise) = self.segments.iter().fold((0.0, 0.0), |(c, d), &(_, fee, delta)| (c + fee, d + delta));
+        let value = if rise > 0.0 { self.lower.max(100.0 * cost / rise) } else { self.lower };
+        Total { tier, value, estimated: rise > 0.0, seen: self.levels.last().map_or(0, |v| v.last) }
+    }
+
+    fn update(db: &Db, id: u32, h: i64, tier: &str, reading: Option<Level>) -> Result<Self, Box<dyn std::error::Error>> {
+        let account = Int(id.into());
+        let old = db.rows("SELECT history FROM quota_history WHERE account=?1 AND hours=?2 AND tier=?3",
+            &[account, Int(h), Text(tier)], |r| r.text(0))?.pop();
+        let mut history: Self = old.as_deref().map(serde_json::from_str::<Self>).transpose()?.unwrap_or_default();
+        if let Some(next) = reading {
+            let levels = &mut history.levels;
+            if levels.last().is_some_and(|prev| next.first <= prev.last) {
+                return Ok(history);
             }
-            if let Some((at, end, last)) = anchor
-                && end == reset && at <= previous && last + delta == used
-            {
-                points += delta;
-                nano += rows.int(0) as f64;
-                if points >= POINTS * 10 {
-                    segments.push((nano / 1e9, points as f64 / 10.0));
-                    (points, nano) = (0, 0.0);
+            if let Some(prev) = levels.last_mut() && next.reset == prev.reset && next.used == prev.used {
+                if !prev.broken {
+                    prev.broken = db.int("SELECT NOT EXISTS (SELECT 1 FROM (SELECT cost_state,cost_nano FROM request INDEXED BY request_finished
+                        WHERE account_id=?1 AND ((id >> 10) + duration_ms)>?2
+                        AND ((id >> 10) + duration_ms)<=?3 LIMIT ?4) WHERE cost_state=0 AND cost_nano>0)",
+                        &[account, Int(prev.last), Int(next.last), Int(REQUESTS as i64)])? != 0;
                 }
+                prev.last = next.last;
             } else {
-                (points, nano) = (0, 0.0);
+                if levels.len() == LEVELS {
+                    levels.remove(0);
+                }
+                levels.push(next);
             }
-            anchor = Some((seen, reset, used));
         }
-        if let Some(last) = jumps.last() {
-            lock(&self.estimates).insert((id, h), (last.0, estimate(&segments)));
+        history.recompute(db, id)?;
+        let data = serde_json::to_string(&history)?;
+        if old.as_deref() != Some(data.as_str()) {
+            db.run("INSERT OR REPLACE INTO quota_history VALUES (?1,?2,?3,?4)",
+                &[account, Int(h), Text(tier), Text(&data)])?;
         }
+        Ok(history)
+    }
+
+    fn recompute(&mut self, db: &Db, id: u32) -> Result<(), super::sqlite::DbError> {
+        let levels = &self.levels;
+        let (Some(first), Some(last)) = (levels.first(), levels.last()) else { return Ok(()) };
+        let mut bills = db.rows("SELECT id >> 10, (id >> 10) + duration_ms, cost_nano,
+            cost_state != 0 OR cost_nano IS NULL FROM request INDEXED BY request_finished
+            WHERE account_id=?1 AND ((id >> 10) + duration_ms)>?2 AND ((id >> 10) + duration_ms)<=?3
+            ORDER BY ((id >> 10) + duration_ms) DESC LIMIT ?4",
+            &[Int(id.into()), Int(first.first), Int(last.last), Int(REQUESTS as i64 + 1)],
+            |r| (r.int(0), r.int(1), r.int(2) as f64 / 1e9, r.int(3) != 0))?;
+        let cutoff = if bills.len() > REQUESTS { bills.pop().map_or(0, |r| r.1) } else { 0 };
+        bills.reverse();
+        let mut safe = vec![0.0; levels.len()];
+        let (mut paid, mut settled) = (0, 0);
+        let mut anchor = false;
+        for (i, level) in levels.iter().enumerate() {
+            let mut cost = 0.0;
+            let mut valid = false;
+            let mut missing = false;
+            while paid < bills.len() && bills[paid].1 <= level.first {
+                let (_, end, fee, unknown) = bills[paid];
+                cost += fee;
+                missing |= unknown;
+                valid |= i > 0 && end > levels[i - 1].last && fee > 0.0;
+                paid += 1;
+            }
+            if i > 0 {
+                let prev = &levels[i - 1];
+                let delta = level.used - prev.used;
+                valid &= !missing && prev.first >= cutoff && level.reset == prev.reset
+                    && level.reset > level.first && delta > 0.0 && level.used < 100.0;
+                if missing && prev.first >= cutoff {
+                    self.segments.retain(|s| s.0 != level.first && levels.get(i + 1).is_none_or(|next| s.0 != next.first));
+                }
+                if valid && anchor && !prev.broken {
+                    self.segments.retain(|s| s.0 != level.first);
+                    self.segments.push((level.first, cost, delta));
+                }
+                anchor = valid;
+            }
+            if level.reset <= level.last || level.used >= 100.0 { continue; }
+            while settled < bills.len() && bills[settled].1 <= level.last - LAG_MS {
+                let (start, _, fee, unknown) = bills[settled];
+                if !unknown && let Some(k) = levels.partition_point(|l| l.first <= start).checked_sub(1) {
+                    safe[k] += fee;
+                }
+                settled += 1;
+            }
+            let mut sum = 0.0;
+            for j in (0..=i).rev() {
+                let earlier = &levels[j];
+                if earlier.reset != level.reset || (j < i && earlier.used > levels[j + 1].used) { break; }
+                sum += safe[j];
+                self.lower = self.lower.max(100.0 * WEIGHT * sum / (level.used - earlier.used + STEP));
+            }
+        }
+        self.segments.sort_unstable_by_key(|s| s.0);
+        self.segments.drain(..self.segments.len().saturating_sub(KEEP));
         Ok(())
     }
 }

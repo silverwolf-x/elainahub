@@ -215,7 +215,7 @@ impl Store {
         let shared = self.shared.clone();
         self.write(move |tx| {
             let account = tx.int("SELECT account_id FROM request WHERE id=?1", &[Value::Int(id as i64)])?;
-            shared.refresh_quota(tx, account as u32, (id >> 10) as i64);
+            shared.refresh_quota(tx, account as u32);
             Ok(())
         })?;
         let _ = self.shared.live.send(None);
