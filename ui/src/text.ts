@@ -35,6 +35,7 @@ export function cash(n: number) {
 const joined = (one: AmountParts) => one.sign + one.int + one.frac + one.unit;
 /** token 数：K、M、B，和表格里的数字同一种写法。 */
 export const tokens = (n: number, digits?: number) => joined(parts("tokens", n, digits));
+export const contextK = (n: number) => `${Math.round(n / 1000)}K`;
 
 export const price = (perMillion: number) => `$${perMillion.toFixed(2)}/M`;
 export const percent = (ratio: number, digits = 0) => `${(ratio * 100).toFixed(digits)}%`;

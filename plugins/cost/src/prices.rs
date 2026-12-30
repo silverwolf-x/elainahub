@@ -30,7 +30,7 @@ pub struct Terms {
     pub late: bool,
 }
 
-/// 先看生效时间，再看长上下文，再看档位，最后看低谷时段。O(档数)，档数至多十几。
+/// 先看生效时间，再看长上下文，再看档位，最后看空闲时段。O(档数)，档数至多十几。
 fn pick(rows: &[Row], Terms { tier, context, time_ms, .. }: Terms) -> Option<&Row> {
     // OpenAI 把 `priority` 改名叫 `fast`，新模型的响应里写 `fast`，价表还叫 `priority`。
     let renamed = tier == Tier::Fast && !rows.iter().any(|r| r.tier == Tier::Fast);

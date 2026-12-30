@@ -68,8 +68,21 @@ const Money = (props: { row: Row }) => {
     </If>
   </If>;
 };
-/** 费用不完整时，点击查看原因。 */
-const Partial = (props: { row: Row }) => <If when={props.row.cost_state === "partial"}><Tap label={t("requests.see_partial")} onPress={() => open(props.row.id, "cost")}><Icon name="warn" size="sm" tone="yellow" /></Tap></If>;
+function CostNotes(props: { row: Row; card?: boolean }) {
+  const partial = () => props.row.cost_state === "partial";
+  const detail = () => open(props.row.id, "cost");
+  return <If when={props.row.cost_peak || props.row.cost_over || partial()}>
+    <View class={`max-w-full min-w-0 flex-row items-center justify-end gap-1 ${props.card ? "flex-wrap" : "overflow-hidden"}`}>
+      <If when={props.row.cost_peak}>
+        <Tap label={t("requests.cost_peak")} onPress={detail}><Pill text={t("models.peak")} tone="yellow" /></Tap>
+      </If>
+      <If when={props.row.cost_over}>{(over) =>
+        <Tap label={t("requests.cost_over", { n: T.contextK(over()) })} onPress={detail}><Pill text={`>${T.contextK(over())}`} tone="yellow" /></Tap>
+      }</If>
+      <If when={partial()}><Tap label={t("requests.see_partial")} onPress={detail}><Icon name="warn" size="sm" tone="yellow" /></Tap></If>
+    </View>
+  </If>;
+}
 export const TaskQuery = (props: { row: Row }) => <If when={props.row.task_query}><Pill text={t("requests.task_query")} /></If>;
 const Subagent = () => <Pill text={t("requests.subagent")} tip={t("requests.subagent_request")} />;
 /** 上游回的是 JSON 时只拿里面的那句话；不是 JSON 或里面没有话，就是原文。 */
@@ -180,12 +193,12 @@ export const columns: Column<Row>[] = [
       <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
   session,
-  { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(95, 100); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(68, 73); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, get width() { return T.wide(141, 130); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
+  { key: "model", get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, get width() { return T.wide(109, 103); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => <ModelNotes row={row()} /> },
-  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, get width() { return T.wide(74, 72); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
+  { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, get width() { return T.wide(68, 66); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pill {...effortPill(sent())} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
   { key: "protocol", get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, width: 100, pills: (row) => [direct(row)],
@@ -209,12 +222,12 @@ export const columns: Column<Row>[] = [
     // 进行中的还没有用量，写收到了多少。
     cell: (row) => <If when={row().flying && row().bytes ? `${Math.ceil(row().bytes! / 1024)} KB` : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(size) => <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />}</If>,
     second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
-  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, get width() { return T.wide(70, 75); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: (row) => t(row.cost_state === "partial" ? "requests.see_partial" : "requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <Partial row={row()} /> },
-  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, width: 76, align: "end", sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
+  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, width: 148, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: (row) => t(row.cost_state === "partial" ? "requests.see_partial" : "requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <CostNotes row={row()} /> },
+  { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, width: 71, align: "end", sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
     // 流式的没等到首字就失败了、还在进行的，仍写“–”。
     cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={2} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label size="xs" tone="muted" text={t("ui.sync")} /></If>,
     second: (row) => <If when={row().class === "subagent" && !layout.isShown(session)}><Subagent /></If> },
-  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get width() { return T.wide(80, 86); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => row.flying || speedOf(row) != null ? t("requests.see_tries") : speedNote(row.gen_reason),
+  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get width() { return T.wide(72, 78); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => row.flying || speedOf(row) != null ? t("requests.see_tries") : speedNote(row.gen_reason),
     amount: { kind: "time", digits: 2, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];
@@ -223,7 +236,8 @@ export const columns: Column<Row>[] = [
 export function card(row: () => Row) {
   return (
     <View class="gap-1">
-      <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><TaskQuery row={row()} /><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Partial row={row()} /><Money row={row()} /></View>
+      <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><TaskQuery row={row()} /><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Money row={row()} /></View>
+      <CostNotes row={row()} card />
       <If when={guardSignals().has(row().id) || tierOf(row()) || reported(row()) || row().error}><ModelNotes row={row()} card /></If>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={2} value={row().duration_ms} /></View>
       <If when={converted(row())}><View class="flex-row items-center gap-1"><Pill {...direct(row())} /><ProtocolConversion row={row()} /></View></If>
