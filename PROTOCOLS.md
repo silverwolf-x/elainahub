@@ -90,7 +90,7 @@
 |---|---|---|---|
 | 事件顺序 | 按客户端格式重新发事件，内容块一个接一个，不交错 | 已实测（假上游） | flow.rs Flow；#144 |
 | 保活 | 转换中的流 30 秒没字时发一次。Claude 发 ping，Responses 发 keepalive 事件，其余发注释行 | 已实测（假上游） | #148，src/forward/relay.rs Relay::wait |
-| 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。无排队总期限，首字和空闲超时按各自阶段生效。账号排队已提交时不再另计 60 秒。启用提示词规则的生成请求及可能带私有元数据的请求先等选路，再裁决是否发送 | 部分实测 | #156、#163，forward/proxy.rs hold、relay.rs Relay::wait。新增裁决条件只读过代码 |
+| 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。无排队总期限，首字和空闲超时按各自阶段生效。账号排队已提交时不再另计 60 秒。启用提示词规则的生成请求先裁决，通过后照常处理上游排队 | 部分实测 | #156、#163，forward/proxy.rs hold、relay.rs Relay::wait。提示词裁决顺序只读过代码 |
 | 长时间无数据 | 超过渠道的流超时（默认 180 秒）就断开并报错 | 只读过代码 | src/forward/relay.rs |
 | 中途断流 | 用客户端格式的错误事件收尾，不补假的结束。已转发上游错误事件后关机或断开，按原错误记为未完成，不再补第二个错误 | 部分实测 | 压测 911717f 直通和转换各 20 次都收到错误事件。关机和断开时的错误优先级只读过代码，forward/relay.rs failed_inside、interrupt、drop |
 | 上游头的传输记录 | 拟发送头独立记录。有 HTTP 响应才确认 HTTP 请求头已发送。WS 有握手响应才记录握手两端的头。复用只发帧时显示本轮无握手。流内事件和提前回包各自显示 | 只读过代码 | `forward/proxy.rs`、`forward/ws.rs`、`store/query.rs` |
@@ -267,7 +267,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
 | 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，纯冷却最多等 60 秒。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
 | 账号限额查询 | 全局最多 4 个。定时任务跳过已排队或正在查询的账号，同一账号等待期间查到的结果直接复用。更换凭据后旧查询不能覆盖新状态和横幅 | 只读过代码 | src/accounts/mod.rs usage_due、limits、checked，src/tasks.rs watch_usage |
-| 账号排队保活 | 流式 HTTP 等账号累计满 60 秒提交 200 和 SSE 头，立即保活，随后每 30 秒一次。保留原排位，交付内容前仍可换账号。之后不能补回上游请求编号、限额等响应头，失败发流内错误。非流式、上下文压缩、WebSocket、Gemini 未指定 alt=sse 和等待正文额度时不保活。提前提交后不向 SSE 拼接压缩正文或普通 JSON | 部分实测 | #163，b7c9c54 假上游实测 Messages 在 60.011、90.010 秒收到 ping，非 Codex Responses 在 60.009、90.008 秒收到注释。两者和 Messages 转 Responses 都只有一个开头。上游 500 发流内错误并记失败，排队断开未到上游。Gemini 和非 SSE 处理只读过代码，forward/proxy.rs queued、receive、hold，server.rs Body::Waiting，forward/relay.rs ping |
+| 账号排队保活 | 流式 HTTP 等账号累计满 60 秒提交 200 和 SSE 头，立即保活，随后每 30 秒一次。保留原排位，交付内容前仍可换账号。带元数据的请求同样计时，排队前发现外层正文无法解析时回 400，提交后失败发流内错误。启用正文规则的生成请求先裁决，等账号时不保活。非流式、上下文压缩、WebSocket、Gemini 未指定 alt=sse 和等待正文额度时也不保活。提前提交后无法补响应头，流内只发送 SSE | 部分实测 | #163，b7c9c54 假上游实测 Messages 在 60.011、90.010 秒收到 ping，非 Codex Responses 在 60.009、90.008 秒收到注释。两者和 Messages 转 Responses 都只有一个开头。上游 500 发流内错误并记失败，排队断开未到上游。元数据、提示词规则、Gemini 和非 SSE 路径只读过代码，forward/proxy.rs forward、queued、receive、hold，server.rs Body::Waiting，forward/relay.rs ping |
 | 连上游 | 按代理和访问权限分池，按目标去重预热；HTTP/1 每主机空闲位从 16 增至 64，覆盖 50 并发，跟随 AxonHub 在 90 秒回收。按物理连接识别复用，结束后限量读尾部，减少新建 TCP 和临时端口耗尽 | 部分实测 | #157，lib.rs warm、forward/upstream.rs pooled、pick、reused。5503 次请求的业务 TCP 从 129 条降至 50 条；第 7 节两版日志中上游 10048 从 433 次降至 0 次，未单独验证各措施的贡献。对照 AxonHub llm/httpclient/client.go:76 |
 | 重试和冷却 | 默认试完候选，可设尝试次数。按规则读取 Retry-After 并冷却出错目标，健康候选可立即接手，避免统一等待。结果未知时的重放见第 5 节，上游排队保活见第 4 节 | 只读过代码 | #156、#157，forward/proxy.rs run、hold、routing/rules.rs retry_after。对照 sub2api backend/internal/service/gateway_forward.go:87 的指数退避 |
 | 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |

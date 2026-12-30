@@ -179,7 +179,6 @@ pub(crate) async fn forward(
     clock.resume();
     let upload = Arc::new(upload);
     log.upload = Some(upload.clone());
-    log.private_body = upload.scan.codex_metadata();
     if let Err(unread) = received {
         return cut_short(log, unread);
     }
@@ -239,12 +238,21 @@ pub(crate) async fn forward(
     let mut queue = Queue::default();
     if req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
         && !(generates && plugins.body_enabled())
-        && !upload.scan.codex_metadata()
-        && !upload.scan.billing_candidate()
-        && !(protocol == Protocol::Messages && upload.scan.messages_user())
         && !req.headers.contains_key(hyper::header::UPGRADE)
         && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"))
     {
+        let field = if upload.scan.codex_metadata() {
+            Some("client_metadata")
+        } else if protocol == Protocol::Messages && (upload.scan.billing_candidate() || upload.scan.messages_user()) {
+            Some("system/metadata")
+        } else {
+            None
+        };
+        if let Some(field) = field
+            && let Err(message) = apart(upload.size() as usize, || privacy::read_body(&upload.whole(), field).map(|_| ()))
+        {
+            return reject(log, StatusCode::BAD_REQUEST, message);
+        }
         queue.commit_after = Some(QUEUE_COMMIT);
     }
     let flow = Flow {
@@ -723,7 +731,7 @@ impl Flow {
             match apart(self.upload.size() as usize, || self.edit_body(&channel, target, &model_sent)) {
                 Ok(edited) => edited,
                 Err((status, message)) => {
-                    self.log.private_body = true;
+                    self.log.skip_request_body = true;
                     self.log.end(outcome::ERROR, 1);
                     return Step::Reject(status, message);
                 }
@@ -739,12 +747,10 @@ impl Flow {
             match apart(input.len(), || privacy.body(input, &mut self.private)) {
                 Ok(Some((body, fields))) => {
                     self.log.this().losses.extend(fields.into_iter().map(Box::<str>::from));
-                    self.log.private_body = true;
                     Some(body)
                 }
                 Ok(None) => edited,
                 Err(message) => {
-                    self.log.private_body = true;
                     self.log.end(outcome::ERROR, 1);
                     return Step::Reject(StatusCode::BAD_REQUEST, message);
                 }
@@ -1103,7 +1109,7 @@ impl Flow {
                 .with("status", status);
                 return self.fail(seen, None, message).await;
             }
-            let message = told(&body, Said::new("attempt.status").with("status", status), self.log.private_body);
+            let message = told(&body, Said::new("attempt.status").with("status", status), self.log.prompt_rules_hit());
             return self.fail(seen, Some(answer), message).await;
         }
 
@@ -1174,7 +1180,7 @@ impl Flow {
                 let headers = answer.head.headers.clone();
                 let op = self.log.record().req.operation;
                 let status = rules::normalize(&error);
-                let message = told(&error, Said::new("attempt.stream_error"));
+                let message = told(&error, Said::new("attempt.stream_error"), self.log.prompt_rules_hit());
                 if self.rewritten || self.collect {
                     // 客户端等的是一段 JSON，不能给它事件流。
                     let body = serde_json::json!({"error": {"message": message.text(&self.log.language())}}).to_string();
@@ -1595,7 +1601,6 @@ impl Flow {
         let edit = &self.edited.as_ref().expect("edit computed for this attempt").edit;
         let seq = self.log.this().seq;
         self.log.record().body_rules.extend(edit.rules.iter().cloned().map(|name| (seq, name)));
-        self.log.private_body |= !edit.rules.is_empty();
         if let Some(why) = &edit.denied {
             return Err((StatusCode::FORBIDDEN, why.clone()));
         }
@@ -1717,15 +1722,11 @@ impl Flow {
         }
         match privacy::project_body(raw) {
             Ok(Some((body, loss))) => {
-                self.log.private_body = true;
                 self.log.this().losses.push(loss.into());
                 Ok(Some(body))
             }
             Ok(None) => Ok(None),
-            Err(message) => {
-                self.log.private_body = true;
-                Err(Unsendable::PrivateMetadata(message))
-            }
+            Err(message) => Err(Unsendable::PrivateMetadata(message)),
         }
     }
 
@@ -1800,7 +1801,7 @@ impl Flow {
         let failed = outcome == outcome::ERROR;
         if self.log.early && failed {
             let status = answer.head.status;
-            let reason = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()), self.log.private_body);
+            let reason = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()), self.log.prompt_rules_hit());
             self.log.record().error_body = answer.error;
             return reject(self.log, status, reason);
         }
@@ -1810,7 +1811,7 @@ impl Flow {
                 true => StatusCode::from_u16(rules::normalize(&answer.error)).unwrap_or(StatusCode::BAD_GATEWAY),
                 false => answer.head.status,
             };
-            let message = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()), self.log.private_body);
+            let message = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()), self.log.prompt_rules_hit());
             // 客户端靠错误码决定压缩还是重试。时间和空间 O(错误正文)，上限 MAX_ERROR_BODY。
             // 不是 JSON 的正文没有错误码，原文仍记在请求记录里。
             let code = serde_json::from_slice::<serde_json::Value>(&answer.error).ok().and_then(|body| {

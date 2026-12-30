@@ -158,7 +158,7 @@ pub(super) fn may_have_client_metadata(raw: &[u8]) -> bool {
 }
 
 pub(super) fn project_body(raw: &[u8]) -> Result<Option<(Bytes, &'static str)>, Said> {
-    let value: &RawValue = serde_json::from_slice(raw).map_err(|_| bad(CLIENT_METADATA))?;
+    let value = read_body(raw, CLIENT_METADATA)?;
     let mut loss = "client_metadata.invalid";
     let edit = rewrite_member(value.get().as_bytes(), CLIENT_METADATA, |metadata| {
         match client_metadata(metadata) {
@@ -173,6 +173,10 @@ pub(super) fn project_body(raw: &[u8]) -> Result<Option<(Bytes, &'static str)>, 
         log::debug!("丢弃无效的 {CLIENT_METADATA}");
     }
     Ok(edit.map(|body| (body.into(), loss)))
+}
+
+pub(super) fn read_body<'a>(raw: &'a [u8], field: &str) -> Result<&'a RawValue, Said> {
+    serde_json::from_slice(raw).map_err(|_| bad(field))
 }
 
 fn bad(field: &str) -> Said {

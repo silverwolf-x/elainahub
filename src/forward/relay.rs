@@ -77,7 +77,7 @@ pub(crate) struct Log {
     committed: bool,
     /// 已发送网关排队响应头，但上游内容仍未交付，允许换候选。
     pub(crate) early: bool,
-    pub(crate) private_body: bool,
+    pub(crate) skip_request_body: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -89,7 +89,7 @@ impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
         let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
-        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, private_body: false, guesses: 0 }
+        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, skip_request_body: false, guesses: 0 }
     }
 
     pub(crate) fn record(&mut self) -> &mut RequestRecord {
@@ -156,11 +156,16 @@ impl Log {
         self.record.as_deref()?.req.facts.compact
     }
 
+    pub(crate) fn prompt_rules_hit(&self) -> bool {
+        self.record.as_deref().is_some_and(|record| !record.body_rules.is_empty())
+    }
+
     /// 提交前就失败时，把请求正文留给要它的插件。
     pub(crate) fn keep_request(&mut self) {
         if let Some(upload) = &self.upload
             && let Some(record) = &mut self.record
-            && !self.private_body
+            && !self.skip_request_body
+            && record.body_rules.is_empty()
             && !upload.scan.codex_metadata()
             && !upload.scan.billing_candidate()
             && !(record.req.protocol == Protocol::Messages && upload.scan.messages_user())
@@ -292,7 +297,7 @@ impl Drop for Log {
         self.app.flights.end(self.flight.id);
         let Some(mut record) = self.record.take() else { return };
         record.duration_ms = millis(self.start);
-        if self.private_body && !record.error_body.is_empty() {
+        if !record.body_rules.is_empty() && !record.error_body.is_empty() {
             record.error_body = Bytes::new();
             record.error.get_or_insert_with(|| Said::new("attempt.private_error"));
         }
