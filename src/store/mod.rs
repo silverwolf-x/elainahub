@@ -107,6 +107,16 @@ impl Hour {
 }
 
 type Hours = HashMap<HourKey, Hour>;
+type LostHours = HashMap<(HourKey, u8), Hour>;
+
+fn lost_operation(op: u8, billed: bool) -> u8 {
+    use elaina_plugin::operation;
+    match op {
+        operation::ALPHA_SEARCH if billed => operation::ALPHA_SEARCH,
+        operation::ALPHA_SEARCH | operation::MODERATION => operation::MODERATION,
+        _ => operation::GENERATE,
+    }
+}
 
 pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
     all.input = all.input.saturating_add(u.input);
@@ -184,7 +194,7 @@ struct Queue {
     body_at: usize,
     header_at: usize,
     /// 丢了明细的请求只剩用量。
-    lost: Hours,
+    lost: LostHours,
     lost_plugins: Option<Arc<Plugins>>,
     health: HashMap<(String, String), HealthRow>,
     jobs: VecDeque<Job>,
@@ -243,7 +253,8 @@ impl Queue {
             protocol: r.req.protocol,
         };
         let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), usage, ..Hour::default() };
-        self.lost.entry(key).or_default().add(&one);
+        let billed = last.is_some_and(|t| elaina_plugin::search_billed(t.status, t.rule, r.outcome));
+        self.lost.entry((key, lost_operation(r.req.operation, billed))).or_default().add(&one);
         self.lost_plugins = Some(r.plugins.clone());
     }
 

@@ -32,11 +32,11 @@
 | 接口 | 转发约定 | 状态 |
 |---|---|---|
 | `/v1/completions` | 保留 `prompt`、`suffix`、流事件和用量。流的内容从 `choices[].text` 识别 | 源码核对 |
-| `/v1/moderations` | 保留输入和输出数组顺序。缺省模型为 `omni-moderation-latest` | 源码核对 |
+| `/v1/moderations` | 保留输入和输出数组顺序。缺省模型为 `omni-moderation-latest`。不计 Token 费用 | 源码核对 |
 | `/v1/rerank`、`/jina/v1/rerank` | 共用选路，保留文档和结果下标 | 源码核对 |
-| `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code` | 源码核对 |
+| `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code`。成功按次计费，失败免费。单价取费用插件的 `alpha_search_prices`，缺价记未定价 | 源码核对 |
 | `/v1/decisions` | 要求 `input` 和非空 `questions` 数组，拒绝 `stream: true` | 源码核对 |
-| `/v1/systemone`、`/typesafe/v1/systemone` | 要求 `state` 和非空 `questions` 对象，保留答案的键 | 源码核对 |
+| `/v1/systemone`、`/typesafe/v1/systemone` | JSON 请求使用 `state` 和非空 `questions` 对象。可在请求体或 URL 查询参数中指定模型，两处同时指定时须一致。保留答案的键 | 源码核对 |
 | `/v1/audio/speech` | 按块读写音频，保留内容类型。SSE 识别 `speech.audio.done` | 源码核对 |
 | `/v1/images/edits` | 保留图片和蒙版的原始字节，识别 `image_edit.completed`。带 `previous_request_id` 的续接拒绝 | 源码核对 |
 | `/v1/audio/transcriptions`、`/v1/audio/translations` | 按内容类型返回 JSON、纯文本、字幕或原生 SSE。转写 SSE 识别 `transcript.text.done` | 源码核对 |

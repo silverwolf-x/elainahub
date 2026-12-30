@@ -621,6 +621,9 @@ impl Found {
 
     /// 流里的用量是累计的。
     fn count(&mut self, u: &Tokens) {
+        if u.kind.as_deref() == Some("duration") {
+            return;
+        }
         let (usage, read, reasoning) = counted(u);
         self.merge(usage, read, reasoning);
         let is_compaction = |round: &Tokens| round.kind.as_deref() == Some("compaction");

@@ -682,7 +682,7 @@ pub(super) fn put_finding(tx: &Tx<'_>, f: &Finding) -> Result<(), DbError> {
 /// 丢了明细的用量、要存的冷却，跟着下一个事务写。
 #[derive(Default)]
 struct Extra {
-    lost: Hours,
+    lost: super::LostHours,
     plugins: Option<Arc<Plugins>>,
     health: HashMap<(String, String), HealthRow>,
 }
@@ -698,7 +698,9 @@ fn cost_of(tx: &Tx<'_>, p: &Parsed, made: bool) -> Result<Cost, DbError> {
     if !p.plugins.prices_wanted() {
         return Ok(Cost::default());
     }
-    cost::settled(tx, p.id as i64, owed::billed(p).next().is_some(), made)
+    let billed = owed::billed(p).next().is_some()
+        || p.detail_lost > 0 && p.operation == elaina_plugin::operation::ALPHA_SEARCH;
+    cost::settled(tx, p.id as i64, billed, made)
 }
 
 /// 一个事务：插件的行、记录、小时汇总、冷却。时间 O(记录数 × 尝试数 × 头数)。
@@ -742,8 +744,9 @@ fn save(
         }
     }
     if let Some(plugins) = &extra.plugins {
-        for (key, hour) in &extra.lost {
-            let lost = lost_record(key, hour, next_id(), plugins);
+        for ((key, operation), hour) in &extra.lost {
+            let mut lost = lost_record(key, hour, next_id(), plugins);
+            lost.operation = *operation;
             let done = plugins.record(&lost, tx);
             errors.extend(done.errors);
             alive()?;
@@ -1103,7 +1106,8 @@ impl Writer {
                     self.shared.details_lost.fetch_add(1, Relaxed);
                     self.shared.note(Said::new("error.db.one").with("detail", e.to_string()));
                     let (key, hour) = hour_of(&p);
-                    self.extra.lost.entry(key).or_default().add(&hour);
+                    let operation = super::lost_operation(p.operation, owed::billed(&p).next().is_some());
+                    self.extra.lost.entry((key, operation)).or_default().add(&hour);
                     self.extra.plugins = Some(p.plugins.clone());
                 }
             }
@@ -1223,7 +1227,7 @@ impl Writer {
 
     fn leave(&mut self) {
         let queue = lock(&self.shared.queue);
-        let folded = |hours: &Hours| hours.values().map(|h| h.n).sum::<u64>();
+        let folded = |hours: &super::LostHours| hours.values().map(|h| h.n).sum::<u64>();
         let left = (self.batch.len() + queue.items.len()) as u64 + folded(&self.extra.lost) + folded(&queue.lost);
         let file = self.shared.dir.join(UNSAVED);
         // 改不掉也不用报：文件里还是 `RUNNING`，下次启动会说出来。

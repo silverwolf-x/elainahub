@@ -32,7 +32,7 @@ use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
 use crate::forward::upload::{SendBody, Unread, Upload};
 use crate::forward::upstream::{HttpClient, explain, first_proxy, unwritten};
-use crate::forward::native::Api;
+use crate::forward::native::{Api, SearchReply};
 use crate::forward::{compact, ws};
 use crate::plugins::Opening;
 use crate::routing::route::{CLOSED, Pick, Queue, Route, Tried, bare};
@@ -113,7 +113,11 @@ impl Clock {
 }
 
 pub(crate) fn operation(path: &str) -> u8 {
-    if path.ends_with("/count_tokens") || path.ends_with(":countTokens") {
+    if path == "/alpha/search" {
+        operation::ALPHA_SEARCH
+    } else if path == "/moderations" {
+        operation::MODERATION
+    } else if path.ends_with("/count_tokens") || path.ends_with(":countTokens") {
         operation::COUNT_TOKENS
     } else if path.ends_with("/compact") {
         operation::COMPACT
@@ -197,33 +201,36 @@ pub(crate) async fn forward(
         return cut_short(log, unread);
     }
 
-    if api == Some(Api::ImageEdit) && upload.form.is_none()
-        && apart(upload.size() as usize, || scan::member(&upload.whole(), "previous_request_id").is_some())
+    if let Some(api @ (Api::Decisions | Api::SystemOne | Api::ImageEdit)) = api
+        && upload.form.is_none()
     {
-        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.image_edit_continuation"));
-    }
-    if let Some(api @ (Api::Decisions | Api::SystemOne)) = api {
         let result = apart(upload.size() as usize, || api.validate(&upload.whole()));
         if let Err(key) = result {
             return reject(log, StatusCode::BAD_REQUEST, Said::new(key));
         }
     }
-    if matches!(api, Some(Api::Moderation | Api::Rerank | Api::AlphaSearch)) && upload.scan.stream() {
+    if api.is_some_and(Api::nonstream) && upload.scan.stream() {
         return reject(log, StatusCode::BAD_REQUEST, Said::new("error.native_stream"));
     }
     let found = match &in_path {
         Some(range) => log.record().req.path.get(range.clone()).map(|name| (name.to_owned(), range.clone())),
         None => upload.form.as_ref().map(|form| &form.model).or_else(|| upload.scan.model()).cloned(),
     };
+    if api == Some(Api::AudioTranslation) && upload.form.as_ref().is_some_and(|form| form.stream) {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.native_stream"));
+    }
     let found = if api == Some(Api::Moderation) && found.is_none() {
+        #[derive(serde::Deserialize)]
+        struct Moderation<'a> {
+            #[serde(borrow)]
+            input: &'a serde_json::value::RawValue,
+        }
         let body = upload.whole();
-        let Some(object) = body.trim_ascii_start().strip_prefix(b"{") else {
-            return reject(log, StatusCode::BAD_REQUEST, Said::new("error.native_json"));
-        };
-        if scan::member(&body, "input").is_none() {
+        let input = apart(body.len(), || serde_json::from_slice::<Moderation<'_>>(&body));
+        if !body.trim_ascii_start().starts_with(b"{") || !input.is_ok_and(|request| request.input.get() != "null") {
             return reject(log, StatusCode::BAD_REQUEST, Said::new("error.moderation_input"));
         }
-        let insert = body.len() - object.len();
+        let insert = body.len() - body.trim_ascii_start().len() + 1;
         Some(("omni-moderation-latest".into(), insert..insert))
     } else {
         found
@@ -231,12 +238,26 @@ pub(crate) async fn forward(
     if api.is_some() && found.as_ref().is_some_and(|(name, _)| name.trim().is_empty()) {
         return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field"));
     }
+    let query_model = if api == Some(Api::SystemOne) {
+        match crate::forward::native::systemone_model(&query) {
+            Ok(model) => model,
+            Err(key) => return reject(log, StatusCode::BAD_REQUEST, Said::new(key)),
+        }
+    } else {
+        None
+    };
+    if let (Some((body, _)), Some((query, _))) = (&found, &query_model)
+        && body != query
+    {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.systemone_model"));
+    }
+    let model = found.as_ref().or(query_model.as_ref());
     let req = &mut log.record().req;
     note(req, &upload, app);
     if api.is_some() {
         req.facts.compact = None;
     }
-    let allowed = match &found {
+    let allowed = match model {
         Some((name, _)) => {
             req.model.clone_from(name);
             client.allows(name)
@@ -245,13 +266,13 @@ pub(crate) async fn forward(
     };
     log.named();
     if !allowed {
-        let message = match found {
+        let message = match model {
             Some((name, _)) => Said::new("error.model_denied").with("model", name),
             None => Said::new("error.model_unnamed"),
         };
         return reject(log, StatusCode::FORBIDDEN, message);
     }
-    let offers = |name: &str| found.is_none() || snapshot.routes.find(protocol, name).is_some();
+    let offers = |name: &str| model.is_none() || snapshot.routes.find(protocol, name).is_some();
     if let Some(reply) = plugins.request(&mut log.record().req, &offers) {
         let response = crate::server::plugin_reply(reply);
         let status = response.status();
@@ -264,7 +285,7 @@ pub(crate) async fn forward(
 
     let req = &log.record().req;
     let subpath = req.path.trim_start_matches('/').contains('/') && protocol != Protocol::Chat;
-    let route = match &found {
+    let route = match model {
         Some(_) => snapshot.routes.find(protocol, &req.model),
         None if subpath || method != Method::POST => snapshot.routes.any(protocol),
         None => return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field")),
@@ -297,6 +318,7 @@ pub(crate) async fn forward(
         protocol,
         method,
         query,
+        query_model,
         login,
         found,
         generates,
@@ -525,6 +547,7 @@ struct Flow {
     protocol: Protocol,
     method: Method,
     query: String,
+    query_model: Option<(String, Range<usize>)>,
     login: Login,
     /// 客户端写的模型名，和它在正文（Gemini 是路径）里的位置。
     found: Option<(String, Range<usize>)>,
@@ -749,7 +772,14 @@ impl Flow {
         };
         if target == self.protocol && !self.query.is_empty() {
             path.push('?');
-            path.push_str(&self.query);
+            if let Some((_, range)) = self.query_model.as_ref().filter(|(name, _)| *name != model_sent) {
+                use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+                path.push_str(&self.query[..range.start]);
+                path.extend(utf8_percent_encode(&model_sent, NON_ALPHANUMERIC));
+                path.push_str(&self.query[range.end..]);
+            } else {
+                path.push_str(&self.query);
+            }
         }
 
         let app = &self.engine.app;
@@ -1159,7 +1189,8 @@ impl Flow {
         if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
-                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect => Held::Commit,
+                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect
+                    && self.api != Some(Api::AlphaSearch) => Held::Commit,
                 _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed")),
             };
         }
@@ -1171,6 +1202,9 @@ impl Flow {
             return Held::Commit;
         }
         if event_stream {
+            if self.api.is_some_and(Api::nonstream) {
+                return Held::Lost(Lost::Undecodable, Said::new("error.native_reply_stream"));
+            }
             self.open_stream(answer, target);
         }
         // 要了整段回复、上游却给流：转换插件是攒到最后才写的，同样要收完。
@@ -1280,6 +1314,9 @@ impl Flow {
                 answer.ready.push_back(chunk);
             }
             if total > MAX_WHOLE && matches!(answer.pipe, Pipe::Direct) && !self.rewritten && !self.collect {
+                if self.api == Some(Api::AlphaSearch) {
+                    return Held::Lost(Lost::Undecodable, Said::new("error.alpha_search_reply"));
+                }
                 if !answer.sse {
                     self.engine.app.notices.raise("warn", "usage_unknown", Said::new("notice.usage_unknown"));
                 }
@@ -1332,7 +1369,32 @@ impl Flow {
         let (events, partial) = tap::keep_body(&mut answer.ready);
         let body = events.first().cloned().unwrap_or_default();
         self.log.keep((events, partial));
+        if self.api == Some(Api::AlphaSearch) {
+            let full = if partial {
+                Bytes::from(answer.ready.make_contiguous().concat())
+            } else {
+                body
+            };
+            let reply = apart(full.len(), || SearchReply::read(&full));
+            return match reply {
+                Ok(SearchReply { error: None }) => Held::Good,
+                Ok(SearchReply { error: Some(_) }) => {
+                    self.log.this().ttft_ms = None;
+                    Held::Failed(full)
+                }
+                Err(key) => {
+                    self.log.this().ttft_ms = None;
+                    Held::Lost(Lost::Undecodable, Said::new(key))
+                }
+            };
+        }
         let remote = self.log.compacts() == Some(CompactKind::Remote);
+        if !partial && self.api.is_some()
+            && scan::member(&body, "error").is_some_and(|value| value.starts_with(b"{") || value.starts_with(b"\""))
+        {
+            self.log.this().ttft_ms = None;
+            return Held::Failed(body);
+        }
         if partial || !self.generates && !remote || remote && tap::compacted_body(&body) {
             return Held::Good;
         }
