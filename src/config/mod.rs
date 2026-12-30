@@ -20,7 +20,9 @@ use crate::now_ms;
 use crate::said::Said;
 use crate::secrets::hex;
 use crate::store::redact::HeaderRules;
-use crate::types::{AccountConfig, AccountKind, Discovery, HiddenCheck, StorageConfig, Strategy};
+use crate::types::{
+    AccountConfig, AccountKind, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy, WebSearchModels, WebSearchSupport,
+};
 
 /// 一个渠道的发现缓存。
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -173,11 +175,40 @@ pub struct Channel {
     pub wallet: Option<u32>,
     /// 生效的端点和模型：发现结果是缓存，存在 `discovery.json`；配置里手写的 `endpoints` 和 `models` 盖过它。
     pub discovery: Discovery,
+    pub web_search: BTreeMap<Protocol, WebSearchModels>,
     /// 隐藏提示词的检测记录。
     pub hidden: Vec<HiddenCheck>,
 }
 
 impl Channel {
+    pub(crate) fn web_search(
+        &self, protocol: Protocol, prefix: &str, model: &str, kind: AccountKind,
+    ) -> Option<WebSearchSupport> {
+        let lookup = |entry: &WebSearchModels| {
+            if entry.prefix == prefix { entry.models.get(model).copied() } else { None }
+        };
+        let configured = self.web_search.get(&protocol).and_then(lookup);
+        let advertised = if protocol == Protocol::Messages && kind == AccountKind::ApiKey {
+            self.discovery.messages_web_search.as_ref().and_then(lookup)
+        } else {
+            None
+        };
+        let (supported, source) = match (configured, advertised) {
+            (Some(false), _) => (false, "config"),
+            (_, Some(false)) => (false, "models"),
+            (Some(true), _) => (true, "config"),
+            (_, Some(true)) => (true, "models"),
+            _ => return None,
+        };
+        let max_uses = match protocol {
+            Protocol::Messages => true,
+            Protocol::Responses => kind == AccountKind::ApiKey
+                && crate::channels::discover::preset("openai").is_some_and(|p| prefix == p.prefix(protocol)),
+            _ => false,
+        };
+        Some(WebSearchSupport { supported, source, max_uses })
+    }
+
     pub(crate) fn has_api_key(&self) -> bool {
         self.accounts.iter().any(|a| a.kind == AccountKind::ApiKey)
     }

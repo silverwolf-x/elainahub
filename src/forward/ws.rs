@@ -94,11 +94,17 @@ pub(crate) fn falls_back(status: StatusCode) -> bool {
 }
 
 /// 经现有的连接器握手，代理、TLS、地址检查和 HTTP 相同。`request` 带空请求体和上游要的头。
-pub(crate) async fn open(client: &HttpClient, mut request: Request<SendBody>) -> Result<(HeaderMap, TokioIo<Upgraded>), Unopened> {
+pub(crate) async fn open(
+    client: &HttpClient,
+    mut request: Request<SendBody>,
+    trace: &mut Option<(HeaderMap, HeaderMap)>,
+) -> Result<(HeaderMap, TokioIo<Upgraded>), Unopened> {
     *request.method_mut() = Method::GET;
     let key = handshake(request.headers_mut()).map_err(Unopened::Upgrade)?;
+    let sent = request.headers().clone();
     let upgrade = async {
         let mut response = client.request(request).await.map_err(Unopened::Transport)?;
+        *trace = Some((sent, response.headers().clone()));
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(Unopened::Refused(Box::new(response)));
         }

@@ -157,6 +157,7 @@ fn restore(id: i64, owed: &Owed, plugins: &Arc<Plugins>) -> Parsed {
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
         stream_headers: HeaderList::new(),
+        header_trace: None,
         turnstate_removed: false,
         losses: Vec::new(),
     });

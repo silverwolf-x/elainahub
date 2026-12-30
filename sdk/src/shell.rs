@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
 use crate::{
-    ABI, AttemptView, ConvertView, HeadView, Host, MANIFEST_MAGIC, Out, PickView, Plugin, RecordView,
+    ABI, AttemptView, BodyState, BodyView, ConvertView, HeadView, Host, MANIFEST_MAGIC, Out, PickView, Plugin, RecordView,
     RequestView, Str, TaskView, This, VTable, hook, op, status,
 };
 
@@ -123,6 +123,24 @@ hooks! {
     task: TaskView => |plugin, view, out| plugin.task(view, out).map(|()| status::OK);
 }
 
+extern "C" fn body<P: Plugin>(
+    this: This, view: *const BodyView<'_>, saved: *mut *mut c_void, out: *const Out,
+) -> u8 {
+    let (plugin, view, saved, out) = unsafe { (&*this.cast::<P>(), &*view, &mut *saved, &*out) };
+    let mut fresh = None;
+    let state = unsafe { (*saved).cast::<BodyState>().as_mut() }.unwrap_or(&mut fresh);
+    let code = finish(out, guard(|| plugin.body(view, state, out).map(|()| status::OK)));
+    if (*saved).is_null() && fresh.is_some() {
+        *saved = Box::into_raw(Box::new(fresh)).cast();
+    }
+    code
+}
+
+extern "C" fn body_close(state: *mut c_void) -> u8 {
+    let state = unsafe { Box::from_raw(state.cast::<BodyState>()) };
+    guard(move || drop(state)).map_or(status::PANICKED, |()| status::OK)
+}
+
 extern "C" fn convert_open<P: Plugin>(this: This, view: *const ConvertView<'_>, out: *const Out) -> *mut c_void {
     let (plugin, view, out) = unsafe { (&*this.cast::<P>(), &*view, &*out) };
     match guard(|| plugin.convert_open(view, out)) {
@@ -184,6 +202,8 @@ pub const fn vtable<P: Plugin>() -> VTable {
         request: if on::<P>(hook::REQUEST) { Some(request::<P>) } else { None },
         pick: if on::<P>(hook::PICK) { Some(pick::<P>) } else { None },
         outbound: if on::<P>(hook::OUTBOUND) { Some(outbound::<P>) } else { None },
+        body: if on::<P>(hook::BODY) { Some(body::<P>) } else { None },
+        body_close: if on::<P>(hook::BODY) { Some(body_close) } else { None },
         head: if on::<P>(hook::HEAD) { Some(head::<P>) } else { None },
         record: if on::<P>(hook::RECORD) { Some(record::<P>) } else { None },
         task: if on::<P>(hook::TASK) { Some(task::<P>) } else { None },

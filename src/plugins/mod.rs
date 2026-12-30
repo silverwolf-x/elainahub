@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
-use elaina_plugin::{Str, hook, status};
+use elaina_plugin::{BodyView, RuleHit, Str, hook, status};
 use hyper::Uri;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,7 @@ pub const PIN: &str = "sha256";
 
 /// 管价格的插件。
 pub(crate) const PRICES: &str = "cost";
+const PROMPT_RULES: &str = "prompt-rules";
 
 /// 事件列表的长度。
 const EVENTS: usize = 200;
@@ -148,7 +149,34 @@ pub struct PluginError {
     pub reason: String,
 }
 
-/// 各插件记完一个请求的结果。
+#[derive(Default)]
+pub(crate) struct BodyStates(Vec<Option<BodySlot>>);
+
+struct BodySlot {
+    input: Bytes,
+    plugin: Arc<Instance>,
+    state: *mut c_void,
+}
+
+// SAFETY: SDK BODY 状态要求 Send。只由持有本次请求的任务使用，并由同一个插件释放。
+unsafe impl Send for BodySlot {}
+
+impl Drop for BodySlot {
+    fn drop(&mut self) {
+        if let Some(close) = self.plugin.vtable.body_close.filter(|_| !self.state.is_null())
+            && close(self.state) != status::OK
+        {
+            self.plugin.complain(&coded(Said::new("error.plugin.body_close")));
+        }
+    }
+}
+
+pub(crate) struct BodyEdit {
+    pub body: Option<Bytes>,
+    pub rules: Vec<Box<str>>,
+    pub denied: Option<Said>,
+}
+
 pub struct Recorded {
     pub errors: Vec<PluginError>,
     /// 用户开着花费插件，这个请求却没算成。
@@ -394,6 +422,7 @@ pub struct Plugins {
     request: Vec<Arc<Instance>>,
     pick: Vec<Arc<Instance>>,
     outbound: Vec<Arc<Instance>>,
+    body: Vec<Arc<Instance>>,
     head: Vec<Arc<Instance>>,
     record: Vec<Arc<Instance>>,
     converters: Vec<(Protocol, Protocol, Arc<Instance>)>,
@@ -794,6 +823,69 @@ impl Plugins {
         Ok(())
     }
 
+    pub(crate) fn body_enabled(&self) -> bool {
+        !self.body.is_empty() || self.features.get(PROMPT_RULES).is_some_and(|f| f.enabled == Some(true))
+    }
+
+    pub(crate) fn body(
+        &self,
+        req: &RequestState,
+        channel: u32,
+        target: Protocol,
+        model: &str,
+        bytes: &Bytes,
+        states: &mut BodyStates,
+    ) -> Result<BodyEdit, Said> {
+        if let Some(why) = self.failed.get(PROMPT_RULES).or_else(|| self.refused.get(PROMPT_RULES)) {
+            return Err(Said::new("error.plugin.failed").with("id", PROMPT_RULES).with("why", said(PROMPT_RULES, why)));
+        }
+        if self.features.get(PROMPT_RULES).is_some_and(|f| f.enabled == Some(true))
+            && !self.body.iter().any(|p| p.id() == PROMPT_RULES && !p.stopped())
+        {
+            return Err(Said::new("error.plugins.not_running"));
+        }
+        let mut edit = BodyEdit { body: None, rules: Vec::new(), denied: None };
+        let request = view::request(req, view::NO_HEADERS, &[]);
+        states.0.resize_with(self.body.len(), || None);
+        for (index, plugin) in self.body.iter().enumerate() {
+            let Some(hook) = plugin.vtable.body.filter(|_| !plugin.stopped()) else { continue };
+            let input = edit.body.as_ref().unwrap_or(bytes);
+            let slot = &mut states.0[index];
+            let reused = slot.as_ref().is_some_and(|slot| {
+                slot.input.as_ptr() == input.as_ptr() && slot.input.len() == input.len()
+            });
+            if !reused {
+                *slot = Some(BodySlot { input: input.clone(), plugin: plugin.clone(), state: ptr::null_mut() });
+            }
+            let slot = slot.as_mut().expect("this plugin has a body slot");
+            let view = BodyView {
+                request: &request,
+                channel,
+                protocol: target as u8,
+                model: model.into(),
+                agent: req.agent,
+                body: Str::new(input),
+            };
+            let mut sink = Sink::new(allow::BODY);
+            plugin.call(&mut sink, sampled(req.id), true, |this, out| hook(this, &view, &mut slot.state, out))
+                .map_err(|why| failure(plugin, &why))?;
+            for op in sink.ops {
+                match op {
+                    Op::Bytes(bytes, _) => edit.body = Some(bytes),
+                    Op::RuleHit(name) => edit.rules.push(name),
+                    Op::DenyBody(name) => {
+                        let denied = Said::new("error.body_rule_denied").with("name", &*name);
+                        edit.rules.push(name);
+                        edit.denied = Some(denied);
+                        return Ok(edit);
+                    }
+                    _ => unreachable!("only body operations are accepted"),
+                }
+            }
+        }
+        Ok(edit)
+    }
+
     /// 收到响应头，或流内事件带的头。出错表示请求必须失败（R01），前提是还没有提交。
     pub fn head(
         &self,
@@ -869,6 +961,9 @@ impl Plugins {
         let contexts: Vec<u64> = record.tries.iter().map(|t| t.context).collect();
         let mut room = view::Tries::default();
         let tries = room.fill(record, &losses);
+        let body_rules: Vec<_> = record.body_rules.iter()
+            .map(|(seq, name)| RuleHit { seq: *seq, name: name.as_str().into() })
+            .collect();
         let request = view::recorded_request(record);
         // 插件和网关自己发的只给说了要看的：别的插件拿它当用户的流量就错了，例如预算和失败通知。
         let everyone = record.origin.is_client();
@@ -877,7 +972,7 @@ impl Plugins {
         for plugin in self.record.iter().filter(asked).filter(wants) {
             let Some(hook) = plugin.vtable.record else { continue };
             let each = (tries, &*protocols, &*officials, &*contexts);
-            let view = view::record(record, &request, each, plugin.manifest.needs_body(), late);
+            let view = view::record(record, &request, each, plugin.manifest.needs_body(), late, &body_rules);
             let mut sink = Sink::new(allow::RECORD);
             let called = reading(Reads::Writer(tx), || {
                 plugin.call(&mut sink, sampled(record.id), false, |this, out| hook(this, &view, out))
@@ -938,6 +1033,7 @@ impl Plugins {
         self.keeps_body = record.iter().any(|p| p.manifest.needs_body());
         self.pick = using(hook::PICK);
         self.outbound = using(hook::OUTBOUND);
+        self.body = using(hook::BODY);
         self.head = using(hook::HEAD);
         let converters = using(hook::CONVERT);
         self.converters = converters
@@ -1019,10 +1115,10 @@ impl Converter {
         })
         .map_err(|why| Said::new("error.detail").with("detail", worded(plugin, &why)))?;
         let mut conversion = Conversion {
-            plugin: plugin.clone(), state, sink, losses: Vec::new(), effort: None, timed, broken: false, auto_cache: false,
+            plugin: plugin.clone(), state, sink, losses: Vec::new(), effort: None, timed, broken: false, request_flags: 0,
         };
         let mut parts = Vec::new();
-        conversion.take(&mut parts);
+        conversion.request_flags = conversion.take(&mut parts);
         let body = match parts.len() {
             1 => parts.swap_remove(0),
             _ => parts.concat().into(),
@@ -1033,7 +1129,7 @@ impl Converter {
 
 /// 一次进行中的转换。丢掉它就结束。
 pub struct Conversion {
-    pub(crate) auto_cache: bool,
+    pub(crate) request_flags: u64,
     plugin: Arc<Instance>,
     state: *mut c_void,
     sink: Sink,
@@ -1067,11 +1163,12 @@ impl Conversion {
         Ok(())
     }
 
-    fn take(&mut self, out: &mut Vec<Bytes>) {
+    fn take(&mut self, out: &mut Vec<Bytes>) -> u64 {
+        let mut flags = 0;
         for op in self.sink.ops.drain(..) {
             match op {
-                Op::Bytes(bytes, auto_cache) => {
-                    self.auto_cache |= auto_cache;
+                Op::Bytes(bytes, marked) => {
+                    flags |= marked;
                     out.push(bytes);
                 }
                 Op::Loss(path) => self.losses.push(path),
@@ -1079,6 +1176,7 @@ impl Conversion {
                 _ => {}
             }
         }
+        flags
     }
 
     /// 转换时丢掉的字段路径。

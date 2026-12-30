@@ -189,9 +189,9 @@ fn open(path: &Path) -> Result<Db, DbError> {
         })?;
     }
     // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
-    db.exec("CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1")?;
     db.exec(
-        "CREATE TABLE IF NOT EXISTS attempt_timing (
+        "CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1;
+         CREATE TABLE IF NOT EXISTS attempt_timing (
             request_id INTEGER NOT NULL, seq INTEGER NOT NULL, sent_ms INTEGER, first_byte_ms INTEGER,
             first_content_ms INTEGER, first_text_ms INTEGER, last_output_ms INTEGER, upstream_end_ms INTEGER,
             cleanup_ms INTEGER, unknown_event TEXT, gen_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL, gen_reason TEXT,
@@ -206,7 +206,11 @@ fn open(path: &Path) -> Result<Db, DbError> {
             model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
             window_ms INTEGER NOT NULL, generated_tokens INTEGER NOT NULL,
             PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)
-         ) WITHOUT ROWID",
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS header_trace (key INTEGER PRIMARY KEY, early INTEGER, ws TEXT, send INTEGER);
+         CREATE TRIGGER IF NOT EXISTS header_trace_cleanup AFTER DELETE ON headers BEGIN
+           DELETE FROM header_trace WHERE key = OLD.key;
+         END",
     )?;
     Ok(db)
 }
@@ -479,8 +483,10 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         status: 0,
         gw_us: 0,
         duration_ms: 0,
+        body_rules: Vec::new(),
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
+        early_headers: false,
         complete: false,
         app: String::new(),
         tries: Vec::new(),
@@ -506,6 +512,7 @@ struct Inserts<'a> {
     timing: Stmt<'a>,
     result: Stmt<'a>,
     headers: Stmt<'a>,
+    trace: Stmt<'a>,
     pair: Stmt<'a>,
 }
 
@@ -526,6 +533,7 @@ impl<'a> Inserts<'a> {
             timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?,
             result: tx.cached("INSERT INTO attempt_result VALUES (?1,?2,?3,?4)")?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
+            trace: tx.cached("INSERT INTO header_trace (key, early, ws, send) VALUES (?1,?2,?3,?4)")?,
             pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
         })
     }
@@ -660,19 +668,33 @@ impl<'a> Inserts<'a> {
             return Ok(());
         }
         let none = HeaderList::new();
-        let client = [(0, &p.req_headers, &p.res_headers, &none)];
-        for (seq, req, res, stream) in
-            client.into_iter().chain(p.tries.iter().map(|t| (t.seq, &t.req_headers, &t.res_headers, &t.stream_headers)))
+        let client = [(0, &p.req_headers, &p.res_headers, &none, None)];
+        for (seq, req, res, stream, trace) in client.into_iter().chain(
+            p.tries.iter().map(|t| (t.seq, &t.req_headers, &t.res_headers, &t.stream_headers, t.header_trace.as_ref())),
+        )
         {
             // 库版本 7 的 headers 键只留 8 位序号，后续尝试仅省略头，明细和费用照存。
             let Ok(seq) = u8::try_from(seq) else { continue };
-            if req.is_empty() && res.is_empty() && stream.is_empty() {
+            if req.is_empty() && res.is_empty() && stream.is_empty() && trace.is_none() {
                 continue;
             }
             let req = cache.encode(req, &mut self.pair)?;
             let res = cache.encode(res, &mut self.pair)?;
             let stream = cache.encode(stream, &mut self.pair)?;
-            self.headers.run(&[Value::Int(header_key(id, seq)), blob(&req), blob(&res), blob(&stream)])?;
+            let key = Value::Int(header_key(id, seq));
+            self.headers.run(&[key, blob(&req), blob(&res), blob(&stream)])?;
+            if let Some(trace) = trace {
+                let maps = if trace.ws_request.is_empty() && trace.ws_response.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&(&trace.ws_request, &trace.ws_response)).map_err(|_| {
+                        DbError::new(1, Said::new("error.db.header_trace"))
+                    })?)
+                };
+                self.trace.run(&[key, Value::Null, optional(&maps), Value::Int(trace.send as i64)])?;
+            } else if seq == 0 {
+                self.trace.run(&[key, Value::Int(p.early_headers.into()), Value::Null, Value::Null])?;
+            }
         }
         Ok(())
     }
@@ -1061,8 +1083,8 @@ impl Writer {
 
     fn parse(&mut self, taken: VecDeque<Box<Item>>) {
         for item in taken {
-            let (secrets, rules) = (&self.shared.secrets, &self.headers);
-            let Ok(p) = catch_unwind(AssertUnwindSafe(|| parse(item.record, secrets, rules))) else {
+            let secrets = &self.shared.secrets;
+            let Ok(p) = catch_unwind(AssertUnwindSafe(|| parse(item.record, secrets))) else {
                 self.shared.details_lost.fetch_add(1, Relaxed);
                 self.shared.parse_errors.fetch_add(1, Relaxed);
                 self.shared.note(Said::new("error.db.parse"));

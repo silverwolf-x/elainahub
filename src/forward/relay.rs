@@ -77,6 +77,7 @@ pub(crate) struct Log {
     /// 已经有字节交给客户端。
     committed: bool,
     pub(crate) early: Option<Arc<AtomicBool>>,
+    pub(crate) skip_request_body: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -90,7 +91,7 @@ impl Log {
         let record = Some(Box::new(record));
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None,
-            committed: false, early: None, guesses: 0,
+            committed: false, early: None, skip_request_body: false, guesses: 0,
         }
     }
 
@@ -162,10 +163,19 @@ impl Log {
         self.record.as_deref()?.req.facts.compact
     }
 
+    pub(crate) fn prompt_rules_hit(&self) -> bool {
+        self.record.as_deref().is_some_and(|record| !record.body_rules.is_empty())
+    }
+
     /// 提交前就失败时，把请求正文留给要它的插件。
     pub(crate) fn keep_request(&mut self) {
         if let Some(upload) = &self.upload
             && let Some(record) = &mut self.record
+            && !self.skip_request_body
+            && record.body_rules.is_empty()
+            && !upload.scan.codex_metadata()
+            && !upload.scan.billing_candidate()
+            && !(record.req.protocol == Protocol::Messages && upload.scan.messages_user())
             && record.plugins.keeps_body()
         {
             record.body = upload.kept();
@@ -335,7 +345,9 @@ impl Log {
     pub(crate) fn masked(&mut self, text: String) -> String {
         let app = self.app.clone();
         let record = self.record();
-        redact::text(text, &Known::new(&app.secrets, [&record.req.headers, &record.credentials]), MAX_ERROR)
+        let known = Known::new(&app.secrets, [&record.req.headers, &record.credentials])
+            .with_values(record.error_identifiers.as_deref().unwrap_or_default());
+        redact::text(text, &known, MAX_ERROR)
     }
 }
 
@@ -352,6 +364,14 @@ impl Drop for Log {
         if self.early() {
             record.status = 200;
             record.res_headers = early_headers();
+            record.early_headers = true;
+        }
+        if !record.body_rules.is_empty() && !record.error_body.is_empty() {
+            record.error_body = Bytes::new();
+            record.error.get_or_insert_with(|| Said::new("attempt.private_error"));
+        }
+        if record.error_body.is_empty() && record.error.is_none() {
+            record.error_identifiers = None;
         }
         let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。
@@ -1010,7 +1030,7 @@ impl Relay {
         self.log.complete(upstream_end);
         let losses = self.answer.take_losses();
         if !losses.is_empty() {
-            self.log.this().losses = losses;
+            self.log.this().losses.extend(losses);
         }
         // 已经定过结果的响应（错误正文、空回复）只是在把剩下的发完。
         if self.log.end(outcome, rule).is_some() {

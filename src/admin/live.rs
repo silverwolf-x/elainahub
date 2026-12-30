@@ -200,10 +200,12 @@ impl Feed {
 }
 
 /// `phone` 是请求用的手机口令，电脑上的页面是 None。
-pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
+pub(super) fn open(app: &App, phone: Option<&str>, ui_digest: Option<&str>) -> Response<Body> {
     let config = app.config();
     let version = env!("ELAINA_VERSION");
-    let hello = frame("hello", &json!({ "revision": config.revision, "language": config.language, "version": version }));
+    let hello = frame("hello", &json!({
+        "revision": config.revision, "language": config.language, "version": version, "ui_digest": ui_digest,
+    }));
     // 新打开的页面先拿到全部在途。
     let flying = app.flights.all();
     let ids: Vec<u64> = flying.iter().map(|f| f.id).collect();

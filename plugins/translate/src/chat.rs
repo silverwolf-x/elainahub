@@ -11,7 +11,8 @@ use crate::ir::{
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::Name;
-use crate::{Context, cache_marks, carry, custom_tools, messages, models, signature};
+use crate::token_details::TokenDetails;
+use crate::{Context, cache_marks, carry, custom_tools, logprobs, messages, models, signature};
 use elaina_plugin::{about, protocol};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
@@ -24,6 +25,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         return Err(elaina_plugin::said!("old_functions").to_string());
     }
     let limit = body.take("max_tokens");
+    let enabled = match body.take("logprobs") {
+        Some(value) => value.as_bool().ok_or("logprobs must be a boolean")?,
+        None => false,
+    };
+    let top = body.take("top_logprobs").as_ref().map(logprobs::count).transpose()?;
+    if top.is_some() && !enabled {
+        return Err("top_logprobs requires logprobs: true".to_owned());
+    }
     let mut request = Request {
         max_tokens: body.take("max_completion_tokens").or(limit).and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
@@ -33,6 +42,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         seed: body.take("seed").map(|n| n.raw),
         presence_penalty: body.take("presence_penalty").map(|n| n.raw),
         frequency_penalty: body.take("frequency_penalty").map(|n| n.raw),
+        logprobs: enabled.then_some(top.unwrap_or(0)),
         verbosity: body.text("verbosity"),
         tier: body.text("service_tier"),
         cache: cache_marks::read(&mut body, "cache_control"),
@@ -80,7 +90,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
         if let Some(message) = message.into_fields() {
-            read_message(message, &mut request, context);
+            read_message(message, &mut request, context)?;
         }
     }
     for tool in body.list("tools") {
@@ -106,9 +116,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("tools[].function.", function);
     }
     if let Some(fields) = body.fields("web_search_options") {
-        crate::search::Search::read(&mut request, "web_search_options".into(), fields, &mut context.losses)?;
+        crate::search::Search::read(&mut request, fields, &mut context.losses)?;
     }
-    request.tool_choice = body.take("tool_choice").and_then(|node| allowed(node, &mut request));
+    request.tool_choice = body.take("tool_choice").map(|node| allowed(node, &mut request)).transpose()?.flatten();
     context.losses.rest("", body);
     Ok(request)
 }
@@ -123,19 +133,25 @@ pub fn read_format(mut format: Fields<'_>) -> Option<Format<'_>> {
 }
 
 /// `allowed_tools` 是“这几个里选”：只发名单内的工具，模式照旧。时间 O(工具数 × 名单长度)。
-pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Option<Choice<'a>> {
-    if node.str("type") != Some("allowed_tools") {
-        return choice_of(node);
+pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Result<Option<Choice<'a>>, String> {
+    match node.str("type") {
+        Some(kind) if crate::search::responses_kind(kind) => return Ok(Some(Choice::Search)),
+        Some("allowed_tools") => {}
+        _ => return Ok(choice_of(node)),
     }
     let list = node.get("allowed_tools").unwrap_or(&node);
-    if !list.list("tools").iter().any(|t| t.str("type").is_some_and(|k| k.starts_with("web_search"))) {
+    let allowed = list.list("tools");
+    if allowed.iter().any(|t| t.str("type").is_some_and(crate::search::responses_kind)) {
+        if request.search.is_none() {
+            return Err(elaina_plugin::said!("search_not_declared").to_string());
+        }
+    } else {
         request.search = None;
     }
-    let names = list.list("tools").iter();
     let names: std::collections::HashSet<&str> =
-        names.filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
+        allowed.iter().filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
     request.tools.retain(|tool| names.contains(&tool.name.as_ref()));
-    Some(if list.str("mode") == Some("required") { Choice::Required } else { Choice::Auto })
+    Ok(Some(if list.str("mode") == Some("required") { Choice::Required } else { Choice::Auto }))
 }
 
 /// Chat 把名字放在 `function` 里，Responses 直接放在外面。
@@ -157,10 +173,13 @@ pub fn choice_of(node: Node<'_>) -> Option<Choice<'_>> {
     }
 }
 
-fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) {
+fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
     let role = message.text("role").unwrap_or_default();
     let cache = cache_marks::read(&mut message, "messages[].cache_control");
-    let mut content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context));
+    let mut content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context))?;
+    if let Some(refusal) = message.take("refusal") {
+        content.push(Part::Refusal(Block::new(refusal.into_text().ok_or("Chat message.refusal must be a string or null")?)));
+    }
     if message.take("audio").is_some_and(|n| !matches!(n.kind, Kind::Null)) {
         content.push(Part::Missing("audio"));
     }
@@ -228,12 +247,13 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
         }
     }
     context.losses.rest("messages[].", message);
+    Ok(())
 }
 
 /// 写在整条消息上的断点，等于写在最后一块上。
 fn set_mark<'a>(parts: &mut [Part<'a>], cache: Option<Mark<'a>>) {
     let slot = match parts.last_mut() {
-        Some(Part::Text(block)) => &mut block.cache,
+        Some(Part::Text(block) | Part::Refusal(block)) => &mut block.cache,
         Some(Part::Media(media)) => &mut media.cache,
         Some(Part::Call(call)) => &mut call.cache,
         _ => return,
@@ -247,7 +267,7 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     let cache = cache_marks::read(&mut fields, "messages[].content[].cache_control");
     let part = match &*kind {
         "text" => Part::Text(Block { seal: None, text: fields.text("text").filter(|t| !t.is_empty())?, cache }),
-        "refusal" => Part::Text(Block { seal: None, text: fields.text("refusal")?, cache }),
+        "refusal" => Part::Refusal(Block { seal: None, text: fields.text("refusal")?, cache }),
         "image_url" => {
             let image = fields.take("image_url")?;
             let mut detail = None;
@@ -271,10 +291,11 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
         "input_audio" => {
             let mut audio = fields.fields("input_audio")?;
             let mime = match &*audio.text("format")? {
-                "mp3" => "audio/mpeg".into(),
-                format => format!("audio/{format}").into(),
+                "mp3" => "audio/mpeg",
+                "wav" => "audio/wav",
+                _ => return Some(Part::Missing("audio")),
             };
-            let source = Source::Data { mime, data: audio.text("data")? };
+            let source = Source::Data { mime: mime.into(), data: audio.text("data")? };
             Part::Media(Media { seal: None, image: false, source, name: None, detail: None, cache })
         }
         "video_url" => {
@@ -295,15 +316,17 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
 }
 
 fn write_media(list: &mut List<'_>, media: &Media<'_>) {
-    list.object(|o| match (&media.source, media.image) {
-        (Source::Data { mime, data }, _) if media.kind_av() == Some("audio") => {
+    if let (Some(format), Source::Data { data, .. }) = (media.chat_audio_format(), &media.source) {
+        list.object(|o| {
             o.str("type", "input_audio");
             o.object("input_audio", |o| {
                 o.str("data", data);
-                let format = mime.trim_start_matches("audio/").trim_start_matches("x-");
-                o.str("format", if format == "mpeg" { "mp3" } else { format });
+                o.str("format", format);
             });
-        }
+        });
+        return;
+    }
+    list.object(|o| match (&media.source, media.image) {
         (source, _) if media.kind_av() == Some("video") => {
             o.str("type", "video_url");
             o.object("video_url", |o| write_url(o.key("url"), source));
@@ -399,7 +422,15 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
     }
     let texts = message.parts.iter().filter_map(|p| if let Part::Text(b) = p { Some(&b.text) } else { None });
     let text = joined(texts, "");
-    if text.is_empty() && !has_calls && reasoning.is_none() && details.is_none() {
+    let mut refusals = message.parts.iter().filter_map(|p| if let Part::Refusal(b) = p { Some(&b.text) } else { None });
+    let refusal = refusals.next().map(|first| match refusals.next() {
+        Some(second) => {
+            context.losses.add("input[].content[].refusal");
+            joined([first, second].into_iter().chain(refusals), "")
+        }
+        None => Cow::Borrowed(first.as_ref()),
+    });
+    if text.is_empty() && refusal.is_none() && !has_calls && reasoning.is_none() && details.is_none() {
         return;
     }
     if reasoning.is_none() && details.is_none() && pad {
@@ -409,6 +440,9 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
         o.str("role", "assistant");
         // 有的兼容站要求 content 在且不是 null，空串所有实现都收。
         o.str("content", &text);
+        if let Some(refusal) = refusal {
+            o.str("refusal", &refusal);
+        }
         if let Some(reasoning) = reasoning {
             o.str("reasoning_content", &reasoning);
         }
@@ -570,6 +604,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put(if reasoner { "max_completion_tokens" } else { "max_tokens" }, limit);
         }
         write_sampling(o, request, reasoner, context);
+        if let Some(top) = request.logprobs {
+            o.put("logprobs", true);
+            o.put("top_logprobs", top);
+        }
         if let Some(seed) = request.seed {
             o.raw("seed", seed);
         }
@@ -593,9 +631,13 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             || kimi
             || name.contains("glm-5.3")
             || name.contains("glm-5.4");
-        // MiniMax 只回传历史推理；关思考没查到它的官方写法，不写。
-        let unknown = name.contains("minimax");
-        if carries && !forced && !unknown && effort == Some(Effort::None) {
+        if let Some(can_disable) = models::minimax_can_disable(name) && effort == Some(Effort::None) {
+            if can_disable && !forced {
+                o.object("thinking", |o| o.str("type", "disabled"));
+            } else {
+                context.lose(Field::Reasoning);
+            }
+        } else if carries && !forced && !name.contains("minimax") && effort == Some(Effort::None) {
             // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {
@@ -693,6 +735,7 @@ pub fn choice_text(choice: &Choice<'_>) -> &'static str {
         Choice::None => "none",
         Choice::Required => "required",
         Choice::Auto | Choice::Tool(_) => "auto",
+        Choice::Search => unreachable!("native web search requires a search-capable target"),
     }
 }
 
@@ -709,6 +752,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         reasoning: nested(["completion_tokens_details", "reasoning_tokens"])
             .or_else(|| node.get("reasoning_tokens").and_then(Node::as_u64))
             .unwrap_or(0),
+        ..Usage::default()
     }
 }
 
@@ -722,8 +766,12 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
             if usage.cache_write > 0 {
                 o.put("cache_write_tokens", usage.cache_write);
             }
+            usage.input_details.write_chat(o, false);
         });
-        o.object("completion_tokens_details", |o| o.put("reasoning_tokens", usage.reasoning));
+        o.object("completion_tokens_details", |o| {
+            o.put("reasoning_tokens", usage.reasoning);
+            usage.output_details.write_chat(o, true);
+        });
     });
 }
 
@@ -967,8 +1015,18 @@ impl Upstream {
             Some(content) => self.content(&text_of(content.clone()), flow),
             None => {}
         }
-        if let Some(text) = message.str("refusal") {
-            flow.text(text);
+        if let Some(refusal) = message.get("refusal") {
+            match refusal.text() {
+                Some(text) => {
+                    if flow.is_complete_body() {
+                        self.seal_details(flow);
+                        self.flush(flow);
+                    }
+                    flow.refusal(text);
+                }
+                None if flow.is_complete_body() => return Err("Chat message.refusal must be a string or null".to_owned()),
+                None => {}
+            }
         }
         for annotation in message.list("annotations") {
             match Cite::read(annotation) {
@@ -976,12 +1034,19 @@ impl Upstream {
                 None => flow.losses.add("response.annotations"),
             }
         }
-        if message.get("audio").is_some_and(|a| !matches!(a.kind, Kind::Null)) {
+        if message.get("audio").is_some() {
+            if flow.is_complete_body() {
+                return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
+            }
             flow.losses.add("response.audio");
         }
         // OpenRouter 画的图。
-        for url in message.list("images").iter().filter_map(|i| i.at(&["image_url", "url"]).and_then(Node::text)) {
-            flow.image(url);
+        for image in message.list("images") {
+            match image.at(&["image_url", "url"]).and_then(Node::text).filter(|url| !url.is_empty()) {
+                Some(url) => flow.image(url)?,
+                None if flow.is_complete_body() => return Err("Chat image entry has no URL".to_owned()),
+                None => {}
+            }
         }
         for (at, call) in (0..).zip(message.list("tool_calls")) {
             let index = call.get("index").and_then(Node::as_u64).unwrap_or(at);
@@ -1046,8 +1111,30 @@ impl Reader for Upstream {
         if let Some(message) = message_of(data) {
             return Err(message.to_owned());
         }
-        if data.list("choices").is_empty() {
-            return Err(elaina_plugin::said!("no_choices").to_string());
+        let choice = data.list("choices").first().ok_or_else(|| elaina_plugin::said!("no_choices").to_string())?;
+        let scores = choice.get("logprobs");
+        if scores.is_some_and(|scores| !scores.is_object()) {
+            return Err("Chat choice.logprobs must be an object or null".to_owned());
+        }
+        if let Some(refusal) = scores.and_then(|scores| scores.get("refusal"))
+            && !matches!(&refusal.kind, Kind::List(items) if items.is_empty())
+        {
+            return Err("The target protocol cannot represent Chat refusal logprobs".to_owned());
+        }
+        let content = choice.get("delta").or_else(|| choice.get("message")).and_then(|message| message.get("content"));
+        let text = content.and_then(Node::text);
+        let tokens = scores.and_then(|scores| scores.get("content"));
+        let has_tokens = tokens.is_some_and(|tokens| !matches!(&tokens.kind, Kind::List(items) if items.is_empty()));
+        if (flow.expects_logprobs() || has_tokens)
+            && content.is_some_and(|content| content.text().is_none_or(|text| text.trim_start().starts_with(OPEN)))
+        {
+            return Err("Chat logprobs require an ordinary text string".to_owned());
+        }
+        flow.logprobs(tokens, text.is_some_and(|text| !text.is_empty()))?;
+        if let Some(usage) = data.get("usage").or_else(|| choice.get("usage")) {
+            let input = TokenDetails::chat(usage.get("prompt_tokens_details"), usage.get("prompt_tokens").and_then(Node::as_u64))?;
+            let output = TokenDetails::chat(usage.get("completion_tokens_details"), usage.get("completion_tokens").and_then(Node::as_u64))?;
+            flow.token_details(input, output);
         }
         self.event("", data, flow)?;
         self.done(flow);
@@ -1249,13 +1336,14 @@ pub fn error(message: &str, code: &str, out: &mut String) {
 /// 写给 Chat 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let (mut text, mut reasoning) = (String::new(), String::new());
+    let refusal = answer.refusal();
     let (mut calls, mut images) = (Vec::new(), Vec::new());
     for piece in &answer.pieces {
         match piece {
             Piece::Text(more, _) => text.push_str(more),
             Piece::Image(url) => images.push(url),
             // 来源走引用。
-            Piece::Search(_) => {}
+            Piece::Search(_) | Piece::Refusal(_) => {}
             Piece::Thinking { text: more, .. } => reasoning.push_str(more),
             Piece::Call { id, name, args, form, seal, .. } => calls.push((id, name, args, seal, *form == Form::Custom)),
         }
@@ -1270,10 +1358,13 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 o.put("index", 0);
                 o.object("message", |o| {
                     o.str("role", "assistant");
-                    if text.is_empty() && !calls.is_empty() {
+                    if text.is_empty() && (!calls.is_empty() || refusal.is_some() || answer.stop == Stop::Refusal) {
                         o.raw("content", "null")
                     } else {
                         o.str("content", &text)
+                    }
+                    if let Some(refusal) = &refusal {
+                        o.str("refusal", refusal);
                     }
                     if !reasoning.is_empty() {
                         o.str("reasoning_content", &reasoning);
@@ -1306,6 +1397,15 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                         });
                     }
                 });
+                if let Some(tokens) = &answer.logprobs {
+                    o.object("logprobs", |o| {
+                        let out = o.key("content");
+                        out.push('[');
+                        out.push_str(tokens);
+                        out.push(']');
+                        o.raw("refusal", "null");
+                    });
+                }
                 o.str("finish_reason", stop_text(answer.stop));
             });
         });

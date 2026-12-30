@@ -413,7 +413,7 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
 async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, loopback: bool) -> Response<Body> {
     let path = request.uri().path();
     if path.starts_with("/api/") {
-        return admin::handle(engine.app.clone(), request, loopback).await;
+        return admin::handle(engine.app.clone(), request, loopback, site.digest.as_deref()).await;
     }
     if request.method() == Method::GET {
         let config = engine.app.config();

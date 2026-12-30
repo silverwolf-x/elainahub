@@ -917,8 +917,9 @@ pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
     let first = value.get(0).unwrap_or(&value);
     if !first["error"].is_null() || first["type"] == "error" {
         Reply::Failed
-    } else if matches!(first["status"].as_str(), Some("queued" | "in_progress")) {
-        // Responses 的后台任务，内容以后才有。
+    } else if (protocol == Protocol::Messages && first["content"].as_array().is_some_and(|blocks| {
+        blocks.iter().any(|block| block["type"] == "web_search_tool_result")
+    })) || matches!(first["status"].as_str(), Some("queued" | "in_progress")) {
         Reply::Good
     } else {
         Reply::Empty

@@ -3,6 +3,7 @@
 pub(crate) mod compact;
 mod encoding;
 pub(crate) mod outgoing;
+pub(crate) mod privacy;
 pub mod proxy;
 pub(crate) mod relay;
 pub mod scan;

@@ -19,7 +19,7 @@ use crate::channels::discover;
 use crate::channels::names;
 use crate::said::Said;
 use crate::store::redact::HeaderRules;
-use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig};
+use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig, WebSearchModels};
 
 /// 配置哪里不对。
 #[derive(Clone, Debug)]
@@ -303,6 +303,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "strategy",
         "sticky",
         "websocket",
+        "web_search",
         "stream_timeout",
         "first_timeout",
         "proxy",
@@ -335,6 +336,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         vendor: "other".into(),
         endpoints: Vec::new(),
         models: Vec::new(),
+        messages_web_search: None,
         quota: Vec::new(),
         latency_ms: None,
         checked_at_ms: 0,
@@ -428,8 +430,27 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         spend,
         base_url,
         discovery,
+        web_search: web_search(node)?,
         hidden: found.hidden,
     })
+}
+
+fn web_search(node: &Node<'_>) -> Result<BTreeMap<Protocol, WebSearchModels>, Problem> {
+    let Some(search) = node.child("web_search")? else { return Ok(BTreeMap::new()) };
+    let mut protocols = BTreeMap::new();
+    for (name, _) in search.table.iter() {
+        let protocol: Protocol = serde_json::from_value(name.into())
+            .map_err(|_| search.wrong(name, Said::new("config.protocol_unknown").with("name", name)))?;
+        let Some(entry) = search.child(name)? else { continue };
+        entry.known(&["prefix", "models"]);
+        let address = entry.required("prefix")?;
+        let prefix = discover::normalize_endpoint(&address).map_err(|why| entry.wrong("prefix", why))?.0;
+        let models = entry.get("models", Said::new("config.need_map"), |item| {
+            item.as_table_like()?.iter().map(|(name, value)| Some((name.to_owned(), value.as_bool()?))).collect()
+        })?.unwrap_or_default();
+        protocols.insert(protocol, WebSearchModels { prefix, models });
+    }
+    Ok(protocols)
 }
 
 fn client(node: &Node<'_>) -> Result<ClientConfig, Problem> {
@@ -579,22 +600,11 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         config.update.auto = update.flag("auto")?.unwrap_or(true);
     }
     if let Some(node) = root.child("headers")? {
-        node.known(&["enabled", "keep_days", "unknown_response", "unknown_request", "record"]);
-        let show = |key: &str| match node.text(key)?.as_str() {
-            "" | "value" => Ok(true),
-            "length" => Ok(false),
-            _ => {
-                let say = Said::new("config.need_choice").with("options", &["value", "length"][..]);
-                Err(node.wrong(key, say.with("key", key)))
-            }
-        };
+        node.known(&["enabled", "keep_days"]);
         let usual = HeaderRules::default();
         config.headers = HeaderRules {
             enabled: node.flag("enabled")?.unwrap_or(true),
             keep_days: node.number("keep_days", usual.keep_days, 1..=3650)?,
-            show_unknown_response: show("unknown_response")?,
-            show_unknown_request: show("unknown_request")?,
-            record: node.list("record")?.unwrap_or_default().iter().map(|name| name.to_ascii_lowercase()).collect(),
         };
     }
     if let Some(storage) = root.child("storage")? {

@@ -101,6 +101,8 @@ impl<'a> Payer<'a> {
             why: "attempt.own",
             body_bytes: body.len() as u64,
             req_headers: headers.clone(),
+            head_send: crate::types::HeaderSend::Unknown,
+            ws_head: None,
             res_headers: HeaderMap::new(),
             events: Vec::new(),
             partial: false,
