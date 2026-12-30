@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { View } from "nsh";
+import { View, windowSize } from "nsh";
 import { inputOf, paceOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, protocolTone, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
@@ -113,7 +113,7 @@ export const columns: Column<Row>[] = [
     second: (row) => (
       <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
-  { key: "session", get title() { return t("requests.session"); }, width: 80,
+  { key: "session", get title() { return t("requests.session"); }, width: 80, get hidden() { return windowSize().width < 1232; },
     hint: (row) => [row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id"), row.class === "subagent" && t("requests.subagent_request")].filter(Boolean).join("\n"),
     press: (row) => (row.session ? toggle("session", row.session) : open(row.id)),
     cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />,
