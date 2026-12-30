@@ -35,7 +35,7 @@
 
 Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、Pills、Protocols、FacePill、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Area、Spark、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
-- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算，多分一份，放不下时也只有它缩。渠道列表预留一格「额度已用」，整张表放不下就改画卡片。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
+- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算，多分一份，放不下时也只有它缩。渠道列表合用一格「额度」，有额度条和余额时上下排列，分组照写站点的共享余额，整张表放不下就改画卡片。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
 - 表格只有两种对齐：文字靠左，数字靠右，没有居中。列名、两行字、药丸和“–”贴同一条边，只由 DataTable 的 align 管，页面里不写缩进和外伸。
 - 数字列给 amount，右边缘自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表外面给高度：表头 36 加行数乘行高；窄屏是卡片，按卡片高算。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
@@ -45,7 +45,7 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - 行里最多三个操作：测试、更多、开关。其余放进 MoreMenu。勾了几行以后的操作放 FloatBar。
 - 要拖动排序或就地展开的用 NSH 的 List，不用 DataTable，例子是渠道页。
 - 从站点导入的一个站点是一个渠道，下面是分组。总顺序就是 channels 的先后，挨着的收成一行只在 state.ts 的 segs 算；挪位置只走 order.ts 的 place，拖过分组的站点在同一次里改成手动。整段走不改。站点有自己的页（SitePage.tsx），和多账号的渠道一个规矩：点箭头就地展开分组，点这一行别处进它的页。名字、登录、使用顺序、设置全部分组、添加分组都在页里改，列表的“更多”只留整行的事：同步、移动、收到一处、删除。页里先是站点的几项，再是分组，最后是设置全部分组；分组和列表里展开的是同一种行。点“n 个失败”只列失败的几个。
-- 站点看不到余额或倍率时，只看 `why` 里的原因码，不拆站点的原话。名字下面写清缺什么，余额那一格放下一步：没登录、登录失效是“登录站点”，查失败是“同步”，两个是 SiteLogin.tsx 的同一个 SiteStep；正在查只写字。
+- 站点看不到余额或倍率时，只看 `why` 里的原因码，不拆站点的原话。名字下面写清缺什么，额度那一格放下一步：没登录、登录失效是“登录站点”，查失败是“同步”，两个是 SiteLogin.tsx 的同一个 SiteStep；正在查只写字。
 - 导入、同步、登录的结果都走 SiteLogin.tsx 的 tell：全好了弹一句提示，有要用户接着做的才开对话框，分成要去站点复制再粘贴的和没导入的原因。
 - 行首的箭头占固定一格，在品牌图标前面，没有可展开的也占着，名字才对齐。站点和多个账号的渠道都一样：点箭头是展开，点别处是进去。展开的行前面画一条竖线，和箭头对齐。焦点在行上时回车等于点它，右键展开，左键收起，在分组上按左键回到它的站点。
 - 渠道和账号的设置只在 pages/channels/settings.ts 定义，单个和批量用同一份 Form。单个改完就存；批量先攒着，点“应用到 N 个”一次写完，值不一致写“多个值”，有没应用的更改时关闭前先问（Drawer 的 ask）。站点的页直接摆着同一份批量设置，没应用就离开时弹一句说丢弃了几项。

@@ -65,6 +65,7 @@ const shared = computed(() => new Map(sites().flatMap((site): [number, Holder[]]
   return [[site.id, (good.length ? good : known).slice(0, 1)]];
 })));
 export const sharedBalance = (site: number) => shared().get(site);
+export const sharedQuota = (site?: number) => site === undefined ? [] : sharedBalance(site) ?? [];
 /** 这个渠道是站点的分组、余额已经在站点上写了的，给出站点编号。 */
 export const sharingSite = (channel: number) => { const id = groupOf().get(channel)?.site.id; return id !== undefined && shared().has(id) ? id : undefined; };
 /** 按哪些账号算这个渠道的余额：共用的看站点那一个。 */
@@ -327,13 +328,15 @@ export function Recent(props: { list: boolean[]; query?: Record<string, string>;
   return <If when={props.query && last().length} else={look()}><Jump label={`${t(failed() ? "board.see_failed" : "common.see_requests")}\n${note()}`} query={{ ...props.query, ...(failed() ? FAILURES : {}) }} class="self-end">{look()}</Jump></If>;
 }
 /** 余额，几种钱就几行，最多两行。查不到的说原因。 */
-export function Left(props: { accounts: Holder[] }) {
+export function Left(props: { accounts: Holder[]; shared?: boolean; hasWindows?: boolean }) {
   const purses = () => pursesOf(props.accounts);
   const known = () => props.accounts.map((one) => one.balance).find((one): one is Balance => !!one);
   const note = () => (known()?.checked_ms ? t("channels.checked_at", { ago: T.ago(known()!.checked_ms) }) : undefined);
+  const hint = (detail?: string) => [detail, props.shared && t("channels.shared_balance")].filter(Boolean).join("\n") || undefined;
+  const unlimited = () => props.accounts.some((one) => one.balance?.unlimited);
   return (
-    <If when={purses().length} else={<Label tone="faint" text={props.accounts.some((one) => one.balance?.unlimited) ? t("channels.unlimited") : "–"} tip={say(known()?.error) || note()} />}>
-      <Each of={purses().slice(0, 2)} key={(one) => one.currency}>{(one) => <Money sign={SIGN[one().currency] ?? `${one().currency} `} value={one().left} tone={one().low ? "yellow" : undefined} tip={note()} />}</Each>
+    <If when={purses().length} else={<If when={!props.hasWindows || unlimited() || known()}><Label tone="faint" text={unlimited() ? t("channels.unlimited") : "–"} tip={hint(say(known()?.error) || note())} /></If>}>
+      <Each of={purses().slice(0, 2)} key={(one) => one.currency}>{(one) => <Money sign={SIGN[one().currency] ?? `${one().currency} `} value={one().left} tone={one().low ? "yellow" : undefined} tip={hint(note())} />}</Each>
     </If>
   );
 }
