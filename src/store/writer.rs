@@ -1252,11 +1252,15 @@ impl Writer {
 
     fn leave(&mut self) {
         let queue = lock(&self.shared.queue);
-        let folded = |hours: &Hours| hours.values().map(|h| h.n).sum::<u64>();
+        let folded = |hours: &LostHours| hours.values().flat_map(|(_, buckets)| buckets.values()).map(|h| h.n).sum::<u64>();
         let left = (self.batch.len() + queue.items.len()) as u64 + folded(&self.extra.lost) + folded(&queue.lost);
         let file = self.shared.dir.join(UNSAVED);
-        // 改不掉也不用报：文件里还是 `RUNNING`，下次启动会说出来。
-        let _ = if left > 0 { fs::write(file, left.to_string()) } else { fs::remove_file(file) };
+        let result = if left > 0 { fs::write(&file, left.to_string()) } else { fs::remove_file(&file) };
+        if let Err(e) = result
+            && (left > 0 || e.kind() != ErrorKind::NotFound)
+        {
+            self.shared.note(Said::new("error.db.write").with("path", file.display().to_string()).with("detail", e.to_string()));
+        }
     }
 }
 
