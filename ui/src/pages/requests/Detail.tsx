@@ -35,7 +35,7 @@ function headerGroups(full: Full, selected: string | null): HeaderBlock[] {
       const values = entries.get(name);
       if (values) values.push(value);
       else entries.set(name, [value]);
-      truncated ||= name.startsWith("[超过 16 KiB") || value.endsWith(" (truncated)");
+      truncated ||= (value === "" && name.startsWith("[") && name.includes(" 16 KiB")) || value.endsWith(" (truncated)");
     }
     const list = Array.from(entries, ([name, values]): Pair => [name, values.join(", ")]);
     return { id, title, note: [note, truncated && t("requests.headers_truncated")].filter(Boolean).join(" · "), list };
