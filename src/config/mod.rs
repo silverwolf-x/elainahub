@@ -252,8 +252,6 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     /// 全局代理。渠道和账号没有写自己的代理时用它。
     pub proxy: String,
-    /// 请求发出去却不知道结果时，要不要再发一次。可能多付一次输入的钱，换来对话不中断。
-    pub replay_unknown: bool,
     /// 没写开关的模型名算启用。关掉后只对外提供模型页里打开的和自定义的。
     pub auto_enable_models: bool,
     /// 会话多少分钟没有请求就不再固定账号，0 是不固定。
@@ -267,6 +265,10 @@ pub struct Config {
     pub wait_timeout: u32,
     /// 包含首次发送，0 试完可用候选。
     pub max_tries: u32,
+    /// 每个候选在暂态失败后最多再发几次，0 表示直接换候选。
+    pub max_same_channel_retries: u32,
+    /// 暂态失败后再次发送前至少等待多少毫秒。
+    pub retry_delay_ms: u32,
     /// 渠道没写时的流中断超时（秒）。
     pub stream_timeout: u32,
     /// 渠道没写时等上游响应头的超时（秒）。
@@ -301,7 +303,6 @@ impl Default for Config {
             listen: DEFAULT_LISTEN.into(),
             allowed_hosts: Vec::new(),
             proxy: String::new(),
-            replay_unknown: false,
             auto_enable_models: true,
             sticky_minutes: 60,
             quota_percent: 95,
@@ -310,6 +311,8 @@ impl Default for Config {
             max_total_body_mb: 0,
             wait_timeout: 0,
             max_tries: 0,
+            max_same_channel_retries: 2,
+            retry_delay_ms: 1000,
             stream_timeout: 180,
             first_timeout: 600,
             stream_header_after: 60,

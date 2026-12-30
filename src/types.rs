@@ -498,16 +498,14 @@ pub enum Next {
     Candidate,
     Route,
     Endpoint,
-    /// 同一候选换一条新连接，全程至多一次。
-    SameOnce,
     /// 剥掉加密推理后同一候选重试，全程至多一次。
     StripOnce,
     /// 刷新登录后同一账号重试，全程至多一次。
     RefreshOnce,
     /// 同一账号改用新写法压缩，全程至多一次。
     CompactOnce,
-    /// 可能已送达。允许换候选重放一次。
-    UnknownOnce,
+    /// 暂态失败。先试原候选，额度用完后按失败范围换候选。
+    Retry,
 }
 
 /// 判定表的一行结果。
@@ -588,10 +586,12 @@ pub struct Try {
     pub official: Option<Arc<str>>,
     /// 0 表示没有收到响应头。
     pub status: u16,
+    pub started_ms: i64,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
     pub timing: AttemptTiming,
     pub rule: u8,
+    pub error: Option<Said>,
     /// 为什么选它，是语言文件里 `attempt.` 开头的键。
     pub why: &'static str,
     pub body_bytes: u64,
@@ -885,6 +885,7 @@ pub struct TryView {
     /// 归到的官方名。没有归类和旧记录是 `None`。
     pub official: Option<String>,
     pub status: u16,
+    pub started_ms: Option<i64>,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
     pub timing: Option<AttemptTiming>,
@@ -892,6 +893,7 @@ pub struct TryView {
     /// 一句 `Said`，没有命中规则时是 0。
     pub rule: Value,
     pub why: Value,
+    pub error: Option<Value>,
     pub usage: Usage,
     pub usage_state: UsageState,
     pub channel_id: u32,

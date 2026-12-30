@@ -178,6 +178,7 @@ enum Slot {
     Metadata,
     /// `previous_response_id`，只记有没有。
     Previous,
+    Reference,
     /// 装着强度的对象。
     Reasoning,
     Generation,
@@ -196,6 +197,7 @@ impl Slot {
             (Slot::Root, key) if key.eq_ignore_ascii_case(b"model") => Slot::Model,
             (Slot::Root, b"stream") => Slot::Stream,
             (Slot::Root, b"previous_response_id") => Slot::Previous,
+            (Slot::Root, b"conversation" | b"prompt") => Slot::Reference,
             (Slot::Root, b"reasoning_effort") => Slot::Effort,
             // Anthropic 的快速模式写在 `speed` 里。
             (Slot::Root, b"service_tier" | b"speed") => Slot::Tier,
@@ -273,6 +275,7 @@ pub struct Scan {
     stream: bool,
     /// 正文续接上一次回复。
     continues: bool,
+    reference: bool,
     effort: Option<Box<str>>,
     tier: Option<Box<str>>,
     top_p: Option<f64>,
@@ -328,6 +331,10 @@ impl Scan {
     /// 最外层有不是 `null` 的 `previous_response_id`。
     pub fn continues(&self) -> bool {
         self.continues
+    }
+
+    pub fn bound(&self) -> bool {
+        self.continues || self.reference
     }
 
     /// 出错表示这个请求不能转发，返回给人看的原因。JSON 有别的毛病时静静停下，交给上游去说。
@@ -442,6 +449,7 @@ impl Scan {
     fn open(&mut self, object: bool) -> Result<(), &'static str> {
         self.model_is_text()?;
         self.continues |= self.slot == Slot::Previous;
+        self.reference |= self.slot == Slot::Reference;
         if self.slot == Slot::Message {
             self.trigger = false;
         }
@@ -531,13 +539,17 @@ impl Scan {
                 self.model = Some((name, self.start..end));
             }
             Slot::Previous => self.continues = true,
+            Slot::Reference => self.reference = true,
             Slot::Effort => self.effort = self.decoded().map(String::into_boxed_str),
             // 两个都写时，要了快速的算数。
             Slot::Tier if self.tier.as_deref() != Some("fast") => self.tier = self.decoded().map(String::into_boxed_str),
             Slot::Role => self.role = self.decoded().unwrap_or_default().into_boxed_str(),
             Slot::CacheKey => self.cache_key.clone_from(&self.text),
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
-            Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
+            Slot::ItemType => {
+                self.trigger = self.text == b"compaction_trigger";
+                self.reference |= self.text == b"item_reference";
+            }
             Slot::System => {
                 self.told |= compacting(&self.text);
                 push_capped(&mut self.system, &self.text);
@@ -565,6 +577,7 @@ impl Scan {
         match self.slot {
             Slot::Stream => self.stream = self.text == b"true",
             Slot::Previous => self.continues = self.text != b"null",
+            Slot::Reference => self.reference |= self.text != b"null",
             Slot::TopP => self.top_p = std::str::from_utf8(&self.text).ok().and_then(|t| t.parse().ok()),
             _ => {}
         }

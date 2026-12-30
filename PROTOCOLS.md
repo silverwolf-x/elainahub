@@ -86,13 +86,14 @@
 | 事件顺序 | 按客户端格式重新发事件，内容块一个接一个，不交错 | 已实测（假上游） | flow.rs Flow；#144 |
 | 保活 | 可提前回应的 SSE 请求用同一个转发任务等响应。从请求到达满 60 秒先发 200 和保活，随后每隔 30 秒发一次。转换流交付内容后仍可保活。Messages 用 ping，Codex 用 keepalive，其他客户端在流开头用 SSE 注释 | 本 PR 只读过代码 | #190，forward/proxy.rs forward、server.rs Body::Waiting、forward/relay.rs ping |
 | 提前回应后的响应 | 上游晚到的响应头用于判定和记录。上游忽略 identity 时，gzip 和 deflate 流边解边发，其他编码按流内错误收尾 | 本 PR 只读过代码 | #190，forward/proxy.rs receive、deliver，forward/encoding.rs |
-| 流超时 | 响应头默认 600 秒。头到达后，内容前无字节默认 300 秒，首个有效内容还有自请求到达起 600 秒的绝对期限。内容后渠道段间默认 180 秒。前导暂存达到 64 个事件或 256 KiB 且仍无内容时结束 | 本 PR 只读过代码 | #190，forward/proxy.rs first_deadline、hold，forward/tap.rs Tap::gate，forward/relay.rs Relay::wait |
+| 流超时 | 响应头默认 600 秒。头到达后，内容前无字节默认 300 秒，首个有效内容有自请求到达起 600 秒的绝对期限，重试沿用该期限。内容后渠道段间默认 180 秒。前导达到 64 个事件或 256 KiB 且仍无内容时结束当次尝试 | 本 PR 只读过代码 | #190、#208，forward/proxy.rs first_deadline、hold，forward/tap.rs Tap::gate，forward/relay.rs Relay::wait |
 | 首字和输出速率 | 转换前只对已识别的文字、推理、工具参数和媒体输出计时。逐次记录发送、首字节、首内容、首文字、末输出、终止和清理。成功尝试的最终输出用量除以首末输出间隔。明细和小时汇总只使用合格样本 | 本 PR 只读过代码 | #192，forward/tap.rs Watch::see，forward/relay.rs Log，store/writer.rs generation、usage_timing_hourly |
-| 中途断流 | 用客户端格式的错误事件收尾，不补假的结束。已转发上游错误事件后关机或断开，按原错误记为未完成，不再补第二个错误 | 部分实测 | 压测 911717f 直通和转换各 20 次都收到错误事件。关机和断开时的错误优先级只读过代码，forward/relay.rs failed_inside、interrupt、drop |
+| 有效内容交付后断流 | 用客户端格式的错误事件收尾并记不完整。已转发上游错误事件后关机或断开，按原错误记录 | 部分实测 | 压测 911717f 直通和转换各 20 次都收到错误事件。错误优先级只读过代码，forward/relay.rs failed_inside、interrupt、drop |
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
 | 上游走 WebSocket | 请求超过 1 MiB 分片发，期间照常回心跳；空闲连接 50 分钟才关 | 已实测（假上游） | #147，src/forward/ws.rs |
+| Codex 续接上游断开 | 带 `previous_response_id` 的请求继续使用原账号的 WebSocket。该接口的 HTTP 路径无法携带引用时提示客户端重发完整对话 | 本 PR 只读过代码 | #208，forward/proxy.rs attempt、socket |
 | WebSocket 只发新增内容 | Codex 同一条上游连接、参数相同且新 input 前缀匹配上一轮输入和输出时，只发 previous_response_id 和新增 input。否则发全量 | 已实测（假上游） | #150 历史记录，匹配条件本轮只读 src/forward/ws.rs |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
@@ -101,7 +102,7 @@
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
-| 结果不明时重放 | `replay_unknown` 只适用于非流式请求，默认关闭，开启后整个请求最多重放一次，可能重复扣费。流式推理发出后遇到 HTTP 408、500–504 或 2xx 中的 SSE 错误即结束尝试。确认握手未发送推理且还有时间时最多换一个候选。建连失败和确认零写入的复用连接故障不消耗重放次数。已有有效内容时停止重放 | 本 PR 只读过代码 | #190，routing/rules.rs R10–17、forward/upstream.rs Writes、forward/proxy.rs fail |
+| 同请求重试 | 有效内容交付前，连接失败、断流、正文读取失败、首内容前超时、HTTP 408、500–504 和按同一张表判为暂态失败的流内错误可重试。先试原账号，有上游绑定引用时只试原账号。提前回应和保活沿用原下游响应。上游可能已执行并收费，重试可能产生两次费用 | 本 PR 只读过代码 | #208，routing/rules.rs R10–17、R32、R50–52，forward/proxy.rs run、hold、fail |
 | 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
 | 思考签名被拒 | 去掉历史思考在同一账号重试一次 | 已实测（假上游） | #147，src/routing/rules.rs |
@@ -111,7 +112,7 @@
 | 上游回 429 | 换成客户端格式原样带回 | 已实测（假上游） | 压测 911717f（直通和转换各 20 次） |
 | 处理中的请求体合计额度不足 | 默认不限，设限时等额度，单个正文超过总额度回 413，等额度时还不知道是否流式，不能保活 | 只读过代码 | #163，forward/upload.rs |
 | 上游没回内容 | 开了空回复重试时换号；被审核拦下的不重发 | 已实测（假上游） | #145 |
-| 请求发出后断开 | 默认将错误交给客户端，客户端仍可能重试。非流式请求开启 `replay_unknown` 后网关最多再发一次，可能重复扣费 | 本 PR 只读过代码 | #190，config/read.rs、forward/proxy.rs |
+| 请求发出后断开 | 有效内容仍未交付时按同请求重试处理。交付后记为不完整。每次尝试各存一行，状态、开始时间、耗时、原因和已收到的用量在请求详情查看 | 本 PR 只读过代码 | #208，forward/proxy.rs run、forward/relay.rs end、store/writer.rs、store/query.rs |
 | 上游非 2xx 的报错 | 换成客户端格式，认几种嵌套写法 | 已实测（假上游） | #144，src/routing/rules.rs message |
 
 ## 6. 各家特例
@@ -261,9 +262,9 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
 | 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，纯冷却最多等 60 秒。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
 | 账号限额查询 | 全局最多 4 个。定时任务跳过已排队或正在查询的账号，同一账号等待期间查到的结果直接复用。更换凭据后旧查询不能覆盖新状态和横幅 | 只读过代码 | src/accounts/mod.rs usage_due、limits、checked，src/tasks.rs watch_usage |
-| 账号排队保活 | 提前回应保留原排位和请求任务，客户端断开时随响应体释放。等待上游头或内容使用同一条保活路径。流超时和断流后停止已发送或结果不明的请求，确认未写出且还有时间时最多换一个候选 | 本 PR 只读过代码 | #190，forward/proxy.rs run、choose、fail，routing/rules.rs R12、R13、R17，server.rs Body::Waiting |
+| 账号排队保活 | 提前回应保留原排位和请求任务，客户端断开时随响应体释放。等上游头、等内容及重试期间沿用同一条保活路径 | 本 PR 只读过代码 | #190、#208，forward/proxy.rs run、choose，server.rs Body::Waiting |
 | 连上游 | 按代理和访问权限分池，按目标去重预热；HTTP/1 每主机空闲位从 16 增至 64，覆盖 50 并发，跟随 AxonHub 在 90 秒回收。按物理连接识别复用，结束后限量读尾部，减少新建 TCP 和临时端口耗尽 | 部分实测 | #157，lib.rs warm、forward/upstream.rs pooled、pick、reused。5503 次请求的业务 TCP 从 129 条降至 50 条；第 7 节两版日志中上游 10048 从 433 次降至 0 次，未单独验证各措施的贡献。对照 AxonHub llm/httpclient/client.go:76 |
-| 重试和冷却 | 默认试完候选，可设尝试次数。按规则读取 Retry-After 并冷却出错目标，健康候选可立即接手，避免统一等待。结果未知时的重放见第 5 节，上游排队保活见第 4 节 | 只读过代码 | #156、#157，forward/proxy.rs run、hold、routing/rules.rs retry_after。对照 sub2api backend/internal/service/gateway_forward.go:87 的指数退避 |
+| 重试和冷却 | 暂态失败后原候选默认可再发 2 次，每次等待至少 1000 毫秒。重试共用 `max_tries`，流式共用首内容绝对期限。原候选重试保留名额，其他请求和后续选路继续按规则冷却 | 本 PR 只读过代码 | #208，forward/proxy.rs run、routing/rules.rs retry_after。单渠道默认值和固定延迟取自 AxonHub |
 | 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |
 | 日志和费用落盘 | 队列限 4096 条、32 MiB，SQLite 写线程每批最多 256 条，正常写完非满批后等 10 ms。为避免转发等待磁盘，超字节预算先去正文再去头，明细放不下就折入小时汇总。与 sub2api 默认满队列后同步执行不同 | 只读过代码 | #46，store/mod.rs Queue::push、fold、store/writer.rs run、flush、leave。退出时仍未写入的明细和汇总可能丢失，未保存条数不能还原内容。对照 sub2api backend/internal/service/usage_record_worker_pool.go:178 |
 | 停机和更新 | 和 new-api 一样分阶段退出，先停接收，给连接 3 秒收尾，再给运行时 1 秒，最后给存储 2 秒处理余项。更新每 200 ms 查看在途请求，最多等 300 秒，避免一直装不上 | 只读过代码 | #135、#162，lib.rs Gateway::shutdown、server.rs serve、store/mod.rs close、update.rs replace。对照 new-api main.go:272 |

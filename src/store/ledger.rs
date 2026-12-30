@@ -91,10 +91,12 @@ impl<'a> Payer<'a> {
             transport: Transport::Http,
             model_sent: model,
             status: 0,
+            started_ms: record.time_ms,
             duration_ms: 0,
             ttft_ms: None,
             timing: Default::default(),
             rule: 0,
+            error: None,
             official,
             why: "attempt.own",
             body_bytes: body.len() as u64,
@@ -240,6 +242,7 @@ fn note(log: &mut Log, got: &Got, stream: Option<&Tap>) {
     }
     let this = log.this();
     this.status = got.status;
+    this.error.clone_from(&got.error);
     this.duration_ms = took;
     this.rule = rule;
     this.ttft_ms = first;

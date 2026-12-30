@@ -6,7 +6,7 @@ import { Amount, Brand, Client, type Column, effortPill, Icon, type IconName, La
 import { type Kind, open, opened, query, toggle } from "./state";
 
 export const speedOf = (row: Row) => paceOf(row);
-export const speedNote = (reason: string | null) => t("requests.speed_" + (reason || "not_recorded"));
+export const speedNote = (reason: Row["gen_reason"]) => t(`requests.speed_${reason ?? "not_recorded"}`);
 export const used = (row: Row) => inputOf(row.usage) + row.usage.output > 0;
 export const short = (id: string) => id.slice(-4);
 export const converted = (row: Row) => !!row.upstream_protocol && row.upstream_protocol !== row.protocol;
@@ -39,8 +39,7 @@ export function Status(props: { row: Row }) {
     </If>
   );
 }
-/** 重试过才有，点了开抽屉。 */
-const Tries = (props: { row: Row }) => <If when={props.row.attempts > 1}><View class="shrink-0"><Tap label={t("requests.tried", { n: props.row.attempts })} onPress={() => open(props.row.id, "tries")}><Label size="xs" tone="yellow" text={t("requests.retried", { n: props.row.attempts - 1 })} /></Tap></View></If>;
+const Tries = (props: { row: Row }) => <If when={props.row.attempts > (props.row.flying ? 0 : 1)}><View class="shrink-0"><Tap label={t("requests.tried", { n: props.row.attempts })} onPress={() => open(props.row.id, "tries")}><Label size="xs" tone={props.row.flying ? "muted" : "yellow"} text={props.row.flying ? t("requests.attempt_n", { n: props.row.attempts }) : t("requests.retried", { n: props.row.attempts - 1 })} /></Tap></View></If>;
 /** 缓存读了、写了多少：只有图标上色。 */
 export function Cached(props: { kind: "read" | "write"; text: string; note?: string }) {
   const name = () => [t(props.kind === "read" ? "common.cache_read" : "common.cache_write"), props.note].filter(Boolean).join("\n");

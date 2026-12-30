@@ -469,9 +469,10 @@ fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbErr
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
          a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error,
          t.seq, t.sent_ms, t.first_byte_ms, t.first_content_ms, t.first_text_ms, t.last_output_ms,
-         t.upstream_end_ms, t.cleanup_ms, t.unknown_event, t.gen_reason
+         t.upstream_end_ms, t.cleanup_ms, t.unknown_event, t.gen_reason, x.started_ms, x.error
          FROM attempt a
          LEFT JOIN attempt_timing t ON t.request_id = a.request_id AND t.seq = a.seq
+         LEFT JOIN attempt_result x ON x.request_id = a.request_id AND x.seq = a.seq
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
          WHERE a.request_id = ?1 ORDER BY a.seq"
@@ -498,6 +499,7 @@ fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbErr
             model_sent: r.text(3),
             official: (!r.is_null(19)).then(|| r.text(19)),
             status: small(r, 4),
+            started_ms: (!r.is_null(34)).then(|| r.int(34)),
             duration_ms: small(r, 5),
             ttft_ms,
             timing,
@@ -507,6 +509,7 @@ fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbErr
                 id => describe(id).into(),
             },
             why: said(r.text(7)),
+            error: maybe_text(r, 35).map(said),
             usage: usage(r, 12),
             usage_state: usage_state(r.int(8)),
             channel_id: small(r, 9),
@@ -765,6 +768,7 @@ impl Store {
                     tx.run("DELETE FROM headers", &[])?;
                     if all {
                         tx.run("DELETE FROM attempt_timing", &[])?;
+                        tx.run("DELETE FROM attempt_result", &[])?;
                         tx.run("DELETE FROM attempt", &[])?;
                         tx.run("DELETE FROM request_info", &[])?;
                         tx.run("DELETE FROM request", &[])?;

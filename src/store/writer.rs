@@ -197,6 +197,10 @@ fn open(path: &Path) -> Result<Db, DbError> {
             cleanup_ms INTEGER, unknown_event TEXT, gen_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL, gen_reason TEXT,
             PRIMARY KEY (request_id, seq)
          ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS attempt_result (
+            request_id INTEGER NOT NULL, seq INTEGER NOT NULL, started_ms INTEGER NOT NULL, error TEXT,
+            PRIMARY KEY (request_id, seq)
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS usage_timing_hourly (
             hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
             model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
@@ -500,6 +504,7 @@ struct Inserts<'a> {
     info: Stmt<'a>,
     attempt: Stmt<'a>,
     timing: Stmt<'a>,
+    result: Stmt<'a>,
     headers: Stmt<'a>,
     pair: Stmt<'a>,
 }
@@ -519,6 +524,7 @@ impl<'a> Inserts<'a> {
                  ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43)",
             )?,
             timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?,
+            result: tx.cached("INSERT INTO attempt_result VALUES (?1,?2,?3,?4)")?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
         })
@@ -646,6 +652,9 @@ impl<'a> Inserts<'a> {
                 timing.unknown_event.as_deref().map_or(Value::Null, Value::Text),
                 Value::Int(rate.gen_ms.into()), int(rate.gen_tokens), optional(&rate.gen_reason),
             ])?;
+            if let Some(started) = t.started_ms {
+                self.result.run(&[Value::Int(id), Value::Int(t.seq.into()), Value::Int(started), optional(&t.error)])?;
+            }
         }
         if !keep_headers {
             return Ok(());

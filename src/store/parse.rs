@@ -43,9 +43,11 @@ pub struct ParsedTry {
     pub protocol: Protocol,
     /// 0 表示没有收到响应头。
     pub status: u16,
+    pub started_ms: Option<i64>,
     pub duration_ms: u32,
     pub rule: u8,
     pub why: &'static str,
+    pub error: Option<String>,
     pub facts: AttemptFacts,
     pub timing: AttemptTiming,
     pub final_output: Option<u64>,
@@ -748,6 +750,11 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         .map(|kind| redact::text(kind.into_string(), &ctx.known, 96).into_boxed_str());
     let joined = |parts: Vec<String>| (!parts.is_empty()).then(|| parts.join("; "));
     let fallbacks = (!found.fallbacks.is_empty()).then(|| Value::from(found.fallbacks).to_string());
+    let error = t.error.map(|reason| {
+        let mut reason = Value::from(reason);
+        hide(&mut reason, &ctx.known);
+        reason.to_string()
+    });
     let upstream_id = ["x-request-id", "request-id", "x-oai-request-id", "x-goog-request-id"];
     let stream_headers = found.headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes()));
     let parsed = ParsedTry {
@@ -759,9 +766,11 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         official: t.official,
         protocol: t.protocol,
         status: t.status,
+        started_ms: Some(t.started_ms),
         duration_ms: t.duration_ms,
         rule: t.rule,
         why: t.why,
+        error,
         facts: AttemptFacts {
             transport: t.transport,
             upstream_ws: t.upstream_ws,

@@ -59,7 +59,7 @@ pub(crate) fn millis(since: Instant) -> u32 {
 /// 正在进行的一次尝试。`pick` 占着账号的一个并发位。
 struct Live {
     pick: Pick,
-    started_ms: i64,
+    began_ms: u32,
 }
 
 /// 一个请求的记录。无论正常结束、出错还是客户端断开，都在 Drop 里交一次。
@@ -114,10 +114,10 @@ impl Log {
     }
 
     /// 先记下再发：客户端在等响应头时断开，日志里也要有这次尝试。
-    pub(crate) fn begin(&mut self, pick: Pick, entry: Try, started_ms: i64) {
+    pub(crate) fn begin(&mut self, pick: Pick, entry: Try) {
         let req = &self.record.as_deref().expect("record is only taken in drop").req;
         self.flight.routed(&req.model, req.stream, pick.protocol, pick.channel.id, pick.account.id);
-        self.live = Some(Live { pick, started_ms });
+        self.live = Some(Live { pick, began_ms: millis(self.start) });
         self.record().tries.push(entry);
     }
 
@@ -286,7 +286,7 @@ impl Log {
         let harmless = decision.scope == Scope::None
             && matches!(
                 decision.next,
-                Next::Stop | Next::SameOnce | Next::StripOnce | Next::RefreshOnce | Next::CompactOnce
+                Next::Stop | Next::Retry | Next::StripOnce | Next::RefreshOnce | Next::CompactOnce
             );
         let guessed = decision.rule != 31 && decision.scope != Scope::None && decision.until_ms.is_none();
         let enough = guessed && self.guesses >= MAX_GUESSES;
@@ -298,7 +298,7 @@ impl Log {
         let Some(this) = record.tries.last() else { return };
         let pick = &live.pick;
         let job = Job { model: &this.model_sent, op: op_of(&record.req, pick.protocol), login: record.req.login };
-        self.app.pool.punish(&pick.account, &pick.gate, &job, decision, live.started_ms);
+        self.app.pool.punish(&pick.account, &pick.gate, &job, decision, this.started_ms);
     }
 
     /// 当前这次尝试结束，每次尝试只有第一次调用有效。返回归还的候选。
@@ -309,9 +309,12 @@ impl Log {
         let now = millis(self.start);
         let this = self.this();
         this.rule = rule;
+        if matches!(outcome, outcome::CANCELED | outcome::ERROR) && this.error.is_none() {
+            this.error = Some(Said::rule(rule));
+        }
         this.timing.cleanup_ms = Some(now);
         let stopped = this.timing.upstream_end_ms.unwrap_or(now);
-        this.duration_ms = this.timing.sent_ms.map_or(0, |sent| stopped.saturating_sub(sent));
+        this.duration_ms = stopped.saturating_sub(this.timing.sent_ms.unwrap_or(live.began_ms));
         let took_ms = this.duration_ms;
         // 用户中途按停的，上游已经建好了缓存。数 token 走单独的限流，不说明这个账号能用。
         let served = outcome == outcome::OK || outcome == outcome::CANCELED && committed;
@@ -923,6 +926,10 @@ impl Relay {
         self.answer.flush();
         let decision = self.log.rejection(&error);
         self.log.punish(&decision);
+        self.log.this().error = Some(rules::message(&error).map_or_else(
+            || Said::new("attempt.stream_error"),
+            |detail| Said::new("error.detail").with("detail", detail),
+        ));
         self.log.record().error_body = error;
         self.settle(outcome::INCOMPLETE, decision.rule, None);
         true
@@ -1007,6 +1014,9 @@ impl Relay {
         }
         // 已经定过结果的响应（错误正文、空回复）只是在把剩下的发完。
         if self.log.end(outcome, rule).is_some() {
+            if let Some(reason) = &error {
+                self.log.this().error = Some(reason.clone());
+            }
             let record = self.log.record();
             record.outcome = outcome;
             record.error = error;

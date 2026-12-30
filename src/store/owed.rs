@@ -137,9 +137,11 @@ fn restore(id: i64, owed: &Owed, plugins: &Arc<Plugins>) -> Parsed {
         official: owed.official.as_deref().map(Into::into),
         protocol: p.protocol,
         status: owed.status,
+        started_ms: None,
         duration_ms: 0,
         rule: 0,
         why: "",
+        error: None,
         facts: AttemptFacts {
             model_sent: owed.sent.clone(),
             tier_sent: owed.tier_sent.clone(),
