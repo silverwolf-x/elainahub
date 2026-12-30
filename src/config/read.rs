@@ -610,7 +610,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
     if let Some(server) = root.child("server")? {
         server.known(&[
             "listen", "allowed_hosts", "proxy", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
-            "claude_adaptation",
+            "claude_adaptation", "codex_adaptation",
             "strategy", "sticky", "max_tries", "max_same_channel_retries", "retry_delay_ms", "stream_timeout", "first_timeout",
             "stream_header_after", "stream_keepalive", "stream_preamble_idle", "stream_progress_timeout",
             "max_body_mb", "max_total_body_mb", "wait_timeout",
@@ -625,6 +625,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
         config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);
         config.claude_adaptation = server.flag("claude_adaptation")?.unwrap_or(false);
+        config.codex_adaptation = server.flag("codex_adaptation")?.unwrap_or(false);
         config.max_body_mb = server.number("max_body_mb", config.max_body_mb, 0..=u32::MAX)?;
         config.max_total_body_mb = server.number("max_total_body_mb", config.max_total_body_mb, 0..=u32::MAX)?;
         config.wait_timeout = server.number("wait_timeout", config.wait_timeout, 0..=u32::MAX)?;

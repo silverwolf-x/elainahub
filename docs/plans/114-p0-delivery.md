@@ -300,7 +300,7 @@ HTTP 请求、WebSocket 握手及每条请求消息使用同一规则。每次�
 
 按官方版本维护字段清单。选路先读入站元数据，再按账号和目标派生本次尝试的发送值。换号时按协议处理独立的 `x-codex-turn-state`。日志、详情、复制、导出与旧 header_pair 读回统一遮蔽未知字段和口令。
 
-仍待裁定的例外包括 Codex 的 originator 和 version。下游真实值优先。其余字段在逐项获准后才可更改透传规则，并在同一 PR 更新 AGENTS.md。第三方版本索引仅作线索。Claude 的 User-Agent、anthropic-version、x-app、x-stainless-*、anthropic-beta 与 beta=true 已获准，实现见 `docs/plans/191-client-adaptation.md`：只对官方 Claude 登录账号的生成请求、真实 Claude Code 客户端原样透传、默认关闭。
+Claude 的 User-Agent、anthropic-version、x-app、x-stainless-*、anthropic-beta 与 beta=true，以及 Codex 的 originator 和 version 已获准，实现见 `docs/plans/191-client-adaptation.md`：只对官方登录账号发往对应官方目标的生成请求生效，真实官方客户端原样透传，默认关闭。其余字段在逐项获准后才可更改透传规则，并在同一 PR 更新 AGENTS.md。第三方版本索引仅作线索。
 
 版本发现插件每 6 小时读取 [Claude 官方版本](https://downloads.claude.ai/claude-code-releases/latest) 与 [Codex 正式 release](https://api.github.com/repos/openai/codex/releases/latest)。只接收可信本机流量中白名单内的公开兼容字段，排除会话信息和异常版本。版本号与真实样本形成候选，验证并授权后启用，保留前一有效模板以供回滚。请求热路径不联网，插件可停用或移除。
 
@@ -493,7 +493,7 @@ HTTP 请求、WebSocket 握手及每条请求消息使用同一规则。每次�
 
 ## 待裁定事项
 
-已批准 H 的统一出站隐私删除规则。超时提案、其余头透传例外与模板启用、旧数据清理仍待用户决定。缺配套产物时自动补编的例外未获准。本文描述计划与观察，功能状态以对应 PR 证据为准。
+已批准 H 的统一出站隐私删除规则。#191 的客户端头适配例外（Claude Code、Codex 登录账号）也已获准，见上文 H 节和 `docs/plans/191-client-adaptation.md`。超时提案、其余头透传例外与模板启用、旧数据清理仍待用户决定。缺配套产物时自动补编的例外未获准。本文描述计划与观察，功能状态以对应 PR 证据为准。
 
 ## 附录 逐项账本
 

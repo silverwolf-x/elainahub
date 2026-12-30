@@ -120,10 +120,15 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
     }
 }
 
-/// 建一个 Anthropic 官方登录渠道并导入一个 Claude 登录账号。
+/// 建一个 Anthropic 官方登录渠道并导入一个 Claude 登录账号。先用客户端登录占位建渠道，删掉占位账号再导入 OAuth 账号，免得启动浏览器登录流程。
 fn login_channel(api: &Api, gateway: &Gateway, token: &str) -> u64 {
-    let made = api.admin(gateway, "POST", "/api/upstreams", json!({"preset": "anthropic", "login": "oauth"}));
+    let made = api.admin(gateway, "POST", "/api/upstreams", json!({"preset": "anthropic", "login": "client"}));
     let id = made["id"].as_u64().expect("id");
+    for account in made["accounts"]["added"].as_array().into_iter().flatten() {
+        if let Some(account) = account.as_u64() {
+            api.admin(gateway, "DELETE", &format!("/api/accounts/{account}"), json!(null));
+        }
+    }
     let account = json!({"type": "claude", "access_token": token, "refresh_token": "oref", "expired": "2099-01-01T00:00:00Z"});
     api.admin(gateway, "POST", &format!("/api/upstreams/{id}/import"), json!({"content": account.to_string()}));
     id
@@ -250,7 +255,7 @@ fn claude_adaptation() {
     assert_eq!(status, 200);
     let other: Value = serde_json::from_str(&last(&seen).body).expect("json");
     let other_id = other["metadata"]["user_id"].as_str().expect("user_id");
-    assert_ne!(other_id, user_id);
+    assert_ne!(other_id, user_id.as_str());
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
 
@@ -301,4 +306,184 @@ fn claude_adaptation() {
     // 没有无限重试。
     let total = seen.lock().expect("lock").len();
     assert!(total >= 6 && total <= 12, "{total}");
+}
+
+const CODEX_SSE: &str = "event: response.created\n\
+data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n\
+event: response.output_text.delta\n\
+data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n\
+event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+
+async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
+    loop {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            let service = service_fn(move |request: Request<Incoming>| {
+                let seen = seen.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = body.collect().await.expect("body").to_bytes();
+                    let path = parts.uri.path().to_owned();
+                    if parts.method != Method::POST || path != "/codex/v1/responses" {
+                        let mut response = Response::new(Full::new(Bytes::from_static(b"{}")));
+                        *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                        return Ok::<_, Infallible>(response);
+                    }
+                    let mut response = Response::new(Full::new(Bytes::from_static(CODEX_SSE.as_bytes())));
+                    response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    let headers: String = parts
+                        .headers
+                        .iter()
+                        .map(|(name, value)| format!("{}={}\n", name.as_str(), String::from_utf8_lossy(value.as_bytes())))
+                        .collect();
+                    let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+                    seen.lock().expect("lock").push(Seen {
+                        path: format!("{path}{query}"),
+                        headers,
+                        body: String::from_utf8_lossy(&body).into_owned(),
+                    });
+                    Ok(response)
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+        });
+    }
+}
+
+fn codex_channel(api: &Api, gateway: &Gateway, token: &str) -> u64 {
+    let made = api.admin(gateway, "POST", "/api/upstreams", json!({"preset": "codex", "login": "client"}));
+    let id = made["id"].as_u64().expect("id");
+    for account in made["accounts"]["added"].as_array().into_iter().flatten() {
+        if let Some(account) = account.as_u64() {
+            api.admin(gateway, "DELETE", &format!("/api/accounts/{account}"), json!(null));
+        }
+    }
+    let account = json!({"type": "codex", "access_token": token, "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"});
+    api.admin(gateway, "POST", &format!("/api/upstreams/{id}/import"), json!({"content": account.to_string()}));
+    id
+}
+
+fn header_of<'a>(seen: &'a Seen, name: &str) -> Option<&'a str> {
+    seen.headers.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| *key == name).map(|(_, value)| value)
+}
+
+#[test]
+fn codex_adaptation() {
+    let api = Api { rt: Runtime::new().expect("runtime"), client: http_client() };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
+    let address = listener.local_addr().expect("addr");
+    // SAFETY: CI 让每个测试各占一个进程，运行时的线程都还没有读过环境变量。
+    unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", format!("http://{address}")) };
+    api.rt.spawn(upstream_codex(seen.clone(), listener));
+    let dir = tmp().join(format!("client-adaptation-codex-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let gateway = Gateway::start(dir, Some("127.0.0.1:0".into())).expect("start");
+    api.set(&gateway, "/server/retry_delay_ms", &json!(1));
+    let first = codex_channel(&api, &gateway, "codex-access-one");
+    let second = codex_channel(&api, &gateway, "codex-access-two");
+    api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
+    let url = gateway.url();
+    let base = url.split_once("/#t=").expect("url").0.to_owned();
+    let client_key = api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"]
+        .as_str()
+        .expect("client key")
+        .to_owned();
+    let responses = format!("{base}/v1/responses");
+    let auth = format!("Bearer {client_key}");
+    let turn = json!({"request_kind": "turn", "session_id": "client-turn", "installation_id": "client-install", "workspace": "/secret/workspace"}).to_string();
+    let ask = json!({
+        "model": "gpt-6-sol", "stream": true,
+        "input": [{"role": "user", "content": "hi"}],
+        "client_metadata": {"originator": "third-party", "x-codex-turn-metadata": turn.clone()}
+    });
+
+    // 默认关：非官方客户端原样发送，不补任何 Codex 身份头。
+    let (status, _) = api.send("POST", &responses, &[("authorization", &auth), ("user-agent", "third-party/1.0")], ask.to_string());
+    assert_eq!(status, 200);
+    let off = last(&seen);
+    assert_eq!(off.path, "/codex/v1/responses");
+    assert!(!off.headers.contains("user-agent=codex_cli_rs/"), "{}", off.headers);
+    assert_eq!(header_of(&off, "session-id"), None);
+    assert!(off.body.contains("third-party"), "{}", off.body);
+
+    // 打开开关。
+    api.set(&gateway, "/server/codex_adaptation", &json!(true));
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("user-agent", "third-party/1.0"),
+        ("ah-trace-id", "conv-1"),
+        ("session-id", "secret-client-session"),
+        ("x-codex-installation-id", "client-header-install"),
+        ("x-codex-window-id", "client-header-window"),
+        ("x-codex-turn-metadata", turn.as_str()),
+    ];
+    let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
+    assert_eq!(status, 200);
+    let on = last(&seen);
+    assert_eq!(on.path, "/codex/v1/responses");
+    assert_eq!(header_of(&on, "user-agent"), Some("codex_cli_rs/0.159.0"));
+    assert_eq!(header_of(&on, "originator"), Some("codex_cli_rs"));
+    assert_eq!(header_of(&on, "version"), Some("0.159.0"));
+    let session = header_of(&on, "session-id").expect("session-id").to_owned();
+    assert_eq!(header_of(&on, "thread-id"), Some(session.as_str()));
+    assert_eq!(header_of(&on, "conversation_id"), Some(session.as_str()));
+    let window = format!("{session}:0");
+    assert_eq!(header_of(&on, "x-codex-window-id"), Some(window.as_str()));
+    let installation = header_of(&on, "x-codex-installation-id").expect("installation").to_owned();
+    assert_ne!(installation, "client-header-install");
+    assert_eq!(header_of(&on, "x-codex-beta-features"), Some("remote_compaction_v2"));
+    assert!(header_of(&on, "x-client-request-id").is_some());
+    let metadata = header_of(&on, "x-codex-turn-metadata").expect("turn metadata");
+    assert!(metadata.contains(&format!("\"installation_id\":\"{installation}\"")), "{metadata}");
+    assert!(metadata.contains(&format!("\"session_id\":\"{session}\"")), "{metadata}");
+    assert!(metadata.contains("\"request_kind\":\"turn\""), "{metadata}");
+    assert!(metadata.contains("\"sandbox\":\"none\""), "{metadata}");
+    assert!(metadata.contains("\"turn_started_at_unix_ms\":"), "{metadata}");
+    for gone in ["client-header-install", "client-header-window", "secret-client-session", "client-turn", "/secret/workspace"] {
+        assert!(!on.headers.contains(gone), "{gone} 不该出现在上游头里: {}", on.headers);
+    }
+    let body: Value = serde_json::from_str(&on.body).expect("json");
+    assert_eq!(body["client_metadata"]["originator"], "codex_cli_rs");
+    assert!(!on.body.contains("/secret/workspace"), "{}", on.body);
+    assert!(!on.body.contains("client-turn"), "{}", on.body);
+
+    // 同一账号同一会话稳定，逐请求编号不同。
+    let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
+    assert_eq!(status, 200);
+    let again = last(&seen);
+    assert_eq!(header_of(&again, "session-id"), Some(session.as_str()));
+    assert_eq!(header_of(&again, "x-codex-installation-id"), Some(installation.as_str()));
+    assert_ne!(header_of(&again, "x-client-request-id"), header_of(&on, "x-client-request-id"));
+
+    // 换账号：同样的会话种子，标识不同。
+    api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(false));
+    api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(true));
+    let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
+    assert_eq!(status, 200);
+    let other = last(&seen);
+    assert_ne!(header_of(&other, "session-id"), Some(session.as_str()));
+    assert_ne!(header_of(&other, "x-codex-installation-id"), Some(installation.as_str()));
+    api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
+    api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
+
+    // 官方 Codex 客户端原样透传。
+    let plain = json!({"model": "gpt-6-sol", "stream": true, "input": [{"role": "user", "content": "hi"}]});
+    let (status, _) = api.send(
+        "POST",
+        &responses,
+        &[("authorization", &auth), ("user-agent", "codex_cli_rs/0.180.0"), ("originator", "codex_cli_rs")],
+        plain.to_string(),
+    );
+    assert_eq!(status, 200);
+    let native = last(&seen);
+    assert_eq!(header_of(&native, "user-agent"), Some("codex_cli_rs/0.180.0"));
+    assert_eq!(header_of(&native, "session-id"), None);
+    assert_eq!(header_of(&native, "x-codex-turn-metadata"), None);
+    assert_eq!(header_of(&native, "version"), None);
+
+    let total = seen.lock().expect("lock").len();
+    assert!(total >= 4 && total <= 10, "{total}");
 }

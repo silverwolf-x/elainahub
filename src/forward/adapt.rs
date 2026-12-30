@@ -473,3 +473,122 @@ fn rewrite_messages_body(input: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&input[start + content.len()..]);
     Some(out)
 }
+
+/// 官方 Codex CLI 的版本、User-Agent 和来源名，对齐 AxonHub openai/codex/constants.go。
+const CODEX_VERSION: &str = "0.159.0";
+const CODEX_UA: &str = "codex_cli_rs/0.159.0";
+pub(crate) const CODEX_ORIGINATOR: &str = "codex_cli_rs";
+const CODEX_BETA_FEATURES: &str = "remote_compaction_v2";
+const CODEX_WINDOW_SUFFIX: &str = ":0";
+
+/// 这次尝试要不要给 Codex 登录账号补官方 Codex 客户端特征。O(1)。
+pub(super) fn codex_applies(
+    config: &Config, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool,
+) -> bool {
+    config.codex_adaptation
+        && generates
+        && req.operation == operation::GENERATE
+        && req.agent != agent::CODEX
+        && account == AccountKind::Codex
+        && target == Protocol::Responses
+        && oauth::official(AccountKind::Codex, target).is_some_and(|url| &*url == prefix)
+}
+
+/// 按账号派生的 Codex 关联标识。全部由本机密钥和账号编号派生，不取自客户端被删除的元数据。
+pub(super) struct CodexIds {
+    pub session: String,
+    pub window: String,
+    pub installation: String,
+    pub turn: String,
+    pub request: String,
+    pub started_ms: i64,
+}
+
+/// `seed` 是客户端声明的会话标识（不含被隐私规则删除的头）；没有就用客户端密钥编号。
+/// 同一个账号、同一个会话得到同一组值，换账号就变。O(会话长度)。
+pub(super) fn codex_ids(secrets: &Secrets, account: u32, client: &str, seed: Option<&[u8]>, request: u64) -> CodexIds {
+    let installation = uuid(&secrets.derive(format!("elainahub:codex:installation:{account}").as_bytes()));
+    let mut input = format!("elainahub:codex:session:{account}:").into_bytes();
+    match seed.filter(|seed| !seed.is_empty()) {
+        Some(seed) => input.extend_from_slice(seed),
+        None => input.extend_from_slice(client.as_bytes()),
+    }
+    let session = uuid(&secrets.derive(&input));
+    let window = format!("{session}{CODEX_WINDOW_SUFFIX}");
+    let turn = uuid(&secrets.derive(format!("elainahub:codex:turn:{account}:{request}").as_bytes()));
+    let request_id = uuid(&secrets.derive(format!("elainahub:codex:request:{account}:{request}").as_bytes()));
+    let offset = secrets.derive(format!("elainahub:codex:started:{account}").as_bytes());
+    let offset = u64::from_be_bytes([offset[0], offset[1], offset[2], offset[3], offset[4], offset[5], offset[6], offset[7]]);
+    let now = crate::now_ms();
+    let started_ms = now - now.rem_euclid(600_000) + (offset % 600_000) as i64;
+    CodexIds { session, window, installation, turn, request: request_id, started_ms }
+}
+
+/// 补官方 Codex 身份和关联头。客户端没带的相关头也补上，值来自网关按账号生成的新标识。
+/// 已经在隐私过滤前被删掉的客户端值不会回到这里。O(头数)。
+pub(super) fn codex_headers(headers: &mut HeaderMap, ids: &CodexIds) {
+    headers.insert(USER_AGENT, HeaderValue::from_static(CODEX_UA));
+    headers.insert(HeaderName::from_static("originator"), HeaderValue::from_static(CODEX_ORIGINATOR));
+    headers.insert(HeaderName::from_static("version"), HeaderValue::from_static(CODEX_VERSION));
+    headers.insert(HeaderName::from_static("session-id"), header(&ids.session));
+    headers.insert(HeaderName::from_static("thread-id"), header(&ids.session));
+    headers.insert(HeaderName::from_static("x-codex-window-id"), header(&ids.window));
+    headers.insert(HeaderName::from_static("x-codex-installation-id"), header(&ids.installation));
+    headers.insert(HeaderName::from_static("x-client-request-id"), header(&ids.request));
+    headers
+        .entry(HeaderName::from_static("x-codex-beta-features"))
+        .or_insert(HeaderValue::from_static(CODEX_BETA_FEATURES));
+    headers
+        .entry(HeaderName::from_static("conversation_id"))
+        .or_insert_with(|| header(&ids.session));
+    let kind = turn_kind(headers);
+    let metadata = format!(
+        "{{\"installation_id\":\"{}\",\"session_id\":\"{}\",\"thread_id\":\"{}\",\"turn_id\":\"{}\",\"window_id\":\"{}\",\"request_kind\":\"{kind}\",\"thread_source\":\"user\",\"sandbox\":\"none\",\"turn_started_at_unix_ms\":{}}}",
+        ids.installation, ids.session, ids.session, ids.turn, ids.window, ids.started_ms
+    );
+    if let Ok(value) = HeaderValue::from_str(&metadata) {
+        headers.insert(HeaderName::from_static("x-codex-turn-metadata"), value);
+    }
+    // Responses Lite 是私有协议开关，只有客户端明确打开的才保留。
+    let lite = "x-openai-internal-codex-responses-lite";
+    let opened = headers
+        .get(lite)
+        .is_some_and(|value| value.as_bytes().trim_ascii().eq_ignore_ascii_case(b"true"));
+    if !opened && headers.contains_key(lite) {
+        headers.remove(lite);
+    }
+}
+
+fn header(value: &str) -> HeaderValue {
+    HeaderValue::from_str(value).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+/// 隐私过滤后 `x-codex-turn-metadata` 只剩协议字段 `request_kind`，保留它。
+fn turn_kind(headers: &HeaderMap) -> &'static str {
+    let raw = headers.get("x-codex-turn-metadata").map(HeaderValue::as_bytes).unwrap_or_default();
+    match scan::member(raw, "request_kind") {
+        Some(b"\"prewarm\"") => "prewarm",
+        Some(b"\"compaction\"") => "compaction",
+        Some(b"\"memory\"") => "memory",
+        _ => "turn",
+    }
+}
+
+/// 正文 `client_metadata.originator` 跟头里的一致；没有这个字段就不加。O(正文)。
+pub(super) fn codex_body(raw: &[u8], originator: &str) -> Option<Bytes> {
+    if memmem::find(raw, b"client_metadata").is_none() {
+        return None;
+    }
+    let metadata = scan::member(raw, "client_metadata")?;
+    let updated = scan::rewrite_member(metadata, "originator", |value| {
+        let existing: String = serde_json::from_slice(value).ok()?;
+        (existing != originator).then(|| serde_json::to_vec(originator).ok()).flatten()
+    })
+    .ok()??;
+    let start = offset(raw, metadata);
+    let mut body = Vec::with_capacity(raw.len() + 4);
+    body.extend_from_slice(&raw[..start]);
+    body.extend_from_slice(&updated);
+    body.extend_from_slice(&raw[start + metadata.len()..]);
+    Some(body.into())
+}

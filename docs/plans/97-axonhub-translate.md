@@ -159,8 +159,8 @@
 
 | 什么 | 为什么不做 | 附录 |
 |---|---|---|
-| 冒充官方客户端 | AxonHub 会补出官方客户端的 User-Agent、来源名、版本号、安装编号、固定系统提示词、计费标记，还会给思考块配随机签名；Antigravity、Grok 命令行、Cline 渠道也一样（openai/codex/outbound.go:306-396、headers.go:122-139、models.go:44-52）。这里只记事实，不挪用：项目规则是不加自己的头、不补造。 | R87 T43 M46 M67 MT28 H83 CT15 CT38 G68 G69 G70 G71 G73 GT12 GT45 |
-| 客户端没给会话号或请求号时，编一个 | 规则是会话只认下游带来的头，不补造。 | H82 CT17 CT35 R86 |
+| 冒充官方客户端 | AxonHub 会补出官方客户端的 User-Agent、来源名、版本号、安装编号、固定系统提示词、计费标记，还会给思考块配随机签名；Antigravity、Grok 命令行、Cline 渠道也一样（openai/codex/outbound.go:306-396、headers.go:122-139、models.go:44-52）。#191 已获准只对官方 Claude、Codex 登录账号的生成请求补客户端特征（见 docs/plans/191-client-adaptation.md），默认关；其它渠道、伪造思考签名和 guardian 头仍不做。 | R87 T43 M46 M67 MT28 H83 CT15 CT38 G68 G69 G70 G71 G73 GT12 GT45 |
+| 客户端没给会话号或请求号时，编一个 | 规则是会话只认下游带来的头，不补造（#191 官方登录账号的客户端特征适配除外，见 docs/plans/191-client-adaptation.md）。 | H82 CT17 CT35 R86 |
 | Codex 后端删长度上限、补空 instructions、改默认值 | 实测后端收长度上限，也不要求 instructions。 | R1 R3 R5 T39 T40 |
 | 我们没有的渠道的专门处理 | Mistral、LongCat、Copilot、Cline、OpenCode、NanoGPT、Bedrock、Vertex 现在都没有，等加渠道时再做。 | H24 H43 H45 H51 H54 H81 CT10 CT14 CT16 CT28 CT29 CT31 CT34 M53 MT29 G39 G62 GT40 C19 |
 | 用上一条回复的编号续聊、用文件编号引用文件 | 我们不存对话，编号换了账号也无效。 | R12 R13 R24 H28 R78 |
@@ -297,7 +297,7 @@
 | R84 | 新2 | 非流式:上游回 SSE 要聚合成整段 | 聚合器,内容下标上限 1024 防恶意(aggregator.go:17) | aggregator_test.go | src/forward/compact.rs 的 whole 只收 output_item.done | 缺 | 终态 output 为空又只有 delta 时给空回复，照扣钱 | 做 |
 | R85 | 已有 | 兼容中转对非流式请求直接回 JSON | 按 Content-Type 分派,不重发(openai/codex/outbound.go:491-500) | 避免重复扣费 | responses.rs:597 body() 读整段 JSON | 一样 | - | 不做 |
 | R86 | 不做 | Codex 头:Session-Id、turn-state、window-id 等透传 | 白名单透传;Session_id 归一成 Session-Id(headers.go:40-53) | PassthroughModernCodexHeaders | outgoing.rs:24-27 按 x-codex- 等前缀透传,不改名(项目规则) | 做法不同 | - | 不做 |
-| R87 | 不做 | Codex 伪造身份:假 User-Agent、Originator=自家、假 installation_id/turn-metadata/thread/window/beta 头、假时间戳、Conversation_id、guardian 头 | openai/codex/outbound.go:306-396;headers.go:122-139 | 让上游看起来像官方客户端 | 没有(不加自己的头) | 有意不做 | - | 不做 |
+| R87 | 已做 | Codex 伪造身份:假 User-Agent、Originator=自家、假 installation_id/turn-metadata/thread/window/beta 头、假时间戳、Conversation_id、guardian 头 | openai/codex/outbound.go:306-396;headers.go:122-139 | 让上游看起来像官方客户端 | 只对官方 Codex 登录账号的生成请求补；真实 Codex 客户端透传、API 密钥和第三方不参与、默认关；标识按账号派生，不做 guardian 头 | 部分做到客户端特征适配，见 docs/plans/191-client-adaptation.md（src/forward/adapt.rs） | 未接真实账号验证 | 已做（feat/axonhub-client-adaptation，默认关闭；不做 guardian 头） |
 | R88 | 定2 | 删客户端归属头(X-Title、Http-Referer、X-Zcode-* 等) | 发 Codex 前删(headers.go:64-107) | #2635 | 客户端带来的头原样透传 | 做法不同 | 上游看到第三方客户端指纹 | 待定:先查 outgoing.rs |
 | R89 | 丢13 | Responses Lite 头 | 只在客户端自带且官方后端时保留 | ResponsesLiteIsExplicitAndOfficialOnly | x- 头原样透传;未按后端区分 | 做法不同 | 中转站收到私有头 | 不做 |
 | R90 | 定6 | alpha/search(Codex 独立搜索端点) | 单独请求类型,改 model,走非流式(alpha_search.go) | alpha_search_test.go | server.rs 不认 /alpha/search | 缺 | Codex 用它会 404 | 不做（定6） |
@@ -377,7 +377,7 @@
 | T40 | 不做 | Codex 后端:instructions 字段必须在(可为空串) | openai/codex/outbound_executor_test.go:792-813 | AX 经验 | 实测 instructions 可以没有 | 一样 | - | 不做 |
 | T41 | 不做 | 非官方中转时去掉 Responses Lite 头、不改客户端的 reasoning.context;官方保留 | openai/codex/outbound_executor_test.go:902-985 | 中转不认私有头 | 同协议原样过 | 做法不同 | 缺证据：拿中转试它认不认 Lite 头 | 不做 |
 | T42 | 定2 | 客户端私有归属头 Http-Referer、X-Title、X-Platform、X-Zcode-*、X-Os-Name 不许到 Codex,X-Custom 照转(issue #2635) | openai/codex/outbound_test.go:74-117 | 上游看到第三方客户端指纹 | outgoing_headers 只删逐跳头和 host、content-length、accept-encoding、expect(outgoing.rs:21,72-100);换协议时另删 anthropic-/openai-/x-codex- 等前缀(translate_headers)。Http-Referer、X-Title、X-Zcode-* 不在任何名单里,会原样发给 chatgpt.com | 缺(R88 可定) | 第三方客户端指纹发给官方后端 | 做:只对登录账号渠道删这几个头,约 8 行(删头不违反"不加自己的头";和"原样透传"的取舍请用户定) |
-| T43 | 不做 | 伪造身份类断言:假 UA/Originator/Version/installation_id/turn 时间戳/beta 头/guardian 头/Conversation_id | openai/codex/codex_simulator_test.go:48-295;openai/codex/outbound_test.go:18-71 | 冒充官方客户端 | 不做这些 | 有意不做 | - | 不做 |
+| T43 | 已做 | 伪造身份类断言:假 UA/Originator/Version/installation_id/turn 时间戳/beta 头/guardian 头/Conversation_id | openai/codex/codex_simulator_test.go:48-295;openai/codex/outbound_test.go:18-71 | 冒充官方客户端 | 只对官方 Codex 登录账号的生成请求补，真实 Codex 客户端和第三方不动，默认关；不做 guardian 头 | 部分做到客户端特征适配，见 docs/plans/191-client-adaptation.md（src/forward/adapt.rs） | 未接真实账号验证 | 已做（feat/axonhub-client-adaptation，默认关闭；不做 guardian 头） |
 | T44 | 已有 | response.create 里不带 stream、background | websocket_executor_test.go:91-148 | WS 上没有这两个字段 | ws::create 删掉两者(ws.rs:103-110) | 一样 | - | 不做 |
 | T45 | 不做 | 已发出后读失败:不许重发;发送前发现连接已关:无 previous_response_id 的整轮换新连接发一次,带的报"续接不可用" | websocket_executor_test.go:2095-2384 | 防重复执行和扣费 | 只有 send 失败且是复用连接才换新连接(proxy.rs:745-750);带 previous_response_id 时不特判,照样重发 | 做法不同(R92 核实:不重放) | 换新连接后上游回 previous_response_not_found | 不做(错误原样给客户端) |
 | T46 | 已有 | 上游回 previous_response_not_found → 标记为不可重试的续接错误,不换账号乱试 | websocket_recovery_test.go:15-41;shared/responses_session_test.go:11-41;continuation_lease_test.go:19-45 | 换账号也找不到历史 | 4xx 停下，不换号 | 一样 | - | 不做 |

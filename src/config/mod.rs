@@ -294,6 +294,8 @@ pub struct Config {
     pub max_body_mb: u32,
     /// 给官方 Claude 登录账号补 Claude Code 客户端特征。默认关，规则见 docs/plans/191-client-adaptation.md。
     pub claude_adaptation: bool,
+    /// 给官方 Codex 登录账号补 Codex 客户端特征。默认关，规则见 docs/plans/191-client-adaptation.md。
+    pub codex_adaptation: bool,
     pub max_total_body_mb: u32,
     pub wait_timeout: u32,
     /// 仅计开始发送的尝试，包含首次。0 不限。
@@ -341,6 +343,7 @@ impl Default for Config {
             quota_percent: 95,
             retry_empty: false,
             claude_adaptation: false,
+            codex_adaptation: false,
             max_body_mb: 0,
             max_total_body_mb: 0,
             wait_timeout: 0,

@@ -996,6 +996,7 @@ impl Flow {
         let req = &record.req;
         let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
         let claude = adapt::claude_applies(&self.snapshot.config, req, account.kind, target, &pick.prefix, self.generates);
+        let codex = adapt::codex_applies(&self.snapshot.config, req, account.kind, target, &pick.prefix, self.generates);
         let mut entry = Try {
             seq,
             channel_id: channel.id,
@@ -1117,7 +1118,7 @@ impl Flow {
             edited
         };
         let prepared = apart(self.upload.size() as usize, || {
-            self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited, claude)
+            self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited, claude, codex)
         });
         let (mut path, body, pipe) = match prepared {
             Ok(prepared) => prepared,
@@ -1233,6 +1234,9 @@ impl Flow {
         self.log.this().losses.extend(removed);
         if claude {
             adapt::claude_headers(&mut headers);
+        }
+        if codex {
+            self.adapt_codex_headers(&mut headers);
         }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
@@ -2248,6 +2252,7 @@ impl Flow {
         forced: Option<&Forced>,
         mut adapted: Option<Bytes>,
         claude: bool,
+        codex: bool,
     ) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
@@ -2266,6 +2271,14 @@ impl Flow {
                 .map_err(|why| Unsendable::Reject(StatusCode::BAD_REQUEST, why))?;
             let body = if claude {
                 match self.adapt_claude(&body) {
+                    Some(adapted) => adapted,
+                    None => body,
+                }
+            } else {
+                body
+            };
+            let body = if codex {
+                match adapt::codex_body(&body, adapt::CODEX_ORIGINATOR) {
                     Some(adapted) => adapted,
                     None => body,
                 }
@@ -2379,6 +2392,14 @@ impl Flow {
                         } else {
                             body
                         };
+                        let body = if codex {
+                            match adapt::codex_body(&body, adapt::CODEX_ORIGINATOR) {
+                                Some(adapted) => adapted,
+                                None => body,
+                            }
+                        } else {
+                            body
+                        };
                         let body = self.send_body(Some(body), None)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
@@ -2432,6 +2453,20 @@ impl Flow {
         } else {
             edited
         };
+        let edited = if codex && self.upload.scan.codex_metadata() {
+            match edited {
+                Some(body) => Some(match adapt::codex_body(&body, adapt::CODEX_ORIGINATOR) {
+                    Some(adapted) => adapted,
+                    None => body,
+                }),
+                None => {
+                    let body = self.latest();
+                    adapt::codex_body(&body, adapt::CODEX_ORIGINATOR)
+                }
+            }
+        } else {
+            edited
+        };
         let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
         let body = self.send_body(edited, rename)?;
         Ok((path, body, Pipe::Direct))
@@ -2450,6 +2485,17 @@ impl Flow {
         let adapted = apart(body.len(), || adapt::claude_body(body, &user_id));
         self.restore_tools |= adapted.prefixed;
         adapted.body
+    }
+
+    /// 给 Codex 登录账号补官方身份和关联头：值都由本机密钥按账号派生。O(头数)。
+    fn adapt_codex_headers(&mut self, headers: &mut HeaderMap) {
+        let (seed, client, request) = {
+            let record = self.log.record();
+            (scan::cache_session(&record.req).map(|session| session.into_owned()), record.req.client.clone(), record.req.id)
+        };
+        let Some(account) = self.log.account() else { return };
+        let ids = adapt::codex_ids(&self.engine.app.secrets, account.id, &client, seed.as_deref(), request);
+        adapt::codex_headers(headers, &ids);
     }
 
     fn project_client_metadata(&mut self, raw: &[u8]) -> Result<Option<Bytes>, Unsendable> {
