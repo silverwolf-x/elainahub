@@ -250,6 +250,10 @@ impl Flow {
         self.finished
     }
 
+    pub fn started(&self) -> bool {
+        self.begun
+    }
+
     /// 这个槽位正在写的参数是不是还没写完。
     pub fn partial(&self, slot: u64) -> bool {
         self.open.as_ref().is_some_and(|o| o.slot == slot && o.shape.started && !o.shape.whole())

@@ -30,7 +30,7 @@ use crate::forward::outgoing::{
 use crate::forward::relay::{self, Answer, Convert, Log, Pipe, Relay, Source};
 use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
-use crate::forward::upload::{SendBody, Unread, Upload};
+use crate::forward::upload::{SendBody, Unread, Upload, UploadReadError};
 use crate::forward::upstream::{HttpClient, explain, first_proxy, unwritten};
 use crate::forward::native::{Api, SearchReply};
 use crate::forward::{compact, ws};
@@ -867,6 +867,10 @@ impl Flow {
                 (head, Source::Http(body))
             }
             Ok(Sent::Http(_)) => unreachable!("sent above"),
+            Err((Lost::Local, message)) if self.upload.form.is_some() => {
+                self.log.end(outcome::ERROR, 1);
+                return Step::Reject(StatusCode::INSUFFICIENT_STORAGE, message);
+            }
             Err((lost, message)) => {
                 return self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await;
             }
@@ -1059,6 +1063,13 @@ impl Flow {
                 Err((lost, Said::new("attempt.no_reply").with("seconds", sent.elapsed().as_secs())))
             }
             Ok(Err(e)) => {
+                let mut chain = std::iter::successors(
+                    Some(&e as &(dyn std::error::Error + 'static)), |&cause| cause.source(),
+                );
+                if let Some(error) = chain.find_map(|cause| cause.downcast_ref::<UploadReadError>()) {
+                    let message = Said::new("error.multipart_storage").with("detail", error.to_string());
+                    return Err((Lost::Local, message));
+                }
                 let lost = if e.is_connect() {
                     Lost::Connect
                 } else {

@@ -82,6 +82,10 @@ impl Api {
     }
 
     pub(crate) fn validate(self, body: &[u8]) -> Result<(), &'static str> {
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err("error.native_json");
+        }
+
         #[derive(Deserialize)]
         struct Edit<'a> {
             #[serde(default, borrow)]

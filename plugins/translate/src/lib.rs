@@ -193,6 +193,9 @@ impl Turn {
             event::SSE if self.client == aisdk::CLIENT && name == "error" => flow.fail("The upstream reported an error"),
             event::SSE => match data.trim_ascii() {
                 b"" => {}
+                b"[DONE]" if self.client == aisdk::CLIENT && !flow.started() => {
+                    return Err("The upstream sent an end marker before a Chat Completions event".into());
+                }
                 b"[DONE]" => {
                     self.reader.done(flow);
                     flow.finish();

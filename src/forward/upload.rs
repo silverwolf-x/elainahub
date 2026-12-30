@@ -215,7 +215,9 @@ impl Upload {
             }
             let bad = |key| Unread::bad(Said::new(key));
             if let Some((form, out)) = &mut spooled {
-                form.feed(&chunk).map_err(bad)?;
+                for block in chunk.chunks(spool::BLOCK) {
+                    form.feed(block).map_err(bad)?;
+                }
                 out.write_all(&chunk).await.map_err(Unread::spool)?;
             } else {
                 self.scan.feed(&chunk).map_err(bad)?;
@@ -306,6 +308,21 @@ pub struct SendBody {
     remaining: u64,
 }
 
+#[derive(Debug)]
+pub struct UploadReadError(io::Error);
+
+impl std::fmt::Display for UploadReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for UploadReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl SendBody {
     pub(crate) fn new(chunks: Vec<Bytes>, length: u64, rename: Option<(&Range<usize>, Bytes)>) -> SendBody {
         match rename {
@@ -333,9 +350,9 @@ impl From<Bytes> for SendBody {
 
 impl HttpBody for SendBody {
     type Data = Bytes;
-    type Error = io::Error;
+    type Error = UploadReadError;
 
-    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, UploadReadError>>> {
         let this = self.get_mut();
         let chunk = match &mut this.file {
             Some(file) => std::task::ready!(file.poll(cx)),
@@ -348,7 +365,7 @@ impl HttpBody for SendBody {
             }
             Err(error) => {
                 this.remaining = 0;
-                Err(error)
+                Err(UploadReadError(error))
             }
         }))
     }
