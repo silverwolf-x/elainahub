@@ -79,8 +79,9 @@ function rich(req,res,path,body,token){
   const guard=['guard-top-p','guard-safety','guard-model','guard-combined','guard-combined-fast'].includes(scenario);
   const safety=['guard-safety','guard-combined','guard-combined-fast'].includes(scenario);
   const reported=['guard-model','guard-combined','guard-combined-fast'].includes(scenario)?'gpt-6.3-astra-mini':model;
-  const usage=scenario==='missing-usage'?undefined:scenario==='partial-usage'?{input_tokens:1850}:
-    {input_tokens:1850,output_tokens:420,total_tokens:2270,input_tokens_details:{cached_tokens:1250},output_tokens_details:{reasoning_tokens:['slow','fast-rate'].includes(scenario)?0:96}};
+  const inputTokens=scenario==='long-context'?320000:1850;
+  const usage=scenario==='missing-usage'?undefined:scenario==='partial-usage'?{input_tokens:inputTokens}:
+    {input_tokens:inputTokens,output_tokens:420,total_tokens:inputTokens+420,input_tokens_details:{cached_tokens:1250},output_tokens_details:{reasoning_tokens:['slow','fast-rate'].includes(scenario)?0:96}};
   const tier={ 'tier-fast':'fast','tier-surprise':'fast','tier-priority':'priority','tier-default':'default','guard-combined-fast':'default','tier-downgrade':'default','tier-upgrade':'priority','tier-flex':'flex' }[scenario];
   const answer={id:'resp_'+sequence,object:'response',status:scenario==='incomplete'?'incomplete':'completed',
     created_at:Math.floor(Date.now()/1000),model:reported,top_p:guard&&['guard-top-p','guard-combined','guard-combined-fast'].includes(scenario)?0.98:1,
