@@ -440,7 +440,9 @@ impl<'a> Facts<'a> {
     fn foreign_reasoning(&self) -> bool {
         // Claude 的原文有时给字段名加反引号。
         let plain = || self.text.replace('`', "");
-        self.seen.status == 400
+        // 官方文档说只能认这句话，后半句会变。写得够明白，中转把 400 换成别的状态码也认。
+        // https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
+        self.text.contains("bound to a different conversation") || self.seen.status == 400
             && (self.code(&["invalid_encrypted_content"])
                 || self.text.contains("encrypted")
                     && self.says(&[
@@ -456,6 +458,9 @@ impl<'a> Facts<'a> {
                 || Some(plain()).is_some_and(|text| {
                     text.contains("invalid signature in thinking")
                         || text.contains("redacted_thinking") && text.contains("invalid ")
+                        || text.contains("thinking") && text.contains("cannot be modified")
+                        // 我们主动写的设置被拒：去掉思考块后就不再写它。
+                        || text.contains("block_binding")
                 }))
     }
 }

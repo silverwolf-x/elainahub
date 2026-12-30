@@ -30,7 +30,7 @@ use crate::forward::encoding::Decoded;
 use crate::forward::multipart::Multipart;
 use crate::forward::native::{Api, SearchReply};
 use crate::forward::outgoing::{
-    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, provider_id, quirks, translate_headers, upstream_uri,
+    HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, escaped, native_path, outgoing_headers, provider_id, quirks, translate_headers, upstream_uri,
     wire_headers,
 };
 use crate::forward::privacy::{self, BodyCache, MessagesPrivacy};
@@ -434,6 +434,7 @@ pub(crate) async fn forward(
         uncached: false,
         auto_cache: false,
         no_replay: false,
+        drops_thoughts: false,
         padded_for: None,
         sealed: false,
         cloud_body: None,
@@ -743,6 +744,8 @@ struct Flow {
     auto_cache: bool,
     /// 本次转换可能发出按次计费的操作。
     no_replay: bool,
+    /// 本次正文请官方 Claude 丢掉对不上的思考块，要配一个 beta 头。
+    drops_thoughts: bool,
     /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
     padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
@@ -930,6 +933,7 @@ impl Flow {
     async fn attempt(&mut self, pick: Pick, why: &'static str, retry_by: Option<Instant>) -> Step {
         self.auto_cache = false;
         self.no_replay = false;
+        self.drops_thoughts = false;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         if let Some(bound) = &self.bound
@@ -1128,6 +1132,9 @@ impl Flow {
                 }
                 self.version = auth.version;
                 auth.apply(target, &mut headers);
+                if self.drops_thoughts {
+                    headers.append("anthropic-beta", HeaderValue::from_static(THINKING_BINDING_BETA));
+                }
             }
             Ok(Err(e)) => {
                 let message: Said = e.into();
@@ -2041,7 +2048,9 @@ impl Flow {
         self.log.this().error = Some(message.clone());
         let may_have_sent = !matches!(self.log.this().head_send, HeaderSend::NotSent);
         let unsent = !may_have_sent && matches!(seen.lost, Some(Lost::Connect | Lost::Reused | Lost::UnsentTimeout));
-        if (self.no_replay || self.api.is_some()) && may_have_sent {
+        // 上游嫌正文不合规矩、没开始回答，搜索也没有做过，改好正文再发不会重复收费。
+        let refused = matches!(decision.rule, 41 | 46 | 47 | 48);
+        if (self.no_replay && !refused || self.api.is_some()) && may_have_sent {
             decision.next = Next::Stop;
             self.empty = None;
             self.error = None;
@@ -2287,6 +2296,11 @@ impl Flow {
                             && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
                         {
                             body = scan::with_thinking(&body).ok_or(Unsendable::NoThinkingChange)?.into();
+                        }
+                        // 转换时历史很难和原来逐字相同，客户端中途也会改工具。只对官方地址写：中转站不一定认。
+                        if !same && binds_thinking(target, prefix, model) && let Some(fixed) = scan::with_drop_block(&body) {
+                            body = fixed.into();
+                            self.drops_thoughts = true;
                         }
                         let mut reread = same;
                         if let Some(forced) = forced {

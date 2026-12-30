@@ -4,10 +4,11 @@ use hyper::Uri;
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 
+use crate::accounts::oauth;
 use crate::channels::discover;
 use crate::config::Channel;
 use crate::said::Said;
-use crate::types::{Protocol, WebSearchSupport};
+use crate::types::{AccountKind, Protocol, WebSearchSupport};
 
 pub(crate) const HOP_BY_HOP: [&str; 8] = [
     "connection",
@@ -25,6 +26,27 @@ pub(crate) const TURN_STATE: &str = "x-codex-turn-state";
 /// 换协议时不能带过去的头。
 const NATIVE_PREFIXES: [&str; 8] =
     ["anthropic-", "openai-", "x-openai-", "x-stainless-", "x-codex-", "x-claude-", "x-goog-", "content-type"];
+
+/// `thinking.block_binding` 要配的头。
+/// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+pub(crate) const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// 官方 Claude 地址上会核对思考块前文的型号：Fable、Mythos 5.1 起，Opus、Sonnet、Haiku 5.5 起。
+pub(crate) fn binds_thinking(target: Protocol, prefix: &str, model: &str) -> bool {
+    if oauth::official(AccountKind::Claude, target).is_none_or(|url| &*url != prefix) {
+        return false;
+    }
+    let mut parts = model.strip_prefix("claude-").unwrap_or_default().split('-');
+    let minor = match parts.next() {
+        Some("fable" | "mythos") => 1,
+        Some("opus" | "sonnet" | "haiku") => 5,
+        _ => return false,
+    };
+    // 日期也是数字，超过两位的不算版本。
+    let mut number = || parts.next().filter(|n| n.len() <= 2).and_then(|n| n.parse::<u8>().ok());
+    let major = number().unwrap_or(0);
+    (major, number().unwrap_or(0)) >= (5, minor)
+}
 
 pub(crate) fn provider_id(channel: &Channel) -> &str {
     if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset }

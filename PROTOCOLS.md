@@ -94,7 +94,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 缓存编号和用户标识 | 分开写。超长时换成会话编号或哈希 | 已实测（假上游） | #144，chat.rs |
 | 提示词规则 | `prompt-rules` 默认关闭。选路后按客户端正文匹配，命中的规则名记在详情。云渠道的请求及百炼、Mistral 的 Chat 改写沿用规则处理后的正文。受保护文本默认不改。已启用时，规则加载或执行失败停止转发，生成请求等待选路及规则裁决才交付响应头 | 只读过代码 | [配置与复杂度](docs/plans/114-p0-4-prompt-rules.md) |
 | 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
-| 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数。包含已发送的跨协议付费搜索工具时停止重试 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
+| 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数。带着付费搜索工具时也重试，这时上游还没开始回答 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
 | 联网搜索的转换 | 跨协议仅转换本轮声明并允许的搜索。禁用工具、点名普通函数或从允许列表排除搜索时省略搜索。Responses 可以和普通函数并列声明。点名搜索，或要求必须用工具而只有搜索可用，算必须搜索，其余算可选。许可 `claude_search`（Messages）和 `paid_search`（Responses、Gemini）默认关闭。能力先看本渠道同前缀的配置和模型列表声明，没有就看价表，两处都没有时可选的不搜，必须的照发。缺许可、不支持或限制保留不了时，可选的搜索去掉并记丢失 `tools[].web_search`，在系统提示词里告诉模型不能搜，请求照发；必须搜索的按 R14 换候选，耗尽后返回原因。严格转换开着时，去掉搜索按丢字段拒绝。Messages 的 `max_uses` 照发，Responses 的 `max_tool_calls` 只在官方 API Key 上保留。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[渠道配置](docs/architecture.md#12-协议转换)、[Messages 模型搜索能力](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/server_tools_capability.py) |
 
 ## 3. 回复怎么转
@@ -160,10 +160,11 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 |---|---|---|---|
 | 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
 | 同请求重试 | 流式和非流式在交付有效内容前可重试。R10、R11、R17 确认未发出时最多恢复 60 秒。R18 永久跳过该地址，保留手上的空回复。可能已执行的暂态失败按单渠道次数限制，重发可能重复收费。HTTP 和完整 WebSocket 请求遵守同一规则。带绑定引用只试原账号并保留所需连接，遇到 R18 直接结束。跨协议付费联网搜索和原生扩展接口仅在确认未发出时可重试 | 本 PR 只读过代码 | #208，routing/rules.rs R10–18、R32、R50–52，forward/proxy.rs run、hold、fail |
-| 跨协议付费联网搜索 | 转换器实际写入搜索工具时标记请求。发送前的 R14、建连失败和确认零写入仍可换路或重连。可能已发送后保留本次回复或错误，HTTP 状态、空回复、首事件超时及 WebSocket 关闭均不触发重发。此类 WebSocket 请求发送全量。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)，convert_open、forward/proxy.rs、forward/upstream.rs Writes |
+| 跨协议付费联网搜索 | 转换器实际写入搜索工具时标记请求。发送前的 R14、建连失败和确认零写入仍可换路或重连。可能已发送后保留本次回复或错误，HTTP 状态、空回复、首事件超时及 WebSocket 关闭均不触发重发。例外是上游嫌正文不合规矩而拒绝（R41、R46、R47、R48），这时没有开始回答，改好正文再发或换候选。此类 WebSocket 请求发送全量。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)，convert_open、forward/proxy.rs、forward/upstream.rs Writes |
 | 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
-| 思考签名被拒 | 去掉历史思考在同一账号重试一次 | 已实测（假上游） | #147，src/routing/rules.rs |
+| 思考签名被拒 | 去掉历史思考在同一账号重试一次，带着付费搜索也重试。“bound to a different conversation” 不论什么状态码都认。顶层 `thinking` 只有是 `enabled` 且最后一条回复调了工具时才改成关闭，`adaptive` 不动 | 已实测（假上游） | #147，src/routing/rules.rs R41、forward/scan.rs without_thinking，[官方的处理办法](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation) |
+| 思考块和前文对不上 | 别的协议转到官方 Claude 地址，型号会核对前文（Fable、Mythos 5.1 起，Opus、Sonnet、Haiku 5.5 起）、历史里有思考块且 `thinking` 是 `adaptive` 时，主动写 `block_binding.prefix_mismatch_behavior=drop_block` 和 beta 头，上游只丢对不上的块。中转站、Bedrock、Vertex 和 Messages 直通不写，靠上一行恢复 | 已实测（假上游） | src/forward/scan.rs with_drop_block、outgoing.rs binds_thinking，[官方说明](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)。CLIProxyAPI `claude_executor_request.go:480-522`、ccLoad `anthropic_wire.go:3154-3184` 同样主动写。没打过真实上游 |
 | DeepSeek 要求回传思考 | 补空块重试一次 | 已实测（假上游） | #148，src/routing/rules.rs |
 | 账号额度金额 | 写线程在读数和结算后按最近 10 段官方价与总涨幅估算整份额度，平读仅延长当前档，下次结算更新下界，历史可借自同套餐账号 | 只读过代码 | src/store/estimate.rs |
 | 限流和额度用完 | 换账号或换渠道，并让出问题的账号冷却 | 只读过代码 | src/routing/rules.rs |
@@ -304,7 +305,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 - Chat 客户端通过 annotations 接收网址引用。跨协议转 Chat 不提供搜索工具。转 Gemini 仅支持单独声明的搜索及自动选择。仅缓存搜索、打开网页和页内查找没有对应转换。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，转换只映射可保留的搜索工具。
 - Claude 搜索按次收费，另计 Token。费用插件目前只计 Token。`pause_turn` 保留正文并按未完成收尾，记停止原因损失。与普通工具并列时，等待后续请求的搜索以未完成返回，跨协议历史只保留文字。真实厂商扣费、Pi Desktop 的请求和回包及客户端对无密文引用的处理尚未实测。[Claude 搜索计费与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)
 - Claude 客户端收图（另有人在做）。
-- 切换中转站后旧思考签名让官方 Claude 回 400：现在靠去掉思考重试和固定标记，没专门实测。
+- 切换中转站后旧思考签名让官方 Claude 回 400：靠去掉思考重试和主动写 `drop_block`，只用假上游测过。
 - 大请求在没有分片的路径上的发送、客户端侧长时间空闲的关闭时间。
 
 没验证：
