@@ -1,7 +1,8 @@
-//! 四种协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
+//! 各协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
 #![cfg(feature = "cost")]
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -27,8 +28,12 @@ use elainahub::types::{
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use http_body_util::BodyExt;
-use hyper::{HeaderMap, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{HeaderMap, Request, Response};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
@@ -80,6 +85,7 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         ws_head: None,
         res_headers: HeaderMap::new(),
         events: events.iter().map(|e| Bytes::from_static(e.as_bytes())).collect(),
+        interaction: None,
         partial: false,
         turnstate_removed: false,
         losses: Vec::new(),
@@ -798,6 +804,97 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
 
     store.close();
     drop(store);
+
+    let usage = json!({"total_input_tokens":1200, "total_cached_tokens":200, "total_tool_use_tokens":7,
+        "total_output_tokens":80, "total_thought_tokens":20, "total_tokens":1307});
+    let full = (1007, 200, 100, 20);
+    let sse = |kind: &str, data: Value| format!("event: {kind}\ndata: {data}\n\n");
+    let created = sse("interaction.created", json!({"interaction":{"id":"i-stream","status":"in_progress"}}));
+    let status = sse("interaction.status_update", json!({"usage":{"total_input_tokens":1400,"total_output_tokens":1}}));
+    let stop = sse("step.stop", json!({"usage":{"total_input_tokens":1200,"total_output_tokens":4},
+        "step_usage":{"total_input_tokens":9999,"total_output_tokens":99}}));
+    let delta = sse("step.delta", json!({"delta":{"type":"text","text":"hi"},
+        "metadata":{"total_usage":{"total_input_tokens":1000,"total_output_tokens":9,"total_thought_tokens":1}}}));
+    let completed = sse("interaction.completed", json!({"event_type":"interaction.completed", "interaction":{
+        "id":"i-stream", "status":"requires_action", "steps":[{"type":"model_output","text":"x".repeat(300_000)}], "usage":usage}}));
+    let canceled = sse("interaction.cancelled", json!({"event_type":"interaction.cancelled", "interaction_id":"i-stream", "usage":usage}));
+    let unary = json!({"id":"i-unary","status":"completed","usage":usage}).to_string();
+    let unstored = json!({"id":"i-unstored","status":"completed","usage":{
+        "total_input_tokens":2,"total_cached_tokens":5,"total_tool_use_tokens":4,"total_output_tokens":3}}).to_string();
+    let background = json!({"id":"i-background","status":"in_progress"}).to_string();
+    let cases = [
+        (false, true, unary, UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (false, false, unstored, UsageState::Complete, CostState::Ok, (1, 5, 3, 0), Some(49_500)),
+        (true, true, format!("{created}{status}{stop}{delta}{completed}"), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (true, true, format!("{created}{status}{stop}"), UsageState::Partial, CostState::Partial, (1200, 0, 4, 0), Some(3_660_000)),
+        (true, true, format!("{created}{status}{stop}{delta}"), UsageState::Partial, CostState::Partial, (1000, 0, 10, 1), Some(3_150_000)),
+        (true, true, format!("{created}{canceled}"), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (false, true, background, UsageState::Missing, CostState::Unknown, (0, 0, 0, 0), None),
+    ];
+    let rt = Runtime::new().expect("runtime");
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).expect("bind");
+    let upstream = format!("http://{}/v1beta", listener.local_addr().expect("addr"));
+    let replies: Vec<_> = cases.iter().map(|(stream, _, body, ..)| (*stream, Bytes::copy_from_slice(body.as_bytes()))).collect();
+    let serve_interactions = rt.spawn(async move {
+        for (stream, reply) in replies {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let service = service_fn(move |request: Request<Incoming>| {
+                let response = Response::builder().header("content-type", if stream { "text/event-stream" } else { "application/json" })
+                    .body(Full::new(reply.clone())).expect("response");
+                async move {
+                    assert_eq!(request.uri().path(), "/v1beta/interactions");
+                    request.into_body().collect().await.expect("read request");
+                    Ok::<_, Infallible>(response)
+                }
+            });
+            http1::Builder::new().keep_alive(false).serve_connection(TokioIo::new(socket), service).await.expect("serve interaction");
+        }
+    });
+    let interaction_dir = dir.join("interactions");
+    std::fs::create_dir_all(&interaction_dir).expect("dir");
+    std::fs::write(interaction_dir.join("config.toml"), "[feature.cost.prices]\nby-hand = '3/15/0.3/3.75/6'\n").expect("config");
+    let gateway = Gateway::start(interaction_dir, Some("127.0.0.1:0".into())).expect("start");
+    let admin = |method: &str, path: &str, body: String| ask(&rt, &gateway, method, path, body);
+    admin("POST", "/api/upstreams", json!({
+        "name": "interactions", "base_url":upstream, "key":"fixture-key",
+        "discovery":{"base_url":upstream,"vendor":"other","models":["by-hand"],"quota":[],
+            "latency_ms":null,"checked_at_ms":0,"endpoints":[{"protocol":"gemini","status":"yes","prefix":upstream,"reason":{"key":"detect.manual"}}]}
+    }).to_string());
+    let client = admin("GET", "/api/clients/default/key", String::new());
+    let auth = client["key"].as_str().expect("key");
+    let url = gateway.url();
+    let (gateway_base, _) = url.split_once("/#t=").expect("url");
+    for (n, (stream, stored, reply, state, price, tokens, amount)) in cases.into_iter().enumerate() {
+        let request = Request::post(format!("{gateway_base}/v1beta/interactions")).header("x-goog-api-key", auth)
+            .header("content-type", "application/json")
+            .body(Bytes::from(json!({"model":"by-hand","input":"hi","stream":stream,"store":stored,
+                "background":state == UsageState::Missing}).to_string()).into()).expect("request");
+        let received = rt.block_on(async {
+            let response = http_client().request(request).await.expect("send");
+            assert_eq!(response.status(), 200);
+            response.into_body().collect().await.expect("read").to_bytes()
+        });
+        assert!(received.starts_with(reply.as_bytes()));
+        let start = Instant::now();
+        let id = loop {
+            let page = admin("GET", "/api/requests", String::new());
+            let items = page["items"].as_array().expect("items");
+            if items.len() > n {
+                break items[0]["id"].as_u64().expect("id");
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "request {n} was not recorded");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let detail = admin("GET", &format!("/api/requests/{id}"), String::new());
+        let (input, cache_read, output, reasoning) = tokens;
+        assert_eq!(detail["usage"], json!({"input":input,"cache_read":cache_read,"cache_write":0,
+            "cache_write_1h":0,"output":output,"reasoning":reasoning}));
+        assert_eq!(detail["tries"][0]["usage_state"], json!(state));
+        assert_eq!((detail["cost_state"].clone(), detail["cost_usd"].as_f64().map(nano)), (json!(price), amount));
+    }
+    rt.block_on(serve_interactions).expect("interaction fixture");
+    gateway.shutdown();
+
     names_fold_to_the_priced_model(&dir.join("gateway"));
     only_believable_prices_are_used(&dir.join("saved"), &base, &site);
     std::fs::remove_dir_all(&dir).expect("clean");

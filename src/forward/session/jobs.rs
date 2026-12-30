@@ -24,6 +24,7 @@ use crate::forward::upstream::HttpClient;
 use crate::routing::rules::Lost;
 use crate::said::Said;
 use crate::server::{Body, error_reply};
+use crate::store::parse::{Interaction, InteractionEvent};
 use crate::types::{HeaderSend, Protocol, Transport, Try};
 use crate::{Snapshot, now_ms, sha256};
 
@@ -148,18 +149,6 @@ impl Payload {
     }
 }
 
-#[derive(Deserialize)]
-struct Interaction {
-    id: Option<String>,
-    status: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct InteractionEvent {
-    event_type: Option<String>,
-    interaction: Option<Interaction>,
-}
-
 pub(in crate::forward) enum Terminal {
     Complete,
     Failed(Bytes),
@@ -189,12 +178,17 @@ impl Events {
         }
         let mut content = false;
         let mut invalid = None;
+        let attempt = log.this();
         let whole = frames.feed(chunk, |event| {
             if !event.cut.is_empty() || event.data.len() > PREAMBLE_LIMIT {
+                attempt.partial = true;
                 invalid = Some(Said::new("error.session_response_limit"));
                 return false;
             }
-            if !matches!(event.name, b"" | b"interaction.created" | b"interaction.completed" | b"error" | b"step.delta") {
+            let checkpoint = matches!(event.name, b"interaction.status_update" | b"step.stop");
+            if !checkpoint && !matches!(event.name,
+                b"" | b"interaction.created" | b"interaction.completed" | b"interaction.cancelled" | b"error" | b"step.delta")
+            {
                 return true;
             }
             if event.name.is_empty() && event.data.trim_ascii().is_empty() {
@@ -204,36 +198,67 @@ impl Events {
                 Ok(value) => value,
                 Err(error) => {
                     log::warn!("交互流事件无法解析，位置 {}:{}", error.line(), error.column());
+                    if checkpoint {
+                        return true;
+                    }
                     invalid = Some(Said::new("attempt.invalid_terminal"));
                     return false;
                 }
             };
             let kind = value.event_type.as_deref().map_or(event.name, str::as_bytes);
             if !event.name.is_empty() && event.name != kind {
+                if checkpoint {
+                    log::warn!("交互流累计用量事件的类型与 SSE 事件名不一致");
+                    return true;
+                }
                 invalid = Some(Said::new("attempt.invalid_terminal"));
                 return false;
             }
             match kind {
                 b"interaction.created" if created.is_none() => {
-                    *created = value.interaction.and_then(|value| value.id);
+                    if let Some(mut interaction) = value.interaction {
+                        *created = interaction.id.take();
+                        if let Some(report) = &mut attempt.interaction {
+                            interaction.observe(report, None);
+                        }
+                    }
                     if created.is_none() {
                         invalid = Some(Said::new("error.session_response"));
                     }
                 }
                 b"interaction.completed" => {
-                    *terminal = match value.interaction.and_then(|value| value.status).as_deref() {
-                        None | Some("completed" | "requires_action") => Some(Terminal::Complete),
+                    let finish = match value.interaction.as_ref().filter(|v| v.status.is_some()) {
+                        None => Some("completed"),
+                        Some(interaction) => interaction.finish(),
+                    };
+                    *terminal = match finish {
                         Some("failed") => Some(Terminal::Failed(Bytes::copy_from_slice(event.data))),
                         Some("cancelled") => Some(Terminal::Canceled),
                         Some("incomplete") => Some(Terminal::Incomplete),
-                        Some(_) => {
+                        Some(_) => Some(Terminal::Complete),
+                        None => {
                             invalid = Some(Said::new("attempt.invalid_terminal"));
                             None
                         }
                     };
+                    if finish.is_some() && let (Some(interaction), Some(report)) = (value.interaction, &mut attempt.interaction) {
+                        interaction.observe(report, finish);
+                    }
+                }
+                b"interaction.cancelled" => {
+                    *terminal = Some(Terminal::Canceled);
+                    if let Some(report) = &mut attempt.interaction {
+                        value.observe(report, false, Some("cancelled"));
+                    }
+                }
+                b"interaction.status_update" | b"step.stop" | b"step.delta" => {
+                    let delta = kind == b"step.delta";
+                    content |= delta;
+                    if let Some(report) = &mut attempt.interaction {
+                        value.observe(report, delta, None);
+                    }
                 }
                 b"error" => *terminal = Some(Terminal::Failed(Bytes::copy_from_slice(event.data))),
-                b"step.delta" => content = true,
                 _ => {}
             }
             terminal.is_none() && invalid.is_none()
@@ -473,6 +498,9 @@ pub(crate) async fn forward(
     if (sse || reservation.is_some()) && head.headers.get(CONTENT_ENCODING).is_some_and(|value| value != "identity") {
         return bad_reply(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response_encoding"));
     }
+    if creating && !video {
+        log.this().interaction = Some(Box::default());
+    }
     if !sse {
         if let Some(place) = reservation {
             let bytes = match json_bytes(body, JSON_LIMIT).await {
@@ -481,14 +509,19 @@ pub(crate) async fn forward(
                     StatusCode::GATEWAY_TIMEOUT
                 } else { StatusCode::BAD_GATEWAY }, why),
             };
-            let created = match serde_json::from_slice::<Interaction>(&bytes) {
+            let mut created = match serde_json::from_slice::<Interaction>(&bytes) {
                 Ok(created) => created,
                 Err(error) => {
                     json_error(error);
                     return bad_reply(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response"));
                 }
             };
-            let Some(id) = created.id else {
+            let id = created.id.take();
+            if let Some(report) = &mut log.this().interaction {
+                let finish = created.finish();
+                created.observe(report, finish);
+            }
+            let Some(id) = id else {
                 return bad_reply(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response"));
             };
             if let Err(error) = place.bind(&(target.resource, id.as_str().into()), owner) {
@@ -509,6 +542,7 @@ pub(crate) async fn forward(
     let mut answer = Answer::new(head, Source::Http(body), Pipe::Direct);
     answer.sse = sse;
     answer.interactions = sse.then(|| Box::new(Events::new()));
+    answer.interaction_body = (creating && !video && !sse).then(Default::default);
     if let Some(place) = reservation {
         let preamble = async {
             let mut bytes = 0;
@@ -645,6 +679,7 @@ async fn cancel(
         body_bytes: 0,
         head_send: HeaderSend::NotSent,
         res_headers: Default::default(),
+        interaction: None,
         why: ROLLBACK_WHY,
         ..previous
     });

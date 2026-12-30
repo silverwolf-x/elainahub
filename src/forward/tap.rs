@@ -16,7 +16,7 @@ use crate::forward::scan::{array_items, filled, member};
 use crate::types::Protocol;
 
 /// 日志里一个事件或正文最多留这么多。更长的留头尾两段。
-const MAX_EVENT: usize = 256 * 1024;
+pub(super) const MAX_EVENT: usize = 256 * 1024;
 const MAX_WIRE_EVENT: usize = 8 * 1024 * 1024;
 const LONG_HEAD: usize = 32 * 1024;
 const LONG_TAIL: usize = 64 * 1024;
