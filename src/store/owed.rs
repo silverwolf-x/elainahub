@@ -150,6 +150,7 @@ fn attempt(owed: &Owed) -> ParsedTry {
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
         stream_headers: HeaderList::new(),
+        header_trace: None,
         turnstate_removed: false,
         losses: Vec::new(),
     }

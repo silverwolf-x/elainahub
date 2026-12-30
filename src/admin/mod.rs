@@ -455,6 +455,7 @@ async fn answer(
     parts: &Parts,
     path: &[&str],
     loopback: bool,
+    ui_digest: Option<&str>,
     body: Incoming,
 ) -> Result<Answer, Failure> {
     // 还没有口令，只查来源。
@@ -469,7 +470,10 @@ async fn answer(
         }
         let local = this_machine(&parts.headers, &config.allowed_hosts, loopback);
         let tray = local && app.panel.get().is_some();
-        return Ok(Answer::Json(json!({ "tray": tray, "local": local, "language": config.language, "version": env!("ELAINA_VERSION") })));
+        return Ok(Answer::Json(json!({
+            "tray": tray, "local": local, "language": config.language,
+            "version": env!("ELAINA_VERSION"), "ui_digest": ui_digest,
+        })));
     }
     if (parts.method.as_str(), path) == ("POST", &["session", "open"][..]) {
         return open_session(app, &parts.headers, loopback, body).await.map(Answer::Json);
@@ -481,7 +485,7 @@ async fn answer(
     match (parts.method.as_str(), path) {
         ("GET", ["live"]) => {
             let token = parts.headers.get("x-elaina-admin").and_then(|v| v.to_str().ok());
-            return Ok(Answer::Live(live::open(app, token.filter(|token| *token != app.admin_token))));
+            return Ok(Answer::Live(live::open(app, token.filter(|token| *token != app.admin_token), ui_digest)));
         }
         ("GET", ["clients", id, "key"]) => return client_key(app, &decode(id)?).map(Answer::Key),
         _ => {}
@@ -515,10 +519,12 @@ async fn answer(
     dispatch(app, parts.method.as_str(), path, parts.uri.query(), &body).await.map(Answer::Json)
 }
 
-pub(crate) async fn handle(app: Arc<App>, request: Request<Incoming>, loopback: bool) -> Response<Body> {
+pub(crate) async fn handle(
+    app: Arc<App>, request: Request<Incoming>, loopback: bool, ui_digest: Option<&str>,
+) -> Response<Body> {
     let (parts, body) = request.into_parts();
     let path: Vec<&str> = parts.uri.path().strip_prefix("/api/").unwrap_or_default().split('/').collect();
-    let (status, mut body) = match answer(&app, &parts, &path, loopback, body).await {
+    let (status, mut body) = match answer(&app, &parts, &path, loopback, ui_digest, body).await {
         Ok(Answer::Live(response)) => return response,
         Ok(Answer::Key(key)) => return no_store(json_reply(StatusCode::OK, &key)),
         Ok(Answer::Json(value)) => (StatusCode::OK, value),

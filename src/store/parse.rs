@@ -19,7 +19,7 @@ use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::add_usage;
 pub use crate::store::redact::HeaderList;
-use crate::store::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
+use crate::store::redact::{self, Known, redact, redact_pairs};
 use crate::types::{
     AttemptFacts, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
 };
@@ -58,6 +58,7 @@ pub struct ParsedTry {
     pub res_headers: HeaderList,
     /// 流内事件带来的头。
     pub stream_headers: HeaderList,
+    pub header_trace: Option<crate::types::HeaderTrace>,
     pub turnstate_removed: bool,
     pub losses: Vec<Box<str>>,
 }
@@ -85,11 +86,13 @@ pub struct Parsed {
     pub req_headers: HeaderList,
     /// 发给客户端的头。
     pub res_headers: HeaderList,
+    pub early_headers: bool,
     /// 正文收完了。这时 `facts` 里没有的，就是客户端没有写。
     pub complete: bool,
     /// 客户端程序，取自 `user-agent`，去掉版本。
     pub app: String,
     pub tries: Vec<ParsedTry>,
+    pub body_rules: Vec<(u32, String)>,
     pub skipped: Vec<(u32, Said)>,
     /// 失败原因，一句 `Said` 的 JSON。没有时是空串。
     pub error: String,
@@ -830,9 +833,14 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         usage_state,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),
         context: found.rounds.map_or(found.usage.context(), |rounds| rounds.context),
-        req_headers: redact(&t.req_headers, &ctx.known, Side::Request),
-        res_headers: redact(&t.res_headers, &ctx.known, Side::Response),
-        stream_headers: redact_pairs(stream_headers, &ctx.known, Side::Response),
+        req_headers: redact(&t.req_headers, &ctx.known),
+        res_headers: redact(&t.res_headers, &ctx.known),
+        stream_headers: redact_pairs(stream_headers, &ctx.known),
+        header_trace: Some(crate::types::HeaderTrace {
+            send: t.head_send,
+            ws_request: t.ws_head.as_ref().map_or_else(Vec::new, |(sent, _)| redact(sent, &ctx.known)),
+            ws_response: t.ws_head.as_ref().map_or_else(Vec::new, |(_, got)| redact(got, &ctx.known)),
+        }),
         turnstate_removed: t.turnstate_removed,
         losses: t.losses,
     };
@@ -878,20 +886,23 @@ fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compa
 }
 
 /// 时间 O(事件字节 + 正文字节 + 头字节 × 密钥数)。
-pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed {
+pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
     let ctx = Context {
-        known: Known::new(secrets, [&r.req.headers, &r.credentials]).with_rules(rules),
+        known: Known::new(secrets, [&r.req.headers, &r.credentials]),
         sent: &r.req.facts,
         efforts: &r.efforts,
         cut: cut_short(r.outcome),
         generates: r.req.operation == operation::GENERATE && (generates(&r.req.path) || r.req.path == "/completions"),
     };
     let known = &ctx.known;
-    let error_body = body(std::slice::from_ref(&r.error_body), known, MAX_ERROR_BODY);
+    let private_errors = r.error_identifiers.as_deref().filter(|values| !values.is_empty())
+        .map(|values| Known::new(secrets, [&r.req.headers, &r.credentials]).with_values(values));
+    let error_known = private_errors.as_ref().unwrap_or(known);
+    let error_body = body(std::slice::from_ref(&r.error_body), error_known, MAX_ERROR_BODY);
     let told = (!error_body.is_empty()).then(|| Said::new("error.detail").with("detail", error_body.as_str()));
     let mut error = r.error.or(told).map(Value::from);
     if let Some(error) = &mut error {
-        hide(error, known);
+        hide(error, error_known);
     }
     let mut unread = 0;
     let total = r.tries.len();
@@ -939,9 +950,10 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
                 .chain(r.credentials.iter().filter(|_| from_client))
                 .map(|(n, v)| (n.as_str(), v.as_bytes())),
             known,
-            Side::Request,
         ),
-        res_headers: redact(&r.res_headers, known, Side::Response),
+        res_headers: redact(&r.res_headers, known),
+        early_headers: r.early_headers,
+        body_rules: r.body_rules.into_iter().map(|(seq, name)| (seq, short(&name))).collect(),
         skipped: r.skipped,
         error: error.map_or_else(String::new, |error| error.to_string()),
         plugins: r.plugins,

@@ -35,17 +35,18 @@ pub(crate) struct Site {
     files: HashMap<String, Asset>,
     /// 界面文件没读到时的提示。
     missing: Option<Said>,
+    pub(crate) digest: Option<String>,
 }
 
 impl Site {
     pub(crate) fn load(notices: &Notices) -> Site {
         match open() {
-            Ok(files) => Site { files, missing: None },
+            Ok((files, digest)) => Site { files, missing: None, digest },
             Err(e) => {
                 // 只缺页面，转发照常，所以只算提示。
                 let say = Said::new("notice.webui_missing").with("detail", e.to_string());
                 notices.raise("info", "webui", say.clone());
-                Site { files: HashMap::new(), missing: Some(say) }
+                Site { files: HashMap::new(), missing: Some(say), digest: None }
             }
         }
     }
@@ -103,13 +104,21 @@ fn accepts(headers: &HeaderMap, coding: &str) -> bool {
     })
 }
 
-fn open() -> io::Result<HashMap<String, Asset>> {
+fn open() -> io::Result<(HashMap<String, Asset>, Option<String>)> {
     let root = std::env::current_exe()?.with_file_name("ui");
     let mut all = HashMap::new();
     list(&root, &root, &mut all)?;
     if !all.contains_key("index.html") {
         return Err(io::Error::other("ui/index.html not found"));
     }
+    let digest = all.remove("digest.txt").map(|path| {
+        let text = std::fs::read_to_string(path)?;
+        let digest = text.trim();
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return Err(io::Error::other("ui/digest.txt is not a SHA-256 digest"));
+        }
+        Ok(digest.to_owned())
+    }).transpose()?;
     let names: Vec<String> = all.keys().filter(|n| !n.ends_with(".br") && !n.ends_with(".gz")).cloned().collect();
     let pair = |name: String| {
         let path = all.remove(&name)?;
@@ -118,7 +127,7 @@ fn open() -> io::Result<HashMap<String, Asset>> {
         let asset = Asset { kind: kind(&name), cache: cache(&name), path, br, gz };
         Some((name, asset))
     };
-    Ok(names.into_iter().filter_map(pair).collect())
+    Ok((names.into_iter().filter_map(pair).collect(), digest))
 }
 
 fn list(root: &Path, dir: &Path, out: &mut HashMap<String, PathBuf>) -> io::Result<()> {

@@ -148,11 +148,11 @@ macro_rules! said {
 }
 
 /// 接口版本。边界上的结构或编号有任何改动就加一；主程序只加载版本和函数表大小都相同的插件。
-pub const ABI: u32 = 5;
+pub const ABI: u32 = 6;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-5\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-6\0";
 const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
@@ -313,6 +313,27 @@ pub struct AttemptView<'a> {
     pub headers: Headers<'a>,
 }
 
+/// 一个正文输入的插件状态。输入字节变化时主程序重置，同一份输入在换渠道时仍有效。
+pub type BodyState = Option<Box<dyn std::any::Any + Send>>;
+
+#[repr(C)]
+pub struct BodyView<'a> {
+    pub request: &'a RequestView<'a>,
+    pub channel: u32,
+    pub protocol: u8,
+    pub model: Str<'a>,
+    pub agent: u8,
+    /// 客户端协议的正文，未应用正文插件的改写。
+    pub body: Str<'a>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RuleHit<'a> {
+    pub seq: u32,
+    pub name: Str<'a>,
+}
+
 #[repr(C)]
 pub struct HeadView<'a> {
     /// 1 表示这些头来自流内事件。
@@ -409,6 +430,7 @@ pub struct TryView<'a> {
 
 #[repr(C)]
 pub struct RecordView<'a> {
+    pub body_rules: List<'a, RuleHit<'a>>,
     pub outcome: u8,
     /// 大于 0 表示队列满、明细已丢，这是这么多个请求合起来的用量。这时 `tries` 为空，`request.id` 没有意义。
     pub detail_lost: u32,
@@ -593,9 +615,7 @@ pub mod op {
     pub const REMOVE_HEADER: u32 = 7;
     /// outbound：把名为 a 的头设成 b。凭据头和逐跳头会被拒绝并计数。
     pub const SET_HEADER: u32 = 8;
-    /// convert：a 是要发给下一方的字节。默认 n=0，旧版和当前的 Out::bytes 都传 0。
-    /// 仅 convert_open 给请求自动添加顶层 cache_control 时传 n=1，允许网关去掉它重试。
-    /// 透传客户端标记、块级断点和返回响应字节时都传 0。
+    /// convert 或 body：a 是要发给下一方的字节。convert_open 的 n 是 [super::convert_flags]，正文钩子和响应字节传 0。
     pub const BYTES: u32 = 9;
     /// convert：a 是丢掉的字段路径。
     pub const LOSS: u32 = 10;
@@ -617,6 +637,18 @@ pub mod op {
     pub const MODELS: u32 = 19;
     /// convert：a 是写进上游请求的推理强度。协议不同的转换写了就要报，主程序不再从正文里找。
     pub const EFFORT: u32 = 20;
+    /// body：a 是命中的规则名。
+    pub const RULE_HIT: u32 = 21;
+    /// body：a 是拒绝本次请求的规则名。
+    pub const DENY_BODY: u32 = 22;
+}
+
+/// convert_open 的请求字节标志。
+pub mod convert_flags {
+    /// 插件自动添加了顶层 cache_control，可以去掉后重试。
+    pub const AUTO_CACHE: u64 = 1;
+    /// 请求可能触发单独计费的操作。只有确认未发送时可以再发。
+    pub const NO_REPLAY: u64 = 2;
 }
 
 #[repr(C)]
@@ -679,6 +711,7 @@ pub mod hook {
     pub const RECORD: u32 = 1 << 5;
     pub const TASK: u32 = 1 << 6;
     pub const CONVERT: u32 = 1 << 7;
+    pub const BODY: u32 = 1 << 8;
 }
 
 pub type This = *const c_void;
@@ -697,6 +730,8 @@ pub struct VTable {
     pub request: Option<extern "C" fn(This, *const RequestView<'_>, *const Out) -> u8>,
     pub pick: Option<extern "C" fn(This, *const PickView<'_>, *const Out) -> u8>,
     pub outbound: Option<extern "C" fn(This, *const AttemptView<'_>, *const Out) -> u8>,
+    pub body: Option<extern "C" fn(This, *const BodyView<'_>, *mut *mut c_void, *const Out) -> u8>,
+    pub body_close: Option<extern "C" fn(*mut c_void) -> u8>,
     pub head: Option<extern "C" fn(This, *const HeadView<'_>, *const Out) -> u8>,
     pub record: Option<extern "C" fn(This, *const RecordView<'_>, *const Out) -> u8>,
     pub task: Option<extern "C" fn(This, *const TaskView<'_>, *const Out) -> u8>,
@@ -718,7 +753,7 @@ pub struct Entry {
 
 /// 插件作者实现的接口。所有方法都可能被多个线程同时调用。
 ///
-/// 热路径钩子（request、pick、outbound、head、convert）里不做 IO，不等锁，不睡眠。
+/// 热路径钩子（request、pick、outbound、body、head、convert）里不做 IO，不等锁，不睡眠。
 /// 没有配置项要更新的插件不必覆盖 `configure`。
 pub trait Plugin: Send + Sync + Sized + 'static {
     const HOOKS: u32;
@@ -737,6 +772,9 @@ pub trait Plugin: Send + Sync + Sized + 'static {
         Ok(())
     }
     fn outbound(&self, _view: &AttemptView<'_>, _out: &Out) -> Result<(), String> {
+        Ok(())
+    }
+    fn body(&self, _view: &BodyView<'_>, _state: &mut BodyState, _out: &Out) -> Result<(), String> {
         Ok(())
     }
     fn head(&self, _view: &HeadView<'_>) {}

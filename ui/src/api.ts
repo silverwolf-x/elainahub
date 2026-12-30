@@ -62,8 +62,8 @@ export async function redeem(ticket: string) {
   await keep((await call<{ token: string }>("POST", "session", { ticket })).token);
 }
 /** 登录前问网关：能不能由它打开浏览器，是不是本机，界面用什么语言。 */
-export interface Session { tray: boolean; local: boolean; language: string; version: string }
-export const getSession = () => call<Session>("GET", "session", undefined, "").then((got) => (sawVersion(got.version), got));
+export interface Session { tray: boolean; local: boolean; language: string; version: string; ui_digest: string | null }
+export const getSession = () => call<Session>("GET", "session", undefined, "").then((got) => (sawBuild(got.version, got.ui_digest), got));
 /** 让网关在默认浏览器里打开一页并登录。 */
 export const openSignIn = (open: string) => call<{}>("POST", "session/open", { open }, "");
 /** 别的标签页登录后把口令存进了浏览器，读到新的就用。 */
@@ -194,6 +194,13 @@ export interface Try {
   seq: number; channel: string; account: string; channel_id: number; account_id: number; model_sent: string;
   status: number; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
+  effort_sent: string | null;
+  effort_reported: string | null;
+  header_trace?: {
+    send: "not_sent" | "unknown" | "http" | "websocket" | "reused_websocket";
+    ws_request: Pairs;
+    ws_response: Pairs;
+  } | null;
   /** ws_fallback：0 没退回，1 冷却中，2 握手状态码，3 连不上，4 超时，5 升级失败，6 请求体不是 JSON，7 没给消息就关闭。ws_error 是原文。 */
   upstream_ws: boolean; ws_fallback: number; ws_error: string | null;
 }
@@ -203,7 +210,7 @@ export interface Bill {
   pending?: boolean;
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
-export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; tries: Try[]; bill: Bill[]; can_reprice: boolean }
+export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean }
 
 /** 能排序的列。 */
 export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
@@ -306,19 +313,75 @@ async function run() {
 
 /** 网关的版本，登录页或连上以后才有。断线不清空。 */
 export const version = signal("");
-/** 网关换了版本，页面还是旧的。界面代码跑在页面里的一个隐藏 iframe 里，要重新加载的是最外层；托盘面板没有 top。 */
-function sawVersion(now?: string) {
-  if (!now) return;
-  if (version() && now !== version()) (globalThis as { top?: { location: { reload(): void } } }).top?.location.reload();
-  version.set(now);
+const RELOADED = "elainahub-reloaded-build";
+const page = (globalThis as { top?: {
+  document?: { querySelector(selector: string): { content: string } | null };
+  sessionStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
+  history: { state: unknown; replaceState(state: unknown, unused: string, url: string): void };
+  location: { href: string; reload(): void; replace(url: string): void };
+} }).top;
+let loadedDigest: string | undefined;
+let seenDigest: string | null = null;
+let reloaded = "";
+/** 浏览器重新加载最外层页面。托盘没有 top。 */
+function sawBuild(now?: string, digest?: string | null) {
+  if (loadedDigest === undefined) {
+    loadedDigest = "";
+    try {
+      loadedDigest = page?.document?.querySelector('meta[name="elainahub-ui-digest"]')?.content ?? "";
+    } catch (error) {
+      console.warn("UI digest", error);
+    }
+  }
+  const before = loadedDigest || seenDigest;
+  const changedUi = before && digest !== before ? digest : "";
+  const changedVersion = now && version() && now !== version();
+  if (now) version.set(now);
+  if (digest) seenDigest = digest;
+  if (!page) return;
+  const target = changedUi || (changedVersion ? now : "");
+  const loaded = loadedDigest === digest ? loadedDigest : "";
+  try {
+    const url = new URL(page.location.href);
+    const attempted = url.searchParams.get(RELOADED);
+    if (target && (attempted === target || reloaded === target)) return;
+    if (!target && attempted && (attempted === loaded || attempted === now)) {
+      url.searchParams.delete(RELOADED);
+      page.history.replaceState(page.history.state, "", url.href);
+    }
+
+    let saved = false;
+    try {
+      const stored = page.sessionStorage;
+      const last = stored?.getItem(RELOADED);
+      if (loaded && last === loaded) stored?.removeItem(RELOADED);
+      if (target && last === target) return;
+      if (target && stored) {
+        stored.setItem(RELOADED, target);
+        saved = true;
+      }
+    } catch (error) {
+      console.warn("reload storage", error instanceof Error ? error.name : "unavailable");
+    }
+    if (!target) return;
+    reloaded = target;
+    if (saved) {
+      page.location.reload();
+    } else {
+      url.searchParams.set(RELOADED, target);
+      page.location.replace(url.href);
+    }
+  } catch (error) {
+    console.warn("reload page", error instanceof Error ? error.name : "unavailable");
+  }
 }
 /** 跟着网关的界面语言走，别处改的也跟上。返回停止函数。 */
 export function followHello() {
   let seen = "";
   return listen((event, data) => {
     if (event !== "hello" && event !== "config") return;
-    const { language, version: now } = data as { language: string; version?: string };
-    sawVersion(now);
+    const { language, version: now, ui_digest } = data as { language: string; version?: string; ui_digest?: string | null };
+    sawBuild(now, ui_digest);
     if (language !== seen) useLanguage(seen = language);
   });
 }
@@ -490,7 +553,7 @@ export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
   sticky_minutes: number; quota_percent: number; retry_empty: boolean; replay_unknown: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; stream_timeout: number; first_timeout: number;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
-  headers: { enabled: boolean; keep_days: number; unknown_response: "value" | "length"; unknown_request: "value" | "length"; record: string[] };
+  headers: { enabled: boolean; keep_days: number };
 }
 export interface Phone { key: string | null; addresses: string[]; error: Said | null }
 export interface Update { channel: "release" | "prerelease"; auto: boolean; latest: string | null; newer: boolean; url: string | null; checked_ms: number | null; installed: boolean; step: UpdateStep | null; error: Said | null }
