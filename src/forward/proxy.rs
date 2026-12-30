@@ -1,6 +1,6 @@
 //! 转发：选候选、发送、判定、换人，直到提交。规则见 docs/architecture.md 9.2、10.5、10.6。
 //! 收完正文再选路。时间 O(正文 + 尝试次数 × 候选数)，空间 O(正文 + 候选数 + 缓冲回复)。
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -34,7 +34,7 @@ use crate::forward::relay::{self, Answer, Convert, Log, Pipe, Relay, Source};
 use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
 use crate::forward::upload::{SendBody, Unread, Upload};
-use crate::forward::upstream::{HttpClient, explain, first_proxy, unwritten};
+use crate::forward::upstream::{HttpClient, explain, first_proxy, rejected_destination, unwritten};
 use crate::forward::{compact, ws};
 use crate::plugins::{BodyEdit, BodyStates, Opening};
 use crate::routing::route::{CLOSED, Pick, Queue, Route, Tried, bare};
@@ -48,6 +48,7 @@ use crate::{App, Snapshot, admin, now_ms};
 
 /// 大正文同步解析和转换会占用异步工作线程。沿用 256 KiB 调度门槛，实际开销还取决于节点数和转义密度。
 const BLOCKING_BODY: usize = 256 * 1024;
+const UNSENT_RETRY_WINDOW: Duration = Duration::from_secs(60);
 fn deadline(start: Instant, timeout: Duration) -> Option<Instant> {
     (!timeout.is_zero()).then(|| start + timeout)
 }
@@ -274,6 +275,7 @@ pub(crate) async fn forward(
         log,
         clock,
         tried: Tried::default(),
+        sent: 0,
         sent_at: start,
         progress_by,
         first: None,
@@ -473,7 +475,7 @@ enum Step {
     Exclude(u32, Next),
     /// 同一个候选再来一次，以及为什么。
     Same(Pick, &'static str),
-    Retry(Pick, Scope),
+    Retry { pick: Pick, scope: Scope, unsent: bool },
     /// 不再试了，交付手上最好的结果。
     Stop,
     Deliver(Box<Answer>, u8),
@@ -540,6 +542,7 @@ struct Flow {
     clock: Clock,
     /// 这一轮不再选的账号。
     tried: Tried,
+    sent: u32,
     sent_at: Instant,
     progress_by: Option<Instant>,
     first: Option<u32>,
@@ -578,25 +581,35 @@ impl Flow {
         let config = &self.snapshot.config;
         let max_tries = config.max_tries;
         let max_retries = config.max_same_channel_retries;
-        let retry_delay = Duration::from_millis(config.retry_delay_ms.into());
+        let retry_delay = Duration::from_millis(u64::from(config.retry_delay_ms).max(1));
         let bound = self.protocol == Protocol::Responses && self.upload.scan.bound();
         let mut same: Option<(Pick, &'static str)> = None;
         let mut retries = 0;
-        let mut retry_at = None;
+        let mut replays = HashMap::new();
+        let mut retry_at: Option<Instant> = None;
+        let mut recovery_end = None;
+        let mut retry_by = None;
         let mut until = 0;
-        while max_tries == 0 || self.log.record().tries.len() < max_tries as usize {
-            if self.progress_expired() {
+        while max_tries == 0 || self.sent < max_tries {
+            let send_by = self.progress_by.into_iter().chain(retry_by).min();
+            if let Some(at) = retry_at.take() {
+                self.clock.pause();
+                let mut stopped = self.engine.stopped.clone();
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed() => return shutting_down(self.log),
+                    _ = sleep_until(send_by.map_or(at, |end| end.min(at))) => {}
+                }
+                self.clock.resume();
+            }
+            if send_by.is_some_and(|end| Instant::now() >= end) {
                 break;
             }
-            if let Some(at) = retry_at
-                && self.progress_by.is_some_and(|end| at >= end)
-            {
-                break;
-            }
+
             let (pick, why) = match same.take() {
                 Some(again) => again,
                 None if bound && self.first.is_some() => break,
-                None => match self.choose(route).await {
+                None => match self.choose(route, send_by).await {
                     Ok(pick) => {
                         retries = 0;
                         let why = pick.why;
@@ -606,56 +619,55 @@ impl Flow {
                         if self.engine.stopped.has_changed().unwrap_or(true) {
                             return shutting_down(self.log);
                         }
+                        if retry_by.is_some() && self.tried.restart() {
+                            continue;
+                        }
                         until = earliest;
                         break;
                     }
                 },
             };
-            if let Some(at) = retry_at.take() {
-                self.clock.pause();
-                let mut stopped = self.engine.stopped.clone();
-                tokio::select! {
-                    biased;
-                    _ = stopped.changed() => return shutting_down(self.log),
-                    _ = sleep_until(at) => {}
+
+            let slot = pick.slot;
+            let mut stopped = self.engine.stopped.clone();
+            let step = tokio::select! {
+                biased;
+                _ = stopped.changed() => {
+                    self.log.end(outcome::ERROR, 1);
+                    return shutting_down(self.log);
                 }
-                self.clock.resume();
-                if self.progress_expired() {
-                    break;
-                }
-            }
-            let step = if self.log.early.is_some() {
-                let mut stopped = self.engine.stopped.clone();
-                tokio::select! {
-                    biased;
-                    _ = stopped.changed() => {
-                        self.log.end(outcome::ERROR, 1);
-                        return shutting_down(self.log);
-                    }
-                    step = self.attempt(pick, why) => step,
-                }
-            } else {
-                self.attempt(pick, why).await
+                step = self.attempt(pick, why, retry_by) => step,
             };
             match step {
-                Step::Next => {}
-                Step::Exclude(slot, next) => route.exclude(slot, next, &mut self.tried),
+                Step::Next => self.tried.insert(slot, false),
+                Step::Exclude(slot, next) => route.exclude(slot, next, &mut self.tried, false),
                 Step::Same(pick, why) => same = Some((pick, why)),
-                Step::Retry(pick, scope) => {
-                    if retries < max_retries {
+                Step::Retry { pick, scope, unsent } => {
+                    let now = Instant::now();
+                    retry_by = unsent.then(|| *recovery_end.get_or_insert(now + UNSENT_RETRY_WINDOW));
+                    let pinned = bound || self.log.compacts() == Some(CompactKind::Remote);
+                    // 未发出的失败允许再轮一遍，但已经用掉的重发次数仍然计入。
+                    let can_replay = unsent || replays.get(&slot).copied().unwrap_or(0) < max_retries;
+                    if retries < max_retries && can_replay {
                         retries += 1;
+                        if !unsent {
+                            *replays.entry(slot).or_insert(0) += 1;
+                        }
                         same = Some((pick, REPLAY));
-                    } else if bound || self.log.compacts() == Some(CompactKind::Remote) {
-                        break;
+                    } else if pinned {
+                        if !unsent {
+                            break;
+                        }
+                        same = Some((pick, REPLAY));
                     } else {
                         let next = match scope {
                             Scope::Endpoint => Next::Endpoint,
                             Scope::Route => Next::Route,
                             _ => Next::Candidate,
                         };
-                        route.exclude(pick.slot, next, &mut self.tried);
+                        route.exclude(slot, next, &mut self.tried, unsent);
                     }
-                    retry_at = deadline(Instant::now(), retry_delay);
+                    retry_at = Some(now + retry_delay);
                 }
                 Step::Stop => break,
                 Step::Deliver(answer, outcome) => return self.deliver(*answer, outcome),
@@ -680,7 +692,7 @@ impl Flow {
     }
 
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
-    async fn choose(&mut self, route: &Route) -> Result<Pick, i64> {
+    async fn choose(&mut self, route: &Route, send_by: Option<Instant>) -> Result<Pick, i64> {
         self.clock.pause();
         let RequestRecord { req, skipped, .. } = self.log.record();
         let mut stop = self.engine.stopped.clone();
@@ -688,7 +700,7 @@ impl Flow {
         let picked = tokio::select! {
             biased;
             _ = stop.changed() => Err(0),
-            result = before(self.progress_by, crate::forward::upload::wait(&mut self.left, picking)) => {
+            result = before(send_by, crate::forward::upload::wait(&mut self.left, picking)) => {
                 match result {
                     Ok(Some(pick)) => pick,
                     Ok(None) | Err(_) => Err(0),
@@ -700,7 +712,7 @@ impl Flow {
         picked
     }
 
-    async fn attempt(&mut self, pick: Pick, why: &'static str) -> Step {
+    async fn attempt(&mut self, pick: Pick, why: &'static str, retry_by: Option<Instant>) -> Step {
         self.auto_cache = false;
         self.no_replay = false;
         let plugins = &self.snapshot.plugins;
@@ -715,7 +727,6 @@ impl Flow {
             && (target != self.protocol || req.agent != agent::CODEX))
             .then(|| discover::preset("codex").map(|p| &p.forced))
             .flatten();
-        self.tried.insert(pick.slot);
 
         let record = self.log.record();
         let seq = record.tries.len() as u32 + 1;
@@ -850,7 +861,8 @@ impl Flow {
         }
 
         let app = &self.engine.app;
-        match before(self.progress_by, app.pool.auth(&account)).await {
+        let send_by = self.progress_by.into_iter().chain(retry_by).min();
+        match before(send_by, app.pool.auth(&account)).await {
             Ok(Ok(auth)) => {
                 self.version = auth.version;
                 auth.apply(target, &mut headers);
@@ -862,6 +874,10 @@ impl Flow {
                 self.error = None;
                 self.lost = Some((StatusCode::BAD_GATEWAY, message));
                 return self.end(outcome::ERROR, 31).err().unwrap_or(Step::Next);
+            }
+            Err(_) if retry_by.is_some_and(|end| Some(end) == send_by) => {
+                self.log.end(outcome::ERROR, 17);
+                return Step::Stop;
             }
             Err(_) => {
                 self.log.this().error = Some(Said::rule(12));
@@ -891,7 +907,6 @@ impl Flow {
         if let Ok(request) = &request {
             self.log.this().req_headers = request.headers().clone();
         }
-        self.sent_at = Instant::now();
         let ready = app.upstreams.for_account(&channel, &account, &self.snapshot.config.proxy).and_then(|client| Ok((client, request?)));
         let socket = channel.websocket
             && target == Protocol::Responses
@@ -906,13 +921,24 @@ impl Flow {
             && self.log.record().req.operation == operation::GENERATE
             && self.upload.scan.continues();
         let sent = match ready {
-            Err(message) => Err((Lost::Connect, message)),
+            Err(message) => Err((Lost::Local, message)),
             Ok((client, request)) => {
+                if retry_by.is_some_and(|end| Instant::now() >= end) {
+                    self.log.end(outcome::ERROR, 17);
+                    return Step::Stop;
+                }
+                if continues && !socket {
+                    self.log.this().error = Some(Said::new("attempt.no_continuation"));
+                    self.log.end(outcome::ERROR, 1);
+                    return Step::NoContinuation;
+                }
+                self.sent += 1;
+                self.sent_at = Instant::now();
                 self.clock.pause();
                 let sent = match if socket {
                     let (snapshot, own) = (self.snapshot.clone(), account.config());
                     let proxy = first_proxy(&own.proxy, &channel.proxy, &snapshot.config.proxy);
-                    self.socket(&client, account.id, proxy, &url, request, continues).await
+                    self.socket(&client, account.id, proxy, &url, request, continues, retry_by).await
                 } else {
                     Ok(Sent::Http(request))
                 } {
@@ -923,7 +949,7 @@ impl Flow {
                         return Step::NoContinuation;
                     }
                     Ok(Sent::Http(request)) => self
-                        .response(&client, request)
+                        .response(&client, request, retry_by)
                         .await
                         .map(Sent::Answered),
                     other => other,
@@ -955,6 +981,7 @@ impl Flow {
         url: &str,
         request: Request<SendBody>,
         continues: bool,
+        retry_by: Option<Instant>,
     ) -> Result<Sent, (Lost, Said)> {
         let (parts, body) = request.into_parts();
         let bytes = match body.collect().await {
@@ -1016,7 +1043,7 @@ impl Flow {
                     for name in [CONTENT_LENGTH, CONTENT_TYPE, CONTENT_ENCODING, ACCEPT] {
                         hand.headers_mut().remove(name);
                     }
-                    let end = self.first_deadline();
+                    let end = self.first_deadline().into_iter().chain(retry_by).min();
                     let this = self.log.this();
                     this.head_send = HeaderSend::Unknown;
                     let opened = before(end, ws::open(client, hand, &mut this.ws_head)).await;
@@ -1028,6 +1055,10 @@ impl Flow {
                         Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status())
                             || continues && (500..=504).contains(&response.status().as_u16()) => {
                             return Ok(Sent::Answered(*response));
+                        }
+                        Err(ws::Unopened::Transport(error)) if rejected_destination(&error) => {
+                            self.log.this().head_send = HeaderSend::NotSent;
+                            return Err((Lost::Local, Said::new("attempt.connect_failed").with("why", explain(&error))));
                         }
                         Err(ws::Unopened::Timeout) if continues => return Err((Lost::UnsentTimeout, Said::rule(17))),
                         Err(unopened) if continues && !matches!(&unopened, ws::Unopened::Refused(_)) => {
@@ -1048,6 +1079,9 @@ impl Flow {
             };
             let delta = message.delta;
             let mut live = ws::Live::new(pool.clone(), key, conn, message).map_err(failed)?;
+            if retry_by.is_some_and(|end| Instant::now() >= end) {
+                return Err((Lost::UnsentTimeout, Said::rule(17)));
+            }
             let end = self.first_deadline();
             self.log.sent();
             match before(end, live.send(reused)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
@@ -1159,19 +1193,31 @@ impl Flow {
         &mut self,
         client: &HttpClient,
         mut request: Request<SendBody>,
+        retry_by: Option<Instant>,
     ) -> Result<Response<Incoming>, (Lost, Said)> {
         let sent = self.sent_at;
         let streaming = self.streaming() || self.collect || self.rewritten;
         let capture = capture_connection(&mut request);
         self.log.sent();
         self.log.this().head_send = HeaderSend::Unknown;
-        match before(self.first_deadline(), client.request(request)).await {
+        let first_by = self.first_deadline();
+        let mut response = std::pin::pin!(client.request(request));
+        let result = if let Some(at) = retry_by.filter(|at| first_by.is_none_or(|end| *at < end)) {
+            match before(Some(at), &mut response).await {
+                // hyper-util 登记连接后才把请求交给发送任务。
+                Err(_) if capture.connection_metadata().is_some() => before(first_by, response).await,
+                result => result,
+            }
+        } else {
+            before(first_by, response).await
+        };
+        match result {
             Ok(Ok(response)) => {
                 self.log.this().head_send = HeaderSend::Http;
                 Ok(response)
             }
             Err(_) => {
-                if unwritten(&capture).is_some() {
+                if capture.connection_metadata().is_none() {
                     self.log.this().head_send = HeaderSend::NotSent;
                     return Err((Lost::UnsentTimeout, Said::rule(17)));
                 }
@@ -1184,7 +1230,7 @@ impl Flow {
                     self.log.this().head_send = HeaderSend::NotSent;
                 }
                 let lost = if e.is_connect() {
-                    Lost::Connect
+                    if rejected_destination(&e) { Lost::Local } else { Lost::Connect }
                 } else {
                     match not_written {
                         Some(true) => Lost::Reused,
@@ -1617,7 +1663,9 @@ impl Flow {
             decision.next = Next::Stop;
             self.empty = None;
             self.error = None;
-        } else if decision.next == Next::Retry || seen.lost == Some(Lost::Undecodable) && self.streaming() {
+        } else if decision.next == Next::Retry && !unsent
+            || seen.lost == Some(Lost::Undecodable) && self.streaming()
+        {
             self.empty = None;
         }
         if decision.next == Next::RefreshOnce
@@ -1681,7 +1729,7 @@ impl Flow {
         match decision.next {
             // 换新写法的已经在上面走了。
             Next::Stop | Next::CompactOnce => Step::Stop,
-            Next::Retry => Step::Retry(pick, decision.scope),
+            Next::Retry => Step::Retry { pick, scope: decision.scope, unsent },
             Next::Candidate => Step::Next,
             Next::Route | Next::Endpoint => Step::Exclude(pick.slot, decision.next),
             Next::RefreshOnce => Step::Same(self.renewed_pick(pick), "attempt.refresh"),

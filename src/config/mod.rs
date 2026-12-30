@@ -294,11 +294,11 @@ pub struct Config {
     pub max_body_mb: u32,
     pub max_total_body_mb: u32,
     pub wait_timeout: u32,
-    /// 包含首次发送，0 试完可用候选。
+    /// 仅计开始发送的尝试，包含首次。0 不限。
     pub max_tries: u32,
-    /// 每个候选在暂态失败后最多再发几次，0 表示直接换候选。
+    /// 同一候选的暂态重试次数，确认未发送时可在限时内重新轮选。
     pub max_same_channel_retries: u32,
-    /// 暂态失败后再次发送前至少等待多少毫秒。
+    /// 暂态失败后再次发送前的等待毫秒数，实际至少 1 毫秒。
     pub retry_delay_ms: u32,
     /// 渠道没写时的流中断超时（秒）。
     pub stream_timeout: u32,
