@@ -730,6 +730,24 @@ fn usage_is_right(kit: &Kit) -> Check {
         same!((&end["input_tokens"], &end["total_tokens"]), (&json!(100), &json!(120)));
         same!(end["input_tokens_details"]["cached_tokens"], json!(60));
     }
+    let mut turn = kit.open((CHAT, GEMINI), "m", false, &ask(CHAT))?;
+    let mut whole = json!({
+        "candidates": [{"finishReason":"STOP","content":{"parts":[{"text":"hi"}]}}],
+        "usageMetadata": {"promptTokenCount":12,"candidatesTokenCount":5,"cachedContentTokenCount":3,"thoughtsTokenCount":2,
+            "promptTokensDetails":[{"modality":"TEXT","tokenCount":8},{"modality":"IMAGE","tokenCount":4}],
+            "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":5},{"modality":"AUDIO","tokenCount":0}]}
+    });
+    let chat = turn.whole(&whole)?;
+    same!(chat["usage"]["prompt_tokens_details"], json!({"cached_tokens":3,"text_tokens":8,"image_tokens":4}));
+    same!(chat["usage"]["completion_tokens_details"], json!({"reasoning_tokens":2,"text_tokens":5,"audio_tokens":0}));
+    same!(chat["usage"]["total_tokens"], json!(19));
+    let mut turn = kit.open((GEMINI, CHAT), "m", false, &ask(GEMINI))?;
+    let gemini = turn.whole(&chat)?;
+    same!(gemini["usageMetadata"]["promptTokensDetails"], whole["usageMetadata"]["promptTokensDetails"]);
+    same!(gemini["usageMetadata"]["candidatesTokensDetails"], whole["usageMetadata"]["candidatesTokensDetails"]);
+    let mut turn = kit.open((CHAT, GEMINI), "m", false, &ask(CHAT))?;
+    whole["usageMetadata"]["candidatesTokensDetails"][0]["tokenCount"] = json!(6);
+    holds!(turn.whole(&whole).is_err(), "分类用量超过原厂总量必须报错");
     Ok(())
 }
 

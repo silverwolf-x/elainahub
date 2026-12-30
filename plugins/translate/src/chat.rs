@@ -11,6 +11,7 @@ use crate::ir::{
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::Name;
+use crate::token_details::TokenDetails;
 use crate::{Context, cache_marks, carry, custom_tools, logprobs, messages, models, signature};
 use elaina_plugin::{about, protocol};
 
@@ -741,6 +742,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         reasoning: nested(["completion_tokens_details", "reasoning_tokens"])
             .or_else(|| node.get("reasoning_tokens").and_then(Node::as_u64))
             .unwrap_or(0),
+        ..Usage::default()
     }
 }
 
@@ -754,8 +756,12 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
             if usage.cache_write > 0 {
                 o.put("cache_write_tokens", usage.cache_write);
             }
+            usage.input_details.write_chat(o, false);
         });
-        o.object("completion_tokens_details", |o| o.put("reasoning_tokens", usage.reasoning));
+        o.object("completion_tokens_details", |o| {
+            o.put("reasoning_tokens", usage.reasoning);
+            usage.output_details.write_chat(o, true);
+        });
     });
 }
 
@@ -1108,6 +1114,11 @@ impl Reader for Upstream {
             return Err("Chat logprobs require an ordinary text string".to_owned());
         }
         flow.logprobs(tokens, text.is_some_and(|text| !text.is_empty()))?;
+        if let Some(usage) = data.get("usage").or_else(|| choice.get("usage")) {
+            let input = TokenDetails::chat(usage.get("prompt_tokens_details"), usage.get("prompt_tokens").and_then(Node::as_u64))?;
+            let output = TokenDetails::chat(usage.get("completion_tokens_details"), usage.get("completion_tokens").and_then(Node::as_u64))?;
+            flow.token_details(input, output);
+        }
         self.event("", data, flow)?;
         self.done(flow);
         flow.finish();

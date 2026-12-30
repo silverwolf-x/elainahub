@@ -12,6 +12,7 @@ use crate::json::{self, Kind, Node, Object};
 use crate::logprobs::Scores;
 use crate::names::{Name, Names};
 use crate::signature;
+use crate::token_details::TokenDetails;
 
 /// 读上游的响应。
 pub trait Reader: Send {
@@ -266,6 +267,17 @@ impl Flow {
 
     pub fn logprobs(&mut self, scores: Option<&Node<'_>>, has_text: bool) -> Result<(), String> {
         self.scores.read(scores, has_text, self.expect_logprobs, self.client)
+    }
+
+    pub fn token_details(&mut self, input: TokenDetails, output: TokenDetails) {
+        match self.client {
+            protocol::CHAT if output.has_images() => self.losses.add("response.usage.output.image_tokens"),
+            protocol::CHAT | protocol::GEMINI => {}
+            _ if !input.is_empty() || !output.is_empty() => self.losses.add("response.usage.token_modalities"),
+            _ => {}
+        }
+        self.usage.input_details = input;
+        self.usage.output_details = output;
     }
 
     pub fn tier(&mut self, tier: Option<&str>) {

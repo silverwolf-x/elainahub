@@ -702,6 +702,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         cache_read,
         cache_write,
         reasoning: node.at(&["output_tokens_details", "thinking_tokens"]).and_then(Node::as_u64).unwrap_or(0),
+        ..Usage::default()
     }
 }
 

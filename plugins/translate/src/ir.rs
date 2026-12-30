@@ -460,6 +460,8 @@ pub struct Usage {
     pub cache_read: u64,
     pub cache_write: u64,
     pub reasoning: u64,
+    pub input_details: crate::token_details::TokenDetails,
+    pub output_details: crate::token_details::TokenDetails,
 }
 
 impl Usage {

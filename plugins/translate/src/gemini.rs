@@ -15,6 +15,7 @@ use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::messages::object_text;
 use crate::names::Name;
 use crate::search::{self, Search};
+use crate::token_details::TokenDetails;
 use crate::{Context, chat, custom_tools, signature};
 
 /// Google 文档给的占位值，用在别家模型发起的工具调用上。不是签名。
@@ -576,6 +577,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         cache_read: node.number("cachedContentTokenCount"),
         cache_write: 0,
         reasoning,
+        ..Usage::default()
     }
 }
 
@@ -586,6 +588,8 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
         o.put("thoughtsTokenCount", usage.reasoning);
         o.put("cachedContentTokenCount", usage.cache_read);
         o.put("totalTokenCount", usage.input + usage.output);
+        usage.input_details.write_gemini(o, "promptTokensDetails");
+        usage.output_details.write_gemini(o, "candidatesTokensDetails");
     });
 }
 
@@ -649,6 +653,20 @@ impl Upstream {
         }
         flow.start(data.str("responseId").unwrap_or_default(), data.str("modelVersion").unwrap_or_default());
         if let Some(usage) = data.get("usageMetadata") {
+            if flow.is_complete_body() {
+                let input = TokenDetails::gemini(
+                    usage, "promptTokensDetails", usage.get("promptTokenCount").and_then(Node::as_u64), &mut flow.losses,
+                )?;
+                let output = TokenDetails::gemini(
+                    usage, "candidatesTokensDetails", usage.get("candidatesTokenCount").and_then(Node::as_u64), &mut flow.losses,
+                )?;
+                for key in ["cacheTokensDetails", "toolUsePromptTokensDetails"] {
+                    if !usage.list(key).is_empty() {
+                        flow.losses.add(&format!("response.usageMetadata.{key}"));
+                    }
+                }
+                flow.token_details(input, output);
+            }
             flow.usage.merge(usage_of(usage));
         }
         if data.list("candidates").len() > 1 {

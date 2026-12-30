@@ -20,6 +20,7 @@ mod pairs;
 mod responses;
 mod search;
 mod signature;
+mod token_details;
 
 use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
 use ir::{Choice, Effort, Field, Losses, Part, Reasoning, Request};

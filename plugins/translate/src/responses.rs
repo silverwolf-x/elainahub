@@ -568,6 +568,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         cache_read: nested(["input_tokens_details", "cached_tokens"]),
         cache_write: nested(["input_tokens_details", "cache_write_tokens"]),
         reasoning: nested(["output_tokens_details", "reasoning_tokens"]),
+        ..Usage::default()
     }
 }
 
