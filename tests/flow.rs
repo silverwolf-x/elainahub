@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,7 +47,7 @@ data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_answer\",\"obje
 event: response.output_text.delta\n\
 data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n\
 event: response.completed\n\
-data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_answer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n";
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_answer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_answer\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n";
 const KEEPALIVE: &str = "data: {\"type\":\"keepalive\"}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
@@ -612,13 +613,16 @@ fn failover_stream_usage_and_restart() {
     let waiting_addr = waiting.local_addr().expect("waiting address");
     let release = Arc::new(Notify::new());
     let close = release.clone();
+    let created_sent = Arc::new(AtomicBool::new(false));
+    let sent_created = created_sent.clone();
     let waiting = api.rt.spawn(async move {
-        for name in ["early-cut", "early-stall"] {
+        let mut cases = ["early-cut", "early-stall"].into_iter().peekable();
+        while cases.peek().is_some() {
             let (socket, _) = waiting.accept().await.expect("waiting request");
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
             socket.read_line(&mut line).await.expect("request line");
-            assert_eq!(line, format!("POST /{name}/v1/responses HTTP/1.1\r\n"));
+            let request = std::mem::take(&mut line);
             let mut length = None;
             loop {
                 line.clear();
@@ -632,12 +636,21 @@ fn failover_stream_usage_and_restart() {
                     length = Some(value.trim().parse::<usize>().expect("content length"));
                 }
             }
-            socket.read_exact(&mut vec![0; length.expect("content length")]).await.expect("request body");
+            if request.starts_with("HEAD ") {
+                socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await.expect("reply to warmup");
+                continue;
+            }
+            let name = cases.next().expect("response case");
+            assert_eq!(request, format!("POST /{name}/v1/responses HTTP/1.1\r\n"));
+            let mut body = vec![0; length.expect("content length")];
+            socket.read_exact(&mut body).await.expect("request body");
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{CREATED}\r\n",
                 CREATED.len()
             );
             socket.get_mut().write_all(head.as_bytes()).await.expect("write created");
+            sent_created.store(true, Ordering::Release);
             close.notified().await;
             if name == "early-cut" {
                 // 省略终止块，模拟上游回 200 后意外断开。
@@ -652,6 +665,7 @@ fn failover_stream_usage_and_restart() {
     ].map(|(name, prefix, model)| {
         let mut one = channel(prefix);
         one["name"] = json!(name);
+        one["key"] = json!(format!("sk-{name}-fixture"));
         one["discovery"]["models"] = json!([model]);
         one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
         api.admin(&gateway, "POST", "/api/upstreams", one)
@@ -668,6 +682,7 @@ fn failover_stream_usage_and_restart() {
                 .await.expect("early response headers").expect("responses");
             assert_eq!(response.status(), 200);
             assert_eq!(response.headers()["content-type"], "text/event-stream");
+            assert!(created_sent.swap(false, Ordering::AcqRel), "upstream did not send response.created first");
             let mut body = response.into_body();
             let ping = tokio::time::timeout(Duration::from_secs(1), body.frame())
                 .await.expect("early keepalive").expect("keepalive frame").expect("read keepalive");
@@ -707,11 +722,14 @@ fn failover_stream_usage_and_restart() {
     let reason = tries[0]["error"]["key"].as_str();
     assert!(matches!(reason, Some("attempt.stream_broken" | "attempt.reply_closed")), "{detail}");
     assert_eq!(tries[1]["channel_id"], channels[1]["id"]);
+    assert_eq!(tries[0]["account_id"], channels[0]["accounts"]["added"][0]);
+    assert_eq!(tries[1]["account_id"], channels[1]["accounts"]["added"][0]);
+    assert_ne!(tries[0]["account_id"], tries[1]["account_id"]);
     assert_eq!(tries[1]["usage"]["output"], 1);
     let failed_bill = &detail["bill"][0];
     assert_eq!(failed_bill["seq"], 1);
     assert_eq!(failed_bill["state"], "unknown", "{detail}");
-    assert!(failed_bill["usd"].is_null(), "{detail}");
+    assert_eq!(failed_bill.get("usd"), Some(&Value::Null), "{detail}");
 
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
