@@ -1197,6 +1197,15 @@ impl Pool {
             let started_ms = now_ms();
             let asked = discover::ask(&payer, &client, to, ("hi", 1), None, system.as_ref(), &apply).await;
             let reply = asked.sent.map_err(|f| f.message)?;
+            if let Some(rule) = rules::claude_generation_rejection(
+                a.kind,
+                elaina_plugin::operation::GENERATE,
+                reply.status,
+                &reply.body,
+            ) {
+                let why = rules::describe(rule);
+                return Err(Said::new("login.usage_refused").with("why", why));
+            }
             if rules::bad_key(reply.status, &reply.body) {
                 if credential.is_none() {
                     return Err(Said::new("detect.http").with("status", reply.status));
