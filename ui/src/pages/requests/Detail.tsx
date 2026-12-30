@@ -4,7 +4,7 @@ import { type Bill, type Detail as Full, Failure, getRequest, inputOf, rateOf, r
 import * as T from "../../text";
 import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, protocolPill, SearchField, Section, Segments, Select, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
-import { converted, errorText, RESULT, short, speedNote, speedOf, Status, TaskQuery, tierOf, transportOf, used, whole } from "./cells";
+import { errorText, ProtocolConversion, RESULT, short, speedNote, speedOf, Status, TaskQuery, tierOf, transportOf, used, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, reload, rows, sum } from "./state";
 import { costName, CostValue } from "./Cost";
 
@@ -269,7 +269,7 @@ export function Detail() {
       <If when={row()}>{(row) => (
         <Section title={t("requests.summary_title")} ref={(view) => (places.top = view)}>
           <View class="flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><View class="min-w-0 flex-1 flex-row"><See kind="model" value={row().model} name={row().model}><Label text={row().model} size="base" strong wrap /></See></View><Status row={row()} /></View>
-          <View class="flex-row flex-wrap items-center gap-1.5"><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).tip}><Pill {...protocolPill(row().protocol)} /></See><If when={converted(row())}><Label text={t("requests.upstream_uses")} size="xs" tone="muted" /><Pill {...protocolPill(row().upstream_protocol!)} /></If>
+          <View class="flex-row flex-wrap items-center gap-1.5"><View class="shrink-0 flex-row items-center gap-1"><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).tip}><Pill {...protocolPill(row().protocol)} /></See><ProtocolConversion row={row()} /></View>
             <TaskQuery row={row()} /><If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={!row().flying}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If></View>
           <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1"><Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} /><Where one={row()} size="xs" /><If when={row().client}><See kind="client" value={row().client} name={row().client}><Client name={row().client} /></See></If>
             <If when={row().class === "main" || row().class === "subagent"}><Pill text={t(row().class === "main" ? "requests.main_agent" : "requests.subagent")} /></If>

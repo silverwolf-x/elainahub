@@ -151,6 +151,20 @@ const channelOf = (row: Row) => row.channel || t("requests.no_channel");
 const wire = (id: Row["protocol"], ws: boolean): PillSpec & { tip: string } => ({ ...protocolPill(id), tone: protocolTone(id, ws), tip: [protocolPill(id).tip, ws && t("ui.over_ws")].filter(Boolean).join("\n") });
 const direct = (row: Row) => wire(row.protocol, row.upstream_ws && !converted(row));
 
+function conversionTip(row: Row, upstream: Row["protocol"]) {
+  const text = t("requests.protocol_conversion", { client: protocolPill(row.protocol).tip, upstream: protocolPill(upstream).tip });
+  return row.upstream_ws ? `${text}\n${t("ui.over_ws")}` : text;
+}
+
+export function ProtocolConversion(props: { row: Row }) {
+  return <If when={converted(props.row) ? props.row.upstream_protocol : undefined}>{(upstream) => (
+    <View class="shrink-0 flex-row items-center gap-1" tooltip={tip(conversionTip(props.row, upstream()))}>
+      <Label text="→" size="xs" tone="muted" />
+      <Pill text={protocolPill(upstream()).text} tone={protocolTone(upstream(), props.row.upstream_ws)} />
+    </View>
+  )}</If>;
+}
+
 export const layout = createLayout("requests");
 const session: Column<Row> = {
   key: "session", get title() { return t("requests.session"); }, width: 80, get hidden() { return windowSize().width < 1232; },
@@ -160,7 +174,7 @@ const session: Column<Row> = {
   second: (row) => <If when={row().class === "subagent"}><Subagent /></If>,
 };
 
-/** 一列只放一件事，列名就是它的名字；相关的小字在第二行。平常宽度加起来 938 以内（会话另算），窗口 1180 宽时不用横着滚，中英文都是。改宽度前先加一遍。 */
+/** 一列只放一件事，列名就是它的名字；相关的小字在第二行。常显列宽合计最多 938（会话另算），窗口 1180 宽时不用横着滚，中英文都是。改宽度前先加一遍。 */
 export const columns: Column<Row>[] = [
   { key: "time", get title() { return t("requests.time"); }, get width() { return T.wide(100, 104); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
@@ -169,18 +183,18 @@ export const columns: Column<Row>[] = [
   session,
   { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(95, 100); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
-  { key: "model", get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, get width() { return T.wide(159, 148); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
+  { key: "model", get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, get width() { return T.wide(141, 130); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong text={row().model} /></View>,
     second: (row) => <ModelNotes row={row()} /> },
   { key: "effort", get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, get width() { return T.wide(74, 72); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pill {...effortPill(sent())} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
-  { key: "protocol", get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, width: 82, pills: (row) => [direct(row)],
-    press: (row) => toggle("protocol", row.protocol), hint: (row) => [only("protocol", row.protocol, protocolPill(row.protocol).tip), row.upstream_ws && t("ui.over_ws")].filter(Boolean).join("\n"),
+  { key: "protocol", get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, width: 100, pills: (row) => [direct(row)],
+    press: (row) => toggle("protocol", row.protocol), hint: (row) => [only("protocol", row.protocol, protocolPill(row.protocol).tip), converted(row) ? conversionTip(row, row.upstream_protocol!) : row.upstream_ws && t("ui.over_ws")].filter(Boolean).join("\n"),
     second: (row) => (
       <>
+        <ProtocolConversion row={row()} />
         <TaskQuery row={row()} />
-        <If when={converted(row())}><Pill {...wire(row().upstream_protocol!, row().upstream_ws)} tip={t("requests.converted", { name: wire(row().upstream_protocol!, row().upstream_ws).tip })} /></If>
       </>
     ) },
   { key: "client", get title() { return t("requests.client"); }, width: 124, hidden: true, press: (row) => (row.client ? toggle("client", row.client) : open(row.id)), hint: (row) => (row.client ? only("client", row.client, row.client) : t("requests.see_detail")),
@@ -213,6 +227,7 @@ export function card(row: () => Row) {
       <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><TaskQuery row={row()} /><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Partial row={row()} /><Money row={row()} /></View>
       <If when={guardSignals().has(row().id) || tierOf(row()) || reported(row()) || row().error}><ModelNotes row={row()} card /></If>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={2} value={row().duration_ms} /></View>
+      <If when={converted(row())}><View class="flex-row items-center gap-1"><Pill {...direct(row())} /><ProtocolConversion row={row()} /></View></If>
       <If when={row().class === "subagent"}><View class="flex-row items-center gap-1.5">
         <If when={row().session}>{(id) => <Label size="xs" tone="muted" text={t("requests.session_n", { id: short(id()) })} />}</If>
         <Subagent />
