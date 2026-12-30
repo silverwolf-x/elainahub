@@ -2407,6 +2407,9 @@ impl Flow {
                 && let Some(after) = retry_after
             {
                 answer.head.headers.insert(RETRY_AFTER, after);
+            } else if answer.head.status.is_server_error() {
+                // Cloudflare 错误页固定写 120 秒，网关几秒后就会再试，不能让客户端照着白等。
+                answer.head.headers.remove(RETRY_AFTER);
             }
             return self.deliver(*answer, outcome::ERROR);
         }
