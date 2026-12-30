@@ -272,12 +272,11 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     await Promise.all(startupRequests);
     if (!successful.length || !unusual.length) throw new Error('缺少已验证的实时请求样例');
     const pending = new Set();
-    let sent = 0;
     try {
       while (!stop.aborted) {
-        await sleep(5000 + Math.random() * 500, undefined, {signal:stop});
+        await sleep(1500 + Math.random() * 6500, undefined, {signal:stop});
         if (pending.size >= 3) continue;
-        const pool = sent++ % 5 === 2 ? unusual : successful;
+        const pool = Math.random() < 0.18 ? unusual : successful;
         const {name, model, scenario, options} = pool[Math.floor(Math.random() * pool.length)];
         const timeout = AbortSignal.timeout(scenario === 'cancel' ? 1200 : 8500);
         const task = send(model, scenario, {...options, demoLive:true, signal:timeout}).then(status => {
