@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use crate::channels::names::Model;
+use crate::channels::{discover, names::Model};
 use crate::config::FeatureConfig;
 use crate::said::{self as locale, Said};
 use crate::secrets::Secrets;
@@ -309,12 +309,12 @@ impl Core {
         popup(shown(title), shown(text));
     }
 
-    /// 给插件看的渠道列表，形状见 `Host::channels`。O(渠道数 + 模型数)。
+    /// 给插件看的渠道列表，形状见 `Host::channels`。按渠道、端点、账号和模型总量线性遍历。
     fn channels(&self) -> Result<String, String> {
         let app = self.app.get().and_then(Weak::upgrade).ok_or_else(not_ready)?;
         let config = app.config();
         let all = config.channels.iter().map(|c| {
-            let found = &c.discovery;
+            let found = discover::shown(c);
             let usable = found.endpoints.iter().filter(|e| e.status != Availability::No);
             let accounts = c.accounts.iter();
             json!({

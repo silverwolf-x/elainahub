@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{hidden, sites, upstreams};
+use super::{hidden, sites};
 use crate::accounts::{key_tail, official_anthropic};
 use crate::channels::discover;
 use crate::config::{Channel, Role};
@@ -26,7 +26,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         own_stream_timeout: channel.own_stream_timeout,
         own_first_timeout: channel.own_first_timeout,
         proxy: mask_proxy(&channel.proxy),
-        discovery: upstreams::shown(channel),
+        discovery: discover::shown(channel),
         aliases: channel.aliases.clone(),
         base_url: channel.base_url.clone(),
         preset: channel.preset.clone(),
