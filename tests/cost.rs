@@ -674,17 +674,22 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
 
     const ZERO: &str = r#"{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":0}}}"#;
     const TEXT: &str = r#"{"type":"response.output_text.delta","delta":"hi"}"#;
+    const CREATED: &str = r#"{"type":"response.created","response":{"usage":{"input_tokens":100,"output_tokens":1}}}"#;
+    const EMPTY: &str = r#"{"type":"response.completed","response":{"usage":{}}}"#;
+    const UNRECOGNIZED: &str = r#"{"type":"response.incomplete","response":{"usage":{"other_tokens":1}}}"#;
     for (n, events, has_content, retry, usage_state, state, nano) in [
         (12, &[TEXT, ZERO][..], true, None, UsageState::Missing, CostState::Unknown, None),
         (13, &[][..], false, None, UsageState::Missing, CostState::Unknown, None),
-        (14, &[r#"{"type":"response.completed","response":{"usage":{}}}"#][..], false, None,
-            UsageState::Missing, CostState::Unknown, None),
-        (15, &[r#"{"type":"response.completed","response":{"usage":{"other_tokens":1}}}"#][..], false, None,
-            UsageState::Missing, CostState::Unknown, None),
+        (14, &[EMPTY][..], false, None, UsageState::Missing, CostState::Unknown, None),
+        (15, &[UNRECOGNIZED][..], false, None, UsageState::Missing, CostState::Unknown, None),
         (16, &[][..], false, Some(samples[0].0), UsageState::Missing, CostState::Partial, Some(samples[0].1)),
         (17, &[][..], false, Some(&[][..]), UsageState::Missing, CostState::Partial, None),
         (18, &[ZERO][..], false, None, UsageState::Complete, CostState::Ok, Some(0)),
         (19, &[ZERO][..], false, Some(&[][..]), UsageState::Complete, CostState::Partial, None),
+        (20, &[CREATED, TEXT, ZERO][..], true, None, UsageState::Missing, CostState::Unknown, None),
+        (21, &[CREATED, TEXT, EMPTY][..], true, None, UsageState::Missing, CostState::Unknown, None),
+        (22, &[CREATED, TEXT, UNRECOGNIZED][..], true, None, UsageState::Missing, CostState::Unknown, None),
+        (23, &[CREATED, ZERO][..], false, None, UsageState::Complete, CostState::Ok, Some(0)),
     ] {
         let mut r = record(n, "by-hand", events, &plugins);
         r.req.path = "/responses".into();

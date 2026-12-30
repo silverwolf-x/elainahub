@@ -77,7 +77,7 @@
 | 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |
 | 用量 | 输入、输出、缓存读写、思考 Token 互转 | 只读过代码 | 各协议的 usage_of、write_usage |
 | 费用统计 | Chat、Messages、Responses、Gemini 分开保留流式累计用量和停止原因，重复快照不累加。Gemini 两者任一先到都能确认完整用量 | 已实测（假上游） | #148、#158，src/forward/tap.rs Watch::see、src/store/parse.rs Found::merge、plugins/cost/src/lib.rs record。四协议直通均记为输入 1000、输出 50，未测真实扣费 |
-| 尝试计费 | 确认未发送或上游明确拒绝且无内容、无用量时免计。发出后未收到响应或收到 2xx 后中断，缺用量时费用未知。文本生成见过内容但用量全零时视为缺失。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算 | 只读过代码 | sdk/src/lib.rs billed、store/parse.rs、forward/relay.rs Log::observe、forward/proxy.rs judge。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |
+| 尝试计费 | 确认未发送或上游明确拒绝且无内容、无用量时免计。发出后未收到响应或收到 2xx 后中断，缺用量时费用未知。文本生成见过内容但最终用量全零时视为缺失。Responses 的完整结束事件覆盖临时用量，空或无法识别的最终用量记为缺失。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算 | 只读过代码 | sdk/src/lib.rs billed、store/parse.rs、forward/relay.rs Log::observe、forward/proxy.rs judge。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |
 
 ## 4. 流式
 

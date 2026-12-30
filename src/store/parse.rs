@@ -413,6 +413,7 @@ struct Found {
     any_usage: bool,
     /// 看到了最终用量，而不是开头或中途的。
     final_usage: bool,
+    provisional_response_usage: bool,
     gemini_usage: bool,
     unread: u32,
 }
@@ -535,7 +536,16 @@ impl Found {
 
     fn broken(&mut self, hay: &[u8]) {
         match salvage(hay) {
-            Some(mut o) => self.fields(&mut o, ""),
+            Some(mut o) => {
+                // 长事件只留下头尾。捞不到数字时，仍保留已知的临时用量。
+                if self.provisional_response_usage
+                    && !self.final_usage
+                    && o.usage.as_ref().and_then(counted).is_some()
+                {
+                    self.clear_usage();
+                }
+                self.fields(&mut o, "");
+            }
             None => self.unread += 1,
         }
     }
@@ -543,8 +553,15 @@ impl Found {
     fn object(&mut self, mut o: Node) {
         let kind = o.kind.clone().unwrap_or_default();
         self.fields(&mut o, &kind);
-        for inner in [&mut o.response, &mut o.message].into_iter().flatten() {
-            self.fields(inner, &kind);
+        if let Some(response) = &mut o.response {
+            // 完整的结束事件带整份用量，空用量也不能沿用开头的估计。
+            if matches!(kind.as_str(), "response.completed" | "response.incomplete") {
+                self.clear_usage();
+            }
+            self.fields(response, &kind);
+        }
+        if let Some(message) = &mut o.message {
+            self.fields(message, &kind);
         }
         if let Some(delta) = &o.delta {
             self.ending(delta);
@@ -616,14 +633,28 @@ impl Found {
             self.headers.push((name, value));
         }
         if let Some(u) = o.usage.take() {
-            if self.count(&u) && kind != "message_start" {
-                self.final_usage = true;
+            if self.count(&u) {
+                if matches!(kind, "response.created" | "response.in_progress" | "response.queued") {
+                    self.provisional_response_usage = true;
+                } else if kind != "message_start" {
+                    self.final_usage = true;
+                }
             }
             last(&mut self.tier, u.speed.or(u.service_tier));
         }
         if let Some(u) = o.usage_metadata.take() {
             self.gemini(&u);
         }
+    }
+
+    fn clear_usage(&mut self) {
+        self.usage = Usage::default();
+        self.rounds = None;
+        self.reasoning = None;
+        self.cache_read = None;
+        self.any_usage = false;
+        self.final_usage = false;
+        self.provisional_response_usage = false;
     }
 
     /// 流里的用量是累计的。
