@@ -28,6 +28,11 @@ pub trait Reader: Send {
     }
 }
 
+/// 错误码可能是字符串也可能是数字。时间 O(1)。
+fn text_or_number<'n>(node: &'n Node<'_>, key: &str) -> Option<&'n str> {
+    node.get(key).and_then(|value| value.text().or_else(|| matches!(value.kind, Kind::Number).then_some(value.raw)))
+}
+
 /// 回答引用的一个网址。位置按字符计，只有 OpenAI 系的上游给。
 #[derive(Clone)]
 pub struct Cite {
@@ -692,7 +697,11 @@ impl Flow {
     /// 记下错误体里的错误码，之后的 `fail` 带给客户端：客户端靠它决定压缩还是重试。
     pub fn code_from(&mut self, body: &Node<'_>) {
         let error = body.get("error").unwrap_or(body);
-        if let Some(code) = error.str("code").or_else(|| error.str("status")).or_else(|| error.str("type")) {
+        let nested = error.get("message").filter(|message| message.is_object());
+        let code = ["code", "status", "type"].into_iter().find_map(|key| text_or_number(error, key)).or_else(|| {
+            nested.and_then(|message| ["code", "type"].into_iter().find_map(|key| text_or_number(message, key)))
+        });
+        if let Some(code) = code {
             code.clone_into(&mut self.code);
         }
     }
