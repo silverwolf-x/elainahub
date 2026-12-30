@@ -25,6 +25,7 @@ use crate::forward::upstream::HttpClient;
 use crate::routing::rules::Lost;
 use crate::said::Said;
 use crate::server::{Body, error_reply};
+use crate::store::interaction::Backfill;
 use crate::store::parse::{Interaction, InteractionEvent};
 use crate::types::{HeaderSend, Protocol, Transport, Try};
 use crate::{Snapshot, now_ms, sha256};
@@ -339,6 +340,8 @@ pub(crate) async fn forward(
     }
     let creating = matches!(action, Action::Create);
     let video = target.resource == Kind::Video;
+    // 客户端来查后台的交互任务。查到结束时，它的用量要补回创建它的那条请求。
+    let querying = matches!(action, Action::Get(_)) && target.resource == Kind::Interaction;
     if video && target.base != "/videos" {
         call.path = format!("/videos{}", &target.path[target.base.len()..]);
     }
@@ -445,10 +448,12 @@ pub(crate) async fn forward(
         version: if video { None } else { target.version },
         query_model: None,
     };
-    let Ready { mut log, client, mut request, owner } = match prepare(engine, snapshot, call, start).await {
+    let Ready { mut log, client, mut request, mut owner } = match prepare(engine, snapshot, call, start).await {
         Ok(ready) => ready,
         Err(response) => return response,
     };
+    // 登记的引用记下是哪条请求建的，客户端后来查到后台任务结束时把账补回给它。
+    owner.request_id = request_id;
     let sent = log.this().model_sent.clone();
     let renamed = (creating && (model != Some(sent.as_str())
         || video && !form && create.model.is_none())).then_some((field, sent.as_str()));
@@ -533,6 +538,18 @@ pub(crate) async fn forward(
             if let Err(error) = place.bind(&(target.resource, id.as_str().into()), owner) {
                 return bind_failed(log, &id, error, &client, cancel_uri, &mut stop).await;
             }
+            head.headers.remove(CONTENT_LENGTH);
+            return complete(log, head, bytes);
+        }
+        if querying && !empty {
+            let bytes = match json_bytes(body, JSON_LIMIT).await {
+                Ok(bytes) => bytes,
+                Err((status, why)) => return bad_reply(log, if status == StatusCode::REQUEST_TIMEOUT {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else { StatusCode::BAD_GATEWAY }, why),
+            };
+            let created = bound.as_ref().map_or(0, |bound| bound.owner.request_id);
+            backfill(engine, snapshot, created, &bytes);
             head.headers.remove(CONTENT_LENGTH);
             return complete(log, head, bytes);
         }
@@ -709,4 +726,33 @@ fn complete(mut log: Log, head: hyper::http::response::Parts, bytes: Bytes) -> R
     log.succeed(&head.headers);
     log.end(outcome::OK, 0);
     Response::from_parts(head, Body::Full(Full::new(bytes)))
+}
+
+/// 客户端查到后台的交互任务结束时，把用量和费用补回创建它的那条请求。
+/// 查多少次都只补一次：库里已经有用量的创建请求不改。查到的用量不计在查询自己身上。
+fn backfill(engine: &Engine, snapshot: &Snapshot, target: u64, bytes: &[u8]) {
+    if target == 0 {
+        return;
+    }
+    let Ok(interaction) = serde_json::from_slice::<Interaction>(bytes) else { return };
+    let Some(usage) = interaction.finished() else { return };
+    let (store, plugins) = (engine.app.store.clone(), snapshot.plugins.clone());
+    tokio::spawn(async move {
+        // 创建那条请求可能还在写进库，过一会儿再补。
+        for wait in [0_u64, 200, 500] {
+            if wait != 0 {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            match store.backfill(plugins.clone(), target, usage) {
+                Ok(Backfill::Missing) => {}
+                Ok(_) => return,
+                Err(why) => {
+                    let text = why.say().text(crate::said::DEFAULT);
+                    log::warn!("后台任务 {target} 的用量补不上：{text}");
+                    return;
+                }
+            }
+        }
+        log::warn!("后台任务 {target} 的用量补不上：创建它的请求还没写进库");
+    });
 }

@@ -107,7 +107,7 @@ pub(super) fn usage(row: &Stmt<'_>, at: i32) -> Usage {
     }
 }
 
-fn protocol(row: &Stmt<'_>, at: i32) -> Option<Protocol> {
+pub(super) fn protocol(row: &Stmt<'_>, at: i32) -> Option<Protocol> {
     let known = Protocol::ALL.into_iter().find(|p| *p as i64 == row.int(at));
     known.filter(|_| !row.is_null(at))
 }

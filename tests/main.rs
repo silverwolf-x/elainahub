@@ -11,4 +11,5 @@ mod accounts;
 mod config;
 mod cost;
 mod flow;
+mod interactions;
 mod plugin;

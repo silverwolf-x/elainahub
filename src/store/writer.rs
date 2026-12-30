@@ -157,7 +157,7 @@ fn blob(bytes: &[u8]) -> Value<'_> {
     if bytes.is_empty() { Value::Null } else { Value::Blob(bytes) }
 }
 
-fn tokens(u: &Usage) -> [Value<'static>; 6] {
+pub(super) fn tokens(u: &Usage) -> [Value<'static>; 6] {
     [int(u.input), int(u.cache_read), int(u.cache_write), int(u.cache_write_1h), int(u.output), int(u.reasoning)]
 }
 

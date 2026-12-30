@@ -371,6 +371,17 @@ impl Interaction {
             "incomplete" => Some("incomplete"),
             _ => None,
         }
+
+    /// 后台任务已经结束并且报了用量。返回要补给创建请求的用量；还在跑或没有用量时是 `None`。
+    /// 等客户端动手的任务不算结束，它之后还会接着报。
+    pub(crate) fn finished(self) -> Option<Usage> {
+        if !matches!(self.status.as_deref(), Some("completed" | "failed" | "cancelled" | "incomplete")) {
+            return None;
+        }
+        let finish = self.finish();
+        let mut report = InteractionUsage::default();
+        self.observe(&mut report, finish);
+        (report.usage != Usage::default()).then_some(report.usage)
     }
 }
 
