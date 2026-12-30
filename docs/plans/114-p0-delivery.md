@@ -276,7 +276,7 @@ PR 3 在本仓对同一组合成请求完成以下核对，原图仅作对照。
 - Codex `rust-v0.180.0` 的 [turn_metadata.rs](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/turn_metadata.rs#L99) 和 [responses_metadata.rs](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/responses_metadata.rs#L434-L511) 会生成工作区路径、Git 远程地址、提交 SHA、沙箱和安装标识。
 - 同一份嵌套 JSON 出现在 `x-codex-turn-metadata` 头和正文 `client_metadata` 的同名字段，HTTP 和 WS 都有。`include_internal` 不保护 `workspaces`。
 - `proxy.rs:730` 在选传输前记录拟发送头。复用的 WS 连接当轮没有握手，这份记录不代表实际发出。
-- `outgoing.rs` 同协议保留原生头，跨协议按前缀清除。换号只删 `turn-state`。
+- `outgoing.rs` 同协议保留原生头，跨协议按前缀清除。同一请求内换号时，`outgoing.rs` 删除轮次状态，`proxy.rs` 删除客户端工作区头。
 - `store/redact.rs` 把不认识的头默认按原值落盘，单值上限 4096 字节，一组上限 16 KiB。
 - `ui/src/pages/requests/Detail.tsx:38` 拿 `res_headers` 加 `stream_headers` 与 `sent_headers` 比较，流内事件会被显示成回给客户端的头差异。
 
@@ -321,11 +321,11 @@ HTTP 请求、WebSocket 握手及每条请求消息使用同一规则。每次�
 | 头 | 作用 | 处理 | 合成双端验收 |
 | --- | --- | --- | --- |
 | `x-models-etag` | 客户端据此判断模型表是否过期 | 同协议原样回传，不替换成网关自己的值 | 假上游给新值，假客户端收到同一值 |
-| `x-codex-turn-state` | 同一轮内的路由状态 | 回传给客户端并在同账号下带回上游，落盘遮住 | 第二次请求带回，换号后不带 |
+| `x-codex-turn-state` | 同一轮内的路由状态 | 回传给客户端，只回给签发它的出站身份，来源未知时删除，落盘遮住 | 同身份带回，换号和来源未知时删除 |
 | `x-codex-safety-buffering-enabled` | 表示上游启用安全缓冲 | 原样回传，详情按上游声明显示 | 有和无各一次，网关不自行补 |
 | `x-codex-safety-buffering-faster-model` | 上游给出的更快模型名 | 原样回传，不据此自动改模型 | 客户端收到原名，发送模型不变 |
 
-过滤不得删掉这些功能头。提前回包已发出后才到的上游头无法再进下游响应头，详情标明未送达，不得显示为已回传。涉及的现有代码有 `plugins/turnstate` 和 `plugins/codex-guard`。
+隐私过滤保留这些功能头。提前回包已发出后才到的上游头无法再进下游响应头，详情标明未送达，不得显示为已回传。轮次状态按网关的账号隔离规则处理。
 
 #### 组合与参照
 
@@ -483,10 +483,10 @@ HTTP 请求、WebSocket 握手及每条请求消息使用同一规则。每次�
 1. 参考 [codex-proxy-rs](https://github.com/zyycn/codex-proxy-rs) 的 credential/affinity.rs 和 transport/websocket/exchange/mod.rs，核对绑定与连接复用。
 2. 对照 sub2api 的 `openai_codex_turn_state.go`，轮次状态按签发账号隔离。
 3. 降质检测参考生态插件 [cpr-jzjc](https://github.com/Victor-Tau/cpr-jzjc)。它不是 codex-proxy-rs 原生能力，结论不当作原生结论。
-4. 沿用 `plugins/codex-guard/src/state.rs`、`plugins/turnstate`、`plugins/model-check` 和 `src/accounts/cooling.rs`。现有代码按连续两轮命中判降质、连续两轮正常恢复，效果待验证。
+4. 降质检测沿用 `plugins/codex-guard/src/state.rs`、`plugins/model-check` 和 `src/accounts/cooling.rs`。现有代码按连续两轮命中判降质、连续两轮正常恢复，效果待验证。
 
 1. 账户健康（含凭据异常）、降质信号、额度与限流、网络故障分开记录。后三类和检测失败不得直接判降质。
-2. 绑定下游密钥、实际账号、上游用户与工作区、会话和线程。刷新、重试、换号、HTTP 和 WS 续接不得跨账号带走 turn-state、Cookie、身份、限额和历史引用，不安全的续接直接拒绝。换号时清理旧的复用连接。关闭插件后隔离仍有效。
+2. 绑定下游密钥、实际账号、上游用户与工作区、会话和线程。客户端 Cookie 从不发给上游。轮次状态只回给签发它的出站身份，来源未知时删除。刷新、重试、换号、HTTP 和 WS 续接需隔离身份、限额和历史引用，不安全的续接直接拒绝。换号时清理旧的复用连接。关闭插件后隔离仍有效。
 3. 被动判断以零额外上游调用为目标。主动复检设预算，命中后软避让，满足恢复条件后放回。
 4. 绑定索引设上限，请求路径只查活跃绑定，不外查，不遍历历史。
 5. 账号表显示判定证据、时间和原因，操作后读回结果。
