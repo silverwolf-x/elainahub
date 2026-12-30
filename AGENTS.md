@@ -52,7 +52,7 @@
   - 无头只看这次改到的页面和按钮，问题攒成一批改一次、只复测改过处。
   - 不加 `--executable-path` 和 `--headed`，不设 `AGENT_BROWSER_EXECUTABLE_PATH`，不自己写脚本拉起浏览器，不改用户的配置。
   - 不用 agent-browser 启动 `chrome-headless-shell.exe`：它是命令行程序，每启动一次就在用户桌面弹一个黑窗口。
-  - 同时最多开 1 个会话，用完按名字 `close`。派活时把这一条写进提示词。
+  - 会话用完按名字 `close`。派活时把这一条写进提示词。
   - 仓库自带的 `.github/scripts/test-ui.mjs` 带隐藏窗口的参数，照常用。
 - **线上只编译。** GitHub Actions 只做编译和打包，不跑测试，也不查格式和 clippy。不锁版本，编译警告为 0。
 - **省资源。** 只有代码或构建文件变了才编译。不为试探而跑。同一个 PR 的旧构建自动取消。
