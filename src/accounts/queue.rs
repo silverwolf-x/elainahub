@@ -2,7 +2,7 @@
 use super::{Account, AccountConfig, Gate, InFlight, Unfit, lock, rpm_window};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}}};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, futures::Notified};
 
 const QUEUED: u64 = 1 << 32;
 const RESERVED: u64 = 1 << 33;
@@ -19,10 +19,16 @@ struct Entry {
 
 type Line = BTreeMap<u64, Entry>;
 
+/// 账号的队，和等地址恢复的请求。
 #[derive(Default)]
-pub(super) struct Queues(Mutex<HashMap<usize, Line>>);
+pub(super) struct Queues(Mutex<HashMap<usize, Line>>, Notify);
 
 impl Queues {
+    /// 有地址或登录恢复了，等着的都重选一次。
+    pub(super) fn recovered(&self) {
+        self.1.notify_waiters();
+    }
+
     pub(super) fn changed_gate(&self, gate: &Gate) {
         for line in lock(&self.0).values() {
             for entry in line.values().filter(|e| std::ptr::eq(&*e.gate, gate)) {
@@ -35,6 +41,11 @@ impl Queues {
 impl Account {
     fn key_in_queue(&self) -> usize {
         std::ptr::from_ref(self) as usize
+    }
+
+    /// 等任何一个地址或登录恢复。
+    pub(crate) fn recovery(&self) -> Notified<'_> {
+        self.queues.1.notified()
     }
 
     pub(super) fn changed(&self) {
