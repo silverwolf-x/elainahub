@@ -20,17 +20,17 @@ const TIMEOUT = 60_000;
 
 // 同名环境变量优先，否则从主文件夹的 temp.env 里只取这两行。
 function credentials() {
-  const found = { zzone_url: process.env.zzone_url, zzone_key: process.env.zzone_key };
-  if (!found.zzone_url || !found.zzone_key) {
+  const found = { live_url: process.env.live_url, live_key: process.env.live_key };
+  if (!found.live_url || !found.live_key) {
     const main = dirname(out("git", "rev-parse", "--path-format=absolute", "--git-common-dir").trim());
     for (const line of readFileSync(join(main, "temp.env"), "utf8").split(/\r?\n/)) {
-      const match = line.match(/^\s*(zzone_url|zzone_key)\s*=\s*(.*?)\s*$/);
+      const match = line.match(/^\s*(live_url|live_key)\s*=\s*(.*?)\s*$/);
       if (match) found[match[1]] ||= match[2].replace(/^(["'])(.*)\1$/, "$2");
     }
   }
-  if (!found.zzone_url || !found.zzone_key) throw new Error("缺少 zzone_url 或 zzone_key（环境变量或主文件夹的 temp.env）");
-  const url = /^https?:\/\//i.test(found.zzone_url) ? found.zzone_url : "https://" + found.zzone_url;
-  return { url, key: found.zzone_key };
+  if (!found.live_url || !found.live_key) throw new Error("缺少 live_url 或 live_key（环境变量或主文件夹的 temp.env）");
+  const url = /^https?:\/\//i.test(found.live_url) ? found.live_url : "https://" + found.live_url;
+  return { url, key: found.live_key };
 }
 
 // 之后写到标准输出和错误输出的东西都过一遍，导入方自己的 console.log 和未捕获的报错也一样。
@@ -123,8 +123,8 @@ export async function live(build = process.argv[2], { limit = 20 } = {}) {
     console.log(`运行 ${id}，提交 ${manifest.checkout_sha.slice(0, 9)}`);
     mkdirSync(data);
     const env = { ...process.env, [KEY]: key, ELAINA_LISTEN: "127.0.0.1:0", TEMP: dir, TMP: dir, USERPROFILE: dir, APPDATA: dir, LOCALAPPDATA: dir };
-    delete env.zzone_key;
-    delete env.zzone_url;
+    delete env.live_key;
+    delete env.live_url;
     child = spawn(join(dir, "app", "elainahub.exe"), ["--headless", "--data", data], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     exited = new Promise((done) => child.once("exit", done));
     let errors = "";
