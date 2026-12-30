@@ -29,7 +29,7 @@ export const showOwn = (on: boolean) => change({ own: on ? "1" : "" });
 /** 按哪列排，也在地址里。默认新的在前。 */
 export const sort = computed<Sort>(() => ({ key: query().sort || "time", asc: !!query().asc }));
 export const sortBy = (next: Sort | null) => change({ sort: next?.key ?? "", asc: next?.asc ? "1" : "" });
-/** 新的在前时，刚来的和进行中的才接在最上面。 */
+/** 只有按时间倒序看第一页时，才把实时行混进列表。 */
 export const newest = () => sort().key === "time" && !sort().asc;
 
 /** 地址里写了从哪一刻起（自定义，或看板、托盘点了一天、一小时），就按它，不看 range。 */
@@ -65,7 +65,8 @@ export const inside = signal(false);
 /** 有人指着表格、在看下面的行或开着抽屉时，新来的先不插，免得行跳走。mark 是停住时最上面那条。 */
 export const mark = signal<number | null>(null);
 
-/** 实时行结束后冻结耗时，等数据库里同一编号的行换掉它。 */
+/** 实时行结束后冻结耗时，等数据库记录或等待期结束。 */
+const RECORD_GRACE_MS = 5000;
 type Flight = { row: Row; since: number; ended: number };
 export const flying = signal(new Map<number, Flight>());
 export const now = signal(Date.now());
@@ -104,14 +105,21 @@ function matches(row: Row) {
 }
 const saved = computed(() => new Set(all().map((row) => row.id)));
 
-function showPage(items: Row[], keep: boolean) {
+function showPage(items: Row[], keep: boolean, started: number) {
   const got = new Set(items.map((row) => row.id));
+  const oldest = items.length >= size() ? items.reduce((min, row) => Math.min(min, row.id), Infinity) : 0;
   const next = new Map(flying());
-  for (const [id, one] of next) if (one.ended && got.has(id)) next.delete(id);
+  let awaiting = false;
+  for (const [id, one] of next) {
+    if (!one.ended) continue;
+    if (got.has(id) || (id < oldest && matches(one.row)) || started - one.ended >= RECORD_GRACE_MS) next.delete(id);
+    else if (matches(one.row)) awaiting = true;
+  }
   batch(() => {
     all.set(keep ? items.concat(all().filter((row) => !got.has(row.id))) : items);
     if (next.size !== flying().size) flying.set(next);
   });
+  if (awaiting) list.later();
 }
 /** 同一编号只有一行：数据库里有了就用数据库的。实时行按编号混排。 */
 export const merged = computed(() => {
@@ -167,6 +175,7 @@ function clamp() {
 
 let turn = 0;
 let loadedPage = "";
+let refreshAfterReload = false;
 /** 条件或页变了：重新取这一页。旧的行留着，取到了再换，然后滚到 y。 */
 export async function reload(y = 0) {
   const mine = ++turn;
@@ -176,22 +185,31 @@ export async function reload(y = 0) {
   try {
     // 地址里只写了页没写钉在哪：钉在现在最新的那条，地址变了会再取。
     const lost = at() > 1 && !pin();
+    const started = Date.now();
     const [items, latest] = await Promise.all([lost ? [] : fetchPage(), lost || (at() === 1 && !newest()) ? readRequestLog((signal) => listRequests({ limit: 1 }, signal)) : []]);
     if (mine !== turn) return;
     if (latest.length) edge = latest[0].id;
     if (lost) return latest.length ? setQuery({ ...query(), upto: String(edge) }, "replace") : change({}, "replace");
+    const keep = loadedPage === page && mark() !== null;
     loadedPage = page;
-    batch(() => { showPage(items, false); phase.set("ready"); busy.set(false); problem.set(""); });
-    release(y);
+    batch(() => { showPage(items, keep, started); phase.set("ready"); problem.set(""); });
+    if (!keep) release(y);
     clamp();
   } catch (error) {
     if (mine !== turn) return;
     batch(() => {
       if (page !== loadedPage) phase.set("failed");
-      busy.set(false);
       problem.set(why(error));
     });
     if (timedOut(error)) list.later();
+  } finally {
+    if (mine === turn) {
+      busy.set(false);
+      if (refreshAfterReload) {
+        refreshAfterReload = false;
+        list.later();
+      }
+    }
   }
 }
 /** 合计单独取：上百万条时它比列表慢，不拖着列表等。 */
@@ -221,14 +239,18 @@ const missed = (error: unknown) => { if (online()) complain(error); else console
 /** 有新请求，由服务器筛和算。断线重连也走这里，漏掉的一起补上。 */
 const list = paced(async () => {
   if (route().page !== "requests") return;
-  if (busy()) return;
+  if (busy()) {
+    refreshAfterReload = true;
+    return;
+  }
   if (phase() === "failed" || problem()) return reload();
   if (phase() !== "ready" || !newest() || at() > 1) return;
   const mine = turn;
   try {
+    const started = Date.now();
     const items = await fetchPage();
     if (mine !== turn) return;
-    showPage(items, mark() !== null);
+    showPage(items, mark() !== null, started);
   } catch (error) {
     if (mine !== turn) return;
     missed(error);

@@ -120,7 +120,7 @@ keep_days = 365
 name = "signal"
 columns = ["time_ms int", "request_id int", "seq int", "signal text", "detail text"]
 key = ["request_id", "seq", "signal"]
-keep_days = 365
+keep_days = 90
 
 [[action]]
 id = "check"
