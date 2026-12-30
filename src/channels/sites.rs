@@ -91,12 +91,23 @@ async fn call(
     let body = body.map_or_else(Bytes::new, |body| Bytes::from(body.to_string()));
     let reply = exchange(client, method, &url, headers.clone(), body, LIMIT, None)
         .await
-        .map_err(|failure| Said::new("site.request_failed").with("path", path).with("detail", failure.message))?;
-    Ok((reply.status, reply.json()))
+        .map_err(|failure| {
+            if failure.status == 0 {
+                Said::new("site.request_failed").with("path", path).with("detail", failure.message)
+            } else if (200..300).contains(&failure.status) {
+                Said::new("site.read_failed").with("path", path).with("status", failure.status).with("detail", failure.message)
+            } else {
+                Said::new("site.http_status").with("path", path).with("status", failure.status)
+            }
+        })?;
+    Ok((reply.status, (200..300).contains(&reply.status).then(|| reply.json()).flatten()))
 }
 
 /// 两家的外壳：new-api 是 `success`，sub2api 是 `code == 0`，内容都在 `data`。
-fn unwrap(kind: SiteKind, path: &str, (status, body): (u16, Option<Value>)) -> Result<Value, Said> {
+fn unwrap(kind: SiteKind, path: &str, (status, body): (u16, Option<Value>), show_message: bool) -> Result<Value, Said> {
+    if !(200..300).contains(&status) {
+        return Err(Said::new("site.http_status").with("path", path).with("status", status));
+    }
     let Some(mut body) = body else {
         return Err(Said::new("site.bad_answer").with("path", path).with("status", status));
     };
@@ -105,6 +116,9 @@ fn unwrap(kind: SiteKind, path: &str, (status, body): (u16, Option<Value>)) -> R
         SiteKind::Sub2api => body["code"].as_i64() == Some(0),
     };
     if !ok {
+        if !show_message {
+            return Err(Said::new("site.business_error").with("path", path).with("status", status));
+        }
         let detail = body["message"].as_str().unwrap_or_default();
         return Err(Said::new("site.refused").with("path", path).with("status", status).with("detail", detail));
     }
@@ -114,28 +128,44 @@ fn unwrap(kind: SiteKind, path: &str, (status, body): (u16, Option<Value>)) -> R
 /// 认出是哪一种，和它的公开设置。两家的接口同时问，new-api 的先认。
 async fn recognize(client: &HttpClient, base: &str) -> Result<(SiteKind, Value), Said> {
     let none = HeaderMap::new();
-    let path = "/api/v1/settings/public";
-    // new-api: router/api-router.go:28；sub2api 的公开设置在 /api/v1/settings/public。
-    let mut status = pin!(call(client, base, Method::GET, "/api/status", &none, None));
-    let mut settings = pin!(call(client, base, Method::GET, path, &none, None));
+    let new_path = "/api/status";
+    let sub_path = "/api/v1/settings/public";
+    let mut status = pin!(call(client, base, Method::GET, new_path, &none, None));
+    let mut settings = pin!(call(client, base, Method::GET, sub_path, &none, None));
     let mut early = None;
     let status = loop {
         tokio::select! {
-            got = &mut status => break got?,
+            got = &mut status => break got,
             got = &mut settings, if early.is_none() => early = Some(got),
         }
     };
-    if let Ok(data) = unwrap(SiteKind::NewApi, "/api/status", status)
-        && data.get("quota_per_unit").is_some()
-    {
-        return Ok((SiteKind::NewApi, data));
-    }
-    let settings = match early {
-        Some(got) => got?,
-        None => settings.await?,
+    let new_why = match status.and_then(|answer| {
+        let status = answer.0;
+        let data = unwrap(SiteKind::NewApi, new_path, answer, false)?;
+        if data["quota_per_unit"].as_f64().is_some_and(|unit| unit > 0.0) {
+            Ok(data)
+        } else {
+            Err(Said::new("site.unit_missing").with("path", new_path).with("status", status))
+        }
+    }) {
+        Ok(data) => return Ok((SiteKind::NewApi, data)),
+        Err(why) => why,
     };
-    let data = unwrap(SiteKind::Sub2api, path, settings).map_err(|why| Said::new("site.unknown_kind").with("why", why))?;
-    Ok((SiteKind::Sub2api, data))
+    let settings = match early {
+        Some(got) => got,
+        None => settings.await,
+    };
+    settings
+        .and_then(|answer| {
+            let status = answer.0;
+            let data = unwrap(SiteKind::Sub2api, sub_path, answer, false)?;
+            if data.is_object() {
+                Ok((SiteKind::Sub2api, data))
+            } else {
+                Err(Said::new("site.bad_answer").with("path", sub_path).with("status", status))
+            }
+        })
+        .map_err(|why| Said::new("site.unknown_kind").with("new_api", new_why).with("sub2api", why))
 }
 
 /// 认出是哪一种，再登录。`user` 为空时 `secret` 是访问令牌，否则是密码。
@@ -161,7 +191,7 @@ pub(crate) async fn connect(
             SiteKind::Sub2api => ("/api/v1/auth/login", json!({ "email": user, "password": secret })),
         };
         let answer = call(&client, base, Method::POST, path, &HeaderMap::new(), Some(body)).await?;
-        let data = unwrap(kind, path, answer)?;
+        let data = unwrap(kind, path, answer, true)?;
         // new-api: service/login_verification.go:15；sub2api: auth_handler.go:286。
         if data.get("flow_token").is_some() || data["requires_2fa"].as_bool() == Some(true) {
             return Err(Said::new("site.two_factor"));
@@ -184,7 +214,7 @@ pub(crate) async fn connect(
 impl Site {
     async fn get(&self, path: &str) -> Result<Value, Said> {
         let answer = call(&self.client, &self.base, Method::GET, path, &self.headers, None).await?;
-        unwrap(self.kind, path, answer)
+        unwrap(self.kind, path, answer, true)
     }
 
     /// 登录账户自己的余额，一个请求。
@@ -328,8 +358,8 @@ impl Site {
         if status == 403 {
             return Err(Said::new("site.key_session"));
         }
-        let data = unwrap(self.kind, path, answer).ok();
-        data.as_ref().and_then(take).ok_or_else(|| Said::new("site.key_refused").with("path", path).with("status", status))
+        let data = unwrap(self.kind, path, answer, false)?;
+        take(&data).ok_or_else(|| Said::new("site.key_refused").with("path", path).with("status", status))
     }
 
     /// 一次取多把明文，最多 `PAGE` 把。new-api: controller/token.go:544。旧版没有这个接口。

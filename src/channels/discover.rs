@@ -280,13 +280,14 @@ pub(crate) struct Failure {
     connect: bool,
     /// 没连上是因为这个代理。
     proxy: Option<String>,
+    pub(crate) status: u16,
     pub(crate) message: Said,
 }
 
 type Sent = Result<Reply, Failure>;
 
 fn bad_url() -> Failure {
-    Failure { connect: false, proxy: None, message: Said::new("detect.address_chars") }
+    Failure { connect: false, proxy: None, status: 0, message: Said::new("detect.address_chars") }
 }
 
 /// 花钱的要带 `log`。
@@ -307,7 +308,7 @@ pub(crate) async fn exchange(
     *request.headers_mut() = headers;
     let got = ledger::send(client, request, limit, BODY_CAP, log).await;
     if let Some(message) = got.error {
-        return Err(Failure { connect: got.unreachable, proxy: got.proxy, message });
+        return Err(Failure { connect: got.unreachable, proxy: got.proxy, status: got.status, message });
     }
     let content_type = got.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let (truncated, latency_ms) = (!got.whole, got.head_ms);
@@ -805,7 +806,7 @@ pub(crate) async fn ask(
         // 生成探测按上游正文判错，避免把拒绝合成空回答并恢复账号。插件代发仍拿原始响应。
         let rule = log.this().rule;
         if rule != 0 && sent.is_ok() {
-            sent = Err(Failure { connect: false, proxy: None, message: Said::rule(rule) });
+            sent = Err(Failure { connect: false, proxy: None, status: 0, message: Said::rule(rule) });
         } else if let Ok(reply) = &mut sent
             && reply.ok()
             && forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true))
