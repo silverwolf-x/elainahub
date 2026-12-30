@@ -13,7 +13,7 @@ use elaina_plugin::outcome;
 
 use super::clean::Cleaner;
 use super::query::{result_name, said};
-use super::{HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed};
+use super::{HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, request_hour};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
@@ -384,7 +384,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     // 不是流式的，速度按总用时算。
     let timed = ttft.or_else(|| last.and_then(|t| t.facts.ttft_ms).map(|_| 0));
     let key = HourKey {
-        hour: p.time_ms.div_euclid(HOUR_MS),
+        hour: request_hour(p.id as i64),
         channel: p.channel_id,
         account: p.account_id,
         model: last.map(|t| &t.facts.model_sent).filter(|name| !name.is_empty()).unwrap_or(&p.model).clone(),
@@ -719,7 +719,7 @@ fn save(
     };
     if !records.is_empty() {
         let mut inserts = Inserts::new(tx)?;
-        let mut input = tx.cached("INSERT INTO attempt_cost_input VALUES (?1,?2,?3)")?;
+        let mut input = tx.cached("INSERT INTO attempt_cost_input VALUES (?1,?2,?3,?4)")?;
         for p in records {
             let (key, mut hour) = hour_of(p);
             // 插件先记，请求那一行就能带上钱。
@@ -732,12 +732,12 @@ fn save(
             let mut billed = false;
             for attempt in owed::billed(p) {
                 billed = true;
-                input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context)])?;
+                input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context), Value::Int(p.time_ms)])?;
             }
             let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted())?;
             inserts.add(tx, p, cost, cache, keep_headers)?;
             cost::classify(tx, p.id as i64, cost)?;
-            cost::count_hour(tx, cost::Cell::from(&key).key(p.time_ms), cost.state, 1, 1)?;
+            cost::count_hour(tx, &cost::Cell::from(&key), key.hour, cost.state, 1, 1)?;
             hour.bill(cost);
             hours.entry(key).or_default().add(&hour);
         }
@@ -756,7 +756,7 @@ fn save(
             let cost = if cost.nano.is_some() { Cost { state: cost::CostState::Partial, ..cost } } else { cost };
             hour.bill(cost);
             cost::count_hour(
-                tx, cost::Cell::from(key).key(lost.time_ms), cost.state, i64::try_from(hour.n).unwrap_or(i64::MAX), 0,
+                tx, &cost::Cell::from(key), key.hour, cost.state, i64::try_from(hour.n).unwrap_or(i64::MAX), 0,
             )?;
             hours.entry(key.clone()).or_default().add(&hour);
         }

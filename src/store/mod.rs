@@ -50,6 +50,10 @@ const EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
 
+fn request_hour(id: i64) -> i64 {
+    (id >> 10).div_euclid(HOUR_MS)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -240,7 +244,7 @@ impl Queue {
         let last = r.tries.last();
         let (usage, _) = last.map(|t| usage_of(t, r.outcome)).unwrap_or_default();
         let key = HourKey {
-            hour: r.time_ms.div_euclid(HOUR_MS),
+            hour: request_hour(r.req.id as i64),
             channel: last.map_or(0, |t| t.channel_id),
             account: last.map_or(0, |t| t.account_id),
             model: last.map(|t| &t.model_sent).filter(|name| !name.is_empty()).unwrap_or(&r.req.model).clone(),

@@ -751,6 +751,7 @@ regex = "Bad regular expression: %{detail}"
 model_regex = "Model name %{name}: %{why}"
 
 [error.db]
+cost_bucket = "The expense totals for hour %{hour} are missing or inconsistent"
 sqlite = "SQLite %{code}: %{why}"
 rollback = "%{why}; rollback failed too: %{then}"
 nul = "Text contains a null character"

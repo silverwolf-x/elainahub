@@ -526,6 +526,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let event: &'static str = event.leak();
     let mut records: Vec<_> =
         (0..).zip(samples).map(|(n, (events, _))| record(n, "by-hand", events, &plugins)).collect();
+    records[0].time_ms -= 1;
     records.push(record(4, &long, &[event], &plugins));
     records.push(record(5, "nobody-knows-this", samples[0].0, &plugins));
     // 1500 + 500 + 2500 皮美元，各行分别取整会多出一纳美元。
@@ -591,6 +592,9 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {
         let range = (items[0].time_ms - HOUR, items[0].time_ms);
         let rows = store.usage(by, range, false, &rename).expect("usage");
+        if by == UsageBy::Hour {
+            assert_eq!(rows.len(), 1);
+        }
         assert_eq!(rows.iter().map(|r| r.requests).sum::<u64>(), count as u64, "{by:?}");
         let sum: i64 = rows.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum();
         assert_eq!((sum, rows.iter().map(|r| classified(&r.cost_counts, "unpriced")).sum::<u64>()), (spent, 1), "{by:?}");

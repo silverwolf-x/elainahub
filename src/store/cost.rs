@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value as Json, json};
 
-use super::{HOUR_MS, HourKey, writer::state_code};
+use super::{HourKey, request_hour, writer::state_code};
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
@@ -167,7 +167,7 @@ CREATE TABLE IF NOT EXISTS request_cost (
   request_id INTEGER PRIMARY KEY, state INTEGER NOT NULL, pending INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS request_cost_state ON request_cost (state, request_id);
 CREATE TABLE IF NOT EXISTS attempt_cost_input (
-  request_id INTEGER NOT NULL, seq INTEGER NOT NULL, context INTEGER NOT NULL,
+  request_id INTEGER NOT NULL, seq INTEGER NOT NULL, context INTEGER NOT NULL, time_ms INTEGER NOT NULL,
   PRIMARY KEY (request_id, seq)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS usage_cost_hourly (
   hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
@@ -235,7 +235,7 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
                 (None, state) => state,
             };
             classify(tx, *id, Cost { state, nano: *nano, ..observed })?;
-            count_hour(tx, cell.key(id >> 10), state, 1, 1)?;
+            count_hour(tx, cell, request_hour(*id), state, 1, 1)?;
         }
         let more = rows.len() == CHUNK;
         let after = if more { rows[CHUNK - 1].0 } else { stop };
@@ -264,24 +264,36 @@ impl From<&HourKey> for Cell {
 }
 
 impl Cell {
-    pub(super) fn key(&self, time_ms: i64) -> [Value<'_>; 7] {
+    pub(super) fn key(&self, hour: i64) -> [Value<'_>; 7] {
         [
-            Value::Int(time_ms.div_euclid(HOUR_MS)), Value::Int(self.channel.into()), Value::Int(self.account.into()),
+            Value::Int(hour), Value::Int(self.channel.into()), Value::Int(self.account.into()),
             Value::Text(&self.model), Value::Text(&self.key), Value::Int(self.protocol.into()), Value::Int(self.own.into()),
         ]
     }
 }
 
 pub(super) fn count_hour(
-    tx: &Tx<'_>, key: [Value<'_>; 7], state: CostState, n: i64, listed: i64,
+    tx: &Tx<'_>, cell: &Cell, hour: i64, state: CostState, n: i64, listed: i64,
 ) -> Result<(), DbError> {
     if state == CostState::Unclassified {
         return Ok(());
     }
-    let [hour, channel, account, model, client, protocol, own] = key;
+    let [bucket, channel, account, model, client, protocol, own] = cell.key(hour);
+    if n < 0 {
+        let change = "UPDATE usage_cost_hourly SET n = n + ?9, listed = listed + ?10
+            WHERE hour = ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4 AND key = ?5
+              AND protocol = ?6 AND own = ?7 AND state = ?8 AND n >= -?9 AND listed >= -?10";
+        tx.cached(change)?.run(&[
+            bucket, channel, account, model, client, protocol, own, Value::Int(state as i64), Value::Int(n), Value::Int(listed),
+        ])?;
+        if tx.changes() != 1 {
+            return Err(DbError::new(1, Said::new("error.db.cost_bucket").with("hour", hour)));
+        }
+        return Ok(());
+    }
     let add = "INSERT INTO usage_cost_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
         ON CONFLICT DO UPDATE SET n = n + excluded.n, listed = listed + excluded.listed";
-    tx.cached(add)?.run(&[hour, channel, account, model, client, protocol, own, Value::Int(state as i64), Value::Int(n), Value::Int(listed)])
+    tx.cached(add)?.run(&[bucket, channel, account, model, client, protocol, own, Value::Int(state as i64), Value::Int(n), Value::Int(listed)])
 }
 
 pub(super) fn classify(tx: &Tx<'_>, id: i64, cost: Cost) -> Result<(), DbError> {
@@ -291,21 +303,23 @@ pub(super) fn classify(tx: &Tx<'_>, id: i64, cost: Cost) -> Result<(), DbError> 
 }
 
 pub(super) fn replace(
-    tx: &Tx<'_>, id: i64, cell: &Cell, time_ms: i64, n: i64, listed: i64, old: Cost, now: Cost,
+    tx: &Tx<'_>, id: i64, cell: &Cell, hour: i64, n: i64, listed: i64, old: Cost, now: Cost,
 ) -> Result<(), DbError> {
-    let key = cell.key(time_ms);
     if old.state != now.state {
-        count_hour(tx, key, old.state, -n, -listed)?;
-        count_hour(tx, key, now.state, n, listed)?;
+        count_hour(tx, cell, hour, old.state, -n, -listed)?;
+        count_hour(tx, cell, hour, now.state, n, listed)?;
     }
-    let [hour, channel, account, model, client, protocol, own] = key;
+    let [bucket, channel, account, model, client, protocol, own] = cell.key(hour);
     let diff = now.nano.unwrap_or_default().saturating_sub(old.nano.unwrap_or_default());
     let unknown = i64::from(now.nano.is_none()) - i64::from(old.nano.is_none());
     if diff != 0 || unknown != 0 {
         tx.cached(
             "UPDATE usage_hourly SET cost_nano = cost_nano + ?1, n_unpriced = n_unpriced + ?2
              WHERE hour = ?3 AND channel_id = ?4 AND account_id = ?5 AND model = ?6 AND key = ?7 AND protocol = ?8 AND own = ?9",
-        )?.run(&[Value::Int(diff), Value::Int(unknown * n), hour, channel, account, model, client, protocol, own])?;
+        )?.run(&[Value::Int(diff), Value::Int(unknown * n), bucket, channel, account, model, client, protocol, own])?;
+        if tx.changes() != 1 {
+            return Err(DbError::new(1, Said::new("error.db.cost_bucket").with("hour", hour)));
+        }
     }
     if listed > 0 {
         tx.cached("UPDATE request SET cost_nano = ?1, cost_state = ?2 WHERE id = ?3")?

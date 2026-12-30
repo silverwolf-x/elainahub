@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::writer::lost_record;
 use super::cost::Cell;
 use super::query::{usage, usage_state};
-use super::{HOUR_MS, Hour, HourKey, Store, cost};
+use super::{HOUR_MS, Hour, HourKey, Store, cost, request_hour};
 use crate::plugins::{PRICES, PluginError, Plugins};
 use crate::said::Said;
 use crate::store::parse::{Parsed, ParsedTry};
@@ -155,13 +155,13 @@ fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<bool, Db
     let Some(before) = cost::of(tx, request as u64)? else { return Ok(false) };
     let sql = "SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
-        i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test')
+        i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms
         FROM attempt_cost_input i JOIN attempt a USING (request_id, seq) JOIN request r ON r.id = i.request_id
         WHERE i.request_id = ?1 ORDER BY i.seq";
     let rows = tx.rows(sql, &[Value::Int(request)], |r| {
         let text = |column| (!r.is_null(column)).then(|| r.text(column));
         Owed {
-            time_ms: request >> 10,
+            time_ms: r.int(22),
             seq: r.int(0) as u32,
             channel: r.int(1) as u32,
             account: r.int(2) as u32,
@@ -190,7 +190,7 @@ fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<bool, Db
     }
     tx.run("DELETE FROM unbilled WHERE request_id = ?1", &[Value::Int(request)])?;
     let now = cost::settled(tx, request, true, true)?;
-    cost::replace(tx, request, &first.cell, first.time_ms, 1, 1, before, now)?;
+    cost::replace(tx, request, &first.cell, request_hour(request), 1, 1, before, now)?;
     Ok(true)
 }
 
@@ -226,7 +226,8 @@ fn paid(tx: &Tx<'_>, request: i64, owed: &Owed, before: cost::Cost) -> Result<()
     if owed.lost > 0 && now.nano.is_some() {
         now.state = cost::CostState::Partial;
     }
-    cost::replace(tx, request, &owed.cell, owed.time_ms, owed.lost.max(1).into(), i64::from(owed.lost == 0), before, now)
+    let hour = if owed.lost > 0 || !owed.classified { owed.time_ms.div_euclid(HOUR_MS) } else { request_hour(request) };
+    cost::replace(tx, request, &owed.cell, hour, owed.lost.max(1).into(), i64::from(owed.lost == 0), before, now)
 }
 
 /// 同一请求的欠账一次补齐，失败的请求排到队尾。
