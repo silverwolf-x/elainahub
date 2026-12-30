@@ -6,13 +6,14 @@ import { BrandMark, type BrandName, Icon, type IconName } from "./Icon";
 import { tip } from "./Tip";
 import { PILL, type PillTone, PRESS, RING, SIZE, TEXT, type Tone, widthOf } from "./tokens";
 
-export interface PillSpec { text: string; tone?: PillTone; tip?: string }
+export interface PillSpec { text: string; tone?: PillTone; icon?: IconName; tip?: string }
 
 /** 药丸，全站只有这一种，只表示类别。状态用 StateMark，数量用图标加数字。按内容定宽，slot 是至少占这么宽、字居中。label 给读屏念，代替字。 */
 export function Pill(props: PillSpec & { slot?: number; label?: string }) {
   const look = () => PILL[props.tone ?? "default"];
   return (
-    <View testID="pill" role={props.label ? "image" : undefined} accessibilityLabel={props.label} tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center justify-center self-start ${SIZE.pill} ${look().box}`} style={{ minWidth: props.slot }}>
+    <View testID="pill" role={props.label ? "image" : undefined} accessibilityLabel={props.label} tooltip={tip(props.tip)} class={`shrink-0 flex-row items-center justify-center self-start ${props.icon ? "gap-1" : ""} ${SIZE.pill} ${look().box}`} style={{ minWidth: props.slot }}>
+      <If when={props.icon}>{(name) => <Icon name={name()} size="xs" tone={props.tone === "yellow" ? "yellow" : "default"} />}</If>
       <Text class={`truncate text-xs ${look().text}`}>{props.text}</Text>
     </View>
   );

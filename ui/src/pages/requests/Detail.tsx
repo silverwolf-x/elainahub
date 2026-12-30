@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Bill, type Detail as Full, Failure, getRequest, inputOf, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, protocolPill, SearchField, Section, Segments, Select, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
+import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, type PillSpec, protocolPill, SearchField, Section, Segments, Select, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
 import { converted, errorText, RESULT, short, speedNote, speedOf, Status, TaskQuery, tierOf, transportOf, used, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, reload, rows, sum } from "./state";
@@ -116,29 +116,35 @@ function comparisons(full: Full, attempt?: Try) {
   const sent = attempt?.header_trace?.send === "not_sent" ? undefined : attempt;
   const effort = (value?: string | null) => value ? effortPill(value).text : null;
   const protocol = (value?: Row["protocol"] | null) => value ? protocolPill(value).text : null;
-  const askedTier = full.tier || null;
-  const sentTier = sent?.tier_sent || null;
-  const returnedTier = attempt?.tier_reported || null;
-  const downgraded = (askedTier === "fast" || askedTier === "priority" || sentTier === "fast" || sentTier === "priority")
-    && (returnedTier === "default" || returnedTier === "standard");
-  const rows: { name: string; values: ComparedValues; downgraded?: boolean }[] = [
-    { name: t("common.model"), values: [full.model || null, sent?.model_sent || null, attempt?.model_last || null] },
+  const tier = tierOf({
+    tier: full.tier,
+    tier_used: attempt?.tier_reported ?? null,
+    status: attempt?.status ?? 0,
+    result: attempt && attempt.seq !== full.tries.at(-1)?.seq ? "error" : full.result,
+  });
+  const rows: { name: string; values: ComparedValues; sameReturned?: boolean; tier?: PillSpec }[] = [
+    { name: t("common.model"), values: [full.model || null, sent?.model_sent || null, attempt?.model_last || null], sameReturned: sent?.model_matches_sent },
     { name: t("requests.effort"), values: [effort(full.effort), effort(sent?.effort_sent), effort(attempt?.effort_reported)] },
-    { name: t("requests.tier"), values: [askedTier, sentTier, returnedTier], downgraded },
+    ...(tier ? [{ name: t("requests.tier"), values: [null, null, null] as ComparedValues, tier }] : []),
     { name: "top_p", values: [null, sent?.top_p_sent == null ? null : String(sent.top_p_sent), attempt?.top_p_reported == null ? null : String(attempt.top_p_reported)] },
     { name: t("requests.compare_protocol"), values: [protocol(full.protocol), protocol(sent?.protocol), null] },
   ];
   return rows.map((row) => {
     const [client, sent, returned] = row.values;
     const differs = (left: string | null, right: string | null) => left !== null && right !== null && left !== right;
-    const changes = [differs(client, sent ?? returned), differs(client, sent), differs(sent ?? client, returned)];
-    const sentChangedAgain = differs(sent, returned);
+    const clientChanged = differs(client, sent ?? returned);
+    const sentChanged = differs(client, sent);
+    const returnedChanged = !row.sameReturned && differs(sent ?? client, returned);
     const tones: Tone[] = [
-      changes[0] ? "red" : "muted",
-      changes[1] ? "green" : sentChangedAgain ? "red" : "muted",
-      row.downgraded ? "yellow" : changes[2] ? "green" : "muted",
+      clientChanged ? "red" : "muted",
+      sentChanged ? "green" : returnedChanged && sent !== null ? "red" : "muted",
+      returnedChanged ? "green" : "muted",
     ];
-    return { ...row, tones, changed: changes.some(Boolean) || sentChangedAgain || !!row.downgraded };
+    const transitions = [
+      sentChanged ? `${client} → ${sent}` : null,
+      returnedChanged ? `${sent ?? client} → ${returned}` : null,
+    ].filter(Boolean);
+    return { ...row, tones, transitions, changed: transitions.length > 0 };
   });
 }
 
@@ -159,19 +165,18 @@ function Comparison(props: { full: Full; attempt?: Try }) {
           )}</Each>
         </View>
         <Each of={rows()} key={(row) => row.name}>{(row) => (
-          <View class={`gap-1 border-t border-line px-2 py-1.5 ${narrow() ? "" : "flex-row items-start gap-2"} ${row().downgraded ? "bg-notice-soft" : row().changed ? "bg-success-soft" : ""}`}>
+          <View class={`gap-1 border-t border-line px-2 py-1.5 ${narrow() ? "" : "flex-row items-start gap-2"} ${row().tier?.icon === "warn" ? "bg-notice-soft" : row().changed ? "bg-success-soft" : ""}`}>
             <View class={narrow() ? "flex-row flex-wrap items-center gap-2" : COMPARE_NAME}>
               <Label text={row().name} size="xs" tone={row().changed ? "default" : "muted"} wrap strong />
-              <If when={row().downgraded}><Pill text={t("requests.compare_downgraded")} tone="yellow" /></If>
             </View>
             <View class={narrow() ? "min-w-0 flex-row items-start gap-2" : "min-w-0 flex-1 flex-row items-start gap-2"}>
-              <Each of={COMPARE_COLUMNS} key={(key) => key}>{(key) => {
+              <If when={row().tier} else={<Each of={COMPARE_COLUMNS} key={(key) => key}>{(key) => {
                 const index = () => COMPARE_COLUMNS.indexOf(key());
                 const value = () => row().values[index()];
                 const tone = () => row().tones[index()];
-                const prefix = () => tone() === "red" ? "− " : tone() === "green" || tone() === "yellow" ? "+ " : "";
+                const prefix = () => tone() === "red" ? "− " : tone() === "green" ? "+ " : "";
                 return <View class={COMPARE_CELL}><Label text={value() === null ? "–" : prefix() + value()} size="xs" tone={tone()} wrap tip={value() ?? undefined} /></View>;
-              }}</Each>
+              }}</Each>}>{(tier) => <Pill {...tier()} />}</If>
             </View>
           </View>
         )}</Each>
@@ -312,12 +317,15 @@ export function Detail() {
                 <If when={one().started_ms}>{(ms) => <Label size="xs" tone="muted" text={t("common.pair", { name: t("requests.attempt_started"), value: `${T.date(ms())} ${T.clock(ms())}` })} />}</If>
                 <Label size="xs" tone="muted" wrap text={one().usage_state === "missing" ? t("requests.no_usage") : t("requests.attempt_usage", { input: T.count(inputOf(one().usage)), output: T.count(one().usage.output) })} />
                 <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If>
-                <View class="flex-row flex-wrap items-center gap-1">
-                  <Each of={comparisons(full(), one()).filter(({ changed }) => changed)} key={(row) => row.name}>{(row) => (
-                    <Pill text={row().downgraded ? t("common.pair", { name: row().name, value: t("requests.compare_downgraded") }) : row().name}
-                      tone={row().downgraded ? "yellow" : "default"} />
-                  )}</Each>
-                </View>
+                <If when={one().seq !== full().tries.at(-1)?.seq || one().seq !== selectedAttempt()?.seq}>
+                  <View class="flex-row flex-wrap items-center gap-1">
+                    <Each of={comparisons(full(), one()).filter(({ changed, tier }) => changed || tier)} key={(row) => row.name}>{(row) => (
+                      <If when={row().tier} else={<Pill text={t("common.pair", { name: row().name, value: row().transitions.join(" · ") })} />}>
+                        {(tier) => <Pill {...tier()} />}
+                      </If>
+                    )}</Each>
+                  </View>
+                </If>
                 <If when={one().ttft_ms != null}><Label size="xs" tone="muted" text={t("requests.upstream_ttft", { time: T.duration(one().ttft_ms!) })} /></If>
                 <Label size="xs" tone="muted" wrap text={attemptTimes(one())} />
                 <If when={one().timing?.unknown_event}><Label size="xs" tone="muted" wrap text={t("requests.timing_unknown_event", { name: one().timing!.unknown_event! })} /></If>

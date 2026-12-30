@@ -56,15 +56,25 @@ export const pages = () => Math.max(1, Math.ceil((totals()?.count ?? 0) / size()
 export const all = signal<Row[]>([]);
 export const guardSignals = signal<ReadonlyMap<number, string>>(new Map());
 let guardTurn = 0;
+let guardView: Promise<number> | undefined;
+
+function locateGuard() {
+  return call<PluginList>("GET", "plugins").then(({ items }) => {
+    const plugin = items.find((one) => one.id === "codex-guard" && one.enabled && !one.stopped);
+    return plugin?.manifest.view?.findIndex((one) => one.slot === "overview") ?? -1;
+  });
+}
 async function loadGuard(items: Row[]) {
   const mine = ++guardTurn;
   if (!items.length) { guardSignals.set(new Map()); return; }
   const ids = new Set(items.map((row) => row.id));
   try {
-    const { items: plugins } = await call<PluginList>("GET", "plugins");
+    const lookup = guardView ??= locateGuard();
+    const at = await lookup.catch((error) => {
+      if (guardView === lookup) guardView = undefined;
+      throw error;
+    });
     if (mine !== guardTurn) return;
-    const plugin = plugins.find((one) => one.id === "codex-guard" && one.enabled && !one.stopped);
-    const at = plugin?.manifest.view?.findIndex((one) => one.slot === "overview") ?? -1;
     const next = new Map<number, string>();
     if (at >= 0) {
       const first = items.reduce((min, row) => Math.min(min, row.id), Infinity);
@@ -102,10 +112,14 @@ const NO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0, cache_wri
 const BLANK = { key: "", client: "", upstream_model: "", reported_model: "", model_mismatch: false, upstream_ws: false, effort: null, effort_sent: null, tier: null, tier_used: null, session: null, result: "ok", status: 0, aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, gen_reason: null, usage: NO_USAGE, origin: "client", plugin: "", cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
 // 连接本来就一直开着（横幅要用），在途表在这里记，切到请求页时马上就有。
 listen((event, data) => {
-  if (event === "config" || (event === "plugin" && (data as { plugin: string }).plugin === "codex-guard")) {
-    guardSignals.set(new Map());
-    if (route().page === "requests") void loadGuard(all());
-    else ++guardTurn;
+  if (event === "plugin") {
+    const { plugin } = data as { plugin: string };
+    if (!plugin || plugin === "codex-guard") {
+      guardView = undefined;
+      guardSignals.set(new Map());
+      if (route().page === "requests") void loadGuard(all());
+      else ++guardTurn;
+    }
   }
   if (event !== "flight") return;
   const { rows, ids } = data as { rows: Row[]; ids: number[] };

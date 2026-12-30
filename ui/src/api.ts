@@ -208,6 +208,7 @@ export interface Try {
   effort_sent: string | null;
   effort_reported: string | null;
   model_last: string | null;
+  model_matches_sent: boolean;
   tier_sent: string | null;
   tier_reported: string | null;
   top_p_sent: number | null;

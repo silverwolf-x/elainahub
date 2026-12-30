@@ -60,6 +60,7 @@ struct Routed {
     model: String,
     stream: bool,
     effort: Option<String>,
+    tier: Option<String>,
     session: Option<u64>,
     upstream: Option<Protocol>,
     channel: u32,
@@ -80,6 +81,7 @@ impl Flights {
             model: req.model.clone(),
             stream: req.stream,
             effort: None,
+            tier: None,
             session: None,
             upstream: tried.map(|t| t.protocol),
             channel: tried.map_or(0, |t| t.channel_id),
@@ -121,15 +123,19 @@ impl Flights {
 
 impl Flight {
     pub(crate) fn named(&self, req: &RequestState, credentials: &hyper::HeaderMap, secrets: &Secrets) {
-        let effort = req.facts.effort.as_deref().filter(|_| req.complete).map(|value| {
+        let (effort, tier) = if req.complete && (req.facts.effort.is_some() || req.facts.tier.is_some()) {
             let known = Known::new(secrets, [&req.headers, credentials]);
-            redact::text(value.to_owned(), &known, MAX_NAME)
-        });
+            let clean = |value: &str| redact::text(value.to_owned(), &known, MAX_NAME);
+            (req.facts.effort.as_deref().map(clean), req.facts.tier.as_deref().map(clean))
+        } else {
+            (None, None)
+        };
         let session = (req.complete && req.facts.session_known).then_some(req.facts.session);
         let mut route = lock(&self.route);
         route.model.clone_from(&req.model);
         route.stream = req.stream;
         route.effort = effort;
+        route.tier = tier;
         route.session = session;
         drop(route);
         self.dirty.store(true, Relaxed);
@@ -178,6 +184,7 @@ impl Flight {
             "model": route.model,
             "stream": route.stream,
             "effort": route.effort,
+            "tier": route.tier,
             "session": route.session.map(|id| format!("{id:016x}")),
             "channel_id": route.channel,
             "channel": channel.map_or("", |c| c.name.as_str()),
@@ -230,6 +237,10 @@ pub(super) fn open(app: &App, phone: Option<&str>, ui_digest: Option<&str>) -> R
 fn push(app: &App, event: &str, mut data: Value) {
     app.secrets.mask_json(&mut data);
     app.live.send(Bytes::from(frame(event, &data)));
+}
+
+pub(super) fn plugin_changed(app: &App, id: &str) {
+    push(app, "plugin", json!({ "plugin": id }));
 }
 
 /// 上次推出去的样子。

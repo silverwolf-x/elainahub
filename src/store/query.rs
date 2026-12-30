@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
-use crate::forward::scan::class_name;
+use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::routing::rules::describe;
 use crate::said::Said;
@@ -543,11 +543,15 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
             ..AttemptTiming::default()
         });
         let ttft_ms = timing.as_ref().and_then(|t| t.first_content_ms?.checked_sub(t.sent_ms?));
+        let model_sent = r.text(3);
+        let model_last = maybe_text(r, 38);
+        let model_matches_sent = !model_sent.is_empty()
+            && model_last.as_deref().is_some_and(|model| same_model(&model_sent, model));
         TryView {
             seq,
             channel: r.text(1),
             account: r.text(2),
-            model_sent: r.text(3),
+            model_sent,
             official: (!r.is_null(19)).then(|| r.text(19)),
             status: small(r, 4),
             started_ms: (!r.is_null(34)).then(|| r.int(34)),
@@ -577,7 +581,8 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
             ws_error: maybe_text(r, 23),
             effort_sent: maybe_text(r, 36),
             effort_reported: maybe_text(r, 37),
-            model_last: maybe_text(r, 38),
+            model_last,
+            model_matches_sent,
             tier_sent: maybe_text(r, 39),
             tier_reported: maybe_text(r, 40),
             top_p_sent: (!r.is_null(41)).then(|| cost::real(r, 41)),

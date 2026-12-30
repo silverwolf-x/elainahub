@@ -954,6 +954,7 @@ pub struct TryView {
     pub effort_sent: Option<String>,
     pub effort_reported: Option<String>,
     pub model_last: Option<String>,
+    pub model_matches_sent: bool,
     pub tier_sent: Option<String>,
     pub tier_reported: Option<String>,
     pub top_p_sent: Option<f64>,

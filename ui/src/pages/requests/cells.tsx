@@ -89,15 +89,24 @@ function upstream(raw: string) {
   }
 }
 const PLAIN = ["", "auto", "default", "standard", "standard_only"];
-const tierRank = (tier: string) => tier === "fast" || tier === "priority" ? 2 : PLAIN.includes(tier) ? 1 : tier === "flex" ? 0 : undefined;
-const tierDropped = (row: Row) => !!row.tier && !!row.tier_used && (tierRank(row.tier) ?? -1) > (tierRank(row.tier_used) ?? Infinity);
-/** 服务层级照原文写，上游回报的为准，没回报写请求的；两个不一样写“请求的 → 实际的”。两边都是标准档时不写。 */
-export function tierOf(row: Row): PillSpec | undefined {
+const fast = (tier: string) => tier === "fast" || tier === "priority";
+
+export function tierOf(row: Pick<Row, "tier" | "tier_used" | "flying" | "result" | "status">): PillSpec | undefined {
   const asked = row.tier ?? "", used = row.tier_used ?? "";
+  if (fast(used)) {
+    return { text: "fast", tone: "openai", tip: t("requests.tier_actual", { asked: asked || "–", used }) };
+  }
+  if (fast(asked)) {
+    if (used) return { text: t("requests.fast_not_applied"), tone: "yellow", icon: "warn", tip: t("requests.tier_actual", { asked, used }) };
+    if (!row.flying && row.result === "ok" && row.status > 0) {
+      return { text: t("requests.fast_unconfirmed"), tone: "yellow", icon: "warn", tip: t("requests.tier_unsaid") };
+    }
+    return { text: "fast", tip: asked };
+  }
   if (PLAIN.includes(asked) && PLAIN.includes(used)) return undefined;
   const last = used || asked, text = asked && used && asked !== used ? `${asked} → ${used}` : last;
   const tip = t("common.pair", { name: t("requests.tier"), value: text });
-  return { text, tone: tierDropped(row) || (!PLAIN.includes(last) && last !== "flex") ? "yellow" : undefined, tip: used ? tip : `${tip}\n${t("requests.tier_unsaid")}` };
+  return { text, tone: PLAIN.includes(last) || last === "flex" ? undefined : "yellow", tip: used ? tip : `${tip}\n${t("requests.tier_unsaid")}` };
 }
 /** 上游用的名字不一样时才有。 */
 const renamed = (row: Row) => (row.upstream_model !== row.model ? row.upstream_model : "");
@@ -112,14 +121,14 @@ const marks = (row: Row) => [guardTip(row), tierOf(row)?.tip, reported(row) && r
 function ModelNotes(props: { row: Row; card?: boolean }) {
   const guard = () => guardTip(props.row);
   const tier = () => tierOf(props.row);
-  const dropped = () => tierDropped(props.row);
+  const warned = () => tier()?.icon === "warn";
   const error = () => errorText(props.row.error);
   return <View class={`w-full min-w-0 flex-row items-center gap-1.5 ${props.card ? "flex-wrap" : "overflow-hidden"}`}>
     <View class={`max-w-full shrink-0 flex-row flex-wrap gap-1 ${props.card ? "" : "h-4.5 overflow-hidden"}`}>
       <If when={guard()}>{(hint) => <View class="shrink-0"><Tap label={`${t("requests.guard_suspect")}\n${hint()}`} onPress={() => open(props.row.id)}><Pill text={t("requests.guard_suspect")} tone="yellow" /></Tap></View>}</If>
-      <If when={dropped() ? tier() : undefined}>{(one) => <Pill {...one()} />}</If>
+      <If when={warned() ? tier() : undefined}>{(one) => <Pill {...one()} />}</If>
       <If when={reported(props.row)}>{(model) => <Pill text={t("requests.reported_model", { model: model() })} tone="yellow" tip={reportedTip(props.row)} />}</If>
-      <If when={dropped() ? undefined : tier()}>{(one) => <Pill {...one()} />}</If>
+      <If when={warned() ? undefined : tier()}>{(one) => <Pill {...one()} />}</If>
       <If when={!props.card && props.row.compact}>
         <View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(props.row)}`} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></View>
         <If when={props.row.compact?.after}>{(after) => <View class="shrink-0"><Label size="xs" tone="muted" text={`→ ${T.tokens(after())}`} tip={compactLine(props.row)} /></View>}</If>
