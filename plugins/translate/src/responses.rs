@@ -14,7 +14,7 @@ use crate::ir::{
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::{Name, qualified};
 use crate::search::{self, Search};
-use crate::{Context, chat, custom_tools, messages, models, signature};
+use crate::{Context, chat, custom_tools, logprobs, messages, models, signature};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -23,13 +23,20 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             return Err(elaina_plugin::said!("stored_chat", key = key).to_string());
         }
     }
-    body.skip(&["model", "stream", "stream_options", "include", "store"]);
+    body.skip(&["model", "stream", "stream_options", "store"]);
+    let include_scores = match body.take("include").map(|field| field.kind) {
+        Some(Kind::List(fields)) => fields.iter().any(|field| field.text() == Some(logprobs::INCLUDE)),
+        None => false,
+        _ => return Err("Responses include must be an array".to_owned()),
+    };
+    let top = body.take("top_logprobs").as_ref().map(logprobs::count).transpose()?;
     let mut request = Request {
         max_tokens: body.take("max_output_tokens").and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
         top_p: body.take("top_p").map(|n| n.raw),
         parallel: body.take("parallel_tool_calls").and_then(|n| n.as_bool()),
         tier: body.text("service_tier"),
+        logprobs: top.or_else(|| include_scores.then_some(0)),
         ..Request::default()
     };
     request.cache_key = body.text("prompt_cache_key");
@@ -507,13 +514,19 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         // 搜索结果的链接需要显式请求。
         let sources = request.search.is_some();
-        if sealed || sources {
+        if let Some(top) = request.logprobs {
+            o.put("top_logprobs", top);
+        }
+        if sealed || sources || request.logprobs.is_some() {
             o.list("include", |l| {
                 if sealed {
                     l.str("reasoning.encrypted_content");
                 }
                 if sources {
                     l.str("web_search_call.action.sources");
+                }
+                if request.logprobs.is_some() {
+                    l.str(logprobs::INCLUDE);
                 }
             });
         }
@@ -620,13 +633,17 @@ impl Upstream {
                 for (at, part) in (0..).zip(item.list("content")) {
                     if flow.is_complete_body() && part.str("type") == Some("refusal") {
                         self.current_text = None;
-                        flow.refusal(part.str("refusal").ok_or("Responses refusal part has no refusal string")?);
+                        flow.refusal(part.get("refusal").and_then(Node::text).ok_or("Responses refusal part has no refusal string")?);
                         continue;
                     }
                     if !emitted {
+                        let text = part.str("text").or(part.str("refusal")).unwrap_or_default();
+                        if flow.is_complete_body() {
+                            flow.logprobs(part.get("logprobs"), !text.is_empty())?;
+                        }
                         self.current_text = Some((index, at));
                         flow.text_boundary();
-                        flow.text(part.str("text").or(part.str("refusal")).unwrap_or_default());
+                        flow.text(text);
                     }
                     self.annotations((index, at), part, flow);
                 }
@@ -982,7 +999,7 @@ impl Item {
         item
     }
 
-    fn write(&self, o: &mut Object<'_>, done: bool) {
+    fn write(&self, o: &mut Object<'_>, done: bool, logprobs: Option<&str>) {
         let kind = match self.shape {
             Shape::WebSearch { .. } => "web_search_call",
             Shape::Message | Shape::Refusal => "message",
@@ -1018,6 +1035,12 @@ impl Item {
                                 o.escaped("refusal", &self.text);
                             } else {
                                 write_part(o, &self.text, &self.cites);
+                                if let Some(tokens) = logprobs {
+                                    let out = o.key("logprobs");
+                                    out.push('[');
+                                    out.push_str(tokens);
+                                    out.push(']');
+                                }
                             }
                         });
                     }
@@ -1189,7 +1212,7 @@ impl Client {
         let index = self.index;
         self.emit("response.output_item.added", out, |o| {
             o.put("output_index", index);
-            o.object("item", |o| item.write(o, false));
+            o.object("item", |o| item.write(o, false, None));
         });
         if item.shape == Shape::Message {
             self.about("response.content_part.added", &item.id, out, |o| {
@@ -1253,12 +1276,12 @@ impl Client {
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
             o.put("output_index", index);
-            o.object("item", |o| item.write(o, true));
+            o.object("item", |o| item.write(o, true, None));
         });
         if index > 0 {
             self.output.push(',');
         }
-        json::object(&mut self.output, |o| item.write(o, true));
+        json::object(&mut self.output, |o| item.write(o, true, None));
         self.index += 1;
     }
 
@@ -1443,12 +1466,12 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         if !output.is_empty() {
             output.push(',');
         }
-        json::object(&mut output, |o| item.write(o, true));
+        json::object(&mut output, |o| item.write(o, true, answer.logprobs.as_deref()));
     }
     // 一个输出项都没有时给一条空消息，客户端按 `output[0]` 取正文（同 AxonHub）。
     if output.is_empty() && answer.stop != Stop::Refusal {
         let item = Item::new(Shape::Message, ids);
-        json::object(&mut output, |o| item.write(o, true));
+        json::object(&mut output, |o| item.write(o, true, None));
     }
     let id = ids.next("resp_");
     let head = Head { id: &id, model: &answer.model, tier: &answer.tier, created: now(), status: status_of(answer.stop), output: &output };

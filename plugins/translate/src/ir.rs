@@ -73,6 +73,7 @@ pub struct Request<'a> {
     pub seed: Option<&'a str>,
     pub presence_penalty: Option<&'a str>,
     pub frequency_penalty: Option<&'a str>,
+    pub logprobs: Option<u8>,
 }
 
 /// 一段文字，和它后面的缓存断点。

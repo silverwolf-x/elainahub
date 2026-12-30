@@ -51,6 +51,7 @@
 | 结构化输出 | JSON 模式和 JSON Schema 互转。发给 Responses 上游时补一句含 json 的提醒 | 已实测（真实上游） | DeepSeek，251a238（JSON 模式；JSON Schema 没测）；不写严格模式另经 95c3bc8 假上游 |
 | 采样参数 | 型号不收时去掉并记丢失；Claude 的 temperature 超过 1 截到 1 | 只读过代码 | messages.rs sampling；chat.rs write_sampling |
 | seed 和两个惩罚项 | 带到 Chat、Gemini 上游，其余记丢失 | 已实测（假上游） | #144（假上游只核对了 Gemini） |
+| Logprobs 请求 | 同协议直通。Chat 和 Responses 的非流式转换把开关、`top_logprobs` 和 `include` 对应到目标格式，范围为 0 至 20。跨协议流式和涉及 Messages 或 Gemini 的 logprobs 请求拒绝。 | 源码核对 | [Chat 请求](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/completion_create_params.py)、[Responses 请求](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_create_params.py) |
 | Gemini 兼容写法里的思考预算 | 读 extra_body.google.thinking_config | 已实测（假上游） | #144 |
 | 工具编号和结果 | Gemini 按编号取结果，缺编号按同名先后取。转入 Gemini 按调用顺序发结果，不写历史 id。Claude 非法编号两端统一改写，带 64 位哈希 | 已实测（假上游） | #154，559b7eb 只测转入 Gemini 的同名调用逆序结果。27a37e7 另测 Gemini 同轮混用编号与名字，以及 a.b 和 a:b 改写后各自匹配。gemini.rs Calls、pairs.rs、signature.rs plain_id，[Vertex v1 声明](https://github.com/googleapis/googleapis/blob/master/google/cloud/aiplatform/v1/tool.proto) |
 | GLM、豆包的用户标识 | 少于 6 个字符不发，超过 128 换成会话编号或哈希 | 只读过代码 | #154，chat.rs |
@@ -76,6 +77,7 @@
 | Responses 客户端收到空回复 | 普通非流式空回复给一条空消息。内容过滤且没有输出时保留空输出列表 | 源码核对 | #154，responses.rs answer |
 | 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |
 | 完整回复的拒答 | 同协议保真。Chat 与 Responses 保留独立拒答，普通模型拒答可以正常结束，内容过滤仍保留过滤状态。Messages 用 `stop_reason: refusal` 和 `stop_details.explanation`，Gemini 候选用 `finishReason: SAFETY` 和 `finishMessage`。目标只有单个说明字段时合并拒答块，原厂分类及不同停止原因的归一化有损。坏的 OpenAI 拒答字段报错。 | 源码核对 | [Chat 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_message.py)、[Responses 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_refusal.py)、[Messages 字段](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/refusal_stop_details.py)、[Gemini 字段](https://ai.google.dev/api/generate-content) |
+| 完整回复的 logprobs | Chat 与 Responses 保留文本 token、字节、概率和候选顺序。Responses 转 Chat 按正文顺序拼接各块。正文缺少已请求的分数、Responses 所需的字节缺失、拒答 token 分数和目标无法表达的概率结构均报错。 | 源码核对 | [Chat token 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_token_logprob.py)、[Responses token 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_text.py) |
 | 用量 | 输入、输出、缓存读写、思考 Token 互转 | 只读过代码 | 各协议的 usage_of、write_usage |
 | 费用统计 | Chat、Messages、Responses、Gemini 分开保留流式累计用量和停止原因，重复快照不累加。Gemini 两者任一先到都能确认完整用量 | 已实测（假上游） | #148、#158，src/forward/tap.rs Watch::see、src/store/parse.rs Found::merge、plugins/cost/src/lib.rs record。四协议直通均记为输入 1000、输出 50，未测真实扣费 |
 | 尝试计费 | HTTP 非 2xx 或规则判失败时，未出字且无用量才免计。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算。出字后中断没报用量仍记未知 | 只读过代码 | sdk/src/lib.rs billed、forward/relay.rs Log::observe、forward/proxy.rs judge。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |

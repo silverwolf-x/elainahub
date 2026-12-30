@@ -11,7 +11,7 @@ use crate::ir::{
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::Name;
-use crate::{Context, cache_marks, carry, custom_tools, messages, models, signature};
+use crate::{Context, cache_marks, carry, custom_tools, logprobs, messages, models, signature};
 use elaina_plugin::{about, protocol};
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
@@ -24,6 +24,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         return Err(elaina_plugin::said!("old_functions").to_string());
     }
     let limit = body.take("max_tokens");
+    let enabled = match body.take("logprobs") {
+        Some(value) => value.as_bool().ok_or("logprobs must be a boolean")?,
+        None => false,
+    };
+    let top = body.take("top_logprobs").as_ref().map(logprobs::count).transpose()?;
+    if top.is_some() && !enabled {
+        return Err("top_logprobs requires logprobs: true".to_owned());
+    }
     let mut request = Request {
         max_tokens: body.take("max_completion_tokens").or(limit).and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
@@ -33,6 +41,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         seed: body.take("seed").map(|n| n.raw),
         presence_penalty: body.take("presence_penalty").map(|n| n.raw),
         frequency_penalty: body.take("frequency_penalty").map(|n| n.raw),
+        logprobs: enabled.then_some(top.unwrap_or(0)),
         verbosity: body.text("verbosity"),
         tier: body.text("service_tier"),
         cache: cache_marks::read(&mut body, "cache_control"),
@@ -570,6 +579,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put(if reasoner { "max_completion_tokens" } else { "max_tokens" }, limit);
         }
         write_sampling(o, request, reasoner, context);
+        if let Some(top) = request.logprobs {
+            o.put("logprobs", true);
+            o.put("top_logprobs", top);
+        }
         if let Some(seed) = request.seed {
             o.raw("seed", seed);
         }
@@ -747,7 +760,7 @@ fn stop_text(stop: Stop) -> &'static str {
 }
 
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
-    let error = data.get("error").filter(|error| !matches!(error.kind, Kind::Null))?;
+    let error = data.get("error")?;
     let nested = || error.at(&["error", "message"]).and_then(Node::text).or_else(|| error.str("msg"));
     let told = error.text().or_else(|| error.str("message")).or_else(nested);
     let told = told.or_else(|| data.at(&["errors", "message"]).and_then(Node::text));
@@ -967,7 +980,7 @@ impl Upstream {
             Some(content) => self.content(&text_of(content.clone()), flow),
             None => {}
         }
-        if let Some(refusal) = message.get("refusal").filter(|part| !matches!(part.kind, Kind::Null)) {
+        if let Some(refusal) = message.get("refusal") {
             match refusal.text() {
                 Some(text) => {
                     if flow.is_complete_body() {
@@ -1056,9 +1069,26 @@ impl Reader for Upstream {
         if let Some(message) = message_of(data) {
             return Err(message.to_owned());
         }
-        if data.list("choices").is_empty() {
-            return Err(elaina_plugin::said!("no_choices").to_string());
+        let choice = data.list("choices").first().ok_or_else(|| elaina_plugin::said!("no_choices").to_string())?;
+        let scores = choice.get("logprobs");
+        if scores.is_some_and(|scores| !scores.is_object()) {
+            return Err("Chat choice.logprobs must be an object or null".to_owned());
         }
+        if let Some(refusal) = scores.and_then(|scores| scores.get("refusal"))
+            && !matches!(&refusal.kind, Kind::List(items) if items.is_empty())
+        {
+            return Err("The target protocol cannot represent Chat refusal logprobs".to_owned());
+        }
+        let content = choice.get("delta").or_else(|| choice.get("message")).and_then(|message| message.get("content"));
+        let text = content.and_then(Node::text);
+        let tokens = scores.and_then(|scores| scores.get("content"));
+        let has_tokens = tokens.is_some_and(|tokens| !matches!(&tokens.kind, Kind::List(items) if items.is_empty()));
+        if (flow.expects_logprobs() || has_tokens)
+            && content.is_some_and(|content| content.text().is_none_or(|text| text.trim_start().starts_with(OPEN)))
+        {
+            return Err("Chat logprobs require an ordinary text string".to_owned());
+        }
+        flow.logprobs(tokens, text.is_some_and(|text| !text.is_empty()))?;
         self.event("", data, flow)?;
         self.done(flow);
         flow.finish();
@@ -1320,6 +1350,15 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                         });
                     }
                 });
+                if let Some(tokens) = &answer.logprobs {
+                    o.object("logprobs", |o| {
+                        let out = o.key("content");
+                        out.push('[');
+                        out.push_str(tokens);
+                        out.push(']');
+                        o.raw("refusal", "null");
+                    });
+                }
                 o.str("finish_reason", stop_text(answer.stop));
             });
         });

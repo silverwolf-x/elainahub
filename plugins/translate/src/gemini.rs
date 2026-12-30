@@ -36,6 +36,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     let config = either(&mut body, "generationConfig", "generation_config");
     let mut config = config.and_then(Node::into_fields).unwrap_or_default();
+    for flag in ["responseLogprobs", "response_logprobs"] {
+        if config.take(flag).is_some_and(|flag| flag.as_bool() != Some(false)) {
+            return Err(crate::logprobs::UNSUPPORTED.to_owned());
+        }
+    }
+    if config.take("logprobs").is_some() {
+        return Err(crate::logprobs::UNSUPPORTED.to_owned());
+    }
     if config.take("candidateCount").and_then(|n| n.as_u64()).is_some_and(|n| n > 1) {
         return Err(elaina_plugin::said!("candidate_count").to_string());
     }
@@ -647,6 +655,9 @@ impl Upstream {
             flow.losses.add("response.candidates[1..]");
         }
         let Some(candidate) = data.list("candidates").first() else { return Ok(None) };
+        if flow.is_complete_body() && ["logprobsResult", "logprobs_result"].iter().any(|field| candidate.get(field).is_some()) {
+            return Err(crate::logprobs::UNSUPPORTED.to_owned());
+        }
         for part in candidate.get("content").map(|c| c.list("parts")).unwrap_or_default() {
             self.part(part, flow)?;
         }

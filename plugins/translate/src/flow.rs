@@ -9,6 +9,7 @@ use crate::carry;
 use crate::custom_tools::{Decoder, Form};
 use crate::ir::{Losses, Stop, Usage};
 use crate::json::{self, Kind, Node, Object};
+use crate::logprobs::Scores;
 use crate::names::{Name, Names};
 use crate::signature;
 
@@ -90,6 +91,7 @@ pub trait Writer: Send {
     fn call_end(&mut self, out: &mut String);
     fn finish(&mut self, stop: Stop, usage: &Usage, out: &mut String);
     fn error(&mut self, message: &str, code: &str, out: &mut String);
+    fn logprobs(&mut self, _tokens: String) {}
     /// 上游回报的服务层级。Chat、Responses 客户端原样带回（sub2api、agentgateway 都这么做），别的不写。
     fn tier(&mut self, _tier: &str) {}
 }
@@ -181,6 +183,8 @@ pub struct Flow {
     code: String,
     stop: Option<Stop>,
     complete_body: bool,
+    expect_logprobs: bool,
+    scores: Scores,
     begun: bool,
     finished: bool,
     called: bool,
@@ -202,6 +206,7 @@ pub struct Setup {
     pub vendor: String,
     pub model: String,
     pub names: Names,
+    pub logprobs: bool,
     pub keep_seals: bool,
     pub carry: bool,
     pub losses: Losses,
@@ -211,7 +216,7 @@ pub struct Setup {
 
 impl Flow {
     pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
-        let Setup { seed, client, upstream, vendor, model, names, keep_seals, carry, losses, hide } = setup;
+        let Setup { seed, client, upstream, vendor, model, names, logprobs, keep_seals, carry, losses, hide } = setup;
         Flow {
             client,
             upstream,
@@ -228,6 +233,8 @@ impl Flow {
             code: String::new(),
             stop: None,
             complete_body: false,
+            expect_logprobs: logprobs,
+            scores: Scores::default(),
             begun: false,
             finished: false,
             called: false,
@@ -249,6 +256,14 @@ impl Flow {
 
     pub fn is_complete_body(&self) -> bool {
         self.complete_body
+    }
+
+    pub fn expects_logprobs(&self) -> bool {
+        self.expect_logprobs
+    }
+
+    pub fn logprobs(&mut self, scores: Option<&Node<'_>>, has_text: bool) -> Result<(), String> {
+        self.scores.read(scores, has_text, self.expect_logprobs, self.client)
     }
 
     pub fn tier(&mut self, tier: Option<&str>) {
@@ -575,6 +590,9 @@ impl Flow {
             stop => stop,
         };
         self.finished = true;
+        if let Some(tokens) = std::mem::take(&mut self.scores).into_tokens() {
+            self.writer.logprobs(tokens);
+        }
         self.writer.finish(stop, &self.usage, &mut self.out);
     }
 
@@ -645,6 +663,7 @@ pub struct Answer {
     pub usage: Usage,
     pub tier: String,
     pub cites: Vec<Cite>,
+    pub logprobs: Option<String>,
 }
 
 impl Answer {
@@ -678,6 +697,10 @@ impl Collector {
 }
 
 impl Writer for Collector {
+    fn logprobs(&mut self, tokens: String) {
+        self.answer.logprobs = Some(tokens);
+    }
+
     fn tier(&mut self, tier: &str) {
         tier.clone_into(&mut self.answer.tier);
     }

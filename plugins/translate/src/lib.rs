@@ -12,6 +12,7 @@ mod flow;
 mod gemini;
 mod ir;
 mod json;
+mod logprobs;
 mod messages;
 mod models;
 mod names;
@@ -187,6 +188,7 @@ impl Turn {
             return Ok(());
         }
         match kind {
+            event::SSE if flow.expects_logprobs() => return Err(logprobs::UNSUPPORTED.to_owned()),
             event::SSE => match data.trim_ascii() {
                 b"" => {}
                 b"[DONE]" => {
@@ -531,6 +533,9 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
+        if request.logprobs.is_some() && (context.stream || !logprobs::supported(client, upstream)) {
+            return Err(logprobs::UNSUPPORTED.to_owned());
+        }
         signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
         search::settle(&mut request, &mut context, upstream)?;
@@ -579,6 +584,7 @@ impl Plugin for Translate {
                 vendor,
                 model: model.to_owned(),
                 names,
+                logprobs: request.logprobs.is_some(),
                 keep_seals: settings.signature,
                 carry: settings.reasoning_carry,
                 losses,

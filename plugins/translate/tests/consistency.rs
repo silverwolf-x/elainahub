@@ -613,6 +613,35 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(answer["choices"][0]["message"], json!({"role": "assistant", "content": null, "refusal": "无法回答"}));
     let mut turn = kit.open((CHAT, RESPONSES), "m", false, &ask(CHAT))?;
     holds!(turn.whole(&json!({"status": "failed", "error": null, "output": []})).is_err(), "失败状态必须报错");
+
+    let mut ask_chat: Value = serde_json::from_str(&ask(CHAT)).map_err(|e| e.to_string())?;
+    ask_chat["logprobs"] = json!(true);
+    ask_chat["top_logprobs"] = json!(1);
+    let ask_chat = ask_chat.to_string();
+    let mut turn = kit.open((CHAT, RESPONSES), "m", false, &ask_chat)?;
+    same!(turn.sent["top_logprobs"], json!(1));
+    same!(turn.sent["include"], json!(["message.output_text.logprobs"]));
+    let tokens = json!([{"token": "A", "logprob": -0.2, "bytes": [65],
+        "top_logprobs": [{"token": "B", "logprob": -1.7, "bytes": [66]}]}]);
+    let answer = turn.whole(&json!({"status": "completed", "output": [
+        {"type": "message", "content": [{"type": "output_text", "text": "A", "logprobs": tokens}]}
+    ]}))?;
+    same!(answer["choices"][0]["logprobs"]["content"], tokens);
+    holds!(kit.open((CHAT, RESPONSES), "m", true, &ask_chat).is_err(), "流式 logprobs 必须拒绝");
+    holds!(kit.open((CHAT, MESSAGES), "m", false, &ask_chat).is_err(), "Messages 转换必须拒绝 logprobs");
+
+    let ask_responses = json!({"input": "hi", "top_logprobs": 1, "include": ["message.output_text.logprobs"]}).to_string();
+    let mut turn = kit.open((RESPONSES, CHAT), "m", false, &ask_responses)?;
+    same!(turn.sent["logprobs"], json!(true));
+    same!(turn.sent["top_logprobs"], json!(1));
+    let whole = json!({"choices": [{"message": {"content": "A"}, "finish_reason": "stop",
+        "logprobs": {"content": tokens, "refusal": null}}]});
+    let answer = turn.whole(&whole)?;
+    same!(answer["output"][0]["content"][0]["logprobs"], tokens);
+    let mut turn = kit.open((RESPONSES, CHAT), "m", false, &ask_responses)?;
+    let mut missing = whole;
+    missing["choices"][0]["logprobs"]["content"][0]["bytes"] = Value::Null;
+    holds!(turn.whole(&missing).is_err(), "Responses 要求字节，缺值必须报错");
     Ok(())
 }
 
