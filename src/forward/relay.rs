@@ -109,8 +109,8 @@ impl Log {
 
     /// 在途表先显示模型，不等选完渠道。
     pub(crate) fn named(&self) {
-        let req = &self.record.as_deref().expect("record is only taken in drop").req;
-        self.flight.named(&req.model, req.stream);
+        let record = self.record.as_deref().expect("record is only taken in drop");
+        self.flight.named(record, &self.app.secrets);
     }
 
     /// 先记下再发：客户端在等响应头时断开，日志里也要有这次尝试。

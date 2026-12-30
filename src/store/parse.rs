@@ -25,7 +25,7 @@ use crate::types::{
 
 const MAX_ERROR: usize = 300;
 /// 模型名、档位这类短字段的上限。
-const MAX_NAME: usize = 200;
+pub(crate) const MAX_NAME: usize = 200;
 /// 交给插件的正文上限。
 const MAX_BODY: usize = 1024 * 1024;
 /// 转发侧给的错误正文至多这么长，到了这个长度就当作被截断过。
