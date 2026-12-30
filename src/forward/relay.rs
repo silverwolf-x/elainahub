@@ -490,6 +490,11 @@ impl Answer {
             live.over(tap.failed().is_none() && !tap.incomplete());
         }
         if matches!(self.pipe, Pipe::Direct) {
+            let chunk = if self.tap.as_ref().is_some_and(|tap| tap.ended() || tap.failed().is_some()) {
+                chunk.slice(..whole)
+            } else {
+                chunk
+            };
             self.pass(chunk, whole);
         }
         Ok(())
@@ -581,10 +586,9 @@ impl Answer {
             return Ok(false);
         }
         let blank = Bytes::from_static(b"\n\n");
-        self.inspect(&blank, log)?;
+        let whole = self.inspect(&blank, log)?;
         if matches!(self.pipe, Pipe::Direct) {
-            self.flush();
-            self.torn = true;
+            self.pass(blank.slice(..whole), whole);
         }
         Ok(true)
     }

@@ -123,8 +123,8 @@ impl Frames {
         self.extend(value);
     }
 
-    /// 每个完整的事件调用一次 `each`。返回这一块里到哪个字节为止都是完整的事件和注释。
-    pub fn feed(&mut self, chunk: &[u8], mut each: impl FnMut(&Event<'_>)) -> usize {
+    /// 每个完整的事件调用一次 `each`，返回 `false` 时停止。返回完整事件或注释的结束位置。
+    pub fn feed(&mut self, chunk: &[u8], mut each: impl FnMut(&Event<'_>) -> bool) -> usize {
         // 只有一行 data、又整行在这一块里，是最常见的情形，不复制。
         let mut here: Option<Range<usize>> = None;
         let (mut i, mut whole) = (0, 0);
@@ -138,8 +138,10 @@ impl Frames {
         }
         while let Some(n) = memchr(b'\n', &chunk[i..]) {
             let end = i + n;
+            if self.in_data || !self.line.is_empty() {
+                self.half_line(&chunk[i..end]);
+            }
             if self.in_data {
-                self.extend(&chunk[i..end]);
                 if self.data.last() == Some(&b'\r') {
                     self.data.pop();
                 }
@@ -147,9 +149,6 @@ impl Frames {
             } else {
                 let mut joined = mem::take(&mut self.line);
                 let here_only = joined.is_empty();
-                if !here_only {
-                    joined.extend_from_slice(&chunk[i..end]);
-                }
                 match parse_line(if here_only { &chunk[i..end] } else { &joined }) {
                     Line::Other if here.is_none() && !self.has_data && self.name.is_empty() => whole = end + 1,
                     Line::Other => {}
@@ -168,8 +167,10 @@ impl Frames {
                         self.append(value);
                     }
                     Line::Blank => {
-                        self.dispatch(chunk, here.take(), &mut each);
                         whole = end + 1;
+                        if !self.dispatch(chunk, here.take(), &mut each) {
+                            return whole;
+                        }
                     }
                 }
                 joined.clear();
@@ -212,11 +213,13 @@ impl Frames {
         }
     }
 
-    fn dispatch(&mut self, chunk: &[u8], here: Option<Range<usize>>, each: &mut impl FnMut(&Event<'_>)) {
-        if here.is_some() || self.has_data {
+    fn dispatch(&mut self, chunk: &[u8], here: Option<Range<usize>>, each: &mut impl FnMut(&Event<'_>) -> bool) -> bool {
+        let more = if here.is_some() || self.has_data {
             let data = here.clone().map_or(&self.data[..], |at| &chunk[at]);
-            each(&Event { name: &self.name, data, cut: &self.cut, at: here });
-        }
+            each(&Event { name: &self.name, data, cut: &self.cut, at: here })
+        } else {
+            true
+        };
         self.name.clear();
         self.cut.clear();
         self.has_data = false;
@@ -225,6 +228,7 @@ impl Frames {
         } else {
             self.data.clear();
         }
+        more
     }
 }
 
@@ -285,6 +289,10 @@ pub(super) fn type_of<'a>(name: &'a [u8], data: &'a [u8]) -> &'a [u8] {
 
 fn is_error(data: &[u8]) -> bool {
     member(data, "error").is_some_and(|e| e.starts_with(b"{") || e.starts_with(b"\""))
+}
+
+fn invalid_object(data: &[u8]) -> bool {
+    !data.trim_ascii_start().starts_with(b"{") || serde_json::from_slice::<IgnoredAny>(data).is_err()
 }
 
 const MESSAGES_TEXT: [&[u8]; 6] =
@@ -453,9 +461,6 @@ impl Watch {
 
     fn see(&mut self, event: &Event<'_>, chunk: &Bytes) {
         self.events += 1;
-        if self.failed.is_some() {
-            return;
-        }
         let (hold, first) = (!self.content, self.kept.is_empty());
         // 太长的事件，类型写在切下来的开头里。
         let front = if event.cut.is_empty() { event.data } else { event.cut };
@@ -463,7 +468,7 @@ impl Watch {
             Protocol::Messages => {
                 let kind = type_of(event.name, front);
                 self.invalid_terminal |= kind == b"message_stop"
-                    && event.cut.is_empty() && serde_json::from_slice::<IgnoredAny>(event.data).is_err();
+                    && event.cut.is_empty() && invalid_object(event.data);
                 messages(kind, event.data, hold)
             }
             Protocol::Responses => {
@@ -477,10 +482,11 @@ impl Watch {
                 self.incomplete |= kind == b"response.incomplete";
                 if matches!(kind, b"response.completed" | b"response.incomplete") && event.cut.is_empty() {
                     let expected = if kind == b"response.completed" { &b"completed"[..] } else { &b"incomplete"[..] };
-                    self.invalid_terminal |= member(event.data, "response").is_none_or(|reply| {
-                        let status = text_of(reply, "status");
-                        !reply.starts_with(b"{") || !status.is_empty() && status != expected || is_error(reply)
-                    });
+                    self.invalid_terminal |= invalid_object(event.data)
+                        || member(event.data, "response").is_none_or(|reply| {
+                            let status = text_of(reply, "status");
+                            !reply.starts_with(b"{") || !status.is_empty() && status != expected || is_error(reply)
+                        });
                 }
                 self.compacted |= match kind {
                     b"response.output_item.added" | b"response.output_item.done" => compacted(front),
@@ -602,12 +608,19 @@ impl Tap {
     pub(crate) fn feed_events(&mut self, chunk: &Bytes, mut each: impl FnMut(&Event<'_>)) -> usize {
         let Tap { frames, watch, oversized } = self;
         watch.bytes += chunk.len();
+        if *oversized || watch.ended || watch.failed.is_some() {
+            return 0;
+        }
         let whole = frames.feed(chunk, |event| {
+            if !event.cut.is_empty() || event.data.len() > MAX_WIRE_EVENT {
+                *oversized = true;
+                return false;
+            }
             watch.see(event, chunk);
-            *oversized |= !event.cut.is_empty() || event.data.len() > MAX_WIRE_EVENT;
-            if !*oversized && !watch.invalid_terminal {
+            if !watch.invalid_terminal {
                 each(event);
             }
+            !watch.ended && watch.failed.is_none()
         });
         *oversized |= !frames.cut.is_empty();
         whole

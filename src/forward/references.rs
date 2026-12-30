@@ -126,11 +126,12 @@ impl References {
         }
         let mut index = self.lock();
         let now = Instant::now();
-        index.sweep(now);
         let mut new = 0;
         for id in &ids {
             match index.owned.get(&Key(scope, id.clone())) {
-                Some((old, _)) if !old.same_route(owner) || id.0 == Kind::Response && old.socket != owner.socket => {
+                Some((old, until)) if *until > now
+                    && (!old.same_route(owner) || id.0 == Kind::Response && old.socket != owner.socket) =>
+                {
                     return Err(Said::new("attempt.reference_conflict"));
                 }
                 Some(_) => {}

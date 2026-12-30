@@ -93,7 +93,7 @@ struct Seen {
 /// 慢上游收到请求和测试放行，两个信号。
 type Gate = Arc<[Notify; 2]>;
 
-async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate) {
+async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate, response_id: &'static str) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
         let (seen, gate) = (seen.clone(), gate.clone());
@@ -130,7 +130,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         // 不会压缩的上游当成普通对话回答。
                         let plain = body.windows(7).any(|w| w == br#""plain""#);
                         let kind = if plain { "function_call" } else { "compaction" };
-                        *response.body_mut() = Full::new(COMPACTED.replace("compaction", kind).into());
+                        let reply = COMPACTED.replace("compaction", kind).replacen("r1", response_id, 1);
+                        *response.body_mut() = Full::new(reply.into());
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.starts_with("/bad/") {
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
@@ -249,13 +250,13 @@ fn failover_stream_usage_and_restart() {
     let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let mock = format!("http://{}", listener.local_addr().expect("addr"));
     let gate = Gate::default();
-    api.rt.spawn(upstream(seen.clone(), listener, gate.clone()));
+    api.rt.spawn(upstream(seen.clone(), listener, gate.clone(), "r1"));
     // Codex 账号固定走官方地址，这里换成另一个假上游。单独的端口，免得别的渠道也被当成官方的。
     let codex = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let address = codex.local_addr().expect("addr");
     // SAFETY: CI 让每个测试各占一个进程，运行时的线程都还没有读过环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", format!("http://{address}")) };
-    api.rt.spawn(upstream(seen.clone(), codex, gate.clone()));
+    api.rt.spawn(upstream(seen.clone(), codex, gate.clone(), "r2"));
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);

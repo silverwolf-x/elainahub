@@ -60,7 +60,7 @@ async fn before<T>(end: Option<Instant>, work: impl Future<Output = T>) -> Resul
 /// DeepSeek 忙时先回 200，之后只发 `: keep-alive` 排队。首条完整注释后满这么久就提交，
 /// 客户端先拿到回复头和保活。取 60 秒：在此之前上游失败仍由网关换账号，又远小于客户端 300 秒的空闲超时。
 const QUEUE_COMMIT: Duration = Duration::from_secs(60);
-/// 非流式正文收到这么多还没完，就不再等，直接提交。
+/// 完整回复的缓冲上限。可以直通的回复到这个大小就提交。
 const MAX_WHOLE: usize = 32 * 1024 * 1024;
 /// 上游错误正文读这么多就够判定了，剩下的边收边交给客户端。
 const MAX_ERROR_BODY: usize = 64 * 1024;
@@ -1215,6 +1215,7 @@ impl Flow {
         if answer.sse && matches!(answer.pipe, Pipe::Convert(_)) && !self.streaming() {
             self.collect = true;
         }
+        let needs_whole = self.collect || self.rewritten || self.log.compacts() == Some(CompactKind::Remote);
         let mut heard = None;
         let mut total = 0;
         let mut waiting = None;
@@ -1306,8 +1307,10 @@ impl Flow {
                 waiting = None;
             }
             total += chunk.len();
-            if total > MAX_WHOLE && !answer.sse && answer.publish.is_some() {
-                return Held::Lost(Lost::Undecodable, Said::new("attempt.reference_reply_large"));
+            if total > MAX_WHOLE
+                && (needs_whole || !answer.sse && (answer.publish.is_some() || matches!(answer.pipe, Pipe::Convert(_))))
+            {
+                return Held::Lost(Lost::Undecodable, Said::new("attempt.whole_reply_large"));
             }
             if answer.sse {
                 if let Err(message) = answer.feed(chunk, &mut self.log) {
@@ -1320,7 +1323,7 @@ impl Flow {
                 self.log.first_content();
                 answer.ready.push_back(chunk);
             }
-            if total > MAX_WHOLE && matches!(answer.pipe, Pipe::Direct) && !self.rewritten && !self.collect {
+            if total > MAX_WHOLE && matches!(answer.pipe, Pipe::Direct) {
                 if !answer.sse {
                     self.engine.app.notices.raise("warn", "usage_unknown", Said::new("notice.usage_unknown"));
                 }
