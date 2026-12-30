@@ -272,9 +272,13 @@ impl Log {
 
     /// 给客户端看的文字里不能有任何凭据。
     pub(crate) fn masked(&mut self, text: String) -> String {
+        self.masked_text(text, MAX_ERROR)
+    }
+
+    fn masked_text(&mut self, text: String, max: usize) -> String {
         let app = self.app.clone();
         let record = self.record();
-        redact::text(text, &Known::new(&app.secrets, [&record.req.headers, &record.credentials]), MAX_ERROR)
+        redact::text(text, &Known::new(&app.secrets, [&record.req.headers, &record.credentials]), max)
     }
 }
 
@@ -340,7 +344,7 @@ impl Convert {
         done
     }
 
-    fn feed(&mut self, chunk: &Bytes, out: &mut VecDeque<Bytes>) -> Result<(), Said> {
+    fn feed(&mut self, chunk: &Bytes, log: &mut Log, out: &mut VecDeque<Bytes>) -> Result<(), Said> {
         let mut pieces = Vec::new();
         let mut done = Ok(());
         let Convert { frames, conversion, broken, fallback } = self;
@@ -350,9 +354,35 @@ impl Convert {
                 done = translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces);
             }
         });
-        out.extend(pieces);
-        done.inspect_err(|_| self.broken = true)
+        let masked = if log.record().req.path == "/ai-sdk" {
+            pieces.into_iter().try_for_each(|piece| {
+                out.push_back(mask_ai_sdk_error(piece, log)?);
+                Ok(())
+            })
+        } else {
+            out.extend(pieces);
+            Ok(())
+        };
+        done.and(masked).inspect_err(|_| self.broken = true)
     }
+}
+
+fn mask_ai_sdk_error(piece: Bytes, log: &mut Log) -> Result<Bytes, Said> {
+    let Some(data) = piece.strip_prefix(b"data: ").filter(|data| {
+        data.starts_with(b"{\"errorText\":") || data.starts_with(b"{\"type\":\"error\",")
+    }) else { return Ok(piece) };
+    #[derive(serde::Deserialize)]
+    struct ErrorEvent {
+        #[serde(rename = "errorText")]
+        message: String,
+    }
+    let error: ErrorEvent = serde_json::from_slice(data)
+        .map_err(|error| Said::new("error.detail").with("detail", error.to_string()))?;
+    Ok(ai_sdk_error(&log.masked_text(error.message, usize::MAX)))
+}
+
+fn ai_sdk_error(message: &str) -> Bytes {
+    format!("data: {}\n\n", json!({"type": "error", "errorText": message})).into()
 }
 
 /// 转换一个事件。出错之后能改发原文就改发原文。
@@ -497,7 +527,7 @@ impl Answer {
                 self.pass(chunk, whole);
                 Ok(())
             }
-            Pipe::Convert(convert) => convert.feed(&chunk, &mut self.ready),
+            Pipe::Convert(convert) => convert.feed(&chunk, log, &mut self.ready),
         }
     }
 
@@ -550,7 +580,7 @@ impl Answer {
                 self.flush();
                 self.torn = true;
             }
-            Pipe::Convert(convert) => convert.feed(&blank, &mut self.ready)?,
+            Pipe::Convert(convert) => convert.feed(&blank, log, &mut self.ready)?,
         }
         Ok(true)
     }
@@ -931,7 +961,7 @@ impl Relay {
             if !told {
                 let req = &self.log.record().req;
                 let native = if Api::of(&req.path) == Some(Api::AiSdk) {
-                    format!("data: {}\n\n", json!({"type": "error", "errorText": message})).into()
+                    ai_sdk_error(&message)
                 } else {
                     cut_event(req.protocol, &message)
                 };

@@ -2,6 +2,8 @@
 //! 先读成中间表示（`ir`），再按目标协议写出。每个协议一个读取函数、一个写出函数。
 //!
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
+use std::borrow::Cow;
+
 use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
 
 mod aisdk;
@@ -190,7 +192,18 @@ impl Turn {
             return Ok(());
         }
         match kind {
-            event::SSE if self.client == aisdk::CLIENT && name == "error" => flow.fail("The upstream reported an error"),
+            event::SSE if self.client == aisdk::CLIENT && name == "error" => {
+                let parsed = json::parse(data.trim_ascii());
+                let message = match &parsed {
+                    Ok(node) => Cow::Borrowed(
+                        node.get("error").and_then(|error| chat::error_reason(node, error))
+                            .or_else(|| chat::error_reason(node, node))
+                            .unwrap_or_default(),
+                    ),
+                    Err(_) => String::from_utf8_lossy(data),
+                };
+                flow.fail(if message.trim().is_empty() { chat::NO_ERROR_REASON } else { &message });
+            }
             event::SSE => match data.trim_ascii() {
                 b"" => {}
                 b"[DONE]" if self.client == aisdk::CLIENT && !flow.started() => {
@@ -201,9 +214,6 @@ impl Turn {
                     flow.finish();
                 }
                 data => match json::parse(data) {
-                    Ok(node) if self.client == aisdk::CLIENT && node.get("error").is_some() => {
-                        flow.fail("The upstream reported an error");
-                    }
                     Ok(node) => self.reader.event(name, &node, flow)?,
                     Err(error) if self.client == aisdk::CLIENT => return Err(error),
                     Err(_) => flow.losses.add("event:(not JSON)"),
@@ -515,8 +525,10 @@ impl Plugin for Translate {
                 return Err(elaina_plugin::said!("aisdk_disabled").to_string());
             }
             let model = view.model.text().unwrap_or_default();
-            let body = aisdk::request(view.body.bytes().unwrap_or_default(), model)?;
+            let mut losses = Losses::default();
+            let body = aisdk::request(view.body.bytes().unwrap_or_default(), model, &mut losses)?;
             out.bytes(&body);
+            report(&mut losses, settings.loss_report, out);
             let seed = seed(view.request.id);
             let flow = Flow::new(
                 Setup {
@@ -528,7 +540,7 @@ impl Plugin for Translate {
                     names: names::Names::default(),
                     keep_seals: false,
                     carry: settings.reasoning_carry,
-                    losses: Losses::default(),
+                    losses,
                     hide: false,
                 },
                 Box::new(aisdk::Client::new(Ids::new(seed))),

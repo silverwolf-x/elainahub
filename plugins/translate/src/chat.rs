@@ -746,12 +746,20 @@ fn stop_text(stop: Stop) -> &'static str {
     }
 }
 
+pub const NO_ERROR_REASON: &str = "The upstream reported an error without a reason";
+
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
     let error = data.get("error")?;
-    let nested = || error.at(&["error", "message"]).and_then(Node::text).or_else(|| error.str("msg"));
-    let told = error.text().or_else(|| error.str("message")).or_else(nested);
-    let told = told.or_else(|| data.at(&["errors", "message"]).and_then(Node::text));
-    Some(told.unwrap_or("The upstream reported an error without a reason"))
+    Some(error_reason(data, error).unwrap_or(NO_ERROR_REASON))
+}
+
+pub fn error_reason<'n>(data: &'n Node<'_>, error: &'n Node<'_>) -> Option<&'n str> {
+    let nonblank = |text: &&str| !text.trim().is_empty();
+    error.text().filter(nonblank)
+        .or_else(|| error.str("message").filter(nonblank))
+        .or_else(|| error.at(&["error", "message"]).and_then(Node::text).filter(nonblank))
+        .or_else(|| error.str("msg").filter(nonblank))
+        .or_else(|| data.at(&["errors", "message"]).and_then(Node::text).filter(nonblank))
 }
 
 /// 有的上游把推理写进正文开头的 `<think>` 里。

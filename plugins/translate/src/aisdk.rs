@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 
 use crate::flow::{Cite, Ids, Writer, data_url};
-use crate::ir::{Stop, Usage};
+use crate::ir::{Losses, Stop, Usage};
 use crate::names::Name;
 
 pub const CLIENT: u8 = 4;
@@ -11,7 +11,7 @@ fn bad(key: &str) -> String {
     elaina_plugin::said!("aisdk_field", field = key).to_string()
 }
 
-pub fn request(bytes: &[u8], model: &str) -> Result<Vec<u8>, String> {
+pub fn request(bytes: &[u8], model: &str, losses: &mut Losses) -> Result<Vec<u8>, String> {
     let mut body: Value = serde_json::from_slice(bytes).map_err(|_| bad("JSON"))?;
     let body = body.as_object_mut().ok_or_else(|| bad("JSON"))?;
     if body.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
@@ -40,8 +40,9 @@ pub fn request(bytes: &[u8], model: &str) -> Result<Vec<u8>, String> {
                 "file" if role == "user" => step.content.push(file(part)?),
                 "step-start" if role == "assistant" => step.send(role, &mut chat),
                 kind if role == "assistant" && (kind == "dynamic-tool" || kind.starts_with("tool-")) => step.tool(kind, part)?,
-                "source-url" | "source-document" => {}
-                kind if kind.starts_with("data-") => {}
+                "source-url" => losses.add("messages[].parts[].source-url"),
+                "source-document" => losses.add("messages[].parts[].source-document"),
+                kind if kind.starts_with("data-") => losses.add("messages[].parts[].data-*"),
                 kind => return Err(bad(kind)),
             }
         }
