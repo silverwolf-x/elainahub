@@ -571,7 +571,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         }
         write_sampling(o, request, reasoner, context);
         if let Some(seed) = request.seed {
-            o.raw("seed", seed);
+            let key = if context.vendor == "mistral" { "random_seed" } else { "seed" };
+            o.raw(key, seed);
         }
         // 推理型号不收惩罚项。
         for (key, value, field) in [
@@ -595,7 +596,16 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             || name.contains("glm-5.4");
         // MiniMax 只回传历史推理；关思考没查到它的官方写法，不写。
         let unknown = name.contains("minimax");
-        if carries && !forced && !unknown && effort == Some(Effort::None) {
+        if context.vendor == "bailian" && effort == Some(Effort::None) {
+            let can_disable = !forced
+                && context.quirks.list("enable_thinking_models").iter().any(|model| model.text() == Some(context.model));
+            if can_disable {
+                o.put("enable_thinking", false);
+                context.send("none");
+            } else {
+                context.lose(Field::Reasoning);
+            }
+        } else if carries && !forced && !unknown && effort == Some(Effort::None) {
             // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {
@@ -638,8 +648,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.str("prompt_cache_key", &cache_key(key));
         }
         if let Some(user) = &request.user {
-            // GLM 和豆包只收 6 到 128 个字符。超长的换成会话编号或哈希，不截断：截掉的正是区分会话的那一段。
-            if name.contains("glm") || name.contains("doubao") {
+            if context.vendor == "mistral" {
+                context.lose(Field::User);
+            } else if name.contains("glm") || name.contains("doubao") {
+                // GLM 和豆包只收 6 到 128 个字符。哈希保留对超长 ID 的区分。
                 match user.len() {
                     ..6 => context.lose(Field::User),
                     6..=128 => o.str("user", user),
@@ -916,7 +928,7 @@ impl Upstream {
 
     fn call(&mut self, call: &Node<'_>, index: u64, flow: &mut Flow) -> Result<(), String> {
         self.wrote = true;
-        let id = call.str("id").unwrap_or_default();
+        let id = call.str("id").filter(|id| flow.vendor != "mistral" || *id != "null").unwrap_or_default();
         let known = self.calls.get(&index).filter(|(known, _)| id.is_empty() || known == id);
         let name = call.at(&["function", "name"]).and_then(Node::text).unwrap_or_default();
         let slot = match known {
@@ -956,14 +968,39 @@ impl Upstream {
     }
 
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        self.reasoning(message, flow);
+        let mistral = flow.vendor == "mistral";
+        let blocks = message.list("content");
+        if !mistral || !blocks.iter().any(|block| block.str("type") == Some("thinking")) {
+            self.reasoning(message, flow);
+        }
         // 正文或调用一来，推理就说完了。
-        if message.str("content").is_some_and(|s| !s.is_empty()) || !message.list("content").is_empty() || !message.list("tool_calls").is_empty()
-        {
+        if message.str("content").is_some() || !blocks.is_empty() || !message.list("tool_calls").is_empty() {
             self.seal_details(flow);
         }
         match message.get("content") {
             Some(Node { kind: Kind::Text(text), .. }) => self.content(text, flow),
+            Some(Node { kind: Kind::List(parts), .. }) if mistral => {
+                for part in parts {
+                    match part.str("type") {
+                        Some("thinking") => {
+                            let Some(Node { kind: Kind::List(chunks), .. }) = part.get("thinking") else {
+                                flow.losses.add("response.content[].thinking");
+                                continue;
+                            };
+                            for chunk in chunks {
+                                let text = chunk.get("text").and_then(Node::text);
+                                match (chunk.str("type"), text) {
+                                    (Some("text"), Some(text)) => flow.thinking(text),
+                                    _ => flow.losses.add("response.content[].thinking"),
+                                }
+                            }
+                        }
+                        Some("text") => self.content(part.str("text").unwrap_or_default(), flow),
+                        _ => flow.losses.add("response.content[]"),
+                    }
+                }
+            }
+            Some(_) if mistral => flow.losses.add("response.content"),
             Some(content) => self.content(&text_of(content.clone()), flow),
             None => {}
         }

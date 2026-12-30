@@ -36,7 +36,7 @@ pub enum AuthHeader {
     XGoogApiKey,
 }
 
-/// 每种协议的完整前缀。空串表示没有这种接口。
+/// 每种协议的完整前缀。空串沿用自动探测，`off` 跳过探测。
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Prefixes {
@@ -456,14 +456,17 @@ fn listed(sent: &Sent) -> Option<Vec<String>> {
     sent.as_ref().ok().filter(|reply| reply.ok())?.json().as_ref().and_then(parse_models)
 }
 
-/// 先问 `/v1/models`，它给了列表就用它。没给，或 `LIST_WAIT` 内没答，才同时问另外两个地址。
+/// 优先问 Chat 模型列表，没拿到才尝试其他地址。已关闭 Gemini 的预设不探测 Gemini 模型列表。
 async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<ModelList, Broken> {
-    let shared = auth_headers(Protocol::Messages, key);
-    // Google rejects an API key sent as a Bearer token, so its path gets its own header only.
-    let google = auth_headers(Protocol::Gemini, key);
-    // 有的服务商把版本号放在别处，预设里写着。
-    let v1 = known(base).map(|p| p.prefix(Protocol::Chat)).filter(|prefix| !prefix.is_empty());
-    let v1 = v1.map_or_else(|| format!("{base}/v1/models"), |prefix| format!("{prefix}/models"));
+    let preset = known(base);
+    let official = preset.filter(|p| !matches!(p.prefix(Protocol::Chat), "" | "off"));
+    let v1 = official.map_or_else(|| format!("{base}/v1/models"), |p| format!("{}/models", p.prefix(Protocol::Chat)));
+    let list_protocol = if official.is_some_and(|p| p.auth_header == Some(AuthHeader::Bearer)) {
+        Protocol::Chat
+    } else {
+        Protocol::Messages
+    };
+    let shared = auth_headers(list_protocol, key);
     let urls = [v1, format!("{base}/models"), format!("{base}/v1beta/models")];
     let mut out = ModelList {
         models: Vec::new(),
@@ -476,9 +479,17 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     };
     let mut v1 = pin!(exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None));
     let mut others = pin!(async {
+        let gemini = async {
+            if preset.is_some_and(|p| p.prefix(Protocol::Gemini) == "off") {
+                return None;
+            }
+            // Google 拒绝用 Bearer 传 API key。
+            let headers = auth_headers(Protocol::Gemini, key);
+            Some(exchange(client, Method::GET, &urls[2], headers, Bytes::new(), PROBE_TIMEOUT, None).await)
+        };
         tokio::join!(
             exchange(client, Method::GET, &urls[1], shared, Bytes::new(), PROBE_TIMEOUT, None),
-            exchange(client, Method::GET, &urls[2], google, Bytes::new(), PROBE_TIMEOUT, None),
+            gemini,
         )
     });
     let mut early = None;
@@ -503,7 +514,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     };
     let mut unreachable = None;
     let mut forbidden = false;
-    for (sent, versioned) in [(v1, false), (bare, true), (v1beta, false)] {
+    for (sent, versioned) in [(v1, false), (bare, true)].into_iter().chain(v1beta.map(|sent| (sent, false))) {
         let parsed = listed(&sent);
         let flaky;
         let problem = match sent {
@@ -661,8 +672,10 @@ fn prefixes(protocol: Protocol, base: &str, versioned: bool) -> Vec<String> {
     if ignores_effort(protocol, base) {
         return Vec::new();
     }
-    if let Some(prefix) = known(base).map(|p| p.prefix(protocol)).filter(|prefix| !prefix.is_empty()) {
-        return vec![prefix.to_owned()];
+    match known(base).map(|p| p.prefix(protocol)).unwrap_or_default() {
+        "" => {}
+        "off" => return Vec::new(),
+        prefix => return vec![prefix.to_owned()],
     }
     let openai = if versioned { "" } else { "/v1" };
     match protocol {

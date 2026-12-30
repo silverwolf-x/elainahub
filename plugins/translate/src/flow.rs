@@ -162,7 +162,7 @@ fn without_empty_pages(args: &str) -> Cow<'_, str> {
 pub struct Flow {
     client: u8,
     upstream: u8,
-    vendor: String,
+    pub(crate) vendor: String,
     /// 上游没说模型名时用它。
     model: String,
     writer: Box<dyn Writer>,

@@ -119,7 +119,13 @@
 
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
-| 官方 Chat Completions 地址 | 百炼、豆包、LongCat、Mistral、NanoGPT、Fireworks、Cerebras、ZenMux、Jina 使用各自的地址前缀及 API 密钥，生成请求走共用 Chat 链路 | 只读过代码 | `channels/*.toml` 中各项的官方文档。Jina 的 Chat 接口当前用于文档 OCR |
+| 官方 Chat Completions 地址 | 百炼、豆包、LongCat、Mistral、NanoGPT、Fireworks、Cerebras、ModelScope、ZenMux、Jina 使用各自的地址前缀及 API 密钥，生成请求走共用 Chat 链路 | 只读过代码 | `channels/*.toml` 中各项的官方文档。Jina 的 Chat 接口当前用于文档 OCR |
+| Bedrock Mantle | 默认地区为 `us-east-1`。用 Bedrock API 密钥走 Chat Completions，预设跳过其余协议的发现。其他地区需要填写自己的完整 Chat 前缀 | 只读过代码 | [Bedrock Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html)、`channels/bedrock.toml`。M53、MT29 的原生调用、签名和 AWS 事件流尚未实现 |
+| Cloudflare Workers AI | 选 `cloudflare` 渠道类型。手填 `endpoints.chat` 为 `https://api.cloudflare.com/client/v4/accounts/<account>/ai/v1`，账号填 Workers AI API token | 只读过代码 | [Workers AI 的兼容端点](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/)。Responses 仅限指定模型且要求非流式 |
+| Vertex AI | 选 `vertex` 渠道类型。手填 `endpoints.chat` 为 `https://aiplatform.googleapis.com/v1/projects/<project>/locations/<location>/endpoints/openapi/`，账号填该项目的访问令牌。保留末尾斜杠，使网关按原样使用前缀 | 只读过代码 | [Vertex 的 Chat Completions 示例](https://docs.cloud.google.com/gemini/platform/models/migrate/openai/examples)。G39、G62、GT40、GT41 的原生 Gemini 路径和自动续期尚未实现 |
+| OpenCode Go | 选 `opencode` 渠道类型，用 Go API 密钥。手填 `endpoints.chat` 为 `https://opencode.ai/inference/go/openai/v1`，或手填 `endpoints.messages` 为 `https://opencode.ai/inference/go/anthropic/v1`。客户端提供会话头并经网关原样透传 | 只读过代码 | [Go 的 API 与会话要求](https://opencode.ai/docs/console/go/)、[接口地址](https://opencode.ai/docs/console/harnesses/#base-urls)。官方入口会转换文本模型协议，CT16 不需要在网关维护型号分派表 |
+| 百炼关闭思考（H4） | 跨协议时，指定关闭且上游模型在可关闭名单中，发送 `enable_thinking: false`。Chat 直通的 CT8 尚未实现 | 只读过代码 | [百炼深度思考](https://www.alibabacloud.com/help/en/model-studio/deep-thinking)、`channels/bailian.toml` |
+| Mistral 兼容字段（H43、H54、H81） | 跨协议请求用 `random_seed`，省略 `stream_options`，丢弃 `user` 并记入字段损失。跨协议回复区分思考块与正文块，工具调用 ID 为字符串 `"null"` 时按缺失处理 | 只读过代码 | [Chat API](https://docs.mistral.ai/api/endpoint/chat)、[思考块](https://docs.mistral.ai/inference/conversations/reasoning)、`chat.rs`。未实现原生思考块的历史回放与完整字段清理 |
 
 ### DeepSeek
 | 功能 | 我们怎么做 | 状态 | 依据 |
