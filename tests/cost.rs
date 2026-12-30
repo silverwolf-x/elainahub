@@ -22,7 +22,7 @@ use elainahub::store::cost::{self, CostState};
 use elainahub::store::parse::{Parsed, parse};
 use elainahub::store::sqlite::{Db, DbError};
 use elainahub::types::{
-    CompactKind, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestSort, RequestState, RequestView, StorageConfig,
+    CompactKind, HeaderSend, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestSort, RequestState, RequestView, StorageConfig,
     Transport, Try, Usage, UsageBy, UsageState,
 };
 use flate2::Compression;
@@ -731,6 +731,27 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
             assert_eq!(bill[0]["state"], "ok");
             assert_eq!(bill[0]["usd"], json!(0.0));
         }
+    }
+
+    for (n, send, state, nano, usd) in [
+        (24, HeaderSend::Http, CostState::Unknown, None, Value::Null),
+        (25, HeaderSend::NotSent, CostState::Ok, Some(0), json!(0.0)),
+    ] {
+        let mut r = record(n, "by-hand", &[], &plugins);
+        r.outcome = outcome::CANCELED;
+        r.status = 0;
+        let attempt = &mut r.tries[0];
+        attempt.status = 0;
+        attempt.ttft_ms = None;
+        attempt.head_send = send;
+        let id = r.req.id;
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, id)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, nano));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        assert_eq!(bill[0]["state"], json!(state));
+        assert_eq!(bill[0]["usd"], usd);
     }
 
     store.close();

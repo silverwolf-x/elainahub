@@ -216,10 +216,6 @@ impl Cost {
         model: &str,
         out: &Out,
     ) -> Result<(), String> {
-        // 补算队列只收已判定要计价的尝试，重建时没有首字和规则。
-        if !view.late() && !elaina_plugin::billed(t.status, t.rule, t.ttft_ms != u32::MAX, t.tokens.state != MISSING) {
-            return Ok(());
-        }
         // 按上游报的档位计价，没报才看请求里写的。
         let tier = [t.tier_reported, t.tier_sent]
             .iter()

@@ -113,6 +113,21 @@ pub struct Parsed {
     pub unread: u32,
 }
 
+impl Parsed {
+    pub(crate) fn billable_tries(&self) -> impl Iterator<Item = (usize, &ParsedTry)> {
+        let priced = matches!(self.operation, operation::GENERATE | operation::COMPACT);
+        let last = self.tries.len().saturating_sub(1);
+        self.tries.iter().enumerate().filter(move |(at, t)| {
+            let not_sent = t.header_trace.as_ref().is_some_and(|trace| {
+                matches!(trace.send, crate::types::HeaderSend::NotSent)
+            });
+            let canceled = self.outcome == outcome::CANCELED && *at == last;
+            priced && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(),
+                t.usage_state != UsageState::Missing, canceled && !not_sent)
+        })
+    }
+}
+
 /// 事件里的一个值。类型对不上就当没写，不连累整个事件。
 struct Lax<T>(Option<T>);
 

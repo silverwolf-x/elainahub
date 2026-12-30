@@ -13,7 +13,7 @@ use elaina_plugin::outcome;
 
 use super::clean::Cleaner;
 use super::query::{result_name, said};
-use super::{HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, request_hour};
+use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, request_hour};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
@@ -754,7 +754,7 @@ fn save(
                 owed::put(tx, p, &key)?;
             }
             let mut billed = false;
-            for attempt in owed::billed(p) {
+            for (_, attempt) in p.billable_tries() {
                 billed = true;
                 input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context), Value::Int(p.time_ms)])?;
             }
@@ -767,17 +767,18 @@ fn save(
         }
     }
     for (plugins, folded) in extra.lost.values() {
-        for (key, hour) in folded {
+        for ((key, folded_cost), hour) in folded {
+            let billed = *folded_cost != FoldedCost::Free;
             let lost = lost_record(key, hour, next_id(), plugins);
-            let done = plugins.record(&lost, tx);
+            let done = plugins.record_folded(&lost, tx, billed);
             errors.extend(done.errors);
             alive()?;
             if done.unbilled {
                 owed::put(tx, &lost, key)?;
             }
             let mut hour = *hour;
-            let cost = cost::settled(tx, lost.id as i64, true, made && plugins.prices_wanted(), false)?;
-            let cost = if cost.nano.is_some() { Cost { state: cost::CostState::Partial, ..cost } } else { cost };
+            let cost = cost::settled(tx, lost.id as i64, billed, made && plugins.prices_wanted(), false)?;
+            let cost = if billed && cost.nano.is_some() { Cost { state: cost::CostState::Partial, ..cost } } else { cost };
             hour.bill(cost);
             cost::count_hour(
                 tx, &cost::Cell::from(key), key.hour, cost.state, i64::try_from(hour.n).unwrap_or(i64::MAX), 0,
@@ -1139,7 +1140,8 @@ impl Writer {
                     self.shared.details_lost.fetch_add(1, Relaxed);
                     self.shared.note(Said::new("error.db.one").with("detail", e.to_string()));
                     let (key, hour) = hour_of(&p);
-                    fold_hour(&mut self.extra.lost, &p.plugins, key, &hour);
+                    let free = p.outcome == outcome::CANCELED && p.billable_tries().next().is_none();
+                    fold_hour(&mut self.extra.lost, &p.plugins, key, &hour, free);
                 }
             }
         }

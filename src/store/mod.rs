@@ -21,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use elaina_plugin::{operation, outcome};
 use hyper::HeaderMap;
 use tokio::sync::broadcast;
 use tokio::task::block_in_place;
@@ -34,7 +35,8 @@ use crate::store::parse::usage_of;
 use crate::store::redact::{HeaderRules, keep_credentials};
 use crate::store::sqlite::{Db, DbError, Tx};
 use crate::types::{
-    Counters, Finding, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
+    Counters, Finding, HeaderSend, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
+    UsageState,
 };
 
 const FILE: &str = "telemetry.db";
@@ -111,12 +113,27 @@ impl Hour {
 }
 
 type Hours = HashMap<HourKey, Hour>;
-type LostHours = HashMap<usize, (Arc<Plugins>, Hours)>;
 
-fn fold_hour(lost: &mut LostHours, plugins: &Arc<Plugins>, key: HourKey, hour: &Hour) {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FoldedCost {
+    Free,
+    Missing,
+    Estimate,
+}
+
+type LostHours = HashMap<usize, (Arc<Plugins>, HashMap<(HourKey, FoldedCost), Hour>)>;
+
+fn fold_hour(lost: &mut LostHours, plugins: &Arc<Plugins>, key: HourKey, hour: &Hour, free: bool) {
+    let cost = if free {
+        FoldedCost::Free
+    } else if hour.usage == Usage::default() {
+        FoldedCost::Missing
+    } else {
+        FoldedCost::Estimate
+    };
     lost.entry(Arc::as_ptr(plugins) as usize)
-        .or_insert_with(|| (plugins.clone(), Hours::new()))
-        .1.entry(key).or_default().add(hour);
+        .or_insert_with(|| (plugins.clone(), HashMap::new()))
+        .1.entry((key, cost)).or_default().add(hour);
 }
 
 pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
@@ -246,7 +263,13 @@ impl Queue {
     fn fold(&mut self, r: &RequestRecord, shared: &Shared) {
         shared.details_lost.fetch_add(1, Relaxed);
         let last = r.tries.last();
-        let (usage, _) = last.map(|t| usage_of(t, r.outcome)).unwrap_or_default();
+        let (usage, state) = last.map(|t| usage_of(t, r.outcome)).unwrap_or_default();
+        let free = r.outcome == outcome::CANCELED && (!matches!(r.req.operation, operation::GENERATE | operation::COMPACT)
+            || !r.tries.iter().rev().enumerate().any(|(at, t)| {
+                let state = if at == 0 { state } else { usage_of(t, outcome::ERROR).1 };
+                elaina_plugin::billed(t.status, t.rule, t.ttft_ms.is_some(), state != UsageState::Missing,
+                    at == 0 && !matches!(t.head_send, HeaderSend::NotSent))
+            }));
         let key = HourKey {
             hour: request_hour(r.req.id as i64),
             channel: last.map_or(0, |t| t.channel_id),
@@ -257,7 +280,7 @@ impl Queue {
             protocol: r.req.protocol,
         };
         let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), usage, ..Hour::default() };
-        fold_hour(&mut self.lost, &r.plugins, key, &one);
+        fold_hour(&mut self.lost, &r.plugins, key, &one, free);
     }
 
     fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {

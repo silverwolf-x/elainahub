@@ -2,7 +2,6 @@
 //! 写线程清理时补算，并在同一个事务更新请求金额和小时分类。
 use std::{collections::HashSet, sync::Arc};
 
-use elaina_plugin::operation;
 use serde::{Deserialize, Serialize};
 
 use super::writer::lost_record;
@@ -43,14 +42,6 @@ struct Owed {
     cell: Cell,
 }
 
-/// 只为可能产生费用的尝试补算。
-pub(super) fn billed(p: &Parsed) -> impl Iterator<Item = &ParsedTry> {
-    let priced = matches!(p.operation, operation::GENERATE | operation::COMPACT);
-    p.tries.iter().filter(move |t| {
-        priced && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing)
-    })
-}
-
 /// 每次要计费的尝试一行；丢了明细的合成一行。O(尝试数)。
 pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError> {
     let mut add = tx.cached("INSERT INTO unbilled (request_id, seq, detail) VALUES (?1,?2,?3)")?;
@@ -80,7 +71,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
             cell,
         });
     }
-    billed(p).try_for_each(|t| {
+    p.billable_tries().try_for_each(|(_, t)| {
         add(&Owed {
             time_ms: p.time_ms,
             seq: t.seq,

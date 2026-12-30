@@ -93,7 +93,7 @@
 | 用量 | 输入、输出、缓存读写、思考 Token 互转 | 只读过代码 | 各协议的 usage_of、write_usage |
 | 完整回复的分类用量 | Chat 与 Gemini 保留目标能表示的输入和输出文本、图片、音频分类。缺省分类省略，显式 0 保留，已知分类和超过原厂总量时拒绝。Chat 输出图片、Gemini 的缓存与工具提示词细分，以及目标为 Responses 或 Messages 的多模态分类记有损。 | 源码核对 | [Chat 细分字段](https://github.com/openai/openai-python/blob/main/src/openai/types/completion_usage.py)、[Gemini UsageMetadata](https://ai.google.dev/api/generate-content#UsageMetadata) |
 | 费用统计 | Chat、Messages、Responses、Gemini 分开保留流式累计用量和停止原因，重复快照不累加。Gemini 两者任一先到都能确认完整用量 | 已实测（假上游） | #148、#158，src/forward/tap.rs Watch::see、src/store/parse.rs Found::merge、plugins/cost/src/lib.rs record。四协议直通均记为输入 1000、输出 50，未测真实扣费 |
-| 尝试计费 | 确认未发送或上游明确拒绝且无内容、无用量时免计。发出后未收到响应或收到 2xx 后中断，缺用量时费用未知。文本生成见过内容但最终用量全零时视为缺失。Responses 的完整结束事件覆盖临时用量，空或无法识别的最终用量记为缺失。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算 | 只读过代码 | sdk/src/lib.rs billed、store/parse.rs、forward/relay.rs Log::observe、forward/proxy.rs judge。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |
+| 尝试计费 | 确认未发送或上游明确拒绝且无内容、无用量时免计。选路排队时尚未发起的尝试不计费。WebSocket 握手后开始写入本轮请求时才可能计费。响应头前取消时，已发出或发送状态不明且缺用量，费用记为未知。收到 2xx 后中断且缺用量也记为未知。文本生成见过内容且最终用量全零时视为缺失。Responses 的完整结束事件覆盖临时用量，空或无法识别的最终用量记为缺失。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算 | 只读过代码 | sdk/src/lib.rs billed、store/parse.rs billable_tries、store/cost.rs recover_history、forward/relay.rs Log::observe、forward/proxy.rs socket 和 response。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |
 
 ## 4. 流式
 

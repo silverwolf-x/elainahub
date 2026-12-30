@@ -1,6 +1,7 @@
 //! 花费。钱由 `cost` 插件算好，每次尝试一行，存在它自己的表里。写线程在同一个事务里把它加进请求那一行和小时汇总，
 //! 列表、合计、排序和看板只读那两处。只有账单的算式还读插件的表。
 //! `unbilled` 记录尚未完成的计价。请求分类和小时统计随金额在同一个事务更新。
+use elaina_plugin::outcome;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value as Json, json};
 
@@ -8,7 +9,7 @@ use super::{HourKey, request_hour, writer::state_code};
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::UsageState;
+use crate::types::{HeaderSend, UsageState};
 
 pub(super) const NANO: f64 = 1e9;
 /// `ft_cost` 的 `state`，含义见 `cost` 的清单。
@@ -19,6 +20,12 @@ const CACHE_GUESSED: i64 = 4;
 const CAPPED: i64 = 5;
 /// 插件会计价的操作：生成和压缩。别的不花钱。
 const PRICED: &str = "r.operation IN (0, 2)";
+const HEAD_TRACE: &str =
+    "LEFT JOIN header_trace h ON a.seq BETWEEN 1 AND 255 AND h.key = ((a.request_id << 8) | a.seq)";
+
+fn confirmed_unsent(row: &Stmt<'_>, at: i32) -> bool {
+    !row.is_null(at) && row.int(at) == HeaderSend::NotSent as i64
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -202,32 +209,55 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
     db.transaction(|tx| {
         let sql = "SELECT r.id, r.cost_nano, r.cost_state, r.operation IN (0, 2),
              r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'),
-             coalesce((SELECT attempts FROM request_info WHERE id = r.id), 0) > 1
+             coalesce((SELECT attempts FROM request_info WHERE id = r.id), 0) > 1, r.outcome
              FROM request r WHERE r.id > ?1 AND r.id <= ?2 AND NOT EXISTS
                (SELECT 1 FROM request_cost c WHERE c.request_id = r.id)
              ORDER BY r.id LIMIT ?3";
         let rows = tx.rows(sql, &[Value::Int(from), Value::Int(stop), Value::Int(CHUNK as i64)], |r| {
             (r.int(0), (!r.is_null(1)).then(|| r.int(1)), CostState::from_code(r.int(2)), r.int(3) != 0,
                 Cell { channel: r.int(4) as u32, account: r.int(5) as u32, model: r.text(6), key: r.text(7),
-                    protocol: r.int(8) as u8, own: r.int(9) != 0 }, r.int(10) != 0)
+                    protocol: r.int(8) as u8, own: r.int(9) != 0 }, r.int(10) != 0, r.int(11) as u8)
         })?;
         let made = made(tx)?;
-        let mut attempts = tx.cached("SELECT status, rule, ttft_ms, usage_state FROM attempt WHERE request_id = ?1")?;
-        for (id, nano, old, chargeable, cell, multiple) in &rows {
+        let mut attempts = tx.cached(&format!(
+            "SELECT a.seq, a.status, a.rule, a.ttft_ms, a.usage_state, h.send FROM attempt a
+             {HEAD_TRACE} WHERE a.request_id = ?1 ORDER BY a.seq DESC"
+        ))?;
+        for (id, nano, old, chargeable, cell, multiple, result) in &rows {
             let mut billed = false;
+            let mut missing_cancel = None;
             if *chargeable {
                 attempts.bind_all(&[Value::Int(*id)])?;
+                let mut canceled = *result == outcome::CANCELED;
                 while attempts.step()? {
-                    if elaina_plugin::billed(attempts.int(0) as u16, attempts.int(1) as u8, !attempts.is_null(2),
-                        attempts.int(3) != state_code(UsageState::Missing))
-                    {
+                    let status = attempts.int(1) as u16;
+                    let rule = attempts.int(2) as u8;
+                    let has_usage = attempts.int(4) != state_code(UsageState::Missing);
+                    let sent_cancel = canceled && !confirmed_unsent(&attempts, 5);
+                    if elaina_plugin::billed(status, rule, !attempts.is_null(3), has_usage, sent_cancel) {
                         billed = true;
+                        if sent_cancel && status == 0 && rule == 0 && !has_usage {
+                            missing_cancel = Some(attempts.int(0));
+                        }
                         break;
                     }
+                    canceled = false;
                 }
                 attempts.reset();
             }
             let observed = settled(tx, *id, billed, made, *multiple)?;
+            if let Some(seq) = missing_cancel {
+                // 无用量时不会查长上下文价。已选中的尝试也供账单和重算使用。
+                tx.cached("INSERT OR IGNORE INTO attempt_cost_input VALUES (?1, ?2, 0, ?3)")?
+                    .run(&[Value::Int(*id), Value::Int(seq), Value::Int(*id >> 10)])?;
+                if *old != CostState::Off {
+                    let state = if *multiple { CostState::Partial } else { CostState::Unknown };
+                    let before = Cost { nano: *nano, ..Cost::default() };
+                    let now = Cost { state, nano: nano.filter(|&n| n != 0), ..observed };
+                    replace(tx, *id, cell, request_hour(*id), 1, 1, before, now)?;
+                    continue;
+                }
+            }
             let state = match (nano, observed.state) {
                 (Some(_), state) if *nano == observed.nano => state,
                 (None, CostState::Partial) if observed.nano.is_none() => CostState::Partial,
@@ -399,10 +429,12 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
            a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
            EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
            a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
-           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state
+           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state, i.seq, h.send
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
          LEFT JOIN request_cost rc ON rc.request_id = a.request_id
+         LEFT JOIN attempt_cost_input i ON i.request_id = a.request_id AND i.seq = a.seq
+         {HEAD_TRACE}
          LEFT JOIN ft_cost_price p ON p.id = c.price_id WHERE a.request_id = ?1 ORDER BY a.seq"
     );
     let id = Value::Int(i64::try_from(id).unwrap_or(i64::MAX));
@@ -416,28 +448,34 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         let mut one = json!({ "seq": r.int(0), "state": CostState::Off, "usd": null, "source": r.text(5),
             "note": [], "lines": [] });
         if r.is_null(2) {
+            let status = r.int(13) as u16;
+            let rule = r.int(14) as u8;
+            let has_usage = r.int(16) != state_code(UsageState::Missing);
+            // 分类落盘后，计价输入的存在性不受请求头留存期限影响。
+            let sent = if r.is_null(19) { !confirmed_unsent(r, 21) } else { !r.is_null(20) };
+            let sent_cancel = r.int(17) == i64::from(outcome::CANCELED) && r.int(18) != 0 && sent;
             if r.int(12) != 0 {
                 one["state"] = json!(CostState::Pending);
                 one["pending"] = true.into();
                 one["note"] = json!([Said::new(owed)]);
-            } else if r.int(1) == 0 || !elaina_plugin::billed(
-                r.int(13) as u16,
-                r.int(14) as u8,
-                !r.is_null(15),
-                r.int(16) != state_code(UsageState::Missing),
-            ) {
+            } else if r.int(1) == 0 || !elaina_plugin::billed(status, rule, !r.is_null(15), has_usage, sent_cancel) {
                 one["state"] = json!(CostState::Ok);
                 one["usd"] = 0.0.into();
                 one["note"] = json!([Said::new("bill.free")]);
             } else if r.is_null(19) || r.int(19) != CostState::Off as i64 {
-                one["state"] = json!(CostState::Unclassified);
+                let state = if sent_cancel && status == 0 && rule == 0 && !has_usage {
+                    CostState::Unknown
+                } else {
+                    CostState::Unclassified
+                };
+                one["state"] = json!(state);
             }
             return Ok(one);
         }
         one["state"] = json!(state_of(r.int(4)));
         let mut note = Vec::new();
         if r.int(16) != state_code(UsageState::Complete)
-            && r.int(17) == i64::from(elaina_plugin::outcome::INCOMPLETE)
+            && r.int(17) == i64::from(outcome::INCOMPLETE)
             && r.int(18) != 0
         {
             note.push(Said::new("upstream.incomplete"));

@@ -380,10 +380,10 @@ pub mod uncertain {
     pub const UNDECODABLE: u8 = 60;
 }
 
-/// 生成或压缩是否可能已经产生费用。HTTP 成功后仍可能在流内被明确拒绝。
-pub fn billed(status: u16, rule: u8, has_content: bool, has_usage: bool) -> bool {
+/// 生成或压缩是否可能已经产生费用。确认未发送的取消不属于 `canceled_after_send`。
+pub fn billed(status: u16, rule: u8, has_content: bool, has_usage: bool, canceled_after_send: bool) -> bool {
     let success = (200..300).contains(&status);
-    has_usage || has_content || rule == 0 && success
+    has_usage || has_content || rule == 0 && (success || status == 0 && canceled_after_send)
         || (status == 0 || success) && matches!(rule, uncertain::FIRST_EVENT | uncertain::PREAMBLE
             | uncertain::COMMITTED | uncertain::TIMEOUT | uncertain::UNDECODABLE)
 }
@@ -445,6 +445,7 @@ pub struct RecordView<'a> {
     pub account: u32,
     pub tokens: Tokens,
     pub response_headers: Headers<'a>,
+    /// 发给费用插件时只含可能产生费用的尝试。
     pub tries: List<'a, TryView<'a>>,
     /// 只在提交前失败、且清单写了 `needs = ["body"]` 时有值。已脱敏。
     pub request_body: Str<'a>,
