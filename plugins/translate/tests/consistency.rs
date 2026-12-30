@@ -1177,9 +1177,17 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
     let error = kit.open((RESPONSES, CHAT), "m", false, &body.to_string()).err();
     same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
-    let body = json!({"input": "hi", "tools": [{"type": "web_search"}], "max_tool_calls": 2});
-    let error = kit.open((RESPONSES, CHAT), "m", false, &body.to_string()).err();
-    same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
+    // 可选的搜索搜不了就去掉，告诉模型，请求照发。必须搜索的才报错。
+    let mut only = json!({"input": "hi", "tools": [{"type": "web_search"}], "max_tool_calls": 2});
+    for upstream in [CHAT, MESSAGES, GEMINI] {
+        only["tool_choice"] = json!("auto");
+        let turn = kit.open((RESPONSES, upstream), "m", false, &only.to_string())?;
+        let left = ["tools", "tool_choice", "toolConfig", "max_tool_calls"].map(|k| turn.sent.get(k).is_some());
+        same!(left, [false; 4]);
+        holds!(turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
+        only["tool_choice"] = json!("required");
+        holds!(kit.open((RESPONSES, upstream), "m", false, &only.to_string()).is_err(), "{upstream}");
+    }
     let body = json!({"messages": [{"role": "user", "content": "hi"}],
         "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": "2"}]});
     let error = kit.open((MESSAGES, RESPONSES), "m", false, &body.to_string()).err();
@@ -1191,35 +1199,48 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     });
     let mut enabled = Kit::new(&json!({"hosted_tools": "drop", "claude_search": true}));
     let target = (RESPONSES, MESSAGES);
-    enabled.about.can = 1 << 10;
-    same!(enabled.open(target, "m", false, &mixed.to_string()).err(),
-        Some(elaina_plugin::said!("search_unknown").to_string()));
-    enabled.about.can = 0;
     let support = json!({"web_search": {"supported": true, "source": "config", "max_uses": true}});
-    enabled.quirks = support.clone();
+    let mut unpaid = Kit::new(&json!({"hosted_tools": "drop"}));
+    unpaid.quirks = support.clone();
+    let mut denied = Kit::new(&json!({"claude_search": true}));
+    denied.quirks = json!({"web_search": {"supported": false, "source": "models", "max_uses": true}});
+    // 能力未知、没有许可、明确不支持，都只去掉搜索。
+    for one in [&enabled, &unpaid, &denied] {
+        let turn = one.open(target, "m", false, &mixed.to_string())?;
+        same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+        same!(turn.sent["tools"][0]["name"], json!("run"));
+        same!(turn.sent["tool_choice"]["type"], json!("auto"));
+        same!(turn.losses, ["tools[].web_search"]);
+        same!(turn.flags & NO_REPLAY, 0);
+    }
+    enabled.about.can = 1 << 10;
+    same!(enabled.open(target, "m", false, &mixed.to_string())?.sent["tools"][1]["type"], json!("web_search_20250305"));
+    enabled.about.can = 0;
+    enabled.quirks = support;
     let turn = enabled.open(target, "m", false, &mixed.to_string())?;
     same!(turn.sent["tools"][0]["name"], json!("run"));
     same!(turn.sent["tools"][1], json!({"type": "web_search_20250305", "name": "web_search"}));
     same!(turn.sent["tool_choice"]["type"], json!("auto"));
     same!(turn.losses, Vec::<String>::new());
     same!(turn.flags & NO_REPLAY, NO_REPLAY);
-    let mut unpaid = Kit::new(&json!({"hosted_tools": "drop"}));
-    unpaid.quirks = support;
-    same!(unpaid.open(target, "m", false, &mixed.to_string()).err(),
-        Some(elaina_plugin::said!("search_payment", setting = "claude_search").to_string()));
     let direct = unpaid.open((RESPONSES, RESPONSES), "m", false, &mixed.to_string())?;
     same!(direct.sent["tools"], mixed["tools"]);
     same!(direct.flags & NO_REPLAY, 0);
-    let mut denied = Kit::new(&json!({"claude_search": true}));
-    denied.quirks = json!({"web_search": {"supported": false, "source": "models", "max_uses": true}});
-    same!(denied.open(target, "m", false, &mixed.to_string()).err(),
-        Some(elaina_plugin::said!("search_denied", source = "models").to_string()));
 
     mixed["tool_choice"] = json!({"type": "web_search"});
-    let turn = enabled.open(target, "m", false, &mixed.to_string())?;
-    same!(turn.sent["tool_choice"], json!({"type": "tool", "name": "web_search"}));
+    same!(unpaid.open(target, "m", false, &mixed.to_string()).err(),
+        Some(elaina_plugin::said!("search_off_messages").to_string()));
+    same!(denied.open(target, "m", false, &mixed.to_string()).err(),
+        Some(elaina_plugin::said!("search_denied", source = "models").to_string()));
+    // 许可开了、能力未知，必须搜索的照发，次数上限也带上。
+    denied.quirks = json!({});
     mixed["max_tool_calls"] = json!(2);
-    same!(enabled.open(target, "m", false, &mixed.to_string())?.sent["tools"][1]["max_uses"], json!(2));
+    for one in [&enabled, &denied] {
+        let turn = one.open(target, "m", false, &mixed.to_string())?;
+        same!(turn.sent["tool_choice"], json!({"type": "tool", "name": "web_search"}));
+        same!(turn.sent["tools"][1]["max_uses"], json!(2));
+        same!(turn.flags & NO_REPLAY, NO_REPLAY);
+    }
     mixed.as_object_mut().expect("object").remove("max_tool_calls");
     mixed["tools"][1]["external_web_access"] = json!(false);
     same!(enabled.open(target, "m", false, &mixed.to_string()).err(),
