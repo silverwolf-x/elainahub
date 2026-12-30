@@ -34,22 +34,24 @@ const countWidth = () => (sites().length ? Math.max(span().accounts, span().rece
 /** 一段占第几到第几位。 */
 const range = (seg: Seg) => (seg.list.length > 1 ? `${seg.from + 1}–${seg.from + seg.list.length}` : seg.list.length ? String(seg.from + 1) : "");
 const numberWidth = computed(() => Math.max(20, ...segs().map((seg) => Math.ceil(textWidth(range(seg)) * 0.86) + 2)));
-/** 名称列至少留这么宽，再窄就认不出是哪个渠道。前面 24 是展开的箭头。 */
-const NAME = 194;
+const allWindows = computed(() => windowsOf(channels().flatMap((one) => one.accounts)), { equals: (a, b) => a.join() === b.join() });
+/** 额度单格至少放得下窗口名、用量条、百分比。 */
+const QUOTA = 104;
 /** 表格的宽（页面减去边框 2 和行两头 32）先给名称列、接口和别的列，剩下多少。 */
 const spare = computed(() => {
   const { money, today, recent, space } = span();
-  const others = [16, 16, numberWidth(), NAME, FACES_WIDTH, countWidth(), money, today, recent, TOOLS].filter(Boolean);
+  const name = allWindows().length ? 146 : 194;
+  const others = [16, 16, numberWidth(), name, FACES_WIDTH, countWidth(), money, today, recent, TOOLS].filter(Boolean);
   return pageWidth() - 34 - others.reduce((sum, one) => sum + one + space, -space);
 });
-/** 没有额度列也放不下，就改画卡片。 */
-const stacked = () => cards() || spare() < 0;
-/** 全部渠道里出现过的额度窗口：剩下的宽够几列放几列，最多三列，其余在详情里看。 */
+/** 表格放不下固定列就画卡片。账号的所有周期始终放在同一格里。 */
+const stacked = () => cards() || spare() < (allWindows().length ? QUOTA + span().space : 0);
+/** 渠道汇总给前两个周期留空间，宽度够时再并列第三个。 */
 const labels = computed(() => {
   const { gauge, gap, space } = span();
-  return windowsOf(channels().flatMap((one) => one.accounts)).slice(0, Math.max(0, Math.min(3, Math.floor((spare() - space + gap) / (gauge + gap)))));
-}, { equals: (a, b) => a.join() === b.join() });
-const gauges = () => labels().length * (span().gauge + span().gap) - span().gap;
+  return allWindows().slice(0, spare() - space >= 3 * gauge + 2 * gap ? 3 : 2);
+});
+const quotaCell = computed(() => share(Math.min(spare() - span().space, Math.max(QUOTA, labels().length * (span().gauge + span().gap) - span().gap))));
 
 /** 在站点自己的页里：只有它的分组，不用缩进，列表的筛选也管不到。 */
 const Inside = context(false);
@@ -303,15 +305,23 @@ function Movable(props: { row: string; name: string; label: string; open?: boole
   );
 }
 /** 宽屏的一行，每种行共用这一套列。 */
-function Cells(props: { class: string; lead: JSX.Element; n: string; dim?: boolean; name: JSX.Element; api: JSX.Element; count: JSX.Element; accounts: Account[]; money: JSX.Element; today: JSX.Element; recent: JSX.Element; tools: JSX.Element }) {
+function Cells(props: { class: string; lead: JSX.Element; n: string; dim?: boolean; name: JSX.Element; api: JSX.Element; count: JSX.Element; accounts?: Account[]; account?: Account; money: JSX.Element; today: JSX.Element; recent: JSX.Element; tools: JSX.Element }) {
   return (
     <View class={`${ROW} ${props.class}`} style={{ gap: span().space }}>
       {props.lead}
       <Text class="text-right text-xs tabular-nums text-muted-foreground" style={{ width: numberWidth() }}>{props.n}</Text>
-      <View class={`flex-row items-center gap-2 ${props.dim ? DIM : ""}`} style={nameCell()}>{props.name}</View>
+      <View class={`flex-row items-center gap-2 ${props.account ? "self-stretch" : ""} ${props.dim ? DIM : ""}`} style={nameCell()}>{props.name}</View>
       <View style={share(FACES_WIDTH, 0)}>{props.api}</View>
       <View style={share(countWidth())}>{props.count}</View>
-      <If when={labels().length}><View class="flex-row" style={{ ...share(gauges(), 0), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <View style={share(span().gauge, 0)}><Gauge accounts={props.accounts} label={label()} /></View>}</Each></View></If>
+      <If when={allWindows().length}>
+        <View style={quotaCell()}>
+          <If when={props.account} else={
+            <View class="flex-row items-end" style={{ gap: span().gap }}>
+              <Each of={labels()} key={(label) => label}>{(label) => <View class="min-w-0 flex-1"><Gauge accounts={props.accounts ?? []} label={label()} named /></View>}</Each>
+            </View>
+          }>{(account) => <Windows account={account()} compact />}</If>
+        </View>
+      </If>
       <View class="items-end" style={share(span().money)}>{props.money}</View>
       <View style={share(span().today)}>{props.today}</View>
       <If when={span().recent}><View class="items-end" style={share(span().recent)}>{props.recent}</View></If>
@@ -534,20 +544,18 @@ function AccountRow(props: { id: number }) {
   const rail = () => windowSize().width >= 360;
   const name = () => (
     <View class={`min-w-0 flex-1 flex-row items-center gap-1.5 ${one().enabled ? "" : DIM}`}>
-      <Jump label={see()} query={{ account: String(props.id) }}><Label text={T.accountName(one())} tip={see()} /></Jump><PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} /><AccountGuard account={props.id} />
-      <If when={!stacked() && one().plan}><Pill text={one().plan} /></If>
+      <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5">
+        <Jump label={see()} query={{ account: String(props.id) }} class="max-w-full"><Label wrap text={T.accountName(one())} tip={see()} /></Jump>
+        <If when={!stacked() && one().plan}><Pill text={one().plan} /></If>
+      </View>
+      <PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} /><AccountGuard account={props.id} />
     </View>
   );
   return (
     <If when={stacked()} else={
-      <View class="bg-background">
-        <Cells class="h-11 bg-background" lead={<><View class="w-4" /><View class="w-4" /></>} n="" name={<><Rail /><View class="min-w-0 flex-1 flex-row pl-8">{name()}</View></>}
-          api={<StateMini account={one()} />} count={<View class="items-start"><Mini icon="priority" text={String(one().priority)} tip={t("channels.priority_help")} /></View>} accounts={[one()]}
-          money={<Left accounts={[one()]} />} today={spentOn(found().channel.id, props.id)} recent={<Recent list={one().recent} query={{ account: String(props.id) }} />} tools={act()} />
-        <If when={one().windows.some((window) => !labels().includes(window.label))}>
-          <View class="max-w-80 py-1 pl-22 pr-3"><Windows account={one()} except={labels()} /></View>
-        </If>
-      </View>
+      <Cells class="min-h-11 bg-background py-1.5" lead={<><View class="w-4" /><View class="w-4" /></>} n="" name={<><View class="w-4 shrink-0 items-center self-stretch"><View class="w-px flex-1 bg-border" /></View>{name()}</>}
+        api={<StateMini account={one()} />} count={<View class="items-start"><Mini icon="priority" text={String(one().priority)} tip={t("channels.priority_help")} /></View>} account={one()}
+        money={<Left accounts={[one()]} />} today={spentOn(found().channel.id, props.id)} recent={<Recent list={one().recent} query={{ account: String(props.id) }} />} tools={act()} />
     }>
       <View class={`relative border-b border-line bg-background py-2 pr-3 ${rail() ? "pl-22" : "pl-3"}`}>
         <If when={rail()}><CardRail /></If>
@@ -578,7 +586,7 @@ function Head(props: { ids: number[] }) {
         <View class={inside ? "pl-6.5" : "pl-12.5"} style={nameCell()}>{word(t(inside ? "channels.site_group" : "common.channel"))}</View>
         <View style={share(FACES_WIDTH, 0)}>{word(t("common.api"))}</View>
         <View style={share(countWidth())}>{word(t(inside ? "common.status" : sites().length ? "channels.groups_or_accounts" : "channels.accounts"))}</View>
-        <If when={labels().length}><View class="flex-row" style={{ ...share(gauges(), 0), gap: span().gap }}><Each of={labels()} key={(label) => label}>{(label) => <Text class="truncate text-right text-xs text-muted-foreground" tooltip={tip(usedWindowName(label()))} style={share(span().gauge, 0)}>{usedWindowName(label())}</Text>}</Each></View></If>
+        <If when={allWindows().length}><View style={quotaCell()}>{word(t("channels.quota_used"))}</View></If>
         <View class="items-end" style={share(span().money)}><If when={!inside || props.ids.some((id) => sharingSite(id) === undefined)}>{word(t("common.balance"))}</If></View>
         <View class="items-end" style={share(span().today)}>{word(t("common.today"))}</View>
         <If when={span().recent}><View class="items-end" style={share(span().recent)}><If when={!inside}>{word(t("channels.recent_short"))}</If></View></If>

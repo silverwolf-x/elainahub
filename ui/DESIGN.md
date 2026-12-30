@@ -33,7 +33,7 @@
 
 Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、Pills、Protocols、FacePill、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Area、Spark、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
-- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算（160 到 320），多分一份，放不下时也只有它缩；渠道列表先给它留 170，额度窗口按剩下的宽放零到三列，一列不放也不够就改画卡片。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
+- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算，多分一份，放不下时也只有它缩。渠道列表预留一格「额度已用」，整张表放不下就改画卡片。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
 - 表格只有两种对齐：文字靠左，数字靠右，没有居中。列名、两行字、药丸和“–”贴同一条边，只由 DataTable 的 align 管，页面里不写缩进和外伸。
 - 数字列给 amount，右边缘自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表外面给高度：表头 36 加行数乘行高；窄屏是卡片，按卡片高算。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
@@ -94,7 +94,7 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 | 柱和分段条变长变短 | 直接到位，NSH 的宽高没有过渡 |
 | 翻页 | 旧的行留着，取到了直接换并回到最上面，底栏转圈 |
 
-- 额度都写「已用」。渠道行按窗口叠放最多四个账号的细条，已用最多的在上，超出显示 +n，悬停列全。单账号显示数字和一根条。详情顶部最多并排比较四个账号，窄屏换行，其余从「查看全部」打开可滚动的对话框。账号表和抽屉沿用同一根条。
+- 额度都写「已用」。渠道行标明周期，每个周期叠放最多四个账号的细条，已用最多的在上，超出显示 +n，悬停列全。展开的账号行在同一格逐行显示周期、用量条和百分比，重置时间可悬停查看。账号名优先，套餐标签随宽度换行。卡片有足够宽度时，账号名前的竖线与渠道展开箭头对齐。详情顶部最多并排比较四个账号，窄屏换行，其余从「查看全部」打开可滚动的对话框。账号表和抽屉沿用同一根条。
 - 额度条按账号着色，80% 起黄、90% 起红，不可用时灰。填充沿用 GROW 动画，竖线随匀速位置直接更新，提示沿用 100 毫秒淡入。
 
 ## 仪表盘

@@ -377,7 +377,7 @@ export const lowOf = (channel: Channel) => {
     || channel.accounts.some((account) => quotaAvailable(account) && account.windows.some((window) => usedOf(window, now) >= WARNING));
 };
 
-export function Gauge(props: { accounts: Account[]; label: string }) {
+export function Gauge(props: { accounts: Account[]; label: string; named?: boolean }) {
   const readings = computed(() => {
     const now = quotaClock();
     return props.accounts.flatMap((account) => {
@@ -402,7 +402,8 @@ export function Gauge(props: { accounts: Account[]; label: string }) {
   });
   return (
     <If when={readings().length}>
-      <View class="h-7.5 justify-center" tooltip={tip(hint())} accessibilityLabel={hint()}>
+      <View class={props.named ? "min-h-7.5 justify-center" : "h-7.5 justify-center"} tooltip={tip(hint())} accessibilityLabel={hint()}>
+        <If when={props.named}><Label size="xs" tone="muted" text={windowName(props.label)} /></If>
         <If when={props.accounts.length === 1} else={
           <View class="flex-row items-center gap-1">
             <View class="min-w-0 flex-1 gap-0.5">
@@ -419,24 +420,21 @@ export function Gauge(props: { accounts: Account[]; label: string }) {
   );
 }
 
-export function Windows(props: { account: Account; except?: string[]; resetTime?: boolean; stacked?: boolean }) {
-  const list = computed(() => {
-    const all = accountQuota(props.account);
-    return props.except ? all.filter((one) => !props.except?.includes(one.label)) : all;
-  });
+export function Windows(props: { account: Account; compact?: boolean; resetTime?: boolean; stacked?: boolean }) {
+  const list = computed(() => accountQuota(props.account));
   return (
     <View class="w-full">
       <Each of={list()} key={(one) => one.label}>
         {(one) => (
           <View tooltip={tip(quotaTip(one()))} accessibilityLabel={quotaTip(one())} class={props.stacked ? "gap-0.5 py-0.5" : "h-4.5 flex-row items-center gap-1.5"}>
-            <View class={props.stacked ? "flex-row justify-between gap-1.5" : "w-14 shrink-0"}><Label size="xs" tone={one().tone === "muted" ? "faint" : "muted"} text={windowName(one().label)} />
+            <View class={props.stacked ? "flex-row justify-between gap-1.5" : props.compact ? "w-7 shrink-0" : "w-14 shrink-0"}><Label size="xs" tone={one().tone === "muted" ? "faint" : "muted"} text={windowName(one().label)} />
               <If when={props.stacked}><Label size="xs" tone="muted" text={one().left ? resetTime(one().reset) : "–"} /></If>
             </View>
             <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
               <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={one().tone} even={one().even} /></View>
               <Text class={`min-w-9 shrink-0 text-right text-xs font-semibold tabular-nums ${TEXT[one().tone]}`}>{quotaPercent(one().used)}</Text>
             </View>
-            <If when={!props.stacked}><Text class={`${props.resetTime ? "min-w-21" : "w-6.5"} shrink-0 text-right text-xs tabular-nums text-muted-foreground`}>{one().left ? (props.resetTime ? resetTime(one().reset) : T.brief(one().left)) : "–"}</Text></If>
+            <If when={!props.stacked && !props.compact}><Text class={`${props.resetTime ? "min-w-21" : "w-6.5"} shrink-0 text-right text-xs tabular-nums text-muted-foreground`}>{one().left ? (props.resetTime ? resetTime(one().reset) : T.brief(one().left)) : "–"}</Text></If>
           </View>
         )}
       </Each>
