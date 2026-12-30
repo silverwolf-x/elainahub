@@ -749,9 +749,10 @@ fn failover_stream_usage_and_restart() {
                     length = Some(value.trim().parse::<usize>().expect("content length"));
                 }
             }
-            if request.starts_with("HEAD ") {
+            // 预热和查余额什么时候来不一定，都不算这里要测的请求。
+            if !request.starts_with("POST ") {
                 socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
-                    .await.expect("reply to warmup");
+                    .await.expect("reply to warmup or usage");
                 continue;
             }
             let name = cases.next().expect("response case");
