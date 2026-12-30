@@ -433,6 +433,10 @@ fn part(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8]) -> io::Result
 }
 
 fn pack(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8], masked: bool) -> io::Result<()> {
+    let mut mask = [0; 4];
+    if masked {
+        rand::fill(&mut mask).map_err(|_| io::Error::other("random"))?;
+    }
     let flag = u8::from(masked) << 7;
     out.put_u8(u8::from(fin) << 7 | opcode);
     match payload.len() {
@@ -447,8 +451,6 @@ fn pack(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8], masked: bool)
         }
     }
     if masked {
-        let mut mask = [0; 4];
-        rand::fill(&mut mask).map_err(|_| io::Error::other("random"))?;
         out.put_slice(&mask);
         out.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
     } else {

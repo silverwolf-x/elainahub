@@ -31,6 +31,28 @@
 - [Gemini Interactions](https://ai.google.dev/api/interactions) 的资源与事件按官方字段处理，对照 [AxonHub](https://github.com/looplj/axonhub/blob/a3a36e4/internal/server/routes.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。
 - 视频沿用 [OpenAI 视频接口](https://developers.openai.com/api/docs/guides/video-generation) 的资源路径。任务生命周期对照 [new-api](https://github.com/QuantumNous/new-api/blob/06d1b71/router/video-router.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。OpenAI 自有 Videos API 于 2026-09-24 停服，当前用途是接兼容上游。[OpenAI 停服记录](https://developers.openai.com/api/docs/deprecations#2026-03-24-sora-2-video-generation-models-and-videos-api)
 
+### 单次请求接口
+
+这些接口沿用鉴权、模型选路、账号名额和费用记录。它们使用 Chat 渠道的 API 密钥和对应的原生端点。只有登录账号时按无兼容候选处理。
+
+| 接口 | 转发约定 | 状态 |
+|---|---|---|
+| `/v1/completions` | 保留 `prompt`、`suffix`、流事件和用量。流的内容从 `choices[].text` 识别 | 源码核对 |
+| `/v1/moderations` | 保留输入和输出数组顺序。缺省模型为 `omni-moderation-latest`。不计 Token 费用 | 源码核对 |
+| `/v1/rerank`、`/jina/v1/rerank` | 共用选路，保留文档和结果下标 | 源码核对 |
+| `/ai-sdk`、`/v1/ai-sdk` | 转换插件将 UI 消息发给 Chat API 密钥渠道，并返回 [AI SDK UI Message Stream v1](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)。请求体须提供 `model`。启用丢失记录时，记录转换省略的 `source-url`、`source-document`、`data-*` 部件。收到有效的 Chat `[DONE]`，或正常读完且已收到停止原因，都可以收尾。提前断流及错误只返回 `error` 事件。上游错误原因经凭据遮罩后放入 `errorText`，缺少原因时使用固定文案。`strict` 和 logprobs 的完整回复校验用于四协议转换 | 源码核对 |
+| `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code`。成功按次计费，失败免费。单价取费用插件的 `alpha_search_prices`，缺价记未定价 | 源码核对 |
+| `/v1/decisions` | 要求 `input` 和非空 `questions` 数组，拒绝 `stream: true` | 源码核对 |
+| `/v1/systemone`、`/typesafe/v1/systemone` | JSON 请求使用 `state` 和非空 `questions` 对象。可在请求体或 URL 查询参数中指定模型，两处同时指定时须一致。保留答案的键 | 源码核对 |
+| `/v1/audio/speech` | 按块读写音频，保留内容类型。SSE 识别 `speech.audio.done` | 源码核对 |
+| `/v1/images/edits` | 保留图片和蒙版的原始字节，识别 `image_edit.completed`。带 `previous_request_id` 的续接拒绝 | 源码核对 |
+| `/v1/audio/transcriptions`、`/v1/audio/translations` | 按内容类型返回 JSON、纯文本、字幕或原生 SSE。转写 SSE 识别 `transcript.text.done` | 源码核对 |
+
+multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB 文件块读写临时文件，收完正文并检查单一 `model` 后才发给上游。临时磁盘空间为 O(上传字节)，容量限制沿用 `max_body_mb` 和 `max_total_body_mb`。本地文件读写失败返回 HTTP 507。
+
+原生 JSON 接口和 AI SDK 共用 Codex 正文元数据过滤。multipart 请求应用同一套出站头过滤，正文继续按块读取。
+`Api::of` 识别的请求级接口跳过引用扫描、解析和登记。唯一引用归属与普通选路共用原生接口和厂商的候选过滤条件。
+
 ## 2. 请求怎么转
 
 | 功能 | 我们怎么做 | 状态 | 依据 |
@@ -123,7 +145,7 @@
 | Gemini 缓存引用 | 识别 `cachedContent` 和 `cached_content`。没有有效绑定时，仅有一个符合请求条件的原生 Gemini 账号才原样交给它判断。冷却账号仍计入。无法确定归属时回 400 | 源码核对 | G12。当前基线没有创建 Gemini 缓存的入口 |
 | Realtime 双向连接 | 校验上游握手后升级下游，共用 WebSocket 分帧器。转发至多 8 MiB 的 JSON 文本消息及控制帧，发送前处理客户端元数据，交付上游错误前遮罩原文。首个 `session.created` 的编号先登记，连接结束即移除，连接最长 60 分钟 | 源码核对 | [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket)，forward/session.rs、forward/ws.rs |
 | Gemini Interactions 续接 | 创建回复及 SSE 的 `interaction.created` 在交付编号前登记。首包和后续块共用事件边界，事件和等待编号的暂存各限 1 MiB。允许 `interaction.completed` 省略状态，保留显式失败、取消和不完整结果。未到终态的断流发原生错误 | 源码核对 | [Gemini Interactions API](https://ai.google.dev/api/interactions)，forward/session/jobs.rs、forward/relay.rs |
-| 视频任务 | 先登记再交付编号，查询、下载和删除按绑定选路。multipart 暂存后分块发送，每份至多 64 MiB，同时至多 8 份。模型缺省 `sora-2`，表单填写上游模型原名 | 源码核对 | OpenAI 视频接口历史文档，forward/session/jobs.rs、forward/session/media.rs |
+| 视频任务 | 先登记再交付编号，查询、下载和删除按绑定选路。multipart 复用单次媒体接口的扫描和暂存，每次读 64 KiB，每份至多 64 MiB，同时至多 8 份。模型缺省 `sora-2`，表单填写上游模型原名 | 源码核对 | OpenAI 视频接口历史文档，forward/session/jobs.rs、forward/multipart.rs、forward/upload.rs |
 | 会话与任务引用 | 共用客户端密钥作用域的 16,384 条索引及定时清扫。交互和视频绑定保留 24 小时，Realtime 随连接释放。已有引用冲突在本地拒绝，未知引用仅交给唯一符合条件的原生账号。登记失败显示上游编号，在可以区分任务归属时尝试取消 Gemini 任务 | 源码核对 | forward/references.rs、forward/session.rs、routing/route.rs |
 | 会话与任务失败和费用 | HTTP 4xx/5xx 走共用规则，记录编号和冷却或停用。提交后仅发一次。记录计划发送头及 HTTP 或 WebSocket 握手确认状态。可能产生费用而用量缺失时金额未知 | 源码核对 | forward/session.rs、forward/session/jobs.rs、sdk/src/lib.rs |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |

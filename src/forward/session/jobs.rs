@@ -10,15 +10,16 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use super::{Ready, Start, media, prepare, read_failure, send, upstream_error};
+use super::{Ready, Start, prepare, read_failure, send, upstream_error};
+use crate::forward::multipart::Multipart;
 use crate::forward::outgoing::HOP_BY_HOP;
 use crate::forward::privacy;
 use crate::forward::proxy::{Call, Engine, reject};
 use crate::forward::references::{BindError, Kind, Reference, valid_session_id};
 use crate::forward::relay::{Answer, Log, Pipe, Relay, Source};
-use crate::forward::scan::member;
+use crate::forward::scan::{Scan, member};
 use crate::forward::tap::Frames;
-use crate::forward::upload::SendBody;
+use crate::forward::upload::{SendBody, Upload};
 use crate::forward::upstream::HttpClient;
 use crate::routing::rules::Lost;
 use crate::said::Said;
@@ -29,6 +30,7 @@ use crate::{Snapshot, now_ms, sha256};
 const JSON_LIMIT: usize = 32 * 1024 * 1024;
 const JSON_WAIT: Duration = Duration::from_secs(120);
 const PREAMBLE_LIMIT: usize = 1024 * 1024;
+const DEFAULT_VIDEO_MODEL: &str = "sora-2";
 
 pub(crate) struct Target<'a> {
     pub(crate) path: &'a str,
@@ -157,7 +159,7 @@ struct InteractionEvent {
     interaction: Option<Interaction>,
 }
 
-pub(super) enum Terminal {
+pub(in crate::forward) enum Terminal {
     Complete,
     Failed(Bytes),
     Canceled,
@@ -167,7 +169,7 @@ pub(super) enum Terminal {
 pub(crate) struct Events {
     frames: Frames,
     created: Option<String>,
-    pub(super) terminal: Option<Terminal>,
+    pub(in crate::forward) terminal: Option<Terminal>,
 }
 
 impl Events {
@@ -175,11 +177,11 @@ impl Events {
         Self { frames: Frames::new(PREAMBLE_LIMIT), created: None, terminal: None }
     }
 
-    pub(super) fn unclosed(&self) -> bool {
+    pub(in crate::forward) fn unclosed(&self) -> bool {
         self.frames.unclosed()
     }
 
-    pub(super) fn feed(&mut self, chunk: &[u8], log: &mut Log) -> Result<usize, Said> {
+    pub(in crate::forward) fn feed(&mut self, chunk: &[u8], log: &mut Log) -> Result<usize, Said> {
         let Self { frames, created, terminal } = self;
         if terminal.is_some() {
             return Ok(0);
@@ -310,19 +312,35 @@ pub(crate) async fn forward(
     if video && target.base != "/videos" {
         call.path = format!("/videos{}", &target.path[target.base.len()..]);
     }
-    let kind = call.headers.get(CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default();
-    let form = video && kind.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("multipart/form-data"));
-    let (create, payload) = if creating && form {
-        let reading = media::read(engine.app.data_dir.clone(), &snapshot.config, body, kind);
+    let multipart = if video && creating {
+        let content_type = match call.headers.get(CONTENT_TYPE).map(|value| value.to_str()).transpose() {
+            Ok(value) => value.unwrap_or_default(),
+            Err(_) => return unread(StatusCode::BAD_REQUEST, Said::new("error.session_body")),
+        };
+        match Multipart::from_content_type(content_type) {
+            Ok(multipart) => multipart.map(Multipart::video),
+            Err(key) => return unread(StatusCode::BAD_REQUEST, Said::new(key)),
+        }
+    } else {
+        None
+    };
+    let form = multipart.is_some();
+    let (create, payload, upload) = if let Some(multipart) = multipart {
+        let mut left = (snapshot.config.wait_timeout != 0).then(|| Duration::from_secs(snapshot.config.wait_timeout.into()));
+        let reading = Upload::read(body, Scan::new(false), Some(multipart), &snapshot.config, &mut left);
         let mut stop = engine.stopped.clone();
-        match tokio::select! {
+        let (upload, received) = tokio::select! {
             biased;
             _ = stop.changed() => return fail(StatusCode::SERVICE_UNAVAILABLE, "attempt.shutting_down"),
             upload = reading => upload,
-        } {
-            Ok((body, model)) => (Create { model, ..Create::default() }, Payload::Multipart(body)),
-            Err((status, error)) => return unread(status, error),
+        };
+        if let Err(error) = received {
+            return unread(error.status, error.reason);
         }
+        let form = upload.form.as_ref().expect("multipart upload was parsed");
+        let create = Create { model: form.model.as_ref().map(|(name, _)| name.clone()), stream: Some(form.stream), ..Create::default() };
+        let body = upload.body(None);
+        (create, Payload::Multipart(body), Some(upload))
     } else if creating {
         let limit = [snapshot.config.max_body_mb, snapshot.config.max_total_body_mb].into_iter()
             .filter(|&size| size > 0).fold(JSON_LIMIT, |limit, mib| limit.min((mib as usize).saturating_mul(1 << 20)));
@@ -334,18 +352,18 @@ pub(crate) async fn forward(
             Ok(create) => create,
             Err(error) => return unread(StatusCode::BAD_REQUEST, json_error(error)),
         };
-        (create, Payload::Json(bytes))
+        (create, Payload::Json(bytes), None)
     } else if matches!(action, Action::Cancel(_)) {
         let bytes = match json_bytes(body, 64 * 1024).await {
             Ok(bytes) => bytes,
             Err((status, why)) => return unread(status, why),
         };
-        (Create::default(), Payload::Json(bytes))
+        (Create::default(), Payload::Json(bytes), None)
     } else {
         if !body.is_end_stream() {
             return fail(StatusCode::BAD_REQUEST, "error.session_body");
         }
-        (Create::default(), Payload::Json(Bytes::new()))
+        (Create::default(), Payload::Json(Bytes::new()), None)
     };
     if video {
         if create.input_reference.as_ref().is_some_and(|value| value.file_id.is_some()) {
@@ -374,7 +392,7 @@ pub(crate) async fn forward(
         (Some(model), None) if !model.is_empty() => (Some(model.as_str()), "model"),
         (None, Some(agent)) if !agent.is_empty() => (Some(agent.as_str()), "agent"),
         (None, None) if !creating => (previous.map(|previous| &*previous.model), "model"),
-        (None, None) if video => (Some(media::DEFAULT_MODEL), "model"),
+        (None, None) if video => (Some(DEFAULT_VIDEO_MODEL), "model"),
         _ => return fail(StatusCode::BAD_REQUEST, "error.session_model"),
     };
     let reservation = if creating && (video || create.store != Some(false)) {
@@ -394,6 +412,7 @@ pub(crate) async fn forward(
             if creating { "previous_interaction_id" } else if video { "video_id" } else { "interaction_id" }
         }),
         version: if video { None } else { target.version },
+        query_model: None,
     };
     let Ready { mut log, client, mut request, owner } = match prepare(engine, snapshot, call, start).await {
         Ok(ready) => ready,
@@ -422,6 +441,7 @@ pub(crate) async fn forward(
         Ok(response) => response,
         Err((status, why)) => return reject(log, status, why),
     };
+    drop(upload);
     if response.status().is_redirection() || response.status().is_informational() {
         return reject(log, StatusCode::BAD_GATEWAY, Said::new("attempt.redirect"));
     }

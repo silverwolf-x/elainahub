@@ -22,6 +22,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
+use crate::forward::native::Api;
 use crate::forward::proxy::generates;
 use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
@@ -302,15 +303,15 @@ impl Log {
 
     /// 给客户端看的文字里不能有任何凭据。
     pub(crate) fn masked(&mut self, text: String) -> String {
-        self.mask_error(text, MAX_ERROR)
+        self.masked_text(text, MAX_ERROR)
     }
 
-    pub(super) fn mask_error(&mut self, text: String, limit: usize) -> String {
+    pub(super) fn masked_text(&mut self, text: String, max: usize) -> String {
         let app = self.app.clone();
         let record = self.record();
         let known = Known::new(&app.secrets, [&record.req.headers, &record.credentials])
             .with_values(record.error_identifiers.as_deref().unwrap_or_default());
-        redact::text(text, &known, limit)
+        redact::text(text, &known, max)
     }
 }
 
@@ -382,6 +383,24 @@ impl Convert {
         done
     }
 
+}
+
+fn mask_ai_sdk_error(piece: Bytes, log: &mut Log) -> Result<Bytes, Said> {
+    let Some(data) = piece.strip_prefix(b"data: ").filter(|data| {
+        data.starts_with(b"{\"errorText\":") || data.starts_with(b"{\"type\":\"error\",")
+    }) else { return Ok(piece) };
+    #[derive(serde::Deserialize)]
+    struct ErrorEvent {
+        #[serde(rename = "errorText")]
+        message: String,
+    }
+    let error: ErrorEvent = serde_json::from_slice(data)
+        .map_err(|error| Said::new("error.detail").with("detail", error.to_string()))?;
+    Ok(ai_sdk_error(&log.masked_text(error.message, usize::MAX)))
+}
+
+fn ai_sdk_error(message: &str) -> Bytes {
+    format!("data: {}\n\n", json!({"type": "error", "errorText": message})).into()
 }
 
 /// 转换一个事件。出错之后能改发原文就改发原文。
@@ -584,7 +603,17 @@ impl Answer {
             self.bad_frame = true;
             return Err(Said::new("attempt.invalid_terminal"));
         }
-        self.ready.extend(pieces);
+        if let Pipe::Convert(convert) = &mut self.pipe
+            && log.record().req.path == "/ai-sdk"
+        {
+            let masked = pieces.into_iter().try_for_each(|piece| {
+                self.ready.push_back(mask_ai_sdk_error(piece, log)?);
+                Ok(())
+            });
+            result = result.and(masked).inspect_err(|_| convert.broken = true);
+        } else {
+            self.ready.extend(pieces);
+        }
         self.bad_frame |= result.is_err();
         result.map(|()| whole)
     }
@@ -625,7 +654,7 @@ impl Answer {
 
     fn mask_interaction_error(&mut self, log: &mut Log) {
         let raw = self.ready.make_contiguous().concat();
-        let shown = log.mask_error(String::from_utf8_lossy(&raw).into_owned(), usize::MAX);
+        let shown = log.masked_text(String::from_utf8_lossy(&raw).into_owned(), usize::MAX);
         self.ready = VecDeque::from([shown.into()]);
     }
 
@@ -942,10 +971,12 @@ impl Relay {
         self.answer.ready.push_back(ping(req.protocol, req.agent, self.opened));
     }
 
-    /// 这个路径的流说完时一定有结束标记。图片、语音这类子资源各有各的结尾，不替它们下结论。
+    /// 此接口的 SSE 流需要收到结束事件。
     fn marked(&self) -> bool {
         let path = self.log.record.as_deref().map_or("", |r| &r.req.path);
-        matches!(self.upstream(), Protocol::Messages | Protocol::Responses) || generates(path) || path == "/completions"
+        matches!(self.upstream(), Protocol::Messages | Protocol::Responses)
+            || generates(path)
+            || matches!(Api::of(path), Some(Api::Completion | Api::ImageEdit | Api::Transcription | Api::Speech | Api::AiSdk))
     }
 
     /// 这个协议的流是不是已经说完。
@@ -1001,7 +1032,7 @@ impl Relay {
                 Terminal::Failed(error) => {
                     let decision = self.log.rejection(error);
                     self.log.punish(&decision);
-                    self.log.record().error_body = self.log.mask_error(
+                    self.log.record().error_body = self.log.masked_text(
                         String::from_utf8_lossy(error).into_owned(), usize::MAX).into();
                     (outcome::INCOMPLETE, decision.rule, None)
                 }
@@ -1063,11 +1094,6 @@ impl Relay {
         let text = reason.text(&self.log.language());
         if self.answer.sse {
             let message = self.log.masked(text.clone());
-            let native = if self.answer.interactions.is_some() {
-                Events::cut_event(&message)
-            } else {
-                cut_event(self.log.record().req.protocol, &message)
-            };
             let told = match &mut self.answer.pipe {
                 // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {
@@ -1083,6 +1109,14 @@ impl Relay {
                 _ => false,
             };
             if !told {
+                let req = &self.log.record().req;
+                let native = if self.answer.interactions.is_some() {
+                    Events::cut_event(&message)
+                } else if Api::of(&req.path) == Some(Api::AiSdk) {
+                    ai_sdk_error(&message)
+                } else {
+                    cut_event(req.protocol, &message)
+                };
                 if self.answer.torn {
                     self.answer.ready.push_back(Bytes::from_static(b"\n\n"));
                 }

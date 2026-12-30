@@ -234,6 +234,8 @@ pub mod operation {
     pub const COMPACT: u8 = 2;
     /// 客户端在取模型列表。`RequestView::models` 有值，插件可以用 [`super::op::RESPOND`] 换一种形状。
     pub const MODELS: u8 = 3;
+    pub const ALPHA_SEARCH: u8 = 4;
+    pub const MODERATION: u8 = 5;
 }
 
 /// 哪种客户端。
@@ -376,6 +378,11 @@ pub fn billed(status: u16, rule: u8, has_content: bool, has_usage: bool) -> bool
     let success = (200..300).contains(&status);
     has_usage || has_content || status == 101 || rule == 0 && success
         || (status == 0 || success) && matches!(rule, 12 | 13 | 15 | 16 | 60)
+}
+
+/// 搜索按已完成的原生调用计数。
+pub fn search_billed(status: u16, rule: u8, result: u8) -> bool {
+    (200..300).contains(&status) && rule == 0 && result == outcome::OK
 }
 
 /// 写线程解析好的一次尝试。没有的文本是 [`Str::NONE`]，没有的小数是 NaN。

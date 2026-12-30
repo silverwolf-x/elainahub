@@ -2,9 +2,12 @@
 //! 先读成中间表示（`ir`），再按目标协议写出。每个协议一个读取函数、一个写出函数。
 //!
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
+use std::borrow::Cow;
+
 use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
 use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
 
+mod aisdk;
 mod cache_marks;
 mod carry;
 mod chat;
@@ -28,6 +31,7 @@ use ir::{Choice, Effort, Field, Losses, Part, Reasoning, Request};
 use json::Node;
 
 struct Settings {
+    ai_sdk: bool,
     signature: bool,
     reasoning_carry: bool,
     custom_tools: bool,
@@ -47,6 +51,7 @@ impl Settings {
         let all = json::parse(text.as_bytes())?;
         let on = |key: &str| all.get(key).and_then(Node::as_bool).unwrap_or(true);
         Ok(Settings {
+            ai_sdk: on("ai_sdk"),
             signature: on("signature"),
             reasoning_carry: on("reasoning_carry"),
             custom_tools: on("custom_tools"),
@@ -203,8 +208,25 @@ impl Turn {
                 if self.streamed > 32 * 1024 * 1024 {
                     return Err("Protocol conversion exceeds 32 MiB of stream events".into());
                 }
+                let ai_sdk = self.client == aisdk::CLIENT;
+                if ai_sdk && name == "error" {
+                    let parsed = json::parse(data.trim_ascii());
+                    let message = match &parsed {
+                        Ok(node) => Cow::Borrowed(
+                            node.get("error").and_then(|error| chat::error_reason(node, error))
+                                .or_else(|| chat::error_reason(node, node))
+                                .unwrap_or_default(),
+                        ),
+                        Err(_) => String::from_utf8_lossy(data),
+                    };
+                    flow.fail(if message.trim().is_empty() { chat::NO_ERROR_REASON } else { &message });
+                    return Ok(());
+                }
                 match data.trim_ascii() {
                     b"" => {}
+                    b"[DONE]" if ai_sdk && !flow.started() => {
+                        return Err("The upstream sent an end marker before a Chat Completions event".into());
+                    }
                     b"[DONE]" if self.upstream == protocol::CHAT => {
                         self.reader.done(flow);
                         flow.finish();
@@ -212,13 +234,14 @@ impl Turn {
                     b"[DONE]" => {}
                     data => match json::parse(data) {
                         Ok(node) => self.reader.event(name, &node, flow)?,
-                        Err(error) if matches!(self.upstream, protocol::RESPONSES | protocol::MESSAGES) => {
+                        Err(error) if ai_sdk || matches!(self.upstream, protocol::RESPONSES | protocol::MESSAGES) => {
                             return Err(error);
                         }
                         Err(_) => flow.losses.add("event:(not JSON)"),
                     },
                 }
             }
+            event::BODY if self.client == aisdk::CLIENT => return Err("Expected a Chat Completions event stream".into()),
             event::BODY => {
                 flow.whole(collector(self.client, Ids::new(self.seed)));
                 self.reader.body(&json::parse(data)?, flow)?;
@@ -536,6 +559,44 @@ impl Plugin for Translate {
     /// 时间和空间 O(正文字节数)：解析一次，写一次。
     fn convert_open(&self, view: &ConvertView<'_>, out: &Out) -> Result<Convert, String> {
         let settings = self.settings.get();
+        if view.request.path.text() == Some("/ai-sdk") {
+            if !settings.ai_sdk || view.to != protocol::CHAT {
+                return Err(elaina_plugin::said!("aisdk_disabled").to_string());
+            }
+            let model = view.model.text().unwrap_or_default();
+            let mut losses = Losses::default();
+            let body = aisdk::request(view.body.bytes().unwrap_or_default(), model, &mut losses)?;
+            out.bytes(&body);
+            report(&mut losses, settings.loss_report, out);
+            let seed = seed(view.request.id);
+            let flow = Flow::new(
+                Setup {
+                    seed,
+                    client: aisdk::CLIENT,
+                    upstream: protocol::CHAT,
+                    vendor: String::new(),
+                    model: model.to_owned(),
+                    names: names::Names::default(),
+                    logprobs: false,
+                    keep_seals: false,
+                    carry: settings.reasoning_carry,
+                    losses,
+                    hide: false,
+                },
+                Box::new(aisdk::Client::new(Ids::new(seed))),
+            );
+            let turn = Turn {
+                client: aisdk::CLIENT,
+                upstream: protocol::CHAT,
+                seed,
+                reader: reader(protocol::CHAT),
+                flow,
+                report: settings.loss_report,
+                streamed: 0,
+                strict: false,
+            };
+            return Ok(Convert::Turn(Box::new(turn)));
+        }
         let input = view.body.bytes().unwrap_or_default();
         let body = json::parse(input)?;
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))

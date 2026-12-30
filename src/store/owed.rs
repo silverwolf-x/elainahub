@@ -25,6 +25,8 @@ struct Owed {
     channel: u32,
     account: u32,
     status: u16,
+    #[serde(default)]
+    operation: u8,
     sent: String,
     official: Option<String>,
     tier_sent: Option<String>,
@@ -50,9 +52,13 @@ struct Cell {
 
 /// 首字前失败且没报用量的尝试不进补算队列。
 pub(super) fn billed(p: &Parsed) -> impl Iterator<Item = &ParsedTry> {
-    let priced = matches!(p.operation, operation::GENERATE | operation::COMPACT);
-    p.tries.iter().filter(move |t| {
-        priced && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing)
+    let last = p.tries.last().map(|t| t.seq);
+    p.tries.iter().filter(move |t| match p.operation {
+        operation::ALPHA_SEARCH => last == Some(t.seq) && elaina_plugin::search_billed(t.status, t.rule, p.outcome),
+        operation::GENERATE | operation::COMPACT => {
+            elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing)
+        }
+        _ => false,
     })
 }
 
@@ -73,12 +79,16 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
         own: key.origin.is_own(),
     };
     if p.detail_lost > 0 {
+        if p.operation == operation::MODERATION {
+            return Ok(());
+        }
         return add(&Owed {
             time_ms: p.time_ms,
             seq: 0,
             channel: p.channel_id,
             account: p.account_id,
             status: 0,
+            operation: p.operation,
             sent: p.model.clone(),
             official: None,
             tier_sent: None,
@@ -97,6 +107,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
             channel: t.channel_id,
             account: t.account_id,
             status: t.status,
+            operation: p.operation,
             sent: t.facts.model_sent.clone(),
             official: t.official.as_deref().map(str::to_owned),
             tier_sent: t.facts.tier_sent.clone(),
@@ -124,6 +135,7 @@ fn restore(id: i64, owed: &Owed, plugins: &Arc<Plugins>) -> Parsed {
     };
     let hour = Hour { n: owed.lost.into(), usage: owed.usage, ..Hour::default() };
     let mut p = lost_record(&key, &hour, id as u64, plugins);
+    p.operation = owed.operation;
     if owed.lost > 0 {
         return p;
     }

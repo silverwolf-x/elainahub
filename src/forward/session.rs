@@ -1,3 +1,5 @@
+use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +15,6 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::{client::legacy::connect::capture_connection, rt::TokioIo};
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
-use std::io;
 use tokio::io::split;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
@@ -23,7 +24,7 @@ use crate::forward::privacy;
 use crate::forward::proxy::{Call, Engine, read_error, reject};
 use crate::forward::references::{BindError, Bound, Kind, Owner, REALTIME_TTL, Session};
 use crate::forward::relay::{Answer, Log, Pipe, Source};
-use crate::forward::upload::{SendBody, wait};
+use crate::forward::upload::{SendBody, UploadReadError, wait};
 use crate::forward::upstream::{HttpClient, explain, unwritten};
 use crate::forward::ws;
 use crate::routing::route::{Queue, Tried};
@@ -34,7 +35,6 @@ use crate::types::{HeaderSend, ReqFacts, RequestRecord, RequestState, Transport,
 use crate::{Snapshot, now_ms};
 
 pub(crate) mod jobs;
-mod media;
 pub(crate) fn is_native(path: &str) -> bool {
     matches!(path, "/realtime" | "/interactions" | "/videos")
         || path.starts_with("/interactions/") || path.starts_with("/videos/")
@@ -54,6 +54,7 @@ struct Start<'a> {
     bound: Option<&'a Bound>,
     reference: Option<&'static str>,
     version: Option<&'static str>,
+    query_model: Option<Range<usize>>,
 }
 
 async fn prepare(
@@ -62,7 +63,7 @@ async fn prepare(
     call: Call<'_>,
     start: Start<'_>,
 ) -> Result<Ready, Response<Body>> {
-    let Start { model, stream, body_bytes, bound, reference, version } = start;
+    let Start { model, stream, body_bytes, bound, reference, version, query_model } = start;
     let app = &engine.app;
     let plugins = &snapshot.plugins;
     let mut log = Log::new(
@@ -177,7 +178,13 @@ async fn prepare(
         Ok(client) => client,
         Err(error) => return Err(reject(log, StatusCode::BAD_GATEWAY, error)),
     };
-    let query = call.query.split('&').filter(|part| {
+    let sent = pick.rename.as_deref().or(model).unwrap_or_default().to_owned();
+    let mut query = call.query;
+    if let Some(range) = query_model {
+        let encoded = percent_encoding::utf8_percent_encode(&sent, percent_encoding::NON_ALPHANUMERIC);
+        query.replace_range(range, &encoded.to_string());
+    }
+    let query = query.split('&').filter(|part| {
         let name = part.split_once('=').map_or(*part, |(name, _)| name);
         let name = percent_decode_str(name).decode_utf8_lossy();
         !part.is_empty() && !matches!(name.to_ascii_lowercase().as_str(), "key" | "api_key" | "access_token" | "x-goog-api-key")
@@ -188,7 +195,6 @@ async fn prepare(
         Ok(uri) => uri,
         Err(error) => return Err(reject(log, StatusCode::BAD_GATEWAY, error)),
     };
-    let sent = pick.rename.as_deref().or(model).unwrap_or_default().to_owned();
     let entry = Try {
         seq: 1,
         channel_id: pick.channel.id,
@@ -285,7 +291,11 @@ async fn send(
             } else {
                 Lost::Timeout
             };
-            (StatusCode::BAD_GATEWAY, Said::new("attempt.connect_failed").with("why", explain(&error)), lost)
+            if let Some(reason) = UploadReadError::reason(&error) {
+                (StatusCode::INSUFFICIENT_STORAGE, reason, Lost::Local)
+            } else {
+                (StatusCode::BAD_GATEWAY, Said::new("attempt.connect_failed").with("why", explain(&error)), lost)
+            }
         }
         Err(_) => (StatusCode::GATEWAY_TIMEOUT, Said::new("attempt.no_reply").with("seconds", budget.as_secs()), Lost::Timeout),
     };
@@ -316,7 +326,7 @@ async fn read_failure(log: &mut Log, response: Response<Incoming>) -> (Answer, O
     let decision = log.classify(answer.head.status.as_u16(), &headers, &answer.error, None);
     log.punish(&decision);
     if !answer.error.is_empty() && !answer.error_cut {
-        log.record().error_body = log.mask_error(String::from_utf8_lossy(&answer.error).into_owned(), usize::MAX).into();
+        log.record().error_body = log.masked_text(String::from_utf8_lossy(&answer.error).into_owned(), usize::MAX).into();
     }
     (answer, unread.or_else(|| hook.err()), decision.rule)
 }
@@ -329,7 +339,7 @@ async fn upstream_error(mut log: Log, response: Response<Incoming>) -> Response<
     }
     let status = answer.head.status;
     let body = answer.ready.make_contiguous().concat();
-    let body = log.mask_error(String::from_utf8_lossy(&body).into_owned(), usize::MAX);
+    let body = log.masked_text(String::from_utf8_lossy(&body).into_owned(), usize::MAX);
     answer.head.headers.remove(CONTENT_LENGTH);
     let record = log.record();
     record.status = status.as_u16();
@@ -341,7 +351,7 @@ async fn upstream_error(mut log: Log, response: Response<Incoming>) -> Response<
 pub(crate) async fn realtime(
     engine: &Engine,
     snapshot: &Snapshot,
-    mut call: Call<'_>,
+    call: Call<'_>,
     body: Incoming,
     downstream: OnUpgrade,
     alive: mpsc::Sender<()>,
@@ -367,43 +377,19 @@ pub(crate) async fn realtime(
         return fail(StatusCode::BAD_REQUEST, "error.realtime_protocol");
     }
     let has_protocol = protocols.iter().next().is_some();
-    let mut model = None;
-    let mut query = Vec::new();
-    for part in call.query.split('&') {
-        let (name, value) = part.split_once('=').unwrap_or((part, ""));
-        if percent_decode_str(name).decode_utf8_lossy() == "model" {
-            let decoded = percent_decode_str(value).decode_utf8().ok().filter(|name| !name.is_empty());
-            if model.is_some() || decoded.is_none() {
-                return fail(StatusCode::BAD_REQUEST, "error.model_field");
-            }
-            model = decoded.map(|name| name.into_owned());
-        } else if !part.is_empty() {
-            query.push(part);
-        }
-    }
-    let Some(model) = model else { return fail(StatusCode::BAD_REQUEST, "error.model_field") };
-    call.query = query.join("&");
+    let (model, range) = match crate::forward::native::query_model(&call.query) {
+        Ok(Some(model)) => model,
+        Ok(None) => return fail(StatusCode::BAD_REQUEST, "error.model_field"),
+        Err(why) => return fail(StatusCode::BAD_REQUEST, why),
+    };
     let scope = crate::sha256(&call.client.key);
-    let start = Start { model: Some(&model), stream: true, body_bytes: 0, bound: None, reference: None, version: None };
+    let start = Start {
+        model: Some(&model), stream: true, body_bytes: 0, bound: None, reference: None, version: None, query_model: Some(range),
+    };
     let Ready { mut log, client, mut request, owner } = match prepare(engine, snapshot, call, start).await {
         Ok(ready) => ready,
         Err(response) => return response,
     };
-    let mut parts = request.uri().clone().into_parts();
-    let path = request.uri().path();
-    let model = percent_encoding::utf8_percent_encode(&log.this().model_sent, percent_encoding::NON_ALPHANUMERIC);
-    let path_query = match request.uri().query() {
-        Some(query) => format!("{path}?model={model}&{query}"),
-        None => format!("{path}?model={model}"),
-    };
-    parts.path_and_query = match path_query.parse() {
-        Ok(path) => Some(path),
-        Err(_) => return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field")),
-    };
-    match hyper::Uri::from_parts(parts) {
-        Ok(uri) => *request.uri_mut() = uri,
-        Err(_) => return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field")),
-    }
     let headers = request.headers_mut();
     headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
@@ -474,7 +460,7 @@ pub(crate) async fn realtime(
             let incoming = ws::relay_messages(from_server, to_client, false, |opcode, raw| {
                 if opcode == ws::CLOSE && raw.len() > 2 {
                     let text = String::from_utf8_lossy(&raw[2..]);
-                    let shown = log.mask_error(text.into_owned(), usize::MAX);
+                    let shown = log.masked_text(text.into_owned(), usize::MAX);
                     let mut payload = raw[..2].to_vec();
                     payload.extend_from_slice(shown[..shown.floor_char_boundary(123)].as_bytes());
                     return Ok(Some(payload.into()));
@@ -504,7 +490,7 @@ pub(crate) async fn realtime(
                     let decision = log.rejection(raw);
                     log.punish(&decision);
                     rule = decision.rule;
-                    let shown = log.mask_error(String::from_utf8_lossy(raw).into_owned(), usize::MAX);
+                    let shown = log.masked_text(String::from_utf8_lossy(raw).into_owned(), usize::MAX);
                     log.record().error_body = Bytes::copy_from_slice(shown.as_bytes());
                     return Ok(Some(shown.into()));
                 }
@@ -516,10 +502,8 @@ pub(crate) async fn realtime(
                 code = &mut outgoing => (code?, timeout(close, incoming).await),
                 code = &mut incoming => (code?, timeout(close, outgoing).await),
             };
-            if let Ok(Err(error)) = other {
-                return Err(error);
-            }
-            if !matches!(code, 1000 | 1001 | 1005) {
+            let other = other.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "websocket close handshake timed out"))??;
+            if let Some(code) = [code, other].into_iter().find(|code| !matches!(code, 1000 | 1001 | 1005)) {
                 return Err(io::Error::other(format!("websocket closed with code {code}")));
             }
             Ok(outcome::OK)

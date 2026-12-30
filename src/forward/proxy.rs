@@ -25,6 +25,8 @@ use crate::accounts::client_login::Login;
 use crate::channels::cloud::{Cloud, NativeRequest};
 use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
+use crate::forward::multipart::Multipart;
+use crate::forward::native::{Api, SearchReply};
 use crate::forward::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, provider_id, quirks, translate_headers, upstream_uri,
     wire_headers,
@@ -34,7 +36,7 @@ use crate::forward::references::{self, Bound, Kind};
 use crate::forward::relay::{self, Answer, Convert, Log, Pipe, Relay, Source};
 use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
-use crate::forward::upload::{SendBody, Unread, Upload};
+use crate::forward::upload::{SendBody, Unread, Upload, UploadReadError};
 use crate::forward::upstream::{HttpClient, explain, first_proxy, unwritten};
 use crate::forward::{compact, ws};
 use crate::plugins::{BodyEdit, BodyStates, Opening};
@@ -117,7 +119,11 @@ impl Clock {
 }
 
 pub(crate) fn operation(path: &str) -> u8 {
-    if path.ends_with("/count_tokens") || path.ends_with(":countTokens") {
+    if path == "/alpha/search" {
+        operation::ALPHA_SEARCH
+    } else if path == "/moderations" {
+        operation::MODERATION
+    } else if path.ends_with("/count_tokens") || path.ends_with(":countTokens") {
         operation::COUNT_TOKENS
     } else if path.ends_with("/compact") {
         operation::COMPACT
@@ -148,6 +154,8 @@ pub(crate) async fn forward(
     let in_path = (protocol == Protocol::Gemini)
         .then(|| "/models/".len()..path.rfind(':').unwrap_or(path.len()))
         .filter(|range| path.get(range.clone()).is_some());
+    let api = (protocol == Protocol::Chat).then(|| Api::of(&path)).flatten();
+    let ai_sdk = api == Some(Api::AiSdk);
     let compressed = headers.get(CONTENT_ENCODING).is_some_and(|v| v != "identity");
     let req = RequestState {
         id,
@@ -156,7 +164,7 @@ pub(crate) async fn forward(
         operation: operation(&path),
         agent,
         class: elaina_plugin::class::UNKNOWN,
-        stream: path.ends_with(":streamGenerateContent"),
+        stream: ai_sdk || path.ends_with(":streamGenerateContent"),
         path,
         model: String::new(),
         facts: scan::header_facts(&headers, &app.secrets),
@@ -168,19 +176,35 @@ pub(crate) async fn forward(
     };
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
     log.record().credentials = credentials;
+    if ai_sdk && plugins.ai_sdk_converter().is_none() {
+        return reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("error.ai_sdk_converter"));
+    }
     if compressed {
         return reject(log, StatusCode::UNSUPPORTED_MEDIA_TYPE, Said::new("error.body_compressed"));
     }
+    let multipart = if matches!(api, Some(Api::ImageEdit | Api::Transcription | Api::AudioTranslation)) {
+        let kind = log.record().req.headers.get(CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default();
+        match Multipart::from_content_type(kind) {
+            Ok(None) if api != Some(Api::ImageEdit) => {
+                return reject(log, StatusCode::UNSUPPORTED_MEDIA_TYPE, Said::new("error.multipart_type"));
+            }
+            Ok(form) => form,
+            Err(key) => return reject(log, StatusCode::BAD_REQUEST, Said::new(key)),
+        }
+    } else {
+        None
+    };
     // 整个收完再选路：是不是流式、会话、强度、层级、是不是压缩，一开始就都看得准。
     clock.pause();
     let seconds = snapshot.config.wait_timeout;
     let mut left = (seconds != 0).then(|| Duration::from_secs(seconds.into()));
     let mut stop = engine.stopped.clone();
+    let scan = Scan::new(protocol == Protocol::Gemini);
+    let scan = if api.is_none() { scan.with_references(protocol) } else { scan };
     let (upload, received) = tokio::select! {
         biased;
         _ = stop.changed() => return shutting_down(log),
-        result = Upload::read(body, Scan::new(protocol == Protocol::Gemini).with_references(protocol),
-            &snapshot.config, &mut left) => result,
+        result = Upload::read(body, scan, multipart, &snapshot.config, &mut left) => result,
     };
     clock.resume();
     let upload = Arc::new(upload);
@@ -189,13 +213,63 @@ pub(crate) async fn forward(
         return cut_short(log, unread);
     }
 
+    if let Some(api @ (Api::Decisions | Api::SystemOne | Api::ImageEdit)) = api
+        && upload.form.is_none()
+    {
+        let result = apart(upload.size() as usize, || api.validate(&upload.whole()));
+        if let Err(key) = result {
+            return reject(log, StatusCode::BAD_REQUEST, Said::new(key));
+        }
+    }
+    if api.is_some_and(Api::nonstream) && upload.scan.stream() {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.native_stream"));
+    }
     let found = match &in_path {
         Some(range) => log.record().req.path.get(range.clone()).map(|name| (name.to_owned(), range.clone())),
-        None => upload.scan.model().cloned(),
+        None => upload.form.as_ref().and_then(|form| form.model.as_ref()).or_else(|| upload.scan.model()).cloned(),
     };
+    if api == Some(Api::AudioTranslation) && upload.form.as_ref().is_some_and(|form| form.stream) {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.native_stream"));
+    }
+    let found = if api == Some(Api::Moderation) && found.is_none() {
+        #[derive(serde::Deserialize)]
+        struct Moderation<'a> {
+            #[serde(borrow)]
+            input: &'a serde_json::value::RawValue,
+        }
+        let body = upload.whole();
+        let input = apart(body.len(), || serde_json::from_slice::<Moderation<'_>>(&body));
+        if !body.trim_ascii_start().starts_with(b"{") || !input.is_ok_and(|request| request.input.get() != "null") {
+            return reject(log, StatusCode::BAD_REQUEST, Said::new("error.moderation_input"));
+        }
+        let insert = body.len() - body.trim_ascii_start().len() + 1;
+        Some(("omni-moderation-latest".into(), insert..insert))
+    } else {
+        found
+    };
+    if api.is_some() && found.as_ref().is_some_and(|(name, _)| name.trim().is_empty()) {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field"));
+    }
+    let query_model = if api == Some(Api::SystemOne) {
+        match crate::forward::native::query_model(&query) {
+            Ok(model) => model,
+            Err(key) => return reject(log, StatusCode::BAD_REQUEST, Said::new(key)),
+        }
+    } else {
+        None
+    };
+    if let (Some((body, _)), Some((query, _))) = (&found, &query_model)
+        && body != query
+    {
+        return reject(log, StatusCode::BAD_REQUEST, Said::new("error.systemone_model"));
+    }
+    let model = found.as_ref().or(query_model.as_ref());
     let req = &mut log.record().req;
     note(req, &upload, app);
-    let allowed = match &found {
+    if api.is_some() {
+        req.facts.compact = None;
+    }
+    let allowed = match model {
         Some((name, _)) => {
             req.model.clone_from(name);
             client.allows(name)
@@ -204,39 +278,44 @@ pub(crate) async fn forward(
     };
     log.named();
     if !allowed {
-        let message = match found {
-            Some((name, _)) => Said::new("error.model_denied").with("model", name),
+        let message = match model {
+            Some((name, _)) => Said::new("error.model_denied").with("model", name.as_str()),
             None => Said::new("error.model_unnamed"),
         };
         return reject(log, StatusCode::FORBIDDEN, message);
     }
-    let req = &log.record().req;
-    let mut ids = upload.scan.references().to_vec();
-    if protocol == Protocol::Responses
-        && let Some(tail) = req.path.strip_prefix("/responses/")
-        && tail != "compact"
-    {
-        let part = tail.split('/').next().unwrap_or_default();
-        let id = match percent_encoding::percent_decode_str(part).decode_utf8() {
-            Ok(id) if !id.is_empty() && id.len() <= references::MAX_ID_BYTES && !id.contains('/') => id,
-            _ => return missing_reference(log, Kind::Response),
-        };
-        ids.insert(0, (Kind::Response, id.as_ref().into()));
-    }
-    if ids.len() > references::MAX_IDS {
-        return reject(log, StatusCode::BAD_REQUEST, Said::new("attempt.bad_reference"));
-    }
-    let scope = (!ids.is_empty() || req.path == "/responses").then(|| crate::sha256(&client.key));
-    let mut bound = if let Some(scope) = scope.filter(|_| !ids.is_empty()) {
-        match engine.references.resolve(scope, &ids) {
-            Ok(bound) => bound,
-            Err(kind) => return missing_reference(log, kind),
+    let (scope, mut bound, reference) = if api.is_none() {
+        let req = &log.record().req;
+        let mut ids = upload.scan.references().to_vec();
+        if protocol == Protocol::Responses
+            && let Some(tail) = req.path.strip_prefix("/responses/")
+            && tail != "compact"
+        {
+            let part = tail.split('/').next().unwrap_or_default();
+            let id = match percent_encoding::percent_decode_str(part).decode_utf8() {
+                Ok(id) if !id.is_empty() && id.len() <= references::MAX_ID_BYTES && !id.contains('/') => id,
+                _ => return missing_reference(log, Kind::Response),
+            };
+            ids.insert(0, (Kind::Response, id.as_ref().into()));
         }
+        if ids.len() > references::MAX_IDS {
+            return reject(log, StatusCode::BAD_REQUEST, Said::new("attempt.bad_reference"));
+        }
+        let scope = (!ids.is_empty() || req.path == "/responses").then(|| crate::sha256(&client.key));
+        let bound = if let Some(scope) = scope.filter(|_| !ids.is_empty()) {
+            match engine.references.resolve(scope, &ids) {
+                Ok(bound) => bound,
+                Err(kind) => return missing_reference(log, kind),
+            }
+        } else {
+            None
+        };
+        let reference = ids.iter().map(|(kind, _)| *kind).min();
+        (scope, bound, reference)
     } else {
-        None
+        (None, None, None)
     };
-    let reference = ids.iter().map(|(kind, _)| *kind).min();
-    let offers = |name: &str| found.is_none() || snapshot.routes.find(protocol, name).is_some();
+    let offers = |name: &str| model.is_none() || snapshot.routes.find(protocol, name).is_some();
     if let Some(reply) = plugins.request(&mut log.record().req, &offers) {
         let response = crate::server::plugin_reply(reply);
         let status = response.status();
@@ -249,7 +328,7 @@ pub(crate) async fn forward(
 
     let req = &log.record().req;
     let subpath = req.path.trim_start_matches('/').contains('/') && protocol != Protocol::Chat;
-    let route = match &found {
+    let route = match model {
         Some(_) => snapshot.routes.find(protocol, &req.model),
         None if subpath || method != Method::POST => snapshot.routes.any(protocol),
         None => return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field")),
@@ -292,7 +371,7 @@ pub(crate) async fn forward(
     }
     let generates = generates(&req.path);
     let mut queue = Queue::default();
-    if bound.is_none() && req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
+    if api.is_none() && bound.is_none() && req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
         && !(generates && plugins.body_enabled())
         && !req.headers.contains_key(hyper::header::UPGRADE)
         && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"))
@@ -319,18 +398,20 @@ pub(crate) async fn forward(
         protocol,
         method,
         query,
+        query_model,
         login,
         found,
         scope,
         bound,
         generates,
+        api,
         log,
         clock,
         tried: Tried::default(),
         sent: 0,
         sent_at: start,
         first: None,
-        unknown: !snapshot.config.replay_unknown,
+        unknown: api.is_some() || !snapshot.config.replay_unknown,
         reconnected: false,
         renewed: false,
         version: 0,
@@ -359,7 +440,7 @@ pub(crate) async fn forward(
 fn note(req: &mut RequestState, upload: &Upload, app: &App) {
     req.complete = true;
     req.body_bytes = upload.size();
-    req.stream |= upload.scan.stream();
+    req.stream |= upload.form.as_ref().map_or_else(|| upload.scan.stream(), |form| form.stream);
     let given = std::mem::replace(&mut req.facts, upload.scan.facts(&app.secrets));
     if given.session_known {
         (req.facts.session, req.facts.session_known) = (given.session, true);
@@ -530,6 +611,7 @@ enum Step {
 enum Unsendable {
     NoThinkingChange,
     Convert(Said),
+    Reject(StatusCode, Said),
     PrivateMetadata(Said),
     /// 插件出错又不能跳过。
     Refused(Said),
@@ -574,12 +656,14 @@ struct Flow {
     protocol: Protocol,
     method: Method,
     query: String,
+    query_model: Option<(String, Range<usize>)>,
     login: Login,
     /// 客户端写的模型名，和它在正文（Gemini 是路径）里的位置。
     found: Option<(String, Range<usize>)>,
     scope: Option<references::Scope>,
     bound: Option<Bound>,
     generates: bool,
+    api: Option<Api>,
     log: Log,
     clock: Clock,
     /// 这一轮不再选的账号。
@@ -831,6 +915,10 @@ impl Flow {
         if self.rewritten {
             headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         }
+        if self.api == Some(Api::AiSdk) {
+            headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
         self.collect = streams && !self.streaming();
         let edited = if self.generates && self.snapshot.plugins.body_enabled() {
@@ -882,6 +970,10 @@ impl Flow {
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
             }
+            Err(Unsendable::Reject(status, message)) => {
+                self.log.end(outcome::ERROR, 14);
+                return Step::Reject(status, message);
+            }
             Err(Unsendable::PrivateMetadata(message)) => {
                 self.log.end(outcome::ERROR, 1);
                 return Step::Reject(StatusCode::BAD_REQUEST, message);
@@ -890,7 +982,14 @@ impl Flow {
         };
         if target == self.protocol && !self.query.is_empty() {
             path.push('?');
-            path.push_str(&self.query);
+            if let Some((_, range)) = self.query_model.as_ref().filter(|(name, _)| *name != model_sent) {
+                use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+                path.push_str(&self.query[..range.start]);
+                path.extend(utf8_percent_encode(&model_sent, NON_ALPHANUMERIC));
+                path.push_str(&self.query[range.end..]);
+            } else {
+                path.push_str(&self.query);
+            }
         }
 
         let app = &self.engine.app;
@@ -979,6 +1078,10 @@ impl Flow {
             Ok(Sent::NoContinuation) => {
                 self.log.end(outcome::ERROR, 1);
                 return Step::MissingReference(Kind::Response);
+            }
+            Err((Lost::Local, message)) if self.upload.form.is_some() => {
+                self.log.end(outcome::ERROR, 1);
+                return Step::Reject(StatusCode::INSUFFICIENT_STORAGE, message);
             }
             Err((lost, message)) => {
                 return self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await;
@@ -1206,6 +1309,9 @@ impl Flow {
                 if e.is_connect() || not_written == Some(true) {
                     self.log.this().head_send = HeaderSend::NotSent;
                 }
+                if let Some(message) = UploadReadError::reason(&e) {
+                    return Err((Lost::Local, message));
+                }
                 let lost = if e.is_connect() {
                     Lost::Connect
                 } else {
@@ -1360,6 +1466,7 @@ impl Flow {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
                 Pipe::Direct if !self.log.early && !self.rewritten && !self.collect
+                    && self.api != Some(Api::AlphaSearch)
                     && (!compacting || answer.publish.is_none()) =>
                 {
                     if let Some(publish) = answer.publish.take() {
@@ -1372,7 +1479,19 @@ impl Flow {
         }
         let target = self.log.this().protocol;
         let explicit_end = matches!(target, Protocol::Messages | Protocol::Responses);
-        if header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream")) {
+        let event_stream = header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream"));
+        if self.api == Some(Api::AiSdk) && !event_stream {
+            return Held::Lost(Lost::Undecodable, Said::new("error.ai_sdk_reply"));
+        }
+        let native_media = matches!(self.api, Some(Api::Speech | Api::Transcription | Api::AudioTranslation));
+        let has_json = header(CONTENT_TYPE).map_or(self.api != Some(Api::Speech), |v| v.starts_with(b"application/json"));
+        if native_media && !event_stream && !has_json {
+            return Held::Commit;
+        }
+        if event_stream {
+            if self.api.is_some_and(Api::nonstream) {
+                return Held::Lost(Lost::Undecodable, Said::new("error.native_reply_stream"));
+            }
             self.open_stream(answer, target);
         }
         // 要了整段回复、上游却给流：转换插件是攒到最后才写的，同样要收完。
@@ -1472,6 +1591,9 @@ impl Flow {
             }
             total += chunk.len();
             if total > MAX_WHOLE {
+                if self.api == Some(Api::AlphaSearch) {
+                    return Held::Lost(Lost::Undecodable, Said::new("error.alpha_search_reply"));
+                }
                 if needs_whole || !answer.sse && matches!(answer.pipe, Pipe::Convert(_)) {
                     return Held::Lost(Lost::Undecodable, Said::new("attempt.whole_reply_large"));
                 }
@@ -1534,7 +1656,7 @@ impl Flow {
 
     fn open_stream(&mut self, answer: &mut Answer, protocol: Protocol) {
         answer.sse = true;
-        answer.tap = Some(Tap::new(protocol));
+        answer.tap = Some(Tap::for_api(protocol, self.api));
         self.log.this().transport = Transport::Sse;
     }
 
@@ -1543,7 +1665,32 @@ impl Flow {
         let (events, partial) = tap::keep_body(&mut answer.ready);
         let body = events.first().cloned().unwrap_or_default();
         self.log.keep((events, partial));
+        if self.api == Some(Api::AlphaSearch) {
+            let full = if partial {
+                Bytes::from(answer.ready.make_contiguous().concat())
+            } else {
+                body
+            };
+            let reply = apart(full.len(), || SearchReply::read(&full));
+            return match reply {
+                Ok(SearchReply { error: None }) => Held::Good,
+                Ok(SearchReply { error: Some(_) }) => {
+                    self.log.this().ttft_ms = None;
+                    Held::Failed(full)
+                }
+                Err(key) => {
+                    self.log.this().ttft_ms = None;
+                    Held::Lost(Lost::Undecodable, Said::new(key))
+                }
+            };
+        }
         let remote = self.log.compacts() == Some(CompactKind::Remote);
+        if !partial && self.api.is_some()
+            && scan::member(&body, "error").is_some_and(|value| value.starts_with(b"{") || value.starts_with(b"\""))
+        {
+            self.log.this().ttft_ms = None;
+            return Held::Failed(body);
+        }
         if partial || !self.generates && !remote || remote && tap::compacted_body(&body) {
             return Held::Good;
         }
@@ -1624,6 +1771,7 @@ impl Flow {
 
     /// 这次尝试没有成。定下编号、冷却和下一步。
     async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, mut message: Said) -> Step {
+        let seen = Seen { stripped: seen.stripped || self.api.is_some(), ..seen };
         let mut decision = classify(&seen);
         if self.no_replay && !matches!(seen.lost, Some(Lost::Convert | Lost::Connect | Lost::Reused)) {
             decision.next = Next::Stop;
@@ -1800,8 +1948,43 @@ impl Flow {
     ) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
+        if self.api == Some(Api::AiSdk) {
+            let converter = plugins.ai_sdk_converter().ok_or_else(|| {
+                Unsendable::Reject(StatusCode::SERVICE_UNAVAILABLE, Said::new("error.ai_sdk_converter"))
+            })?;
+            let whole = self.latest();
+            let projected = self.project_client_metadata(&whole)?;
+            let req = &self.log.record().req;
+            let opening = Opening {
+                from: self.protocol, to: target, stream: true, req, quirks: "{}", model,
+                body: projected.as_ref().unwrap_or(&whole), about: self.snapshot.routes.index.about(model),
+            };
+            let (body, conversion) = converter.open(&opening)
+                .map_err(|why| Unsendable::Reject(StatusCode::BAD_REQUEST, why))?;
+            let effort = scan::effort(&body);
+            let seq = self.log.this().seq;
+            self.log.record().efforts.push((seq, effort));
+            let pipe = Pipe::Convert(Box::new(Convert::new(conversion, None)));
+            let body = self.send_body(Some(body), None)?;
+            return Ok((native_path(target, model, true), body, pipe));
+        }
         let converter = plugins.converter(self.protocol, target);
         let renamed = self.found.clone().filter(|(name, _)| name != model);
+        if self.upload.form.is_some() {
+            if model.is_empty() || model.trim() != model || model.chars().any(char::is_control) {
+                return Err(Unsendable::Convert(Said::new("error.multipart_model")));
+            }
+            let name = renamed.as_ref().map(|(_, range)| (range, Bytes::copy_from_slice(model.as_bytes())));
+            return Ok((self.log.record().req.path.clone(), self.upload.body(name), Pipe::Direct));
+        }
+        if let Some(Api::Moderation) = self.api
+            && let Some((_, range)) = self.found.as_ref().filter(|(_, range)| range.is_empty())
+        {
+            let range = range.clone();
+            let field = format!(r#""model":{},"#, serde_json::Value::from(model));
+            let body = self.send_body(adapted, Some((&range, field.into())))?;
+            return Ok((self.log.record().req.path.clone(), body, Pipe::Direct));
+        }
         let mut path = self.log.record().req.path.clone();
         if self.protocol == Protocol::Gemini
             && let Some((_, range)) = &renamed
@@ -1932,10 +2115,16 @@ impl Flow {
         };
         let Some(body) = projected.or(edited) else { return Ok(self.upload.body(rename)) };
         let length = body.len() as u64;
-        if let Some((_, name)) = rename
-            && let Some(range) = model_range(&body)
-        {
-            return Ok(SendBody::new(vec![body], length, Some((&range, name))));
+        if let Some((original, name)) = rename {
+            let range = if original.is_empty() {
+                let insert = body.len() - body.trim_ascii_start().len() + 1;
+                Some(insert..insert)
+            } else {
+                model_range(&body)
+            };
+            if let Some(range) = range {
+                return Ok(SendBody::new(vec![body], length, Some((&range, name))));
+            }
         }
         Ok(body.into())
     }
@@ -2040,6 +2229,10 @@ impl Flow {
             headers.remove(CONTENT_LENGTH);
             let kind = if answer.sse { "text/event-stream" } else { "application/json" };
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind));
+            if self.api == Some(Api::AiSdk) && answer.sse {
+                headers.insert("x-vercel-ai-ui-message-stream", HeaderValue::from_static("v1"));
+                headers.insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            }
         } else if answer.sse || answer.source.is_none() {
             // 收完的由正文自己报长度。流可能要在末尾补一个错误事件，不能写死长度。
             headers.remove(CONTENT_LENGTH);

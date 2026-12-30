@@ -71,7 +71,6 @@ log = { version = "0.4", features = ["std"] }
 memchr = "2"
 model-check = { path = "plugins/model-check", optional = true }
 model-fingerprint = { path = "plugins/model-fingerprint", optional = true }
-multer = { version = "4.0.0-rc.2", default-features = false }
 notify = { path = "plugins/notify", optional = true }
 percent-encoding = "2"
 prompt-rules = { path = "plugins/prompt-rules", optional = true }

@@ -151,6 +151,12 @@ impl Index {
         self.owned.insert(key, (owner, until));
     }
 
+    fn evict(&mut self) -> Option<()> {
+        let (_, key) = self.expiry.pop_first()?;
+        self.owned.remove(&key);
+        Some(())
+    }
+
     fn sweep(&mut self, now: Instant) {
         for queue in [&mut self.expiry, &mut self.sessions] {
             while queue.first().is_some_and(|(until, _)| *until <= now) {
@@ -225,8 +231,7 @@ impl References {
             entries.push((key, (!conflicted).then_some(owner)));
         }
         while index.owned.len() + index.reserved + entries.len() > CAPACITY {
-            let (_, key) = index.expiry.pop_first().expect("an evictable reference");
-            index.owned.remove(&key);
+            index.evict().expect("an evictable reference");
         }
         for (key, owner) in entries {
             let until = now + key.1.0.ttl();
@@ -240,7 +245,7 @@ impl References {
         let mut index = self.lock();
         index.sweep(Instant::now());
         if index.owned.len() + index.reserved >= CAPACITY {
-            return None;
+            index.evict()?;
         }
         index.reserved += 1;
         Some(Reservation { index: Some(self.clone()), scope, kind })
