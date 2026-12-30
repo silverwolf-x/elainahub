@@ -112,6 +112,9 @@ export async function seedAccounts({ F, admin, set, fail, request }) {
   const channelById = id => state.channels.find(c => c.id === id);
   const official = channelById(ids.official);
   const cedarAccounts = channelById(ids.api)?.accounts ?? [];
+  const pace = official?.accounts.find(a=>a.email===emails[4]);
+  const window = pace?.windows?.find(w=>w.label==='5h');
+  const even = window ? Math.max(0, 1-(window.reset_at_ms-Date.now())/18000000)*1000 : 0;
   const checks = [
     ['Codex 邮箱账号', emails.every(email => official?.accounts.some(a => a.email === email))],
     ['禁用账号', official?.accounts.some(a => a.email === emails[6] && !a.enabled)],
@@ -127,6 +130,9 @@ export async function seedAccounts({ F, admin, set, fail, request }) {
     ['站点分组导入', sites.items.some(s => s.name === 'Trellis AI · Shared Research' && Object.keys(s.groups ?? {}).length === 24)],
     ['过期站点', sites.items.some(s => s.name === 'Redwood AI · Expired Session' && Boolean(s.why))],
     ['站点密钥导入', sites.items.some(s => s.name === 'Juniper AI · Key Import')],
+    // 失败分组仍需构造，现有重检返回 502 后未读到失败状态。
+    ['额度用得偏快', pace?.status?.state==='ready' && window?.reset_at_ms>Date.now() &&
+      window.used_permille-even>=100 && window.used_permille>=1.25*even],
     ['模型指纹', Boolean(fingerprints?.rows?.length)],
   ];
   for (const [name, ok] of checks) if (!ok) fail(name);

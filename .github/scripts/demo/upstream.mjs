@@ -1,13 +1,16 @@
-const json=(res,s,o)=>{res.writeHead(s,{'content-type':'application/json'});res.end(JSON.stringify(o));};
+import { createHash } from 'node:crypto';
+
+const json=(res,s,o,headers={})=>{res.writeHead(s,{'content-type':'application/json',...headers});res.end(JSON.stringify(o));};
 const win=(used,secs,reset)=>{const now=Math.floor(Date.now()/1000);const w={used_percent:used,limit_window_seconds:secs};
  if(reset==='future')w.reset_at=now+(secs===18000?7200:259200);if(reset==='past')w.reset_at=now-3600;return w;};
 const siteState = {expired:false};
+let rejectedAccount;
 const groups = Array.from({length:24}, (_, i) =>
   ['aurora','cedar','delta','harbor','meridian','pacific','ridge','summit'][i % 8] + '-' +
   ['production','research','batch'][Math.floor(i / 8)]);
 const quotas = [
   [0,35,'past','future'],[35,79,'unknown','future'],[79,80,'future','future'],
-  [80,89,'future','future'],[89,90,'future','future'],[90,100,'future','past'],
+  [80,89,'future','future'],[82,90,'future','future'],[90,100,'future','past'],
   [35,80,'future','future'],[0,35,'future','future'],[0,35,'future','future'],[100,90,'future','future'],
 ];
 let sequence = 0;
@@ -58,6 +61,11 @@ function rich(req,res,path,body,token){
   const text=JSON.stringify(j.input??j.messages??j.contents??'');
   const scenario=/\[demo:([\w-]+)\]/.exec(text)?.[1]??(['northstar-0','northstar-1'].includes(token)?'guard-top-p':'normal');
   const model=j.model??decodeURIComponent(path.match(/models\/([^:]+)/)?.[1]??'gemini-2.5-flash');
+  if (scenario==='account-switch' && (rejectedAccount ??= token)===token ||
+      protocol==='messages' && ['fast-limit','partial-limit'].includes(scenario)) {
+    const error={type:'rate_limit_error',message:'Demo per-account limit'};
+    return json(res,429,{...(protocol==='messages'&&{type:'error'}),error},{'retry-after':'120'}),true;
+  }
   if(scenario==="regional-retry" && path.includes("/responses/v1/") && token.startsWith("demo-retry-primary")) return json(res,503,{error:{message:"Regional endpoint temporarily unavailable"}}),true;
   const status=Number(/^http-(\d+)$/.exec(scenario)?.[1]??0);
   if(status){json(res,status,{error:{type:'api_error',code:'demo_upstream_'+status,message:'Demo incident at the regional inference endpoint'}});return true;}
@@ -110,6 +118,51 @@ function rich(req,res,path,body,token){
   },scenario==='slow'?5400:180));
   res.once('close',()=>timers.forEach(clearTimeout));
   return true;
+}
+
+export function upgrade(req, socket, head, stop) {
+  if (req.url !== '/demo/responses/v1/responses' || !req.headers['sec-websocket-key']) return socket.destroy();
+  const accept = createHash('sha1').update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');
+  const close = () => socket.destroy();
+  stop.addEventListener('abort', close, {once:true});
+  socket.once('close', () => stop.removeEventListener('abort', close));
+  socket.on('error', error => console.error('演示 WebSocket', error.message));
+  let pending = head;
+  function read(chunk) {
+    pending = Buffer.concat([pending,chunk]);
+    if (pending.length<6) return;
+    const short = pending[1]&127;
+    if (pending[0]!==0x81 || !(pending[1]&128) || short===127) return close();
+    const offset = short===126 ? 4 : 2;
+    const size = offset===4 ? pending.readUInt16BE(2) : short;
+    if (pending.length<offset+4+size) return;
+    socket.off('data', read);
+    const payload = pending.subarray(offset+4,offset+4+size);
+    for (let i=0;i<size;i++) payload[i]^=pending[offset+(i%4)];
+    try {
+      const {type,model}=JSON.parse(payload);
+      if (type!=='response.create') throw new Error('预期 response.create');
+      const item={id:'msg_demo',type:'message',role:'assistant',status:'completed',
+        content:[{type:'output_text',text:'Settlement confirmed.',annotations:[]}]};
+      const response={id:'resp_demo_ws',object:'response',model,created_at:Math.floor(Date.now()/1000),
+        status:'completed',output:[item],usage:{input_tokens:1200,output_tokens:40,total_tokens:1240}};
+      for (const event of [
+        {type:'response.created',response:{...response,status:'in_progress',output:[],usage:null}},
+        {type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:item.content[0].text},
+        {type:'response.completed',response},
+      ]) {
+        const bytes=Buffer.from(JSON.stringify(event));
+        const header=bytes.length<126?Buffer.from([0x81,bytes.length]):Buffer.from([0x81,126,bytes.length>>8,bytes.length&255]);
+        socket.write(Buffer.concat([header,bytes]));
+      }
+    } catch (error) {
+      console.error('演示 WebSocket',error.message);
+      close();
+    }
+  }
+  socket.on('data', read);
+  if (head.length) read(Buffer.alloc(0));
 }
 
 export async function handle(req, res) {

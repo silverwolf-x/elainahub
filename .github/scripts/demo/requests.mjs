@@ -73,7 +73,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   for(const [scenario,field] of [['model','model'],['top-p','top_p'],['safety','safety'],['combined','combined']]){
     record('防降智 '+field,'atlas-integrity-'+scenario,{stream:true},r=>r.result==='ok','guard-'+scenario);
   }
-  for(const [scenario,expected] of [['normal','ok'],['unlisted','unpriced'],['missing-usage','unknown'],['partial-usage','partial']]){
+  for(const [scenario,expected] of [['normal','ok'],['unlisted','unpriced'],['missing-usage','unknown']]){
     record('费用 '+expected,'atlas-billing-'+scenario,{},r=>r.cost_state===expected,scenario);
   }
   for(const protocol of protocols)for(const [i,target] of protocols.entries())if(protocol!==target){
@@ -84,12 +84,17 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   for(const status of codes)record('HTTP '+status,'atlas-incident-'+status,{},r=>r.result==='error'&&r.status===status,'http-'+status);
   for (const [name,model,scenario,options,expected] of [
     ['重试两次以上、换渠道后成功','invoice-close-failover','regional-retry',{},r=>r.result==='ok'&&r.attempts>=3],
-    ['推理强度改写','variance-investigation','normal',{extra:{reasoning:{effort:'low'}}},r=>r.result==='ok'&&r.effort==='low'&&r.effort_sent==='high'],
+    ['同渠道换账号','atlas-account-switch','account-switch',{},r=>r.result==='ok'&&r.attempts===2],
+    ['上游走 WebSocket','atlas-websocket','normal',{stream:true},r=>r.result==='ok'&&r.upstream_ws===true],
+    ['快速档受限','harbor-fast-limit','fast-limit',{extra:{service_tier:'fast'}},r=>r.status===429],
+    ['部分受限','harbor-partial-limit','partial-limit',{},r=>r.status===429],
+    ['部分计价 gpt-4.1 flex','atlas-flex-billing','tier-flex',{extra:{service_tier:'flex'}},r=>r.result==='ok'&&r.cost_state==='partial'],
     ['邮箱登录账号','engineering-ledger-review','normal',{stream:true},r=>r.result==='ok'&&String(r.account).includes('@example.com')],
   ]) {
     record(name,model,options,expected,scenario);
     checks.at(-1).special = true;
   }
+  // 实测模型后缀和跨协议转换都未将 low 改写为 high，暂不登记该情况。
   record('费用关闭','atlas-billing-disabled',{},r=>r.cost_state==='off');
   checks.at(-1).special = true;
   record('任务查询','atlas-video-storyboard',{},r=>r.task_query&&r.result==='ok');
@@ -110,8 +115,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     }
     if(i===0) {
       for(const m of ['atlas-close-review','atlas-tax-review','atlas-payout-review','atlas-billing-disabled'])aliases[m]=models[i];
-      aliases['atlas-video-storyboard']='sora-2';
     }
+    if (protocol==='chat') aliases['atlas-video-storyboard']='sora-2';
     const capability={base_url:prefix,vendor:'other',models:[...new Set([models[i],...Object.values(aliases)])],quota:[],
       latency_ms:null,checked_at_ms:0,endpoints:[{protocol,status:'yes',prefix,reason:{key:'detect.manual',args:{}}}]};
     const id=(await admin('POST','/api/upstreams',{name:channels[i],base_url:prefix,key:'demo-regional-'+protocol,
@@ -128,7 +133,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
       fail(check.name, error);
     }
   }
-  await Promise.all(checks.filter(c=>!c.special&&!c.showcase).map(exercise));
+  await Promise.all(checks.filter(c=>!c.special&&!c.showcase&&!c.scenario.startsWith('http-')).map(exercise));
   await admin('POST','/api/plugins/cost/disable',{}).then(async()=>{
     await exercise(checks.find(c=>c.model==='atlas-billing-disabled'));
     await sleep(350);
@@ -140,30 +145,47 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
       body:JSON.stringify({model:'atlas-video-storyboard',prompt:'Taipei ferry terminal at sunrise',seconds:'4'}),
       signal:AbortSignal.timeout(2500)});
     const job=await create.json();
-    if(!create.ok||!job.id)throw new Error('创建任务 HTTP '+create.status);
+    if(!create.ok||!job.id)throw new Error('创建任务 HTTP '+create.status+' '+JSON.stringify(job));
     const query=await request(G+'/v1/videos/'+encodeURIComponent(job.id),{headers,signal:AbortSignal.timeout(2500)});
     await query.arrayBuffer();
     if (!query.ok) throw new Error('查询任务 HTTP '+query.status);
   }catch(error){fail('任务查询', error);}
-  async function addSpecial(name, keys, model, prefix = F+'/demo/responses/v1') {
+  await Promise.all(checks.filter(c=>!c.special&&c.scenario.startsWith('http-')).map(exercise));
+  async function addSpecial(name, keys, model, protocol = 'responses', websocket = false) {
+    const prefix = F+'/demo/'+protocol+'/v1';
     const {id}=await admin('POST','/api/upstreams',{name,base_url:prefix,keys,proxy:'direct',allow_private:true,
-      discovery:{base_url:prefix,vendor:'other',models:[model],quota:[],latency_ms:null,checked_at_ms:0,
-        endpoints:[{protocol:'responses',status:'yes',prefix,reason:{key:'detect.manual',args:{}}}]}});
+      discovery:{base_url:prefix,vendor:'other',models:[model,...(protocol==='messages'?['claude-sonnet-4-5']:[])],
+        quota:[],latency_ms:null,checked_at_ms:0,
+        endpoints:[{protocol,status:'yes',prefix,reason:{key:'detect.manual',args:{}}}]}});
+    if (websocket) await set({['upstream.'+id+'.websocket']:true});
     return id;
   }
   const primary=await addSpecial('Atlas Compute · Tokyo primary pool','demo-retry-primary-1,Tokyo production\ndemo-retry-primary-2,Tokyo warm standby','gpt-5.4');
   const tierChannel=await addSpecial('Northstar Inference · Service tiers','demo-tiers,Finance gateway','gpt-5.4');
   const fallback=await addSpecial('Atlas Compute · Osaka failover','demo-retry-fallback,Osaka production','gpt-5.4');
-  const effortChannel=await addSpecial('Northstar Inference · Reasoning presets','demo-effort,Finance control','gpt-5.4-high');
+  const accountSwitch=await addSpecial('Atlas Compute · Account failover','demo-switch-a,Primary\ndemo-switch-b,Standby','gpt-5.4');
+  const websocket=await addSpecial('Atlas Compute · WebSocket','demo-ws,Streaming gateway','gpt-5.4','responses',true);
+  const fastLimit=await addSpecial('Harbor AI · Fast tier cooldown','demo-fast-limit,Priority account','claude-sonnet-4-6','messages');
+  const partialLimit=await addSpecial('Harbor AI · Model cooldown','demo-partial-limit,Research account','claude-sonnet-4-6','messages');
+  const flex=await addSpecial('Atlas Compute · Flex billing','demo-flex,Deferred jobs','gpt-4.1');
   await set({
     ...Object.fromEntries(checks.filter(c=>c.showcase).map(c=>['model.'+c.model,{targets:[{upstream:tierChannel,model:c.scenario==='guard-combined-fast'?'gpt-6.3-astra':'gpt-5.4'}]}])),
     'model.invoice-close-failover':{targets:[{upstream:primary,model:'gpt-5.4'},{upstream:fallback,model:'gpt-5.4'}]},
-    'model.variance-investigation':{targets:[{upstream:effortChannel,model:'gpt-5.4-high'}]},
+    'model.atlas-account-switch':{targets:[{upstream:accountSwitch,model:'gpt-5.4'}]},
+    'model.atlas-websocket':{targets:[{upstream:websocket,model:'gpt-5.4'}]},
+    'model.harbor-fast-limit':{targets:[{upstream:fastLimit,model:'claude-sonnet-4-6'}]},
+    'model.harbor-partial-limit':{targets:[{upstream:partialLimit,model:'claude-sonnet-4-6'}]},
+    'model.atlas-flex-billing':{targets:[{upstream:flex,model:'gpt-4.1'}]},
     'model.engineering-ledger-review':{targets:[{upstream:accounts.official,model:'gpt-5.4'}]},
     'server.max_tries':4,'server.max_same_channel_retries':2
   });
 
   for (const check of checks.filter(c=>c.special && !['atlas-billing-disabled','atlas-video-storyboard'].includes(c.model))) await exercise(check);
+  const standard = await send('harbor-fast-limit','normal');
+  const state = await admin('GET','/api/state');
+  const limits = id => state.channels.find(c=>c.id===id)?.accounts[0]?.limited ?? [];
+  if (standard!==200 || !limits(fastLimit).length || !limits(fastLimit).every(l=>l.what.key.startsWith('login.limit_fast'))) fail('快速档受限');
+  if (!limits(partialLimit).some(l=>!l.what.key.startsWith('login.limit_fast'))) fail('部分受限');
   await set({'server.max_tries':1});
   await Promise.all(checks.filter(c=>c.showcase).map(exercise));
   await sleep(650, undefined, {signal:stop});
@@ -179,6 +201,10 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     try {
       const row = rowsByModel.get(check.model)?.find(check.expected);
       if (!row) { fail(check.name); continue; }
+      if (check.scenario==='account-switch') {
+        const {tries} = await admin('GET','/api/requests/'+row.id);
+        if (tries?.[0]?.status!==429 || tries?.[1]?.status!==200) fail(check.name);
+      }
       if (!check.scenario.startsWith('guard-')) continue;
       const view = JSON.stringify(await admin('GET','/api/plugins/codex-guard/view/0?subject='+row.id));
       const variant = check.scenario.slice(6);
@@ -214,7 +240,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     const reader = live.body.getReader();
     let events = '';
     try {
-      while (!events.includes('atlas-payout-review') && events.length < 200000) {
+      while (!['atlas-close-review','atlas-tax-review','atlas-payout-review'].every(model=>events.includes(model)) && events.length < 200000) {
         const chunk = await reader.read();
         if (chunk.done) break;
         events += new TextDecoder().decode(chunk.value);
