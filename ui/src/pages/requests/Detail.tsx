@@ -251,7 +251,7 @@ function asText(full: Full) {
 
 function phases(one: Try, stream: boolean) {
   const timing = one.timing;
-  const duration = Math.max(0, one.duration_ms);
+  const duration = Math.max(0, one.duration_ms ?? 0);
   const sent = timing?.sent_ms;
   const firstContent = sent != null && timing?.first_content_ms != null ? timing.first_content_ms - sent : one.ttft_ms ?? 0;
   const lastOutput = sent != null && timing?.last_output_ms != null ? timing.last_output_ms - sent : duration;
@@ -268,7 +268,7 @@ function summary(row: Row, attempt?: Try): StatItem[] {
   const duration: StatItem = { key: "duration", label: t("requests.total"), icon: "duration", value: T.duration(row.duration_ms) };
   if (row.flying) return [...(row.ttft_ms == null ? [] : [first]), duration,
     ...(row.bytes ? [{ key: "bytes", label: t("requests.bytes_received"), icon: "input" as const, value: `${Math.ceil(row.bytes / 1024)} KB` }] : [])];
-  const output = attempt ? phases(attempt, row.stream).output : row.gen_ms;
+  const output = row.stream && (attempt ? phases(attempt, true).output : row.gen_ms);
   return [first, { key: "output", label: t("common.output"), icon: "output", value: output ? T.duration(output) : "–",
     ...(speed == null ? {} : { note: <Label size="xs" tone={T.level.speed(speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
     duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd) }];
@@ -303,22 +303,22 @@ function timeline(full: Full, evidence?: Evidence) {
       { key: "first", size: first, tone: "default" }, { key: "output", size: output, tone: "blue" }, { key: "tail", size: tail, tone: "default" },
     ].filter((part) => part.size > 0) as Parameters<typeof Segments>[0]["parts"]
       : [{ key: "failed", size: duration, tone: one.status >= 500 ? "red" : "yellow" }];
-    const hint = ok ? t("requests.timeline_parts", { first: T.duration(first), output: T.duration(output), tail: T.duration(tail) }) : T.duration(duration);
+    const hint = ok && full.stream ? t("requests.timeline_parts", { first: T.duration(first), output: T.duration(output), tail: T.duration(tail) }) : T.duration(duration);
     if (end > start) group.runs.push({ start, end, parts, hint });
   }
   return { groups, span };
 }
 
-function Timeline(props: { data: ReturnType<typeof timeline>["groups"][number]; span: number }) {
-  return <If when={props.data.runs.length && props.span > 0}>
-    <View class="w-full flex-row">
+function Timeline(props: { data: ReturnType<typeof timeline>["groups"][number]; span: number; track?: boolean }) {
+  return <If when={props.track || (props.data.runs.length > 0 && props.span > 0)}>
+    <View class={`w-full flex-row ${props.track ? "h-2 rounded-full bg-track" : ""}`}>
       <Each of={props.data.runs} key={(_, i) => i}>{(run, i) => (
         <>
           <View style={{ flexBasis: 0, flexGrow: Math.max(0, run().start - (props.data.runs[i() - 1]?.end ?? 0)) }} />
           <View class="min-w-0" style={{ flexBasis: 0, flexGrow: run().end - run().start }}><Segments label={run().hint} hint={run().hint} contiguous parts={run().parts} /></View>
         </>
       )}</Each>
-      <View style={{ flexBasis: 0, flexGrow: Math.max(0, props.span - props.data.runs.at(-1)!.end) }} />
+      <View style={{ flexBasis: 0, flexGrow: Math.max(0, props.span - (props.data.runs.at(-1)?.end ?? 0)) }} />
     </View>
   </If>;
 }
@@ -329,18 +329,22 @@ function Attempts(props: { full: Full; evidence: Evidence }) {
     const one = () => group().one;
     const look = () => RESULT[group().last ? props.full.result : "error"];
     return <View class="gap-1">
-      <View class="flex-row flex-wrap items-center gap-2">
-        <StateMark icon={look().icon} tone={one().status >= 400 ? T.level.status(one().status) as Tone : look().tone}
-          text={(one().status ? String(one().status) : t("requests.no_reply")) + (group().count > 1 ? ` ×${group().count}` : "")} />
-        <Where one={one()} size="xs" />
-        <If when={one().why}><Pill text={say(one().why)} tip={t("requests.why_picked")} /></If>
-        <View class="flex-1" />
-        <If when={group().model}><Mini icon="warn" tip={[t("requests.compare_warning"), group().modelHint].filter(Boolean).join("\n")} text={group().model} tone="yellow" /></If>
-        <Label size="xs" text={group().duration > 0 ? T.duration(group().duration) : "–"} />
+      <View class="flex-row items-start gap-2">
+        <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
+          <StateMark icon={look().icon} tone={one().status >= 400 ? T.level.status(one().status) as Tone : look().tone}
+            text={(one().status ? String(one().status) : t("requests.no_reply")) + (group().count > 1 ? ` ×${group().count}` : "")} />
+          <Where one={one()} size="xs" />
+          <If when={one().why}><Pill text={say(one().why)} tip={t("requests.why_picked")} /></If>
+          <If when={group().model}><Mini icon="warn" tip={[t("requests.compare_warning"), group().modelHint].filter(Boolean).join("\n")} text={group().model} tone="yellow" /></If>
+        </View>
+        <View class="shrink-0">
+          <Label size="xs" text={group().last && props.full.result === "ok" && group().duration < 1
+            ? T.duration(0) : group().duration > 0 ? T.duration(group().duration) : "–"} />
+        </View>
       </View>
       <If when={group().error}><Label size="xs" wrap text={group().error} /></If>
       <If when={group().fallback}><Label size="xs" tone="yellow" wrap text={group().fallback} /></If>
-      <Timeline data={group()} span={data().span} />
+      <Timeline data={group()} span={data().span} track />
     </View>;
   }}</Each>;
 }
@@ -476,8 +480,8 @@ export function Detail() {
               <If when={row().class === "main" || row().class === "subagent"}><Pill text={t(row().class === "main" ? "requests.main_agent" : "requests.subagent")} /></If>
               <If when={row().session}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); change({ session: id() }); }} />}</If>
             </View>
-            <Stats columns={windowSize().width < 760 ? 2 : 4} items={summary(row(), last())} />
-            <If when={single()}>{(data) => <><Timeline data={data().groups[0]} span={data().span} /><If when={last()?.ws_fallback}><Label size="xs" tone="yellow" wrap text={wsLine(last()!)} /></If></>}</If>
+            <View class="pt-1"><Stats columns={windowSize().width < 760 ? 2 : 4} items={summary(row(), last())} /></View>
+            <If when={single()}>{(data) => <><If when={row().stream || row().result !== "ok"}><Timeline data={data().groups[0]} span={data().span} /></If><If when={last()?.ws_fallback}><Label size="xs" tone="yellow" wrap text={wsLine(last()!)} /></If></>}</If>
           </If>
         </View>
       )}</If>
