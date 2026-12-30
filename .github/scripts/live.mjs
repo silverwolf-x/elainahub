@@ -37,8 +37,8 @@ function credentials() {
 function hide({ url, key }) {
   const { host, hostname } = new URL(url);
   const labels = hostname.split(".");
-  // 上游自己的响应头名字里常带它的名字，主域名的那一段也遮掉。
-  const secrets = [key, url, host, hostname, labels.slice(-2).join("."), labels.at(-2) ?? ""].filter((s) => s.length > 3).sort((a, b) => b.length - a.length);
+  // 上游自己的响应头名字里常带它的名字，主机名里 4 个字符以上的每一段也遮掉。
+  const secrets = [key, url, host, hostname, labels.slice(-2).join("."), ...labels].filter((s) => s.length > 3).sort((a, b) => b.length - a.length);
   const escaped = secrets.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const pattern = new RegExp([...escaped, "sk-[\\w*.-]{6,}"].join("|"), "gi");
   const mask = (text) => String(text).replace(pattern, "***");
