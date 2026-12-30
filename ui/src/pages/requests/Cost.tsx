@@ -35,7 +35,6 @@ export function CostValue(props: { amount: number | null; state: CostState; pend
     <If when={props.amount !== null || props.state === "unknown" || props.state === "partial"} else={<Pill text={costName(props.state)} tone={props.state === "unpriced" ? "yellow" : "default"} />}>
       <Amount kind="money" digits={4} strong tone={props.state === "partial" ? "yellow" : undefined} value={props.amount} />
     </If>
-    <If when={props.amount !== null && props.state === "unclassified"}><Label size="xs" tone="muted" text={costName("unclassified")} /></If>
     <If when={props.pending && props.state !== "pending"}><Label size="xs" tone="muted" text={costName("pending")} /></If>
   </View>;
 }

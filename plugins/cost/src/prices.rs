@@ -13,6 +13,15 @@ const WEEK: i64 = 7 * 1440;
 /// 1970-01-01 是星期四。周一零点算 0。
 const EPOCH_MINUTE: i64 = 3 * 1440;
 
+// DeepSeek 中国法定节假日全天按空闲价，只列周一到周五的放假日。
+// https://api-docs.deepseek.com/quick_start/pricing
+// https://www.gov.cn/zhengce/content/202611/content_7085101.htm
+// 每年国务院公布放假安排后，按升序补入下一年的日期。
+const DEEPSEEK_HOLIDAYS: &[i64] = &[
+    20270101, 20270205, 20270208, 20270209, 20270210, 20270211, 20270212, 20270405, 20270503, 20270504,
+    20270505, 20270609, 20270915, 20271001, 20271004, 20271005, 20271006, 20271007,
+];
+
 impl Row {
     fn open(&self, minute: i64) -> bool {
         self.week.is_empty() || self.week.iter().any(|(from, to)| (i64::from(*from)..i64::from(*to)).contains(&minute))
@@ -31,14 +40,14 @@ pub struct Terms {
 }
 
 /// 先看生效时间，再看长上下文，再看档位，最后看空闲时段。O(档数)，档数至多十几。
-fn pick(rows: &[Row], Terms { tier, context, time_ms, .. }: Terms) -> Option<&Row> {
+fn pick(rows: &[Row], Terms { tier, context, time_ms, .. }: Terms, holiday: bool) -> Option<&Row> {
     // OpenAI 把 `priority` 改名叫 `fast`，新模型的响应里写 `fast`，价表还叫 `priority`。
     let renamed = tier == Tier::Fast && !rows.iter().any(|r| r.tier == Tier::Fast);
     let tier = if renamed { Tier::Priority } else { tier };
     let minute = (time_ms.div_euclid(60_000) + EPOCH_MINUTE).rem_euclid(WEEK);
     let since = rows.iter().map(|r| r.from_ms).filter(|from| *from <= time_ms).max()?;
     rows.iter()
-        .filter(|r| r.from_ms == since && (r.over == 0 || context > r.over) && r.open(minute))
+        .filter(|r| r.from_ms == since && (r.over == 0 || context > r.over) && (holiday || r.open(minute)))
         .filter(|r| r.tier == tier || r.tier == Tier::Standard)
         .max_by_key(|r| (r.over, r.tier == tier, !r.week.is_empty()))
 }
@@ -160,7 +169,9 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
         return Some(Price { rates, source: "manual".into(), note, over: None });
     }
     let rows = listed(table, &model)?;
-    let row = pick(rows, terms)?;
+    // 高峰时段内，北京日期和 UTC 日期相同。
+    let holiday = model.starts_with("deepseek-") && DEEPSEEK_HOLIDAYS.binary_search(&clock::date(terms.time_ms)).is_ok();
+    let row = pick(rows, terms, holiday)?;
     let amount = |r: &Row| crate::nano(crate::charge(tokens, &r.rates).0).0;
     let cheaper = |other: &Row| amount(other) < amount(row);
     let mut note = Vec::new();
@@ -177,7 +188,7 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
         } else {
             format!("> {}", row.over)
         });
-        if pick(rows, Terms { context: 0, ..terms }).is_some_and(cheaper) {
+        if pick(rows, Terms { context: 0, ..terms }, holiday).is_some_and(cheaper) {
             over = Some(row.over);
         }
     }

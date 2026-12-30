@@ -68,16 +68,18 @@ const Money = (props: { row: Row }) => {
     </If>
   </If>;
 };
-function CostNotes(props: { row: Row; card?: boolean }) {
-  const partial = () => props.row.cost_state === "partial";
+export function CostNotes(props: { row: Row; card?: boolean; detail?: boolean }) {
+  const partial = () => !props.detail && props.row.cost_state === "partial";
+  const unclassified = () => !props.detail && !props.row.flying && props.row.cost_usd !== null && props.row.cost_state === "unclassified";
   const detail = () => open(props.row.id, "cost");
-  return <If when={props.row.cost_peak || props.row.cost_over || partial()}>
-    <View class={`max-w-full min-w-0 flex-row items-center justify-end gap-1 ${props.card ? "flex-wrap" : "overflow-hidden"}`}>
+  return <If when={props.row.cost_peak || props.row.cost_over || partial() || unclassified()}>
+    <View class={`max-w-full min-w-0 flex-row items-center gap-1 ${props.detail ? "" : "justify-end"} ${props.card ? "flex-wrap" : "overflow-hidden"}`}>
+      <If when={unclassified()}><Label size="xs" tone="muted" text={costName("unclassified")} /></If>
       <If when={props.row.cost_peak}>
-        <Tap label={t("requests.cost_peak")} onPress={detail}><Pill text={t("models.peak")} tone="yellow" /></Tap>
+        <If when={props.detail} else={<Tap label={t("requests.cost_peak")} onPress={detail}><Pill text={t("models.peak")} tone="yellow" /></Tap>}><Pill text={t("models.peak")} tone="yellow" tip={t("requests.cost_peak")} /></If>
       </If>
       <If when={props.row.cost_over}>{(over) =>
-        <Tap label={t("requests.cost_over", { n: T.contextK(over()) })} onPress={detail}><Pill text={`>${T.contextK(over())}`} tone="yellow" /></Tap>
+        <If when={props.detail} else={<Tap label={t("requests.cost_over", { n: T.contextK(over()) })} onPress={detail}><Pill text={`>${T.contextK(over())}`} tone="yellow" /></Tap>}><Pill text={`>${T.contextK(over())}`} tone="yellow" tip={t("requests.cost_over", { n: T.contextK(over()) })} /></If>
       }</If>
       <If when={partial()}><Tap label={t("requests.see_partial")} onPress={detail}><Icon name="warn" size="sm" tone="yellow" /></Tap></If>
     </View>
@@ -126,7 +128,7 @@ export function tierOf(row: Pick<Row, "tier" | "tier_used" | "flying" | "result"
 const renamed = (row: Row) => (row.upstream_model !== row.model ? row.upstream_model : "");
 /** 模型名下面那一行的全部内容，一样一行。那一行放不下时，悬停在格子上能看全。 */
 const reported = (row: Row) => row.model_mismatch ? row.reported_model : "";
-const guardTip = (row: Row) => {
+export const guardTip = (row: Row) => {
   const found = guardSignals().get(row.id)?.split(",");
   const model = reported(row);
   if (!found && !model) return "";

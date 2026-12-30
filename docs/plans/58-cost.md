@@ -60,7 +60,7 @@
 - OpenAI 定价页：“use Short for requests with up to 272,000 input tokens, including cached input. Above 272,000 input tokens, Long rates apply to all input and output tokens in that request.” 价表用 `over: 272000`，输入总量含缓存，超过才用，整个请求都按长上下文价，一致。
 - OpenAI Fast mode 页：“`service_tier: "priority"` and `service_tier: "fast"` have the same”价格，GPT-5.6 及更早的响应写 `priority`，之后的写 `fast`。价表没有 `fast` 那一档时用 `priority`，费用说明仍写 `fast`。
 - Anthropic Fast mode pricing（2026-12-29）：快速价之上叠加缓存倍率；价表由 litellm 的快速倍数乘出来，`claude-opus-5-6` 没有快速档（Claude API 上不支持）。价表没有请求的那一档时按标准价算，状态记为不完整。
-- DeepSeek 定价页：“Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays.” 价表的空闲时段一致，周末全天是空闲时段。价表没有表示中国法定节假日为全天空闲时段，节假日的高峰时段会多算一倍。官网只写规则，没给日期清单，所以价表里不列。
+- DeepSeek 高峰时段为周一至周五 UTC 01:00–04:00 和 06:00–10:00，周末和中国法定节假日全天按空闲价。费用插件内置 2027 年落在周一至周五的放假日期，每年国务院公布放假安排后补入下一年的日期。未补录的年份，节假日落在原高峰时段的请求仍按高峰价计算。
 
 ## 文件
 `plugins/cost/`、`prices.json`、存储、界面。

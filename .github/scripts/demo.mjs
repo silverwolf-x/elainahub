@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { createConnection } from 'node:net';
-import { extname, join, resolve, sep } from 'node:path';
+import { basename, extname, join, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { downloadBuild, root } from './build.mjs';
 import { handle, upgrade } from './demo/upstream.mjs';
@@ -31,13 +31,25 @@ if (arg === '--stop') {
   const active = runs.filter(run => existsSync(join(run, 'draft-source')) &&
     readFileSync(join(run, 'draft-source'), 'utf8') === ui);
   if (active.length !== 1) throw new Error('需要恰好一个使用此工作树的演示，请先带程序参数启动');
-  await packageDraft(active[0]);
+  const stop = new AbortController();
+  const monitor = setInterval(() => {
+    if (existsSync(join(active[0], 'stop'))) stop.abort();
+  }, 100);
+  try { await packageDraft(active[0], stop.signal); }
+  finally { clearInterval(monitor); }
 }
 
-async function packageDraft(run) {
+async function packageDraft(run, signal) {
   const started = performance.now();
   const lock = join(run, 'draft-lock');
-  mkdirSync(lock);
+  for (;;) {
+    signal.throwIfAborted();
+    try { mkdirSync(lock); break; }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      await sleep(100, undefined, {signal});
+    }
+  }
   let output;
   let published = false;
   try {
@@ -45,12 +57,15 @@ async function packageDraft(run) {
     const pack = spawn(process.env.NSH || 'nsh', ['package', '--target', 'web', '-o', output], {
       cwd: join(ui, 'ui'), env: { ...process.env, CARGO: 'none' }, stdio: 'inherit', windowsHide: true,
     });
+    const cancel = () => pack.kill();
+    signal.addEventListener('abort', cancel, {once:true});
     let code;
     try { [code] = await once(pack, 'close'); }
     catch (error) {
       if (error.code !== 'ENOENT') throw error;
       throw new Error('找不到 nsh 或界面目录，请安装 NSH CLI（见 .claude/skills/nsh），加入 PATH 或将 NSH 设为可执行文件路径，并确认工作树包含 ui/');
-    }
+    } finally { signal.removeEventListener('abort', cancel); }
+    signal.throwIfAborted();
     if (code !== 0) throw new Error('界面打包失败，退出码 ' + code);
     const pages = readdirSync(output).map(name => join(output, name));
     const web = [output, ...pages].find(dir => existsSync(join(dir, 'index.html')));
@@ -69,26 +84,86 @@ async function packageDraft(run) {
   }
 }
 
+function watchUi(run, signal) {
+  let timer;
+  let building;
+  let dirty = false;
+  const rebuild = async () => {
+    do {
+      dirty = false;
+      try { await packageDraft(run, signal); }
+      catch (error) { if (!signal.aborted) console.error('草稿重新打包', error.message); }
+    } while (dirty && !signal.aborted);
+    building = undefined;
+  };
+  const watcher = watch(join(ui, 'ui'), {recursive:true, signal}, (_, file) => {
+    if (file?.split(/[\\/]/)[0] === '.nsh') return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (building) dirty = true;
+      else building = rebuild();
+    }, 300);
+  });
+  watcher.on('error', error => console.error('监听界面目录', error.message));
+  signal.addEventListener('abort', () => clearTimeout(timer), {once:true});
+  return () => building;
+}
+
 function pagesRoot(run, web) {
   return join(run, web.slice(run.length + 1).split(sep)[0]);
 }
 
-function serveDraft(run, gateway) {
+function serveDraft(run, gateway, signal) {
   const mime = {
     '.html':'text/html; charset=utf-8', '.js':'text/javascript', '.css':'text/css',
     '.wasm':'application/wasm', '.json':'application/json', '.webmanifest':'application/manifest+json',
     '.svg':'image/svg+xml', '.png':'image/png', '.ico':'image/x-icon', '.woff2':'font/woff2',
   };
   const origin = new URL(gateway);
+  const current = join(run, 'draft-current');
+  const version = web => basename(pagesRoot(run, web));
+  const clients = new Set();
+  let revision = readFileSync(current, 'utf8');
+  const notify = res => {
+    if (!res.write('data: '+version(revision)+'\n\n')) res.destroy();
+  };
+  // 手动打包也通过同一个文件发布，进程间无需另外传消息。
+  const watcher = watch(run, {signal}, (_, file) => {
+    if (file && file !== 'draft-current') return;
+    try {
+      const next = readFileSync(current, 'utf8');
+      if (next === revision) return;
+      revision = next;
+      for (const client of clients) notify(client);
+    } catch (error) { console.error('读取草稿版本', error.message); }
+  });
+  watcher.on('error', error => console.error('监听草稿版本', error.message));
   return createServer((req, res) => {
     try {
       if (req.method === 'GET' || req.method === 'HEAD') {
         const path = decodeURIComponent(req.url.split('?')[0]);
-        const web = readFileSync(join(run, 'draft-current'), 'utf8');
+        if (path === '/__demo/events' && req.method === 'GET') {
+          res.writeHead(200, {'content-type':'text/event-stream', 'cache-control':'no-store'});
+          clients.add(res);
+          res.once('close', () => clients.delete(res));
+          notify(res);
+          return;
+        }
+        if (path === '/__demo/reload.js') {
+          res.writeHead(200, {'content-type':'text/javascript', 'cache-control':'no-store'});
+          return res.end(`const revision = new URL(document.currentScript.src).searchParams.get('v');
+new EventSource('/__demo/events').onmessage = event => {
+  if (event.data !== revision) location.reload();
+};`);
+        }
+        const web = readFileSync(current, 'utf8');
         const file = resolve(web, '.' + (path === '/' ? '/index.html' : path));
         if (file.startsWith(web + sep) && statSync(file, { throwIfNoEntry: false })?.isFile()) {
-          const body = readFileSync(file);
+          const index = file === join(web, 'index.html');
+          const body = index ? Buffer.from(readFileSync(file, 'utf8').replace('</head>',
+            '<script defer src="/__demo/reload.js?v='+version(web)+'"></script></head>')) : readFileSync(file);
           res.writeHead(200, {'content-type': mime[extname(file)] ?? 'application/octet-stream',
+            ...(index && {'content-security-policy':"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; base-uri 'none'"}),
             'content-length': body.length, 'cache-control': 'no-store'});
           return res.end(req.method === 'HEAD' ? undefined : body);
         }
@@ -135,9 +210,12 @@ async function runDemo() {
       else { res.writeHead(400); res.end(); }
     });
   });
+  upstream.keepAliveTimeout = 120_000; // 让假上游晚于网关的 90 秒空闲连接回收，避免复用时遇到 504。
   let gateway;
   let draft;
   let exited;
+  let live;
+  let finishBuild;
   const fail = (name, error) => {
     missing.add(name);
     if (error) console.error(name, error.message);
@@ -145,7 +223,10 @@ async function runDemo() {
   const missing = new Set();
 
   try {
-    if (ui) await packageDraft(run);
+    if (ui) {
+      await packageDraft(run, stop.signal);
+      finishBuild = watchUi(run, stop.signal);
+    }
     const build = existsSync(arg) ? resolve(arg) : join(run, 'app');
     if (!existsSync(arg)) {
       if (!/^\d+$/.test(arg)) throw new Error('程序目录不存在 ' + arg);
@@ -201,7 +282,7 @@ async function runDemo() {
     });
     const G = new URL(url).origin;
     if (ui) {
-      draft = serveDraft(run, G);
+      draft = serveDraft(run, G, stop.signal);
       draft.listen(0, '127.0.0.1');
       await once(draft, 'listening');
       writeFileSync(join(run, 'draft-source'), ui);
@@ -230,13 +311,14 @@ async function runDemo() {
     const context = { F, G, request, admin, set, fail, data, token, stop: stop.signal };
     await set({ 'update.auto': false, 'server.proxy': F });
     const accounts = await seedAccounts(context);
-    await seedRequests(context, accounts);
+    const runLiveRequests = await seedRequests(context, accounts);
     if (missing.size) process.exitCode = 1;
     console.log(url);
     if (draft) console.log('草稿网址 ' + url.replace(G, 'http://127.0.0.1:' + draft.address().port));
     console.log('缺少情况 ' + ([...missing].join('、') || '无'));
     console.log('就绪耗时 ' + ((performance.now() - started) / 1000).toFixed(2) + ' 秒');
     if (!stop.signal.aborted) {
+      live = runLiveRequests().catch(error => console.error('演示实时请求', error));
       const code = await Promise.race([exited, once(stop.signal, 'abort')]);
       if (!stop.signal.aborted) throw new Error('网关意外退出 ' + code);
     }
@@ -257,6 +339,9 @@ async function runDemo() {
       draft.closeAllConnections();
       await closed;
     }
+    await live;
+    await finishBuild?.();
+    for (let i = 0; i < 100 && existsSync(join(run, 'draft-lock')); i++) await sleep(100);
     rmSync(run, { recursive: true, force: true, maxRetries: 5 });
   }
 }

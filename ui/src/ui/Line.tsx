@@ -111,9 +111,9 @@ export function Stats(props: { items: StatItem[]; columns: number; children?: JS
 }
 
 /** 一条分段的横条，各段按份量占宽。 */
-export function Segments(props: { label: string; parts: { key: string; size: number; tone: keyof typeof SOLID }[] }) {
+export function Segments(props: { label: string; hint?: string; contiguous?: boolean; parts: { key: string; size: number; tone: keyof typeof SOLID }[] }) {
   return (
-    <View role="image" accessibilityLabel={props.label} class="h-2 flex-row gap-0.5 overflow-hidden rounded-full bg-track">
+    <View role="image" accessibilityLabel={props.label} tooltip={tip(props.hint)} class={`h-2 flex-row overflow-hidden rounded-full bg-track ${props.contiguous ? "" : "gap-0.5"}`}>
       <Each of={props.parts} key={(one) => one.key}>{(one) => <View class={`h-full ${SOLID[one().tone]}`} style={{ flexGrow: one().size, flexBasis: 0 }} />}</Each>
     </View>
   );

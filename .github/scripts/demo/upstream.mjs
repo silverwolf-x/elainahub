@@ -20,8 +20,11 @@ function richRoute(req, res, path, token, body) {
     return json(res,401,{error:{code:token.endsWith('8')?'account_deactivated':'token_invalidated',message:'Session unavailable'}}),true;
   if(path.startsWith('/cobalt/'))
     return json(res,401,{error:{code:'invalid_api_key',message:'Invalid API key'}}),true;
-  if(path.startsWith('/willow/') && path.endsWith('/models'))
-    return setTimeout(()=>json(res,503,{error:{message:'Maintenance window'}}),15000),true;
+  if(path.startsWith('/willow/') && path.endsWith('/models')){
+    const timer=setTimeout(()=>json(res,503,{error:{message:'Maintenance window'}}),15000);
+    res.once('close',()=>clearTimeout(timer));
+    return true;
+  }
   if(path==='/cedar/api/status') return json(res,200,{success:true,data:{quota_per_unit:500000}}),true;
   if(path.endsWith('/api/usage/token/')){
     const cash={'demo-cedar-cash':147.82,'demo-cedar-low':0.26,'demo-cedar-empty':0};
@@ -68,7 +71,12 @@ function rich(req,res,path,body,token){
     const error={type:'rate_limit_error',message:'Demo per-account limit'};
     return json(res,429,{...(protocol==='messages'&&{type:'error'}),error},{'retry-after':'120'}),true;
   }
-  if(scenario==="regional-retry" && path.includes("/responses/v1/") && token.startsWith("demo-retry-primary")) return json(res,503,{error:{message:"Regional endpoint temporarily unavailable"}}),true;
+  const regionalRetry=scenario==='regional-retry';
+  if(regionalRetry && path.includes('/responses/v1/') && token.startsWith('demo-retry-primary')){
+    const timer=setTimeout(()=>json(res,503,{error:{message:'Regional endpoint temporarily unavailable'}}),300);
+    res.once('close',()=>clearTimeout(timer));
+    return true;
+  }
   const status=Number(/^http-(\d+)$/.exec(scenario)?.[1]??0);
   if(status){json(res,status,{error:{type:'api_error',code:'demo_upstream_'+status,message:'Demo incident at the regional inference endpoint'}});return true;}
   const replyText='The settlement report reconciles 48 invoices across three regions.';
@@ -76,8 +84,9 @@ function rich(req,res,path,body,token){
   const guard=['guard-top-p','guard-safety','guard-model','guard-combined','guard-combined-fast'].includes(scenario);
   const safety=['guard-safety','guard-combined','guard-combined-fast'].includes(scenario);
   const reported=['guard-model','guard-combined','guard-combined-fast'].includes(scenario)?'gpt-6.3-astra-mini':model;
-  const usage=scenario==='missing-usage'?undefined:scenario==='partial-usage'?{input_tokens:1850}:
-    {input_tokens:1850,output_tokens:420,total_tokens:2270,input_tokens_details:{cached_tokens:1250},output_tokens_details:{reasoning_tokens:['slow','fast-rate'].includes(scenario)?0:96}};
+  const inputTokens=scenario==='long-context'?320000:1850;
+  const usage=scenario==='missing-usage'?undefined:scenario==='partial-usage'?{input_tokens:inputTokens}:
+    {input_tokens:inputTokens,output_tokens:420,total_tokens:inputTokens+420,input_tokens_details:{cached_tokens:1250},output_tokens_details:{reasoning_tokens:['slow','fast-rate'].includes(scenario)?0:96}};
   const tier={ 'tier-fast':'fast','tier-surprise':'fast','tier-priority':'priority','tier-default':'default','guard-combined-fast':'default','tier-downgrade':'default','tier-upgrade':'priority','tier-flex':'flex' }[scenario];
   const answer={id:'resp_'+sequence,object:'response',status:scenario==='incomplete'?'incomplete':'completed',
     created_at:Math.floor(Date.now()/1000),model:reported,top_p:guard&&['guard-top-p','guard-combined','guard-combined-fast'].includes(scenario)?0.98:1,
@@ -97,7 +106,13 @@ function rich(req,res,path,body,token){
     json(res,200,{modelVersion:model,candidates:[{content:{role:'model',parts:[{text:replyText}]},finishReason:'STOP',index:0}],
       usageMetadata:{promptTokenCount:1850,candidatesTokenCount:420,totalTokenCount:2270,cachedContentTokenCount:1250}});return true;
   }
-  if(!j.stream){json(res,200,answer);return true;}
+  if(!j.stream){
+    if(regionalRetry){
+      const timer=setTimeout(()=>json(res,200,answer),1500);
+      res.once('close',()=>clearTimeout(timer));
+    }else json(res,200,answer);
+    return true;
+  }
   res.writeHead(200,{'content-type':'text/event-stream'});
   const ev=(type,o)=>res.write('event: '+type+'\ndata: '+JSON.stringify({type,...o})+'\n\n');
   ev('response.created',{response:{...answer,status:'in_progress',output:[],usage:null}});
@@ -117,7 +132,7 @@ function rich(req,res,path,body,token){
     if(scenario!=='empty')ev('response.output_item.done',{output_index:0,item});
     if(!['incomplete','partial-usage'].includes(scenario))ev('response.completed',{response:answer});
     res.end();
-  },scenario==='slow'?5400:180));
+  },scenario==='slow'?5400:regionalRetry?1500:text.includes('[demo-live]')?1200:180));
   res.once('close',()=>timers.forEach(clearTimeout));
   return true;
 }
@@ -149,15 +164,20 @@ export function upgrade(req, socket, head, stop) {
         content:[{type:'output_text',text:'Settlement confirmed.',annotations:[]}]};
       const response={id:'resp_demo_ws',object:'response',model,created_at:Math.floor(Date.now()/1000),
         status:'completed',output:[item],usage:{input_tokens:1200,output_tokens:40,total_tokens:1240}};
-      for (const event of [
-        {type:'response.created',response:{...response,status:'in_progress',output:[],usage:null}},
-        {type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:item.content[0].text},
-        {type:'response.completed',response},
-      ]) {
+      const send = event => {
         const bytes=Buffer.from(JSON.stringify(event));
         const header=bytes.length<126?Buffer.from([0x81,bytes.length]):Buffer.from([0x81,126,bytes.length>>8,bytes.length&255]);
         socket.write(Buffer.concat([header,bytes]));
-      }
+      };
+      for (const event of [
+        {type:'response.created',response:{...response,status:'in_progress',output:[],usage:null}},
+        {type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:item.content[0].text},
+      ]) send(event);
+      const complete = () => send({type:'response.completed',response});
+      if (payload.includes('[demo-live]')) {
+        const timer = setTimeout(complete, 1200);
+        socket.once('close', () => clearTimeout(timer));
+      } else complete();
     } catch (error) {
       console.error('演示 WebSocket',error.message);
       close();
