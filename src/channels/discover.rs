@@ -1,5 +1,5 @@
-//! 渠道预设，和按地址加密钥认出上游的协议、模型。不在请求路径上。
-use std::collections::BTreeMap;
+//! 渠道预设与上游协议、模型探测。
+use std::collections::{BTreeMap, HashMap};
 use std::pin::pin;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -177,7 +177,9 @@ pub fn presets() -> &'static [Preset] {
 }
 
 pub fn preset(id: &str) -> Option<&'static Preset> {
-    presets().iter().find(|p| p.id == id)
+    static BY_ID: OnceLock<HashMap<&'static str, &'static Preset>> = OnceLock::new();
+    let by_id = BY_ID.get_or_init(|| presets().iter().map(|preset| (preset.id.as_str(), preset)).collect());
+    by_id.get(id).copied()
 }
 
 const BODY_CAP: usize = 4 * 1024 * 1024;

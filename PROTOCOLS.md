@@ -115,6 +115,12 @@
 
 ## 6. 各家特例
 
+### 公开 API 渠道
+
+| 功能 | 我们怎么做 | 状态 | 依据 |
+|---|---|---|---|
+| 官方 Chat Completions 地址 | 百炼、豆包、LongCat、Mistral、NanoGPT、Fireworks、Cerebras、ZenMux、Jina 使用各自的地址前缀及 API 密钥，生成请求走共用 Chat 链路 | 只读过代码 | `channels/*.toml` 中各项的官方文档。Jina 的 Chat 接口当前用于文档 OCR |
+
 ### DeepSeek
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|

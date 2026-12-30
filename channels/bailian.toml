@@ -1,0 +1,9 @@
+# https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions
+id = "bailian"
+name = { zh = "阿里云百炼", en = "Alibaba Cloud Model Studio" }
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+hosts = ["dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://dashscope.aliyuncs.com/compatible-mode/v1"
