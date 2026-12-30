@@ -1,0 +1,136 @@
+const json=(res,s,o)=>{res.writeHead(s,{'content-type':'application/json'});res.end(JSON.stringify(o));};
+const win=(used,secs,reset)=>{const now=Math.floor(Date.now()/1000);const w={used_percent:used,limit_window_seconds:secs};
+ if(reset==='future')w.reset_at=now+(secs===18000?7200:259200);if(reset==='past')w.reset_at=now-3600;return w;};
+const siteState = {expired:false};
+const groups = Array.from({length:24}, (_, i) =>
+  ['aurora','cedar','delta','harbor','meridian','pacific','ridge','summit'][i % 8] + '-' +
+  ['production','research','batch'][Math.floor(i / 8)]);
+const quotas = [
+  [0,35,'past','future'],[35,79,'unknown','future'],[79,80,'future','future'],
+  [80,89,'future','future'],[89,90,'future','future'],[90,100,'future','past'],
+  [35,80,'future','future'],[0,35,'future','future'],[0,35,'future','future'],[100,90,'future','future'],
+];
+let sequence = 0;
+function richRoute(req, res, path, token, body) {
+  if(path==='/_rich/expire'){siteState.expired=true;return json(res,200,{}),true;}
+  if(path==='/codex/usage' && ['northstar-7','northstar-8'].includes(token))
+    return json(res,401,{error:{code:token.endsWith('8')?'account_deactivated':'token_invalidated',message:'Session unavailable'}}),true;
+  if(path.startsWith('/cobalt/'))
+    return json(res,401,{error:{code:'invalid_api_key',message:'Invalid API key'}}),true;
+  if(path.startsWith('/willow/') && path.endsWith('/models'))
+    return setTimeout(()=>json(res,503,{error:{message:'Maintenance window'}}),15000),true;
+  if(path==='/cedar/api/status') return json(res,200,{success:true,data:{quota_per_unit:500000}}),true;
+  if(path.endsWith('/api/usage/token/')){
+    const cash={'demo-cedar-cash':147.82,'demo-cedar-low':0.26,'demo-cedar-empty':0};
+    const left=cash[token]??80;
+    return json(res,200,{data:{total_available:left*500000,total_granted:200*500000,total_used:(200-left)*500000,
+      unlimited_quota:token==='demo-cedar-unlimited'}}),true;
+  }
+  if(path.endsWith('/api/log/token'))
+    return json(res,200,{data:[{type:2,other:JSON.stringify({group_ratio:token.endsWith('low')?1.75:0.8})}]}),true;
+  const site=/^\/(trellis|redwood|juniper|meridian)(\/.*)$/.exec(path);
+  if(!site) return false;
+  const [,name,route]=site;
+  const list=name==='trellis'?groups:groups.slice(0,2);
+  const ok=data=>json(res,200,{success:true,data});
+  if(route==='/api/status') return ok({quota_per_unit:500000}),true;
+  if(name==='redwood'&&siteState.expired&&route.startsWith('/api/'))
+    return json(res,401,{success:false,message:'Access token expired'}),true;
+  if(route==='/api/user/self') return ok({group:list[0],quota:18945200,used_quota:1350000}),true;
+  if(route==='/api/user/self/groups') return ok(Object.fromEntries(list.map((g,i)=>[g,{ratio:[0.6,1,1.25,2.4][i%4]}]))),true;
+  if(route==='/api/token/') return ok({total:list.length,items:list.map((group,i)=>({group,id:i+1,name:group+' service',status:1}))}),true;
+  if(route==='/api/token/batch/keys'&&name==='meridian') return json(res,403,{success:false}),true;
+  if(route==='/api/token/batch/keys') return ok({keys:Object.fromEntries(JSON.parse(body).ids.map(i=>[i,'demo-'+name+'-service-'+i]))}),true;
+  if(route==='/api/user/models'){
+    const group=new URL(req.url,'http://localhost').searchParams.get('group');
+    if(group==='summit-batch') return json(res,503,{success:false,message:'Model catalog temporarily unavailable'}),true;
+    return ok(['trellis-dialogue-70b','trellis-embed-multilingual-v3']),true;
+  }
+  if(route==='/v1/models') return json(res,200,{object:'list',data:[{id:'juniper-document-32b'},{id:'trellis-dialogue-70b'}]}),true;
+  return false;
+}
+function rich(req,res,path,body,token){
+  const match=/^\/(?:demo\/(responses|chat|messages|gemini)|northstar|codex|cedar)\/v1\//.exec(path);
+  if(!match)return false;
+  const protocol=match[1] ?? 'responses';
+  if(path.endsWith('/videos')||req.method==='GET'){json(res,200,{id:'video_demo_atlas_2026',object:'video',status:'completed',progress:100});return true;}
+  const j=JSON.parse(body);
+  const text=JSON.stringify(j.input??j.messages??j.contents??'');
+  const scenario=/\[demo:([\w-]+)\]/.exec(text)?.[1]??(['northstar-0','northstar-1'].includes(token)?'guard-top-p':'normal');
+  const model=j.model??decodeURIComponent(path.match(/models\/([^:]+)/)?.[1]??'gemini-2.5-flash');
+  if(scenario==="regional-retry" && path.includes("/responses/v1/") && token.startsWith("demo-retry-primary")) return json(res,503,{error:{message:"Regional endpoint temporarily unavailable"}}),true;
+  const status=Number(/^http-(\d+)$/.exec(scenario)?.[1]??0);
+  if(status){json(res,status,{error:{type:'api_error',code:'demo_upstream_'+status,message:'Demo incident at the regional inference endpoint'}});return true;}
+  const replyText='The settlement report reconciles 48 invoices across three regions.';
+  const item={type:'message',id:'msg_atlas',role:'assistant',status:'completed',content:[{type:'output_text',text:replyText,annotations:[]}]};
+  const guard=['guard-top-p','guard-safety','guard-model','guard-combined','guard-combined-fast'].includes(scenario);
+  const safety=['guard-safety','guard-combined','guard-combined-fast'].includes(scenario);
+  const reported=['guard-model','guard-combined','guard-combined-fast'].includes(scenario)?'gpt-6.3-astra-mini':model;
+  const usage=scenario==='missing-usage'?undefined:scenario==='partial-usage'?{input_tokens:1850}:
+    {input_tokens:1850,output_tokens:420,total_tokens:2270,input_tokens_details:{cached_tokens:1250},output_tokens_details:{reasoning_tokens:['slow','fast-rate'].includes(scenario)?0:96}};
+  const tier={ 'tier-fast':'fast','tier-surprise':'fast','tier-priority':'priority','tier-default':'default','guard-combined-fast':'default','tier-downgrade':'default','tier-upgrade':'priority','tier-flex':'flex' }[scenario];
+  const answer={id:'resp_'+sequence,object:'response',status:scenario==='incomplete'?'incomplete':'completed',
+    created_at:Math.floor(Date.now()/1000),model:reported,top_p:guard&&['guard-top-p','guard-combined','guard-combined-fast'].includes(scenario)?0.98:1,
+    service_tier:tier,output:scenario==='empty'?[]:[item],usage};
+  if(safety)res.setHeader('x-codex-safety-buffering-enabled','false');
+  if(protocol==='chat'){
+    json(res,200,{id:'chatcmpl_'+sequence,object:'chat.completion',created:answer.created_at,model,
+      choices:[{index:0,message:{role:'assistant',content:replyText},finish_reason:'stop'}],
+      usage:{prompt_tokens:1850,completion_tokens:420,total_tokens:2270}});return true;
+  }
+  if(protocol==='messages'){
+    json(res,200,{id:'msg_'+sequence,type:'message',role:'assistant',model,content:[{type:'text',text:replyText}],
+      stop_reason:'end_turn',stop_sequence:null,usage:{input_tokens:625,output_tokens:420,cache_read_input_tokens:1024,
+        cache_creation_input_tokens:512,cache_creation:{ephemeral_5m_input_tokens:320,ephemeral_1h_input_tokens:192}}});return true;
+  }
+  if(protocol==='gemini'){
+    json(res,200,{modelVersion:model,candidates:[{content:{role:'model',parts:[{text:replyText}]},finishReason:'STOP',index:0}],
+      usageMetadata:{promptTokenCount:1850,candidatesTokenCount:420,totalTokenCount:2270,cachedContentTokenCount:1250}});return true;
+  }
+  if(!j.stream){json(res,200,answer);return true;}
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  const ev=(type,o)=>res.write('event: '+type+'\ndata: '+JSON.stringify({type,...o})+'\n\n');
+  ev('response.created',{response:{...answer,status:'in_progress',output:[],usage:null}});
+  const delta=text=>ev('response.output_text.delta',{item_id:item.id,output_index:0,content_index:0,delta:text});
+  const timers=[];
+  if(scenario==='pending'||scenario==='cancel'){
+    delta('Reconciling the settlement report');
+    const beat=setInterval(()=>delta('…'),2000);
+    res.once('close',()=>clearInterval(beat));
+    return true;
+  }
+  if(scenario!=='empty'){
+    timers.push(setTimeout(()=>delta('The settlement report '),scenario==='slow'?2300:5));
+    timers.push(setTimeout(()=>delta('reconciles 48 invoices.'),scenario==='slow'?5300:145));
+  }
+  timers.push(setTimeout(()=>{
+    if(scenario!=='empty')ev('response.output_item.done',{output_index:0,item});
+    if(!['incomplete','partial-usage'].includes(scenario))ev('response.completed',{response:answer});
+    res.end();
+  },scenario==='slow'?5400:180));
+  res.once('close',()=>timers.forEach(clearTimeout));
+  return true;
+}
+
+export async function handle(req, res) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const body = Buffer.concat(chunks).toString();
+  const path = req.url.split('?')[0];
+  const token = (req.headers.authorization || '').replace(/^Bearer /, '');
+  sequence++;
+  if (richRoute(req,res,path,token,body)) return;
+  if (path === '/codex/token') {
+    const refresh = body.startsWith('{') ? JSON.parse(body).refresh_token : new URLSearchParams(body).get('refresh_token');
+    return json(res,400,{error:refresh==='refresh-northstar-8'?'account_deactivated':'invalid_grant'});
+  }
+  if (path === '/codex/usage') {
+    const plan = quotas[/^northstar-(\d+)$/.exec(token)?.[1]];
+    if (!plan) return json(res,401,{error:{code:'token_expired'}});
+    const [short, long, shortReset, longReset] = plan;
+    return json(res,200,{plan_type:'plus',rate_limit:{primary_window:win(short,18000,shortReset),secondary_window:win(long,604800,longReset)}});
+  }
+  if (path === '/codex/subscriptions') return json(res,200,{});
+  if (path === '/codex/rate-limit-reset-credits') return json(res,200,{available_count:0,credits:[]});
+  if (!rich(req,res,path,body,token)) json(res,404,{error:{message:'Demo route missing: '+path}});
+}
