@@ -32,7 +32,7 @@ use crate::forward::tap::{self, Gate, Reply, Tap};
 use crate::forward::upload::{SendBody, Unread, Upload};
 use crate::forward::upstream::{HttpClient, explain, first_proxy, unwritten};
 use crate::forward::{compact, ws};
-use crate::plugins::Opening;
+use crate::plugins::{BodyEdit, BodyStates, Opening};
 use crate::routing::route::{CLOSED, Pick, Queue, Route, Tried, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
@@ -236,6 +236,7 @@ pub(crate) async fn forward(
     let generates = generates(&req.path);
     let mut queue = Queue::default();
     if req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
+        && !(generates && plugins.body_enabled())
         && !req.headers.contains_key(hyper::header::UPGRADE)
         && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"))
     {
@@ -264,6 +265,8 @@ pub(crate) async fn forward(
         version: 0,
         left,
         stripped: None,
+        edited: None,
+        body_states: BodyStates::default(),
         uncached: false,
         auto_cache: false,
         padded_for: None,
@@ -468,6 +471,14 @@ enum Held {
     Lost(Lost, Said),
 }
 
+struct EditedBody {
+    channel: u32,
+    protocol: Protocol,
+    model: String,
+    input: Bytes,
+    edit: BodyEdit,
+}
+
 struct Flow {
     engine: Arc<Engine>,
     snapshot: Arc<Snapshot>,
@@ -495,6 +506,8 @@ struct Flow {
     left: Option<Duration>,
     /// 被拒后改过、用来重试的正文：剥掉了加密推理，或者补了空的 thinking 块。
     stripped: Option<Bytes>,
+    edited: Option<EditedBody>,
+    body_states: BodyStates,
     /// 上游不认自动缓存的顶层字段，重试和之后的尝试都不写。
     uncached: bool,
     /// 本次转换实际添加了自动缓存标记。
@@ -687,7 +700,22 @@ impl Flow {
         }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
         self.collect = streams && !self.streaming();
-        let (mut path, body, pipe) = match apart(self.upload.size() as usize, || self.outgoing_body(&channel, target, &model_sent, forced)) {
+        let edited = if self.generates && plugins.body_enabled() {
+            match apart(self.upload.size() as usize, || self.edit_body(&channel, target, &model_sent)) {
+                Ok(edited) => edited,
+                Err((status, message)) => {
+                    self.log.private_body = true;
+                    self.log.end(outcome::ERROR, 1);
+                    return Step::Reject(status, message);
+                }
+            }
+        } else {
+            None
+        };
+        let prepared = apart(self.upload.size() as usize, || {
+            self.outgoing_body(&channel, target, &model_sent, forced, edited)
+        });
+        let (mut path, body, pipe) = match prepared {
             Ok(prepared) => prepared,
             Err(Unsendable::NoThinkingChange) => {
                 return self.end(outcome::ERROR, 47).err().unwrap_or(Step::Stop);
@@ -1484,6 +1512,38 @@ impl Flow {
         self.retry_body().unwrap_or_else(|| self.upload.whole())
     }
 
+    fn edit_body(
+        &mut self,
+        channel: &Channel,
+        target: Protocol,
+        model: &str,
+    ) -> Result<Option<Bytes>, (StatusCode, Said)> {
+        let input = self.latest();
+        let same = self.edited.as_ref().is_some_and(|cached| {
+            cached.channel == channel.id && cached.protocol == target && cached.model == model
+                && cached.input.as_ptr() == input.as_ptr() && cached.input.len() == input.len()
+        });
+        if !same {
+            let record = self.log.record();
+            let edit = self.snapshot.plugins.body(&record.req, channel.id, target, model, &input, &mut self.body_states)
+                .map_err(|why| (StatusCode::INTERNAL_SERVER_ERROR, why))?;
+            self.edited = Some(EditedBody { channel: channel.id, protocol: target, model: model.into(), input, edit });
+        }
+        let edit = &self.edited.as_ref().expect("edit computed for this attempt").edit;
+        let seq = self.log.this().seq;
+        self.log.record().body_rules.extend(edit.rules.iter().cloned().map(|name| (seq, name)));
+        self.log.private_body |= !edit.rules.is_empty();
+        if let Some(why) = &edit.denied {
+            return Err((StatusCode::FORBIDDEN, why.clone()));
+        }
+        let limit = self.snapshot.config.max_body_mb;
+        let size = edit.body.as_ref().map_or(0, |body| body.len()) as u64;
+        if limit != 0 && size > u64::from(limit) << 20 {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, Said::new("attempt.body_too_large").with("mib", limit)));
+        }
+        Ok(edit.body.clone())
+    }
+
     /// 发给上游的路径、正文，以及响应怎么变回来。
     fn outgoing_body(
         &mut self,
@@ -1491,6 +1551,7 @@ impl Flow {
         target: Protocol,
         model: &str,
         forced: Option<&Forced>,
+        adapted: Option<Bytes>,
     ) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
@@ -1511,7 +1572,7 @@ impl Flow {
             && self.generates
             && (!same || self.snapshot.routes.mixed(self.protocol))
         {
-            let whole = self.latest();
+            let whole = adapted.clone().unwrap_or_else(|| self.latest());
             if !same || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.log.record().req.stream;
                 let req = &self.log.record().req;
@@ -1553,7 +1614,8 @@ impl Flow {
             }
         }
         if self.protocol == Protocol::Gemini {
-            return Ok((path, self.upload.body(None), Pipe::Direct));
+            let body = adapted.map_or_else(|| self.upload.body(None), SendBody::from);
+            return Ok((path, body, Pipe::Direct));
         }
         let edited = if self.rewritten {
             path.truncate(path.trim_end_matches("/compact").len());
@@ -1561,7 +1623,7 @@ impl Flow {
             let unfit = || Unsendable::Convert(Said::new("attempt.compact_input"));
             Some(body.map(Bytes::from).ok_or_else(unfit)?)
         } else if let Some(forced) = forced {
-            let whole = self.latest();
+            let whole = adapted.clone().unwrap_or_else(|| self.latest());
             let session = scan::session_header(&self.log.record().req.headers);
             let fixed = forced.apply(&whole, session).map(Bytes::from);
             if let Some(body) = &fixed
@@ -1570,9 +1632,9 @@ impl Flow {
                 let seq = self.log.this().seq;
                 self.log.record().efforts.push((seq, scan::effort(body)));
             }
-            fixed.or_else(|| self.retry_body())
+            fixed.or(adapted).or_else(|| self.retry_body())
         } else {
-            self.retry_body()
+            adapted.or_else(|| self.retry_body())
         };
         let name = renamed.as_ref().map(|_| escaped(model));
         let body = match &edited {

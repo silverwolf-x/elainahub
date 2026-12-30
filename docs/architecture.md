@@ -68,7 +68,7 @@ tests/          公开接口测试
 | 编进主程序 | 根 `Cargo.toml` 的 `default` 特性列表 |
 | 外部 DLL | 同一份源码编成 DLL，由 `src/plugins/dll.rs` 加载；同名时用 `use = "dll"` 选外部的。DLL 要用户点启用 |
 
-内置和外部走同一张 C 函数表（`sdk/src/lib.rs` 的 `VTable`）。现有 12 个插件，`notify` 和 `sample` 默认不编进主程序。
+内置和外部走同一张 C 函数表（`sdk/src/lib.rs` 的 `VTable`）。现有 13 个插件，`notify` 和 `sample` 默认不编进主程序。
 
 ### 6.2 钩子
 
@@ -91,7 +91,7 @@ tests/          公开接口测试
 ### 6.4 规则
 
 - 返回错误或 panic 时，这次交出的内容作废；10 分钟内 3 次就停用。
-- `on_error = "fail"` 的插件出错时请求失败（R01），只给跳过会串号的插件用。
+- `on_error = "fail"` 的插件出错时请求失败（R01），用于会话隔离和正文访问策略。
 - 表名是 `ft_<id>`，按清单的 `keep_days` 清理。
 - 凭据不出现在交给插件的任何视图里。
 
@@ -117,7 +117,7 @@ tests/          公开接口测试
 
 1. `server.rs` 查路径、`Host`、`Origin` 和客户端密钥，把全部凭据从请求头里移出。
 2. `upload.rs` 边收边扫描正文，收完才选路。连续 120 秒没有数据回 408，等待额度不计时。
-3. 插件 `request`，然后 `route.rs` 选账号，插件 `pick`、`outbound`。
+3. 插件 `request`，然后 `route.rs` 选账号，调用 `pick`、`outbound`。已启用的 [提示词规则](plans/114-p0-4-prompt-rules.md) 在协议转换前使用 `body` 钩子。
 4. 同协议只替换要改的字段；否则调用转换插件。
 5. 失败按 10.5 判定，决定换谁或停止。
 6. 出现内容就提交，`relay.rs` 逐块转发，记录入队。

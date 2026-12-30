@@ -89,6 +89,7 @@ pub struct Parsed {
     /// 客户端程序，取自 `user-agent`，去掉版本。
     pub app: String,
     pub tries: Vec<ParsedTry>,
+    pub body_rules: Vec<(u32, String)>,
     pub skipped: Vec<(u32, Said)>,
     /// 失败原因，一句 `Said` 的 JSON。没有时是空串。
     pub error: String,
@@ -890,6 +891,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
             known,
         ),
         res_headers: redact(&r.res_headers, known),
+        body_rules: r.body_rules.into_iter().map(|(seq, name)| (seq, short(&name))).collect(),
         skipped: r.skipped,
         error: error.map_or_else(String::new, |error| error.to_string()),
         plugins: r.plugins,

@@ -812,6 +812,7 @@ pub struct RequestRecord {
     pub error_body: Bytes,
     /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
     pub efforts: Vec<(u32, Option<Box<str>>)>,
+    pub body_rules: Vec<(u32, Box<str>)>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -834,6 +835,7 @@ impl RequestRecord {
             body: Vec::new(),
             error_body: Bytes::new(),
             efforts: Vec::new(),
+            body_rules: Vec::new(),
             plugins,
         }
     }

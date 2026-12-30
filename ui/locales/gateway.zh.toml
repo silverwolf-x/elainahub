@@ -3,6 +3,7 @@
 name = "中文"
 
 [error]
+body_rule_denied = "提示词规则「%{name}」拒绝了请求"
 site_missing = "站点不存在"
 local_only = "仅可在本机登录的管理页中查看凭据，移动端登录不支持"
 detail = "%{detail}"
@@ -625,6 +626,8 @@ nothing_listed = "该地址没有可用接口。模型列表返回：%{listed}�
 crashed = "检测过程中发生内部错误"
 
 [error.plugin]
+body_slots = "正文插件缺少与钩子配套的状态释放函数"
+body_close = "正文插件释放本次请求的状态失败"
 write = "写入 %{path} 失败：%{detail}"
 no_table = "插件清单中不存在表 %{name}"
 finding = "写入结论失败：%{detail}"

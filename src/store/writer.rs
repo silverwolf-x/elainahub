@@ -423,6 +423,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         status: 0,
         gw_us: 0,
         duration_ms: 0,
+        body_rules: Vec::new(),
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
         complete: false,

@@ -77,6 +77,7 @@ pub(crate) struct Log {
     committed: bool,
     /// 已发送网关排队响应头，但上游内容仍未交付，允许换候选。
     pub(crate) early: bool,
+    pub(crate) private_body: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -88,7 +89,7 @@ impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
         let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
-        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, guesses: 0 }
+        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, private_body: false, guesses: 0 }
     }
 
     pub(crate) fn record(&mut self) -> &mut RequestRecord {
@@ -159,6 +160,7 @@ impl Log {
     pub(crate) fn keep_request(&mut self) {
         if let Some(upload) = &self.upload
             && let Some(record) = &mut self.record
+            && !self.private_body
             && record.plugins.keeps_body()
         {
             record.body = upload.kept();
