@@ -37,12 +37,8 @@ const joined = (one: AmountParts) => one.sign + one.int + one.frac + one.unit;
 export const tokens = (n: number, digits?: number) => joined(parts("tokens", n, digits));
 export const contextK = (n: number) => `${Math.round(n / 1000)}K`;
 
-export function price(perMillion: number) {
-  const size = Math.abs(perMillion);
-  if (size > 0 && size < 0.0001) return perMillion < 0 ? ">-$0.0001/M" : "<$0.0001/M";
-  const amount = size > 0 && size < 0.01 ? perMillion.toFixed(4).replace(/0+$/, "") : perMillion.toFixed(2);
-  return `$${amount}/M`;
-}
+/** 每百万 Token 的单价：至少两位小数，最多四位，0.125 和 0.003 都写全。 */
+export const price = (perMillion: number) => `$${perMillion.toFixed(4).replace(/0{1,2}$/, "")}/M`;
 export const percent = (ratio: number, digits = 0) => `${(ratio * 100).toFixed(digits)}%`;
 /** 过千写成 3.6K，窄列里才放得下。 */
 export const speed = (n: number) => `${n >= 1e5 ? `${Math.round(n / 1e3)}K` : n >= 999.5 ? `${(n / 1e3).toFixed(1)}K` : n.toFixed(n >= 100 ? 0 : 1)} t/s`;
