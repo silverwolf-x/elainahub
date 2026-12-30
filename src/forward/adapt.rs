@@ -175,7 +175,7 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, bool)>, 
     match request.system {
         Some(system) => {
             if let Some(new) = system_with_identity(system.get().as_bytes(), &block) {
-                patches.push((offset(raw, system.get()), offset(raw, system.get()) + system.get().len(), new));
+                patches.push(replace(raw, system.get().as_bytes(), new));
             }
         }
         None => head.push([&b"\"system\":["[..], &block, b"]"].concat()),
@@ -183,7 +183,7 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, bool)>, 
     match request.metadata {
         Some(metadata) => {
             if let Some(new) = metadata_with_user(metadata.get().as_bytes(), user_id)? {
-                patches.push((offset(raw, metadata.get()), offset(raw, metadata.get()) + metadata.get().len(), new));
+                patches.push(replace(raw, metadata.get().as_bytes(), new));
             }
         }
         None => {
@@ -196,14 +196,14 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, bool)>, 
     if let Some(tools) = request.tools
         && let Some(new) = prefix_tools(tools.get().as_bytes(), &mut renamed)
     {
-        patches.push((offset(raw, tools.get()), offset(raw, tools.get()) + tools.get().len(), new));
+        patches.push(replace(raw, tools.get().as_bytes(), new));
         prefixed = true;
     }
     if prefixed
         && let Some(choice) = request.tool_choice
         && let Some(new) = prefix_choice(choice.get().as_bytes(), &renamed)
     {
-        patches.push((offset(raw, choice.get()), offset(raw, choice.get()) + choice.get().len(), new));
+        patches.push(replace(raw, choice.get().as_bytes(), new));
     }
     if !head.is_empty() {
         let open = raw.iter().position(|b| !b.is_ascii_whitespace()).ok_or(())?;
@@ -211,7 +211,7 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, bool)>, 
             return Err(());
         }
         let next = raw[open + 1..].iter().position(|b| !b.is_ascii_whitespace()).map(|at| open + 1 + at).ok_or(())?;
-        let mut insert = head.join(&b','[..]);
+        let mut insert = head.join(&b","[..]);
         if raw.get(next) != Some(&b'}') {
             insert.push(b',');
         }
@@ -233,6 +233,11 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, bool)>, 
     }
     body.extend_from_slice(&raw[from..]);
     Ok(Some((body, prefixed)))
+}
+
+fn replace(raw: &[u8], value: &[u8], new: Vec<u8>) -> Patch {
+    let start = offset(raw, value);
+    (start, start + value.len(), new)
 }
 
 fn offset(raw: &[u8], value: &[u8]) -> usize {

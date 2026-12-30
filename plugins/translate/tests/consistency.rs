@@ -1002,7 +1002,8 @@ fn carry_on_every_target(kit: &Kit) -> Check {
             {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
     ]})
     .to_string();
-    same!(kit.open((CHAT, CHAT), "gpt-5", false, &plain)?.raw.as_str(), plain.as_str());
+    let turn = kit.open((CHAT, CHAT), "gpt-5", false, &plain)?;
+    same!(turn.raw.as_str(), plain.as_str());
 
     // 转到 Responses：没有签名的历史思考按摘要发过去，不加密文。
     let history = json!({"model": "deepseek-v4", "messages": [

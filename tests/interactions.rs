@@ -68,7 +68,7 @@ async fn upstream(listener: TcpListener) {
             let service = service_fn(|request: Request<Incoming>| async move {
                 let (parts, body) = request.into_parts();
                 let body = body.collect().await.expect("body").to_bytes();
-                let path = parts.uri().path().to_owned();
+                let path = parts.uri.path().to_owned();
                 let reply = match (parts.method.as_str(), path.as_str()) {
                     ("POST", "/v1beta/interactions") if body.windows(MODEL.len()).any(|w| w == MODEL.as_bytes()) => CREATED_ONE,
                     ("POST", "/v1beta/interactions") => CREATED_TWO,

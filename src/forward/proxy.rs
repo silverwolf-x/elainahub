@@ -1154,7 +1154,7 @@ impl Flow {
             adapt::claude_beta_path(&mut path);
         }
 
-        let app = &self.engine.app;
+        let app = self.engine.app.clone();
         let sticky = app.pool.sticky();
         let bound_expiry = self.bound.as_ref().and_then(|bound| bound.until.map(|until| (until, bound.kind)));
         let send_by = self.progress_by.into_iter().chain(retry_by).chain(bound_expiry.map(|(until, _)| until)).min();

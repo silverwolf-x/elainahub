@@ -596,7 +596,7 @@ pub(crate) struct Answer {
     pub(crate) preamble: bool,
     in_comment: bool,
     /// 回给客户端前要还原工具名前缀时这里有状态。
-    pub(crate) restore: Option<Restore>,
+    pub(super) restore: Option<Restore>,
 }
 
 impl Answer {

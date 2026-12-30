@@ -131,7 +131,7 @@ fn write_mistral_blocks(o: &mut Object<'_>, thought: &str, text: &str) {
 }
 
 /// Mistral 的 thinking 内容块：字符串，或带 text 的块（type 可以不写）。
-fn mistral_thought(item: &Node<'_>) -> Option<&str> {
+fn mistral_thought<'n>(item: &'n Node<'_>) -> Option<&'n str> {
     item.text().or_else(|| match item.str("type") {
         None | Some("text") => item.get("text").and_then(Node::text),
         Some(_) => None,
