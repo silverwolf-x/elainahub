@@ -1,13 +1,17 @@
-// 校验同一次运行的完整 build 后，在本机逐个执行测试。用法：node .github/scripts/test-local.mjs <PR 号或运行号> [--keep]
+// 校验同一次运行的完整 build 后，在本机逐个执行测试。用法：node .github/scripts/test-local.mjs <PR 号或运行号> [测试名…] [--keep]
+// 不给测试名就跑全部。名字按函数名整个匹配，源码里没有就报错退出。
 // 不启动 elainahub.exe，测试用到的用户目录和临时目录都指进下载目录里。
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { downloadBuild, out, root } from "./build.mjs";
 
-const [arg, flag] = process.argv.slice(2);
-if (!/^\d+$/.test(arg ?? "") || (flag && flag !== "--keep")) {
-  console.error("用法：node .github/scripts/test-local.mjs <PR 号或运行号> [--keep]");
+const [arg, ...rest] = process.argv.slice(2);
+const keep = rest.includes("--keep");
+const short = (name) => name.split("::").pop();
+const wanted = rest.filter((value) => value !== "--keep").map(short);
+if (!/^\d+$/.test(arg ?? "") || !wanted.every((name) => /^\w+$/.test(name))) {
+  console.error("用法：node .github/scripts/test-local.mjs <PR 号或运行号> [测试名…] [--keep]");
   process.exit(2);
 }
 
@@ -46,6 +50,10 @@ try {
   const { manifest, tests } = build;
   id = build.id;
   expected = sourceTests(manifest.checkout_sha);
+  const unknown = wanted.filter((name) => !expected.includes(name));
+  if (unknown.length) throw new Error(`没有这个测试：${unknown.join(" ")}。可选：${expected.join(" ")}`);
+  const chosen = (name) => !wanted.length || wanted.includes(short(name));
+  expected = expected.filter(chosen);
   const home = join(dir, "home");
   mkdirSync(home);
   const env = { ...process.env, TEMP: home, TMP: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home };
@@ -60,11 +68,11 @@ try {
       console.log(`失败 ${file} 没有列出测试：${list.error?.message ?? list.stderr}`);
       continue;
     }
-    for (const name of names) {
+    for (const name of names.filter(chosen)) {
       const start = Date.now();
       const result = run(exe, ["--exact", name], cwd);
       const ok = result.status === 0 && /^test result: ok\. 1 passed/m.test(result.stdout);
-      ran.push(name.split("::").pop());
+      ran.push(short(name));
       console.log(`${ok ? "通过" : "失败"} ${name}，${((Date.now() - start) / 1000).toFixed(1)} 秒`);
       if (!ok) {
         failed++;
@@ -73,7 +81,7 @@ try {
     }
   }
 } finally {
-  if (flag === "--keep") console.log(`保留 ${dir}`);
+  if (keep) console.log(`保留 ${dir}`);
   else rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
 
@@ -88,5 +96,5 @@ for (const name of expected) {
 }
 const left = [...counts].flatMap(([name, count]) => Array(count).fill(name));
 if (missing.length || left.length) console.log(`和源码对不上。没跑：${missing.join(" ") || "无"}；源码里没有：${left.join(" ") || "无"}`);
-console.log(`运行 ${id}：跑了 ${ran.length} 个测试，源码里有 ${expected.length} 个，失败 ${failed} 个`);
+console.log(`运行 ${id}：跑了 ${ran.length} 个测试，${wanted.length ? "点名" : "源码里有"} ${expected.length} 个，失败 ${failed} 个`);
 if (failed || missing.length || left.length) process.exitCode = 1;

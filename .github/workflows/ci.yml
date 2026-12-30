@@ -2,10 +2,10 @@ name: ci
 
 # 线上只编译，测试在本机（.github/scripts/test-local.mjs）。每种事件最多跑一个任务。见 docs/ci.md。
 on:
-  # 草稿不编：转成“可以合并”（ready_for_review）时编一次，之后的推送照编。
+  # 开 PR 和推送都不建运行。转正式就是“现在要编”，由 land.mjs 发起，编一次。
   pull_request:
     branches: [dev, main]
-    types: [opened, reopened, ready_for_review, synchronize]
+    types: [ready_for_review]
   push:
     branches: [main]
     tags: ["v*"]
@@ -31,13 +31,13 @@ defaults:
     shell: bash
 
 jobs:
-  # 非草稿 PR 和手动运行编译并传产物。合进 main 后依赖或编译环境变了，编同样的 Rust，把缓存存给之后的 PR。
+  # PR 和手动运行编译并传产物。合进 main 后依赖或编译环境变了，编同样的 Rust，把缓存存给之后的 PR。
   # PR 只读得到自己目标分支和 main 的缓存。
   # main 的分支规则按名字要求这个检查通过。改名要连仓库设置里的规则一起改；PR 不能加路径过滤，没跑就合不了。
   build:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'pull_request' && !github.event.pull_request.draft ||
+      github.event_name == 'pull_request' ||
       github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 30
