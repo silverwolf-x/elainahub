@@ -1,5 +1,5 @@
 id = "codex-guard"
-version = "0.1.0"
+version = "0.2.0"
 order = 1030
 group = "detect"
 icon = "reasoning"
@@ -19,9 +19,9 @@ settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the se
 setting_int = { zh = "设置项 %{key} 必须为整数", en = "Setting %{key} must be a whole number" }
 setting_method = { zh = "设置项 %{key} 不是支持的检测方法", en = "Setting %{key} is not a known check method" }
 daily_bad = { zh = "设置项 daily 无效：%{detail}", en = "Setting daily is invalid: %{detail}" }
-signal_model = { zh = "请求模型 %{sent}，上游返回 %{other}", en = "Sent %{sent}, the upstream reported %{other}" }
-signal_top_p = { zh = "未指定 top_p，上游返回 %{value}", en = "top_p was not set, the upstream reported %{value}" }
-signal_safety = { zh = "安全缓冲响应头显示已关闭", en = "The safety buffering header says disabled" }
+signal_model = { zh = "请求模型 %{sent}，上游返回 %{other}。只是线索，不能单独证明降智。", en = "Requested %{sent}. The upstream reported %{other}. This signal alone cannot establish a downgrade." }
+signal_top_p = { zh = "未指定 top_p，上游返回 %{value}。只是线索，不能单独证明降智。", en = "The request omitted top_p. The upstream reported %{value}. This signal alone cannot establish a downgrade." }
+signal_safety = { zh = "安全缓冲响应头显示已关闭。只是线索，不能单独证明降智。", en = "The response header reports that safety buffering is off. This signal alone cannot establish a downgrade." }
 no_account = { zh = "账号不存在", en = "No such account" }
 client_login = { zh = "该账号使用客户端凭据，不参与检测", en = "This account uses the client credential and is not checked" }
 no_responses = { zh = "该渠道不支持 Responses 格式，无法检测", en = "This channel does not support the Responses format and cannot be checked" }
@@ -116,6 +116,12 @@ columns = [
 key = ["time_ms", "account", "method"]
 keep_days = 365
 
+[[table]]
+name = "signal"
+columns = ["time_ms int", "request_id int", "seq int", "signal text", "detail text"]
+key = ["request_id", "seq", "signal"]
+keep_days = 90
+
 [[action]]
 id = "check"
 slot = "account"
@@ -170,8 +176,9 @@ SELECT (SELECT name FROM label WHERE kind = 0 AND label.id = g.channel) AS chann
   CASE WHEN checked_ms = 0 THEN NULL WHEN json_extract(last, '$.score') = 1 THEN 'hit'
     WHEN json_extract(last, '$.score') = 0 THEN 'pass' ELSE 'unsure' END AS result,
   nullif(next_ms, 0) AS next, CASE WHEN day = CAST(strftime('%s', 'now') AS INTEGER) / 86400 THEN sent ELSE 0 END AS sent,
-  (SELECT key FROM json_each(signals) ORDER BY json_extract(value, '$.time_ms') DESC LIMIT 1) AS signals, g.account AS account_id
-FROM ft_codex_guard g ORDER BY state = 'degraded' DESC, time_ms DESC LIMIT 200"""
+  (SELECT key FROM json_each(signals) ORDER BY json_extract(value, '$.time_ms') DESC LIMIT 1) AS signals, g.account AS account_id,
+  (SELECT max(json_extract(value, '$.time_ms')) FROM json_each(signals)) AS signal_time
+FROM ft_codex_guard g ORDER BY state = 'degraded' DESC, state = 'suspect' DESC, time_ms DESC LIMIT 200"""
 columns = [
     { key = "channel", kind = "text", label = { zh = "渠道", en = "Channel" } },
     { key = "name", kind = "text", label = { zh = "账号", en = "Account" } },
@@ -182,4 +189,15 @@ columns = [
     { key = "sent", kind = "number", label = { zh = "今日检测请求数", en = "Check requests today" } },
     { key = "signals", kind = "tag", label = { zh = "最近被动信号", en = "Latest passive signal" }, empty = { zh = "无", en = "None" }, values = { model = { zh = "返回模型不一致", en = "Reported model differs" }, top_p = { zh = "top_p 偏低", en = "Low top_p" }, safety = { zh = "安全缓冲已关闭", en = "Safety buffering off" } } },
     { key = "account_id", kind = "number", label = { zh = "账号 ID", en = "Account ID" } },
+    { key = "signal_time", kind = "time", label = { zh = "最近信号时间", en = "Latest signal time" }, empty = { zh = "无", en = "None" } },
+]
+
+[[view]]
+slot = "request"
+label = { zh = "防降智", en = "Downgrade guard" }
+sql = "SELECT seq, signal, detail FROM ft_codex_guard_signal WHERE request_id = ?1 ORDER BY seq, signal"
+columns = [
+    { key = "seq", kind = "number", label = { zh = "尝试序号", en = "Attempt" } },
+    { key = "signal", kind = "tag", label = { zh = "信号", en = "Signal" }, values = { model = { zh = "返回模型不一致", en = "Reported model differs" }, top_p = { zh = "top_p 偏低", en = "Low top_p" }, safety = { zh = "安全缓冲已关闭", en = "Safety buffering off" } } },
+    { key = "detail", kind = "text", label = { zh = "说明", en = "Detail" } },
 ]

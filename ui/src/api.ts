@@ -94,22 +94,22 @@ const writes = new Map<string, Promise<unknown>>();
 export async function call<T>(method: Method, path: string, body?: unknown, token = adminToken(), wait = method === "GET" ? 15_000 : 180_000): Promise<T> {
   const url = address(path);
   const payload = body === undefined ? undefined : JSON.stringify(body);
-  if (method === "GET") return request<T>(method, url, payload, token, wait);
+  if (method === "GET") return request<T>(method, url, payload, token, AbortSignal.timeout(wait));
   const key = JSON.stringify([token, method, url, payload]);
   const active = writes.get(key);
   if (active) return active as Promise<T>;
-  const pending = request<T>(method, url, payload, token, wait).finally(() => writes.delete(key));
+  const pending = request<T>(method, url, payload, token, AbortSignal.timeout(wait)).finally(() => writes.delete(key));
   writes.set(key, pending);
   return pending;
 }
 
-async function request<T>(method: Method, url: string, body: string | undefined, token: string, wait: number): Promise<T> {
+async function request<T>(method: Method, url: string, body: string | undefined, token: string, signal: AbortSignal): Promise<T> {
   // x-elaina-admin 是本机管理接口认的口令头，不会发给上游。
   const headers: Record<string, string> = { "x-elaina-admin": token };
   if (body !== undefined) headers["content-type"] = "application/json";
   let response: Awaited<ReturnType<typeof fetch>>;
   try {
-    response = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(wait) });
+    response = await fetch(url, { method, headers, body, signal });
   } catch (error) {
     throw explain(error);
   }
@@ -171,8 +171,8 @@ export interface Row {
   gen_ms: number; gen_tokens: number;
   gen_reason: "non_stream" | "failed" | "canceled" | "incomplete" | "reasoning" | "unknown_window" | "single_chunk" | "short_window" | "usage_unknown" | null;
   usage: Usage;
-  /** 进行中的行才有：已收字节。 */
-  flying?: boolean; bytes?: number;
+  /** 实时快照才有：已收字节和等待数据库行的状态。 */
+  flying?: boolean; bytes?: number; awaiting_record?: boolean;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string;
   cost_usd: number | null; cost_state: CostState; cost_pending: boolean;
   class?: RequestClass; compact?: Compact | null;
@@ -232,29 +232,52 @@ export interface RequestQuery {
   upto?: number;
 }
 const search = (query: object) => Object.entries(query).filter(([, value]) => value !== undefined && value !== "").map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join("&");
+/** 请求记录的读取上限覆盖响应正文和补查账号名。 */
+export async function readRequestLog<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Failure(t("api.timeout"), "timeout", 0);
+      reject(error);
+      controller.abort(error);
+    }, 8000);
+  });
+  try {
+    return await Promise.race([run(controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const readAdmin = <T>(path: string, signal?: AbortSignal) => signal
+  ? request<T>("GET", address(path), undefined, adminToken(), signal)
+  : call<T>("GET", path);
+
 /** 一页请求，默认新的在前。offset 是跳过前面几条。 */
-export const listRequests = async (query: RequestQuery & { limit?: number; offset?: number; sort?: RequestSort; asc?: "1" }) => named((await call<{ items: Row[] }>("GET", "requests?" + search(query))).items);
-export const getTotals = (query: RequestQuery) => call<Totals>("GET", "requests/totals?" + search(query));
+export const listRequests = async (query: RequestQuery & { limit?: number; offset?: number; sort?: RequestSort; asc?: "1" }, signal?: AbortSignal) =>
+  named((await readAdmin<{ items: Row[] }>("requests?" + search(query), signal)).items, signal);
+export const getTotals = (query: RequestQuery) => readRequestLog((signal) => readAdmin<Totals>("requests/totals?" + search(query), signal));
 export const repriceRequest = (id: number) => call("POST", `requests/${id}/cost`);
 /** 筛选里能选的模型或客户端，只有来过的。 */
 export const getValues = async (field: "model" | "client") => (await call<{ items: string[] }>("GET", "requests/values?field=" + field)).items;
 /** 渠道状态里见过的账号，getState 记下，say 和请求记录照它起名。 */
 const known = new Map<number, { account: Parameters<typeof accountName>[0]; channel?: string }>();
-export async function learn(ids: number[]) {
+export async function learn(ids: number[], signal?: AbortSignal) {
   if (ids.every((id) => known.has(id))) return;
-  await getState();
+  await getState(signal);
   for (const id of ids) if (!known.has(id)) known.set(id, { account: { id } }); // 删掉的账号不再反复查
 }
 /** 请求记录里只有账号的编号和名字。没名字的从渠道状态里查，页面直接用；账号删了才剩编号。 */
-async function named<T extends { account: string; account_id: number }>(rows: T[]): Promise<T[]> {
-  await learn(rows.filter((row) => !row.account && row.account_id).map((row) => row.account_id));
+async function named<T extends { account: string; account_id: number }>(rows: T[], signal?: AbortSignal): Promise<T[]> {
+  await learn(rows.filter((row) => !row.account && row.account_id).map((row) => row.account_id), signal);
   return rows.map((row) => (row.account || !row.account_id ? row : { ...row, account: accountName(known.get(row.account_id)!.account) }));
 }
-export const getRequest = async (id: number) => {
-  const got = await call<Detail>("GET", `requests/${id}`);
-  const [row] = await named([got]);
-  return { ...row, tries: await named(got.tries) };
-};
+export const getRequest = (id: number) => readRequestLog(async (signal) => {
+  const got = await readAdmin<Detail>(`requests/${id}`, signal);
+  const [row] = await named([got], signal);
+  return { ...row, tries: await named(got.tries, signal) };
+});
 
 // ---- 实时推送
 /** 实时连接还通着。断了会自己重连。 */
@@ -455,8 +478,8 @@ export interface Channel {
 export type LoginWay = "oauth" | "api_key" | "client";
 export interface Preset { id: string; name: string; base_url: string; allow_private: boolean; logins: LoginWay[] }
 export interface ServerState { revision: number; presets: Preset[]; channels: Channel[]; sites: Site[]; clients: ClientKey[] }
-export const getState = async () => {
-  const got = await call<ServerState>("GET", "state");
+export const getState = async (signal?: AbortSignal) => {
+  const got = await readAdmin<ServerState>("state", signal);
   for (const channel of got.channels) for (const account of channel.accounts) known.set(account.id, { account, channel: channel.name });
   return got;
 };

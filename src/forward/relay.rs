@@ -82,6 +82,7 @@ pub(crate) struct Log {
     committed: bool,
     pub(crate) early: Option<Arc<AtomicBool>>,
     pub(crate) skip_request_body: bool,
+    pub(super) skip_record: bool,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -95,7 +96,7 @@ impl Log {
         let record = Some(Box::new(record));
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None,
-            committed: false, early: None, skip_request_body: false, guesses: 0,
+            committed: false, early: None, skip_request_body: false, skip_record: false, guesses: 0,
         }
     }
 
@@ -115,7 +116,11 @@ impl Log {
     /// 在途表先显示模型，不等选完渠道。
     pub(crate) fn named(&self) {
         let record = self.record.as_deref().expect("record is only taken in drop");
-        self.flight.named(record, &self.app.secrets);
+        self.flight.named(&record.req, &record.credentials, &self.app.secrets);
+    }
+
+    pub(super) fn routing(&mut self) -> (&mut RequestRecord, &Flight, &Secrets) {
+        (self.record.as_deref_mut().expect("record is only taken in drop"), &self.flight, &self.app.secrets)
     }
 
     /// 先记下再发：客户端在等响应头时断开，日志里也要有这次尝试。
@@ -396,6 +401,9 @@ impl Drop for Log {
     fn drop(&mut self) {
         self.end(outcome::CANCELED, 0);
         self.app.flights.end(self.flight.id);
+        if self.skip_record {
+            return;
+        }
         let Some(mut record) = self.record.take() else { return };
         record.duration_ms = self.complete.unwrap_or_else(|| millis(self.start));
         if self.early() {

@@ -156,6 +156,7 @@ export function follow(event: string, data: unknown) {
 export function hear(event: string, data: unknown) {
   follow(event, data);
   if (["open", "request", "totals", "costs"].includes(event)) numbers.later();
+  if (["open", "config", "totals", "banners"].includes(event) || (event === "plugin" && (data as { plugin: string }).plugin === "codex-guard")) accountSigns.later();
 }
 
 /** 按 key 分组，组内先后不变。O(n)。 */
@@ -325,18 +326,50 @@ export const removeAccounts = (channel: number, list: { id: number; name: string
 // ---- 每个账号最近一次指纹测试的结论，存在 model-fingerprint 插件里
 export interface Print { time: number; channel: number; account: number; model: string; verdict: Verdict; first: string; ranking: string }
 export const prints = signal<ReadonlyMap<number, Print>>(new Map());
+export type GuardStatus = {
+  state: "unknown" | "clear" | "suspect" | "degraded";
+  signals: "model" | "top_p" | "safety" | null;
+  signal_time: number | null;
+  checked: number | null;
+};
+export const guardStatuses = signal<ReadonlyMap<number, GuardStatus>>(new Map());
+
+async function accountView<T>(plugins: PluginList["items"], id: string, key: keyof T): Promise<Map<number, T>> {
+  const plugin = plugins.find((one) => one.id === id && one.enabled && !one.stopped);
+  const at = plugin?.manifest.view?.findIndex((one) => one.slot === "page") ?? -1;
+  if (at < 0) return new Map();
+  const table = await call<PluginTable>("GET", `plugins/${id}/view/${at}`);
+  const keys = table.columns.map((one) => one.key);
+  const idAt = keys.indexOf(String(key));
+  const byAccount = new Map<number, T>();
+  for (const row of table.rows) {
+    const account = row[idAt];
+    if (typeof account === "number") byAccount.set(account, Object.fromEntries(keys.map((key, i) => [key, row[i]])) as T);
+  }
+  return byAccount;
+}
+
+let signTurn = 0;
 export async function loadPrints() {
+  const mine = ++signTurn;
   try {
-    const plugin = (await call<PluginList>("GET", "plugins")).items.find((one) => one.id === "model-fingerprint" && one.enabled && !one.stopped);
-    const at = plugin?.manifest.view?.findIndex((one) => one.slot === "page") ?? -1;
-    if (at < 0) return prints.set(new Map()); // 插件关着，没有结论可看
-    const table = await call<PluginTable>("GET", `plugins/model-fingerprint/view/${at}`);
-    const rows = table.rows.map((row) => Object.fromEntries(table.columns.map((column, i) => [column.key, row[i]])) as unknown as Print);
-    prints.set(new Map(rows.map((row) => [row.account, row])));
+    const { items } = await call<PluginList>("GET", "plugins");
+    await Promise.all([
+      accountView<Print>(items, "model-fingerprint", "account").then((got) => {
+        if (mine === signTurn) prints.set(got);
+      }).catch((error) => console.warn("model-fingerprint", error)),
+      accountView<GuardStatus & { account_id: number }>(items, "codex-guard", "account_id").then((got) => {
+        if (mine === signTurn) guardStatuses.set(got);
+      }).catch((error) => {
+        if (mine === signTurn) guardStatuses.set(new Map());
+        console.warn("codex-guard", error);
+      }),
+    ]);
   } catch (error) {
-    console.warn("prints", error); // 只少一个图标，下次测试完会再取
+    console.warn("account plugin views", error);
   }
 }
+const accountSigns = paced(loadPrints, 1000, 5000);
 /** 正在做的事，按钮照它转圈。 */
 export const busy = signal<Record<string, boolean>>({});
 export async function run(key: string, work: () => Promise<unknown>) {

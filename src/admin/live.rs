@@ -1,6 +1,6 @@
 //! `GET /api/live`：把变化推给界面。没有人连着时完全不花时间。
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
@@ -23,7 +23,7 @@ use crate::secrets::Secrets;
 use crate::server::Body;
 use crate::store::parse::MAX_NAME;
 use crate::store::redact::{self, Known};
-use crate::types::{AccountView, Check, Origin, Protocol, RequestRecord};
+use crate::types::{AccountView, Check, Origin, Protocol, RequestRecord, RequestState};
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
 const TICK: Duration = Duration::from_millis(250);
@@ -51,6 +51,7 @@ pub(crate) struct Flight {
     /// `u32::MAX` 表示首字还没到。
     ttft_ms: AtomicU32,
     bytes: AtomicU64,
+    visible: AtomicBool,
     /// 上次推送之后变过。
     dirty: AtomicBool,
 }
@@ -98,6 +99,7 @@ impl Flights {
             route: Mutex::new(route),
             ttft_ms: AtomicU32::new(u32::MAX),
             bytes: AtomicU64::new(0),
+            visible: AtomicBool::new(tried.is_some()),
             dirty: AtomicBool::new(true),
         });
         lock(&self.0).insert(id, flight.clone());
@@ -113,15 +115,14 @@ impl Flights {
     }
 
     fn all(&self) -> Vec<Arc<Flight>> {
-        lock(&self.0).values().cloned().collect()
+        lock(&self.0).values().filter(|f| f.visible.load(Acquire)).cloned().collect()
     }
 }
 
 impl Flight {
-    pub(crate) fn named(&self, record: &RequestRecord, secrets: &Secrets) {
-        let req = &record.req;
+    pub(crate) fn named(&self, req: &RequestState, credentials: &hyper::HeaderMap, secrets: &Secrets) {
         let effort = req.facts.effort.as_deref().filter(|_| req.complete).map(|value| {
-            let known = Known::new(secrets, [&req.headers, &record.credentials]);
+            let known = Known::new(secrets, [&req.headers, credentials]);
             redact::text(value.to_owned(), &known, MAX_NAME)
         });
         let session = (req.complete && req.facts.session_known).then_some(req.facts.session);
@@ -132,6 +133,7 @@ impl Flight {
         route.session = session;
         drop(route);
         self.dirty.store(true, Relaxed);
+        self.visible.store(true, Release);
     }
 
     /// 选定了渠道和账号，每次尝试一次。

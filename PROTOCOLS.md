@@ -62,6 +62,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | Codex 隐私与重放 | 入站会话仍用于选路和连接复用。自动缓存键不读取已删除的标识。每次尝试处理出站头和正文。HTTP、WebSocket 握手和本轮消息共用过滤结果，WebSocket 重发全量或退回 HTTP 使用同一份已过滤正文 | 只读过代码 | `forward/proxy.rs`、`forward/scan.rs`、`accounts/client_login.rs` |
 | Messages 客户端元数据 | 计费行仅在官方 Messages 登录渠道保留。其余目标在转换前移除计费行，保留同一段里的其他文字。非官方目标移除已识别的账户或设备型 `metadata.user_id`，网关仍用原会话选路。计费块整体移除时记录附带缓存断点的损失 | 只读过代码 | `forward/privacy.rs`，[Anthropic Metadata](https://github.com/anthropics/anthropic-sdk-typescript/blob/main/src/resources/messages/messages.ts) |
 | 子任务缓存键 | Codex 登录渠道已有的自动补键使用合法的 `x-claude-code-agent-id`。仅有 Codex 轮次元数据中的线程编号时省略自动键。客户端显式传入的缓存键和会话选路保持原义 | 只读过代码 | `forward/scan.rs`、`channels/discover.rs` |
+| 插件代发的账号地址 | 登录账号从界面和插件登记的可用协议中选择该账号支持的协议，使用转发共用的官方地址。API 密钥账号使用渠道探测的端点或渠道基础地址 | 只读过代码 | `plugins/task.rs`、`channels/discover.rs`、`accounts/oauth.rs` |
 | 只有系统提示 | Messages 和 Gemini 只收到开头指令时拒绝转换 | 只读过代码 | lib.rs fit_input |
 | 图片和文件 | 仅末条 user 直接上传且无法表达时拒绝。旧附件、助手图片和工具结果无法表达时，原位注明类型并记损失。Gemini 可接收助手图片，仅有 file_id 时不跨厂商读取 | 部分实测 | #154，lib.rs fit_media、responses.rs read_item。假上游验证旧文件和助手图片替换、末条 file_id 返回 400。工具结果附件只读代码 |
 | 音视频 | Chat 和 Gemini 可传内嵌音频和视频。转 Chat 的内嵌音频只接受 WAV 或 MP3。Chat 不接收音频网址，Messages 和 Responses 不接收音视频。无法表达时按附件所在轮次处理。音频输出请求只支持同协议。 | 源码核对 | [Chat 输入音频](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_content_part_input_audio_param.py)、[Gemini 音频输入](https://ai.google.dev/gemini-api/docs/audio)，#154 假上游实测的范围是本轮 Chat 音频转 Messages 被拒 |
@@ -150,7 +151,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | Gemini Interactions 续接 | 创建回复及 SSE 的 `interaction.created` 在交付编号前登记。首包和后续块共用事件边界，事件和等待编号的暂存各限 1 MiB。允许 `interaction.completed` 省略状态，`requires_continuation` 结束当前 HTTP 请求并交付续写所需字段。显式取消、失败和不完整结果照常转发。未到终态的断流发原生错误，并保留此前已读到的累计用量 | 源码核对 | [Gemini Interactions API](https://aistudio.google.com/api-reference/interactions-api)、[Long Decode](https://aistudio.google.com/docs/long-decode)，forward/session/jobs.rs、forward/relay.rs |
 | 视频任务 | 先登记再交付编号，查询、下载和删除按绑定选路。multipart 复用单次媒体接口的扫描和暂存，每次读 64 KiB，每份至多 64 MiB，同时至多 8 份。模型缺省 `sora-2`，表单填写上游模型原名 | 源码核对 | OpenAI 视频接口历史文档，forward/session/jobs.rs、forward/multipart.rs、forward/upload.rs |
 | 会话与任务引用 | 共用客户端密钥作用域的 16,384 条索引及定时清扫。交互和视频绑定保留 24 小时，Realtime 随连接释放。已有引用冲突在本地拒绝，未知引用仅交给唯一符合条件的原生账号。登记失败显示上游编号，在可以区分任务归属时尝试取消 Gemini 任务 | 源码核对 | forward/references.rs、forward/session.rs、routing/route.rs |
-| 会话与任务失败和费用 | HTTP 4xx/5xx 走共用规则，记录编号和冷却或停用。创建和续接走单次发送，按共用规则确认未发送。记录计划发送头及 HTTP 或 WebSocket 握手确认状态。查询、取消、删除、下载及登记失败后的回滚取消均免费。可能计费的创建、续接和 Realtime 缺少用量时记费用未知。后台 Interactions 创建缺用量时仍记未知，后续查询暂未回填创建账单 | 源码核对 | forward/session.rs、forward/session/jobs.rs、sdk/src/lib.rs |
+| 会话与任务失败和费用 | 确认没有渠道提供模型时，沿用普通转发的判断，回 404，仅在运行日志写入脱敏原因。普通转发尚未发送且所有候选（至少一个）都因登录账号不支持该模型而被跳过时，也按此处理。上游 HTTP 4xx/5xx 走共用规则，记录编号和冷却或停用。创建和续接走单次发送，按共用规则确认未发送。记录计划发送头及 HTTP 或 WebSocket 握手确认状态。查询、取消、删除、下载及登记失败后的回滚取消均免费。可能计费的创建、续接和 Realtime 缺少用量时记费用未知。后台 Interactions 创建缺用量时仍记未知，后续查询暂未回填创建账单 | 源码核对 | forward/proxy.rs、forward/session.rs、forward/session/jobs.rs、sdk/src/lib.rs |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
 ## 5. 出错
@@ -341,6 +342,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 重试和冷却 | 暂态失败后原候选默认再发 2 次，默认等 1000 毫秒，设为 0 时通常等 1 毫秒。确认未发出时，恢复轮选及超出单渠道次数的原候选重试每轮至少等 1000 毫秒，恢复最多 60 秒。R18 沿用 R10 的地址冷却，当前请求的后续轮次跳过该地址。首内容绝对期限、开始发送次数、取消和关机仍可终止重试 | 本 PR 只读过代码 | #208，forward/proxy.rs run、fail，routing/route.rs Tried、Route::pick。单渠道默认值和固定延迟取自 AxonHub |
 | 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |
 | 日志和费用落盘 | 队列限 4096 条、32 MiB，SQLite 写线程每批最多 256 条，正常写完非满批后等 10 ms。为避免转发等待磁盘，超字节预算先去正文再去头，明细放不下就折入小时汇总。与 sub2api 默认满队列后同步执行不同 | 只读过代码 | #46，store/mod.rs Queue::push、fold、store/writer.rs run、flush、leave。退出时仍未写入的明细和汇总可能丢失，未保存条数不能还原内容。对照 sub2api backend/internal/service/usage_record_worker_pool.go:178 |
+| 日志查询连接 | 两条只读连接共用等待，先空出的连接可被借用。等待和执行共用 5 秒截止时间，排队超时和 SQLite 中断均返回 `timeout`。合计超过 1 秒只记录等待和执行耗时。同步磁盘调用返回后才能补判是否超时 | 只读过代码 | #201，store/mod.rs Store::read、Store::close，store/sqlite.rs Db::bounded_until，store/writer.rs close_idle、Writer::connect |
 | 请求费用分类与小时读回 | 插件按尝试计价，写线程按请求分类，在同一事务记录金额和小时计数。用请求编号中的时间确定小时，重算沿用实际计价时间。折叠明细时按计价插件快照和计费方式汇总，成功搜索按次数归入小时。补算按请求覆盖。过期明细从可跳转计数中扣除，仍可用欠账输入补齐小时金额和分类。缺少原费用依据的旧欠账保留并报错 | 已静态审阅，待实测 | #188、#194、#204，`src/store/cost.rs`、`src/store/owed.rs`、`src/store/writer.rs`、`src/store/query.rs` |
 | 停机和更新 | 和 new-api 一样分阶段退出，先停接收，给连接 3 秒收尾，再给运行时 1 秒，最后给存储 2 秒处理余项。更新每 200 ms 查看在途请求，最多等 300 秒，避免一直装不上 | 只读过代码 | #135、#162，lib.rs Gateway::shutdown、server.rs serve、store/mod.rs close、update.rs replace。对照 new-api main.go:272 |
 

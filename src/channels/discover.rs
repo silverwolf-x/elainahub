@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use crate::accounts::KeyCheck;
+use crate::accounts::{KeyCheck, oauth};
 use crate::config::{Channel, private_url};
 use crate::forward::compact;
 use crate::forward::relay::Log;
@@ -631,6 +631,28 @@ pub(crate) fn login_names(channel: &Channel) -> &'static [String] {
         Some(_) => "anthropic",
     };
     preset(id).map(|p| p.login_names.as_slice()).unwrap_or_default()
+}
+
+/// 界面和插件看到的型号和接口。只有登录账号时用官方接口，手写的别的接口用不了。
+pub(crate) fn shown(channel: &Channel) -> Discovery {
+    let mut discovery = channel.discovery.clone();
+    if discovery.models.is_empty() {
+        discovery.models = listed_models(channel).to_vec();
+    }
+    let Some(protocol) = login_protocol(channel) else { return discovery };
+    let Some(prefix) = oauth::official(AccountKind::ClientLogin, protocol) else { return discovery };
+    let keyed = channel.has_api_key();
+    discovery.endpoints.retain(|e| keyed && (e.protocol != protocol || e.status == Availability::Yes));
+    if discovery.endpoints.iter().all(|e| e.protocol != protocol) {
+        discovery.endpoints.push(Endpoint {
+            protocol,
+            status: Availability::Yes,
+            prefix: prefix.to_string(),
+            reason: Said::new("detect.login_fixed"),
+            manual: false,
+        });
+    }
+    discovery
 }
 
 /// 做测试用的模型：价表认识的里面挑最便宜的，都没有价钱才按名字挑。O(型号数)。

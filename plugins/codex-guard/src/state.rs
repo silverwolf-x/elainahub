@@ -42,7 +42,9 @@ pub enum Event {
     Hit,
     Pass,
     Unsure,
-    /// 用户手动放回，或者这个账号不能自动复测。
+    /// 主动检测没有跑完。
+    Failed,
+    /// 用户手动放回，或者账号已经删除。
     Release,
 }
 
@@ -110,8 +112,10 @@ impl Account {
                     settle(self, Unknown);
                 }
             }
-            (Degraded, Event::Unsure) => self.next_ms = now + pace.recheck,
+            (Suspect, Event::Failed) => self.next_ms = now + CONFIRM_AFTER,
+            (Degraded, Event::Unsure | Event::Failed) => self.next_ms = now + pace.recheck,
             (Unknown | Clear, Event::Unsure) => {}
+            (_, Event::Failed) => self.next_ms = 0,
             (_, Event::Release) => settle(self, Unknown),
         }
     }

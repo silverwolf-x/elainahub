@@ -21,7 +21,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::forward::outgoing::{HOP_BY_HOP, outgoing_headers, upstream_uri, wire_headers};
 use crate::forward::privacy;
-use crate::forward::proxy::{Call, Engine, read_error, reject};
+use crate::forward::proxy::{Call, Engine, read_error, reject, reject_missing_model};
 use crate::forward::references::{BindError, Bound, Kind, Owner, REALTIME_TTL, Session};
 use crate::forward::relay::{Answer, Log, Pipe, Source};
 use crate::forward::upload::{SendBody, UploadReadError, wait};
@@ -93,7 +93,6 @@ async fn prepare(
         call.start,
     );
     log.record().credentials = call.credentials;
-    log.named();
     if !model.map_or_else(|| call.client.allows_all(), |model| call.client.allows(model)) {
         let reason = model.map_or_else(|| Said::new("error.model_unnamed"),
             |model| Said::new("error.model_denied").with("model", model));
@@ -105,9 +104,12 @@ async fn prepare(
     };
     let unknown = |field| Said::new("attempt.reference_account_unknown").with("field", field);
     let Some(route) = route else {
-        let reason = reference.map_or_else(|| Said::new("error.model_unserved").with("model", model.unwrap_or_default()), unknown);
-        return Err(reject(log, StatusCode::NOT_FOUND, reason));
+        return Err(match reference {
+            Some(field) => reject(log, StatusCode::NOT_FOUND, unknown(field)),
+            None => reject_missing_model(log, app, snapshot, false),
+        });
     };
+    log.named();
     let mut queue = Queue::default();
     let mut owner = bound.map(|bound| &bound.owner);
     let sole;
@@ -130,7 +132,7 @@ async fn prepare(
     let pick = tokio::select! {
         biased;
         _ = stopped.changed() => return Err(reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down"))),
-        picked = wait(&mut left, route.pick(req, &tries, owner, plugins, skipped, budget, &mut queue)) => picked,
+        picked = wait(&mut left, route.pick(req, &tries, owner, plugins, skipped, budget, &mut queue, |_| {})) => picked,
     };
     queue.finish();
     if bound.and_then(|bound| bound.until).is_some_and(|until| until <= Instant::now()) {

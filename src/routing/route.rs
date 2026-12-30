@@ -60,6 +60,7 @@ impl Tried {
 }
 /// 跳过的原因里唯一能靠启用插件解决的。
 pub(crate) const CLOSED: &str = "attempt.converter_off";
+const LOGIN_MODEL: &str = "attempt.login_model";
 const RECOVERY: Duration = Duration::from_secs(60);
 /// Claude Code 只显示名字里有 claude 的模型，列表里给别的模型加上这个前缀。
 const VIA: &str = "claude-via-";
@@ -110,6 +111,11 @@ pub struct Pick {
     /// 为什么选它，见 `Try::why`。
     pub why: &'static str,
     pub guard: InFlight,
+}
+
+pub(crate) enum PickError {
+    LoginModel,
+    Unavailable(i64),
 }
 
 #[derive(Default)]
@@ -227,7 +233,7 @@ fn request_block(
         return Some("attempt.login_missing");
     }
     (seat.account.kind != AccountKind::ApiKey && !lane.listed && !official_model(seat.protocol, model))
-        .then_some("attempt.login_model")
+        .then_some(LOGIN_MODEL)
 }
 
 impl Lane {
@@ -383,10 +389,12 @@ impl Route {
         skipped: &mut Vec<(u32, Said)>,
         left: Option<Duration>,
         queue: &mut Queue,
-    ) -> Result<Pick, i64> {
+        named: impl FnOnce(&RequestState),
+    ) -> Result<Pick, PickError> {
         let Queue { ticket, recovery } = queue;
         let end = left.map(|d| Instant::now() + d);
         let native_api = native_api(req);
+        let mut named = Some(named);
         loop {
             let now = now_ms();
             let ask = Ask {
@@ -396,8 +404,16 @@ impl Route {
             let mut scratch = SCRATCH.take();
             let result = self.choose(&ask, skipped, &mut scratch, |seen| plugins.pick(req, seen));
             SCRATCH.set(scratch);
-            let Err(until) = result else { return result };
-            if until == 0 { return Err(0) }
+            if matches!(result, Err(PickError::LoginModel)) {
+                return result;
+            }
+            if let Some(named) = named.take() {
+                named(req);
+            }
+            let until = match result {
+                Err(PickError::Unavailable(until)) if until != 0 => until,
+                done => return done,
+            };
             let mut wanted = HashMap::new();
             let mut minute = None;
             let mut cool = None;
@@ -433,7 +449,7 @@ impl Route {
                 let cutoff = *recovery.get_or_insert_with(|| now + RECOVERY);
                 now + *d <= cutoff && end.is_none_or(|at| now + *d <= at)
             });
-            if !queued && soon.is_none() { return Err(cool.unwrap_or(until)) }
+            if !queued && soon.is_none() { return Err(PickError::Unavailable(cool.unwrap_or(until))) }
             let timer = minute.map(delay).into_iter().chain(soon).min();
             match timer {
                 Some(d) => tokio::select! {
@@ -443,6 +459,22 @@ impl Route {
                 None => t.wake.notified().await,
             }
         }
+    }
+
+    fn only_login_model(&self, req: &RequestState, skipped: &[(u32, Said)], now: i64) -> bool {
+        let Some(last) = self.lanes.last() else { return false };
+        if skipped.is_empty() || skipped.len() != last.slot(last.seats.len()) as usize {
+            return false;
+        }
+        let login_model = Said::new(LOGIN_MODEL);
+        skipped.iter().all(|(_, why)| *why == login_model) && self.lanes.iter().all(|lane| {
+            let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
+            lane.seats.iter().all(|seat| {
+                let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
+                seat.gate.blocked(&job, now).is_none()
+                    && !matches!(seat.account.unfit(&job, now), Some(Unfit::Stopped | Unfit::Cooling(_)))
+            })
+        })
     }
 
     /// 按判定表的下一步，把同一个地址（`Next::Route` 时还要同一个模型）的候选都算作试过。
@@ -568,7 +600,7 @@ impl Route {
         skipped: &mut Vec<(u32, Said)>,
         scratch: &mut Scratch,
         advise: impl Fn(&[Candidate]) -> Advice,
-    ) -> Result<Pick, i64> {
+    ) -> Result<Pick, PickError> {
         let first = ask.tried.is_empty() && skipped.is_empty();
         let bound = ask.tried.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
         // 记下原因和找会话上次的账号共用这一遍。
@@ -587,6 +619,9 @@ impl Route {
                     }
                 }
             }
+        }
+        if first && ask.owner.is_none() && self.only_login_model(ask.req, skipped, ask.now_ms) {
+            return Err(PickError::LoginModel);
         }
         if let Some((lane, at)) = kept {
             scratch.seen.clear();
@@ -634,7 +669,7 @@ impl Route {
                 }
             }
         }
-        Err(soonest.unwrap_or(0))
+        Err(PickError::Unavailable(soonest.unwrap_or(0)))
     }
 
     /// 从一个渠道可用的候选里定一个。`Err` 是没占到位子的那个。

@@ -12,29 +12,8 @@ use crate::config::{Channel, Found, private_url};
 use crate::forward::upstream::mask_proxy;
 use crate::said::Said;
 use crate::store::ledger::Payer;
-use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, ImportReport, Origin, Secret};
-use crate::{App, accounts::oauth, accounts::official_anthropic, accounts::spend, proxy_for};
-
-/// 页面上看到的型号和接口。登录账号的官方接口是写死的，检测不到，在这里补上；
-/// 没有密钥的渠道只有它，手写的别的接口用不了，不列。
-pub(super) fn shown(channel: &Channel) -> Discovery {
-    let mut discovery = channel.discovery.clone();
-    discovery.models = discover::listed_models(channel).to_vec();
-    let Some(protocol) = discover::login_protocol(channel) else { return discovery };
-    let Some(prefix) = oauth::official(AccountKind::ClientLogin, protocol) else { return discovery };
-    let keyed = channel.has_api_key();
-    discovery.endpoints.retain(|e| keyed && (e.protocol != protocol || e.status == Availability::Yes));
-    if discovery.endpoints.iter().all(|e| e.protocol != protocol) {
-        discovery.endpoints.push(Endpoint {
-            protocol,
-            status: Availability::Yes,
-            prefix: prefix.to_string(),
-            reason: Said::new("detect.login_fixed"),
-            manual: false,
-        });
-    }
-    discovery
-}
+use crate::types::{AccountKind, Discovery, Fault, ImportReport, Origin, Secret};
+use crate::{App, accounts::official_anthropic, accounts::spend, proxy_for};
 
 /// 探测用哪个账号的密钥：第一个启用的 API 密钥账号。
 pub(crate) fn usable_key(app: &App, channel: &Channel) -> Option<(u32, String)> {

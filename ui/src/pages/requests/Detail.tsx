@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
-import { type Bill, type Detail as Full, getRequest, inputOf, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
+import { type Bill, type Detail as Full, Failure, getRequest, inputOf, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, protocolPill, SearchField, Section, Segments, Select, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
@@ -83,14 +83,6 @@ function headerGroups(full: Full, selected: string | null): HeaderBlock[] {
     if (attempt.stream_headers.length) {
       blocks.push(group("stream", t(attempt.upstream_ws ? "requests.headers_ws_event" : "requests.headers_stream_event"), attempt.stream_headers));
     }
-    const efforts: Pair[] = [];
-    if (full.effort) efforts.push([t("requests.effort_inbound"), full.effort]);
-    if (attempt.effort_sent) {
-      const confirmed = attempt.upstream_ws;
-      efforts.push([t(confirmed ? "requests.effort_outbound" : "requests.effort_prepared"), attempt.effort_sent]);
-    }
-    if (attempt.effort_reported) efforts.push([t("requests.effort_reported"), attempt.effort_reported]);
-    if (efforts.length) blocks.push(group("effort", t("requests.effort"), efforts));
   }
   const early = full.early_headers === true ? "requests.headers_early"
     : full.early_headers === false ? "requests.headers_regular" : "requests.headers_early_unknown";
@@ -164,20 +156,22 @@ export function Detail() {
   const live = computed(() => { const one = inflight(); return !!one && !one.ended; });
   // tries 大于 0：刚结束的那一条可能还没写进库，没取到就再取几次。
   const load = async (id: number, part: Part, tries: number) => {
+    const selection = opened();
     failed.set("");
     try {
       const got = await getRequest(id);
-      if (opened()?.id !== id) return;
+      if (opened() !== selection) return;
       full.set(got);
       // 一次尝试都没有时，原因只写在最上面的概要里，不能滚过去。
       show(part === "tries" && !got.tries.length ? "top" : part);
     } catch (error) {
-      if (opened()?.id !== id) return;
-      if (tries > 0) setTimeout(() => { if (opened()?.id === id) void load(id, part, tries - 1); }, 500);
-      else failed.set(why(error));
+      if (opened() !== selection) return;
+      if (tries > 0 && error instanceof Failure && error.status === 404) {
+        setTimeout(() => { if (opened() === selection) void load(id, part, tries - 1); }, 500);
+      } else failed.set(why(error));
     }
   };
-  // 只跟 opened 走：load 里同步读到的别的信号不该让它重跑。
+  // 切换记录或实时行结束时读取详情，加载过程中的信号不触发重取。
   effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); headerAttempt.set(null); if (now && !busy) void load(now.id, now.part, inflight() ? 6 : 0); }); });
   const row = (): Row | null => full() ?? merged().find((one) => one.id === opened()?.id) ?? inflight()?.row ?? null;
   const beside = (by: number) => { const at = rows().findIndex((one) => one.id === opened()?.id); return at < 0 ? undefined : rows()[at + by]; };
@@ -191,6 +185,7 @@ export function Detail() {
           <View class="flex-row flex-wrap items-center gap-1.5"><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).tip}><Pill {...protocolPill(row().protocol)} /></See><If when={converted(row())}><Label text={t("requests.upstream_uses")} size="xs" tone="muted" /><Pill {...protocolPill(row().upstream_protocol!)} /></If>
             <TaskQuery row={row()} /><If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={!row().flying}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If></View>
           <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1"><Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} /><Where one={row()} size="xs" /><If when={row().client}><See kind="client" value={row().client} name={row().client}><Client name={row().client} /></See></If>
+            <If when={row().class === "main" || row().class === "subagent"}><Pill text={t(row().class === "main" ? "requests.main_agent" : "requests.subagent")} /></If>
             <If when={row().session} else={<If when={!row().flying}><Label size="xs" tone="muted" text={t("requests.no_session")} /></If>}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); change({ session: id() }); }} />}</If></View>
           <If when={row().error}><StateMark icon="bad" tone="red" text={t("requests.why_failed")} /><Label text={errorText(row().error)} wrap /><If when={errorText(row().error) !== say(row().error)}><Label size="xs" tone="muted" text={t("requests.original", { text: say(row().error) })} wrap /></If></If>
           <If when={!row().flying} else={<View class="flex-row flex-wrap items-center gap-x-3"><If when={row().attempts > 0}><Label size="xs" tone="muted" text={t("requests.attempt_n", { n: row().attempts })} /></If><Label size="xs" tone="muted" text={t("requests.elapsed", { time: T.duration(row().duration_ms) })} /><If when={row().ttft_ms}>{(ms) => <Label size="xs" tone="muted" text={t("common.pair", { name: t("common.ttft"), value: T.duration(ms()) })} />}</If><If when={row().bytes}>{(bytes) => <Label size="xs" tone="muted" text={t("requests.received", { size: `${Math.ceil(bytes() / 1024)} KB` })} />}</If></View>}>
@@ -232,6 +227,14 @@ export function Detail() {
                 <If when={one().started_ms}>{(ms) => <Label size="xs" tone="muted" text={t("common.pair", { name: t("requests.attempt_started"), value: `${T.date(ms())} ${T.clock(ms())}` })} />}</If>
                 <Label size="xs" tone="muted" wrap text={one().usage_state === "missing" ? t("requests.no_usage") : t("requests.attempt_usage", { input: T.count(inputOf(one().usage)), output: T.count(one().usage.output) })} />
                 <If when={one().upstream_ws || one().ws_fallback}><Label size="xs" tone="muted" wrap text={wsLine(one())} /></If>
+                <If when={full().effort || one().effort_sent || one().effort_reported}>
+                  <View class="flex-row flex-wrap items-center gap-x-2">
+                    <Label size="xs" strong text={t("requests.effort")} />
+                    <If when={full().effort}>{(value) => <Label size="xs" tone="muted" wrap text={t("common.pair", { name: t("requests.effort_inbound"), value: value() })} />}</If>
+                    <If when={one().effort_sent}>{(value) => <Label size="xs" tone="muted" wrap text={t("common.pair", { name: t(one().upstream_ws ? "requests.effort_outbound" : "requests.effort_prepared"), value: value() })} />}</If>
+                    <If when={one().effort_reported}>{(value) => <Label size="xs" tone="muted" wrap text={t("common.pair", { name: t("requests.effort_reported"), value: value() })} />}</If>
+                  </View>
+                </If>
                 <If when={one().ttft_ms != null}><Label size="xs" tone="muted" text={t("requests.upstream_ttft", { time: T.duration(one().ttft_ms!) })} /></If>
                 <Label size="xs" tone="muted" wrap text={attemptTimes(one())} />
                 <If when={one().timing?.unknown_event}><Label size="xs" tone="muted" wrap text={t("requests.timing_unknown_event", { name: one().timing!.unknown_event! })} /></If>

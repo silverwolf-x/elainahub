@@ -42,7 +42,7 @@ use crate::forward::upload::{SendBody, Unread, Upload, UploadReadError};
 use crate::forward::upstream::{HttpClient, explain, first_proxy, permanent_connect_error, unwritten};
 use crate::forward::{compact, ws};
 use crate::plugins::{BodyEdit, BodyStates, Opening};
-use crate::routing::route::{CLOSED, Pick, Queue, Route, Tried, bare};
+use crate::routing::route::{CLOSED, Pick, PickError, Queue, Route, Tried, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
 use crate::server::{Body, coded_reply, json_reply};
@@ -290,7 +290,6 @@ pub(crate) async fn forward(
         }
         None => client.allows_all(),
     };
-    log.named();
     if !allowed {
         let message = match model {
             Some((name, _)) => Said::new("error.model_denied").with("model", name.as_str()),
@@ -351,17 +350,9 @@ pub(crate) async fn forward(
         if let Some(kind) = bound.as_ref().map(|bound| bound.kind).or(reference) {
             return missing_reference(log, kind);
         }
-        let message = if snapshot.routes.is_off(&req.model) {
-            Said::new("error.model_off").with("model", req.model.as_str())
-        } else if only_off(&snapshot, &req.model) {
-            Said::new("error.model_channels_off").with("model", req.model.as_str())
-        } else {
-            let reasons = unready(app, &snapshot.config);
-            let key = if reasons.is_empty() { "error.model_unserved" } else { "attempt.unserved" };
-            Said::new(key).with("model", req.model.as_str()).with("reasons", reasons)
-        };
-        return reject(log, StatusCode::NOT_FOUND, message);
+        return reject_missing_model(log, app, &snapshot, true);
     };
+    let req = &log.record().req;
     if let Some(kind) = reference {
         let selected = match bound {
             Some(bound) => bound,
@@ -545,6 +536,22 @@ fn only_off(snapshot: &Snapshot, model: &str) -> bool {
     holders.peek().is_some() && holders.all(|c| !c.enabled)
 }
 
+pub(super) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot, detailed: bool) -> Response<Body> {
+    let model = log.record().req.model.as_str();
+    let detail = if snapshot.routes.is_off(model) {
+        Some(Said::new("error.model_off").with("model", model))
+    } else if only_off(snapshot, model) {
+        Some(Said::new("error.model_channels_off").with("model", model))
+    } else {
+        let reasons = unready(app, &snapshot.config);
+        (!reasons.is_empty()).then(|| Said::new("attempt.unserved").with("model", model).with("reasons", reasons))
+    };
+    let skip_record = detail.is_none() && !model.is_empty();
+    let reason = detail.filter(|_| detailed).unwrap_or_else(|| Said::new("error.model_unserved").with("model", model));
+    log.skip_record = skip_record;
+    reject(log, StatusCode::NOT_FOUND, reason)
+}
+
 fn shutting_down(log: Log) -> Response<Body> {
     reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down"))
 }
@@ -562,11 +569,16 @@ fn refused(
     marker: Option<&str>,
     retry_after: Option<HeaderValue>,
 ) -> Response<Body> {
-    log.keep_request();
+    if !log.skip_record {
+        log.keep_request();
+    }
     let code = code.map(|c| log.masked(c));
     let say = say.into();
     let message = say.text(&log.language());
     let mut message = log.masked(message);
+    if log.skip_record {
+        log::info!(target: "elainahub::forward::unserved", "{}", message.replace(['\r', '\n'], " "));
+    }
     let early = log.early();
     let record = log.record();
     if let Some(marker) = marker.filter(|_| record.req.protocol == Protocol::Messages) {
@@ -795,7 +807,7 @@ impl Flow {
                         let why = pick.why;
                         (pick, why)
                     }
-                    Err(earliest) => {
+                    Err(error) => {
                         if self.engine.stopped.has_changed().unwrap_or(true) {
                             return shutting_down(self.log);
                         }
@@ -804,11 +816,16 @@ impl Flow {
                         {
                             return missing_reference(self.log, kind);
                         }
+                        if matches!(error, PickError::LoginModel) && self.sent == 0 {
+                            return reject_missing_model(self.log, &self.engine.app, &self.snapshot, true);
+                        }
                         if retry_by.is_some() && self.tried.restart() {
                             retry_at = restart_at.take();
                             continue;
                         }
-                        until = earliest;
+                        if let PickError::Unavailable(earliest) = error {
+                            until = earliest;
+                        }
                         break;
                     }
                 },
@@ -882,19 +899,26 @@ impl Flow {
     }
 
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
-    async fn choose(&mut self, route: &Route, send_by: Option<Instant>) -> Result<Pick, i64> {
+    async fn choose(&mut self, route: &Route, send_by: Option<Instant>) -> Result<Pick, PickError> {
         self.clock.pause();
-        let RequestRecord { req, skipped, .. } = self.log.record();
+        let (record, flight, secrets) = self.log.routing();
+        let RequestRecord { req, skipped, credentials, .. } = record;
+        let first = self.first.is_none();
+        let named = |req: &RequestState| {
+            if first {
+                flight.named(req, credentials, secrets);
+            }
+        };
         let mut stop = self.engine.stopped.clone();
         let owner = self.bound.as_ref().map(|bound| &bound.owner);
-        let picking = route.pick(req, &self.tried, owner, &self.snapshot.plugins, skipped, self.left, &mut self.queue);
+        let picking = route.pick(req, &self.tried, owner, &self.snapshot.plugins, skipped, self.left, &mut self.queue, named);
         let picked = tokio::select! {
             biased;
-            _ = stop.changed() => Err(0),
+            _ = stop.changed() => Err(PickError::Unavailable(0)),
             result = before(send_by, crate::forward::upload::wait(&mut self.left, picking)) => {
                 match result {
                     Ok(Some(pick)) => pick,
-                    Ok(None) | Err(_) => Err(0),
+                    Ok(None) | Err(_) => Err(PickError::Unavailable(0)),
                 }
             },
         };

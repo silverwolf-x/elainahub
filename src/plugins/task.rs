@@ -14,6 +14,8 @@ use tokio::time::{Instant, MissedTickBehavior, timeout};
 use super::coded;
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
 use crate::accounts::Account;
+use crate::accounts::oauth;
+use crate::channels::discover;
 use crate::config::Channel;
 use crate::forward::upload::SendBody;
 use crate::said::Said;
@@ -230,14 +232,26 @@ fn account(app: &App, channel: &Channel, id: u32) -> Result<Arc<Account>, String
     mine.find(|a| a.kind != AccountKind::ClientLogin).ok_or_else(|| coded(Said::new("error.plugin.client_login")))
 }
 
-/// 发往这个渠道自己的地址，走它自己的代理，凭据由账号模块给出。不影响冷却。
+/// 密钥账号走渠道地址，登录账号走官方地址。凭据由账号模块给出。不影响冷却。
 async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16, Bytes), String> {
     let channel = app.config().channels.iter().find(|c| c.id == errand.channel).cloned().ok_or_else(|| coded(Said::new("error.channel_missing")))?;
     let account = account(app, &channel, errand.account)?;
     let wanted = protocol_of(&errand.path);
-    let mut usable = channel.discovery.endpoints.iter().filter(|e| e.status != Availability::No);
-    let endpoint = usable.find(|e| wanted.is_none_or(|p| p == e.protocol)).ok_or_else(|| coded(Said::new("error.plugin.no_protocol")))?;
-    let prefix = if wanted.is_some() { &endpoint.prefix } else { &channel.discovery.base_url };
+    let login = (account.kind != AccountKind::ApiKey).then(|| discover::shown(&channel));
+    let discovery = login.as_ref().unwrap_or(&channel.discovery);
+    let (protocol, prefix) = discovery.endpoints.iter()
+        .filter(|e| e.status != Availability::No && wanted.is_none_or(|p| p == e.protocol))
+        .find_map(|e| {
+            let prefix = if login.is_some() {
+                oauth::official(account.kind, e.protocol)?
+            } else if wanted.is_some() {
+                Arc::from(e.prefix.as_str())
+            } else {
+                Arc::from(discovery.base_url.as_str())
+            };
+            Some((e.protocol, prefix))
+        })
+        .ok_or_else(|| coded(Said::new("error.plugin.no_protocol")))?;
     let uri: Uri =
         format!("{}{}", prefix.trim_end_matches('/'), errand.path).parse().map_err(|e: hyper::http::uri::InvalidUri| {
             coded(Said::new("attempt.url_invalid").with("detail", e.to_string()))
@@ -259,7 +273,7 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
     headers.extend(errand.headers.iter().cloned());
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    if endpoint.protocol == Protocol::Messages {
+    if protocol == Protocol::Messages {
         let version = headers.entry(HeaderName::from_static("anthropic-version"));
         version.or_insert(HeaderValue::from_static("2023-06-01"));
     }
@@ -269,7 +283,7 @@ async fn send(app: &Arc<App>, plugin: &Instance, errand: &Errand) -> Result<(u16
     // 余额之类的查询不花钱，不记。
     let origin = Origin::Plugin { plugin: plugin.id().into() };
     let payer = Payer::of(app, origin, &channel, account.id);
-    auth.apply(endpoint.protocol, &mut headers);
+    auth.apply(protocol, &mut headers);
     crate::forward::outgoing::wire_headers(&uri.to_string(), Some(body.len() as u64), &mut headers);
     let mut log = wanted.map(|p| payer.open(p, &errand.path, &errand.model, &headers, &body));
     let mut request = Request::new(SendBody::from(body));
