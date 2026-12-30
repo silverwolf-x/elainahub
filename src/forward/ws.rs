@@ -833,11 +833,20 @@ impl Live {
     }
 
     /// 仅在请求没发完，或首条消息前明确拒绝（1013）时返回可退回 HTTP 的原因。
-    pub(crate) async fn first(&mut self, whole: bool, mut first_byte: impl FnMut(Instant)) -> io::Result<Option<String>> {
+    pub(crate) async fn first(
+        &mut self,
+        whole: bool,
+        idle: Duration,
+        mut first_byte: impl FnMut(Instant),
+    ) -> io::Result<Option<String>> {
         let Some(turn) = &mut self.turn else { return Ok(None) };
         let mut early = BytesMut::new();
         let got = loop {
-            let got = turn.frame().await;
+            let got = if idle.is_zero() {
+                turn.frame().await
+            } else {
+                tokio::time::timeout(idle, turn.frame()).await.map_err(|_| io::ErrorKind::TimedOut)?
+            };
             let Some(Ok(frame)) = got else { break got };
             let start = early.len().saturating_sub(1);
             if let Some(data) = frame.data_ref() {

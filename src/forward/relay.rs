@@ -735,7 +735,7 @@ impl Relay {
 
     pub(crate) fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         if let Some(at) = self.returned_at.take() {
-            self.heard += at.elapsed();
+            self.heard = self.heard + at.elapsed();
             self.timer = None;
         }
         if self.answer.source.is_some()

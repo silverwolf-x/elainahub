@@ -874,7 +874,7 @@ impl Flow {
                         hand.headers_mut().remove(name);
                     }
                     let handshake = before(self.first_deadline(), ws::open(client, hand)).await
-                        .map_err(|_| (Lost::UnsentTimeout, Said::rule(12)))?;
+                        .map_err(|_| (Lost::UnsentTimeout, Said::rule(17)))?;
                     match handshake {
                         Ok((headers, io)) => (headers, pool.opened(io)),
                         Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status()) => {
@@ -919,9 +919,17 @@ impl Flow {
             this.upstream_ws = true;
             this.ws_conn = live.id();
             // 等第一条消息的期限和 `hold` 等首个事件的一样。
-            let got = before(end, live.first(delta, |at| self.log.first_byte(at))).await;
+            let idle = if self.streaming() {
+                Duration::from_secs(self.snapshot.config.stream_preamble_idle.into())
+            } else {
+                Duration::ZERO
+            };
+            let got = before(end, live.first(delta, idle, |at| self.log.first_byte(at))).await;
             match got {
                 Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return Err((Lost::FirstEvent, Said::rule(12)));
+                }
                 Ok(Err(e)) => {
                     let detail = self.log.masked(e.to_string());
                     return Err((Lost::Preamble, Said::new("attempt.stream_broken").with("detail", detail)));
@@ -1046,7 +1054,7 @@ impl Flow {
         let mut answer = Box::new(Answer::new(head, source, pipe));
         if !answer.head.status.is_success() {
             self.clock.pause();
-            read_error(&mut answer, &mut self.log).await;
+            read_error(&mut answer, &mut self.log, self.progress_by).await;
             self.clock.resume();
             self.log.keep((vec![answer.error.clone()], false));
             let (headers, body) = (answer.head.headers.clone(), answer.error.clone());
@@ -1070,9 +1078,7 @@ impl Flow {
         let held = self.hold(&mut answer).await;
         self.clock.resume();
         match held {
-            Held::Refused(message) => {
-                self.refuse(message)
-            }
+            Held::Refused(message) => self.refuse(message),
             Held::Commit | Held::Good | Held::Empty if self.log.early() && !answer.sse => {
                 self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::rule(60)).await
             }
@@ -1415,7 +1421,8 @@ impl Flow {
     async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, mut message: Said) -> Step {
         let mut decision = classify(&seen);
         let stream_lost = matches!(seen.lost, Some(Lost::FirstEvent | Lost::Preamble | Lost::UnsentTimeout));
-        if stream_lost || decision.next == Next::UnknownOnce && self.unknown {
+        let undecodable_stream = seen.lost == Some(Lost::Undecodable) && self.streaming();
+        if stream_lost || undecodable_stream || decision.next == Next::UnknownOnce && self.unknown {
             self.empty = None;
             self.error = None;
         }
@@ -1808,8 +1815,9 @@ fn origin(headers: &HeaderMap) -> Option<String> {
 }
 
 /// 只保留错误正文开头。截断时立即释放连接，转发前仍须遮掉不完整的尾部。
-async fn read_error(answer: &mut Answer, log: &mut Log) {
+async fn read_error(answer: &mut Answer, log: &mut Log, progress_by: Option<Instant>) {
     let until = Instant::now() + ERROR_BODY_WAIT;
+    let until = progress_by.map_or(until, |progress| progress.min(until));
     let mut text = Vec::new();
     while text.len() < MAX_ERROR_BODY
         && let Some(source) = &mut answer.source
@@ -1823,7 +1831,8 @@ async fn read_error(answer: &mut Answer, log: &mut Log) {
                 }
             }
             Ok(Some(Err(error))) => {
-                log::warn!("读取上游错误正文时断开：{error}");
+                let detail = log.masked(error.to_string());
+                log::warn!("读取上游错误正文时断开：{detail}");
                 break;
             }
             Ok(None) => {
