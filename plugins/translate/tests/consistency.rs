@@ -805,7 +805,7 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
         json!({"role":"user", "content":"draw"}),
         json!({"role":"assistant", "content":[{"type":"text","text":url},{"type":"text","text":url}]}),
         json!({"role":"user", "content":"again"}),
-    ]);
+    ]).to_string();
     let next = kit.open((MESSAGES, GEMINI), "m", false, &history(&link))?;
     same!(next.raw.matches(png).count(), 1);
     let expired = kit.open((MESSAGES, GEMINI), "m", false, &history(&link.replace("aaaa", "bbbb")))?;
