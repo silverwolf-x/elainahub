@@ -71,6 +71,7 @@ const Money = (props: { row: Row }) => {
 /** 费用只供参考时才有。列表里不知道原因，点开看费用那一段。 */
 const Partial = (props: { row: Row }) => <If when={props.row.cost_state === "partial"}><Tap label={t("requests.see_partial")} onPress={() => open(props.row.id, "cost")}><Icon name="warn" size="sm" tone="yellow" /></Tap></If>;
 export const TaskQuery = (props: { row: Row }) => <If when={props.row.task_query}><Pill text={t("requests.task_query")} /></If>;
+const Subagent = () => <Pill text={t("requests.subagent")} tip={t("requests.subagent_request")} />;
 /** 上游回的是 JSON 时只拿里面的那句话；不是 JSON 或里面没有话，就是原文。 */
 export function errorText(error: Said | "") {
   const detail = error && error.args?.detail;
@@ -112,9 +113,11 @@ export const columns: Column<Row>[] = [
     second: (row) => (
       <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
-  { key: "session", get title() { return t("requests.session"); }, width: 52, get hidden() { return windowSize().width < 1232; }, hint: (row) => (row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id")),
+  { key: "session", get title() { return t("requests.session"); }, width: 80, get hidden() { return windowSize().width < 1232; },
+    hint: (row) => [row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id"), row.class === "subagent" && t("requests.subagent_request")].filter(Boolean).join("\n"),
     press: (row) => (row.session ? toggle("session", row.session) : open(row.id)),
-    cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} /> },
+    cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />,
+    second: (row) => <If when={row().class === "subagent"}><Subagent /></If> },
   { key: "channel", get title() { return t("common.channel"); }, get width() { return T.wide(95, 100); }, share: 2, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" text={row().account} /></Tap></If> },
   { key: "model", get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, get width() { return T.wide(159, 148); }, share: 3, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
@@ -177,6 +180,10 @@ export function card(row: () => Row) {
     <View class="gap-1">
       <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><TaskQuery row={row()} /><If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Partial row={row()} /><Money row={row()} /></View>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={2} value={row().duration_ms} /></View>
+      <If when={row().class === "subagent"}><View class="flex-row items-center gap-1.5">
+        <If when={row().session}>{(id) => <Label size="xs" tone="muted" text={t("requests.session_n", { id: short(id()) })} />}</If>
+        <Subagent />
+      </View></If>
       <If when={row().error} else={
         <If when={used(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-x-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} />}</If>
           <If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={whole(row())}><Pill {...transportPill("sync")} tip={t("requests.no_ttft")} /></If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If>

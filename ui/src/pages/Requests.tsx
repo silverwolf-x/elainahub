@@ -13,13 +13,15 @@ import { active, all, at, auto, busy, change, clear, custom, filtered, inside, j
 const narrow = () => windowSize().width < 760;
 const layout = createLayout("requests");
 const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get cost_state() { return t("common.cost"); }, get session() { return t("requests.session"); } };
-/** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。没有按钮的条件筛上后显示成标签。 */
-const PICKS = ["channel", "model", "account", "result", "protocol", "transport", "effort", "key", "client", "cost_state"] as const;
-const TAGS = ["class", "session"] as const;
+/** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。 */
+const PICKS = ["channel", "model", "account", "result", "class", "protocol", "transport", "effort", "key", "client", "cost_state"] as const;
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", get text() { return t("requests.unset"); } }],
   protocol: PROTOCOLS.map((value) => ({ value, text: protocolPill(value).text })),
-  class: [{ value: "compaction", get text() { return t("requests.compaction"); } }],
+  class: [
+    { value: "compaction", get text() { return t("requests.compaction"); } },
+    { value: "subagent", get text() { return t("requests.subagent"); } },
+  ],
   cost_state: COST_FILTERS.map((value) => ({ value, get text() { return costName(value); } })),
   transport: (["ws", "stream", "sync"] as const).map((value) => ({ value, get text() { return transportPill(value).text; } })),
   status: ["200", "400", "401", "402", "403", "404", "408", "429", "500", "502", "503", "504", "529"].map((value) => ({ value, text: value })),
@@ -140,7 +142,7 @@ function Filters() {
             <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
           </Popup>
         </If>
-        <Chosen kinds={TAGS} />
+        <Chosen kinds={narrow() || !options("class").some((option) => option.value === query().class) ? ["class", "session"] : ["session"]} />
         <Clear />
       </View>
       <View class="h-8 shrink-0 flex-row items-center gap-2">
