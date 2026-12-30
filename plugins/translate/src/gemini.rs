@@ -833,7 +833,7 @@ fn write_candidate<'a>(
                     o.str("finishMessage", explanation);
                 }
             }
-            let searches: Vec<_> = searches.filter(|s| !s.failed).collect();
+            let searches: Vec<_> = searches.filter(|s| s.status == SearchStatus::Completed).collect();
             if !cites.is_empty() || !searches.is_empty() {
                 o.object("groundingMetadata", |o| {
                     if !searches.is_empty() {
