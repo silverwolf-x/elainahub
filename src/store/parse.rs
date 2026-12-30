@@ -392,7 +392,7 @@ impl InteractionEvent {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct InteractionUsage {
     usage: Usage,
     state: UsageState,
