@@ -1,46 +1,32 @@
-// 下载 CI 编好的测试程序，在本机一个个跑；打包好的界面放到 exe 旁的 ui/。用法：node .github/scripts/test-local.mjs <PR 号或运行号> [--keep]
+// 校验同一次运行的完整 build 后，在本机逐个执行测试。用法：node .github/scripts/test-local.mjs <PR 号或运行号> [测试名…] [--keep]
+// 不给测试名就跑全部。名字按函数名整个匹配，源码里没有就报错退出。
 // 不启动 elainahub.exe，测试用到的用户目录和临时目录都指进下载目录里。
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { downloadBuild, out, root } from "./build.mjs";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const [arg, flag] = process.argv.slice(2);
-if (!/^\d+$/.test(arg ?? "") || (flag && flag !== "--keep")) {
-  console.error("用法：node .github/scripts/test-local.mjs <PR 号或运行号> [--keep]");
+const [arg, ...rest] = process.argv.slice(2);
+const keep = rest.includes("--keep");
+const short = (name) => name.split("::").pop();
+const wanted = rest.filter((value) => value !== "--keep").map(short);
+if (!/^\d+$/.test(arg ?? "") || !wanted.every((name) => /^\w+$/.test(name))) {
+  console.error("用法：node .github/scripts/test-local.mjs <PR 号或运行号> [测试名…] [--keep]");
   process.exit(2);
 }
 
-// 只读 stdout。命令失败时抛出的错误里带着它的 stderr。
-const out = (cmd, ...args) =>
-  execFileSync(cmd, args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26, timeout: 180_000, windowsHide: true });
-
-let id = arg;
-let sha;
-if (arg.length < 8) {
-  sha = JSON.parse(out("gh", "pr", "view", arg, "--json", "headRefOid")).headRefOid;
-  const runs = JSON.parse(out("gh", "run", "list", "--workflow", "ci.yml", "--commit", sha, "--event", "pull_request", "--json", "databaseId,conclusion"));
-  const run = runs.find((r) => r.conclusion === "success");
-  if (!run) throw new Error(`PR ${arg} 的最新提交 ${sha} 没有编译成功的运行`);
-  id = String(run.databaseId);
-} else {
-  sha = JSON.parse(out("gh", "run", "view", id, "--json", "headSha")).headSha;
-}
-
-// 只改界面的运行没有 build，只改网关的运行没有 ui。
-const artifacts = out("gh", "api", `repos/{owner}/{repo}/actions/runs/${id}/artifacts`, "--jq", ".artifacts[].name").split("\n");
-const [hasBuild, hasUi] = ["build", "ui"].map((name) => artifacts.includes(name));
-if (!hasBuild && !hasUi) throw new Error(`运行 ${id} 没有 build 也没有 ui 产物（可能过期了）`);
-if (!hasBuild) console.log(`运行 ${id} 没有编 Rust：没有 elainahub.exe，测试一个都不跑，只下载界面`);
-if (!hasUi) console.log(`运行 ${id} 没有打包界面：exe 旁没有 ui/，页面会提示界面文件缺失`);
-
-// 源码里全部测试的函数名。
-if (spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: root, windowsHide: true }).status !== 0) out("git", "fetch", "-q", "origin", sha);
-const expected = [];
-for (const path of !hasBuild ? [] : out("git", "ls-tree", "-r", "--name-only", sha).split("\n").filter((f) => f.endsWith(".rs"))) {
+function sourceTests(sha) {
+  const probe = spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: root, windowsHide: true });
+  if (probe.error) throw probe.error;
+  if (probe.status !== 0) out("git", "fetch", "-q", "origin", sha);
+  const lines = out("git", "grep", "-n", "-z", "-E", "-e", "#\\[(tokio::)?test", "-e", "fn[[:space:]]+[[:alnum:]_]+", sha, "--", "*.rs");
+  const expected = [];
+  let previous = "";
   let found = false;
-  for (const line of out("git", "show", `${sha}:${path}`).split("\n")) {
+  for (const entry of lines.split("\n")) {
+    const [path, , line] = entry.split("\0");
+    if (path !== previous) found = false;
+    previous = path;
     if (/^\s*#\[(tokio::)?test[\](]/.test(line)) found = true;
     const name = found && line.match(/\bfn (\w+)/);
     if (name) {
@@ -48,25 +34,31 @@ for (const path of !hasBuild ? [] : out("git", "ls-tree", "-r", "--name-only", s
       found = false;
     }
   }
+  if (!expected.length) throw new Error(`检出的 ${sha} 源码里没有找到测试`);
+  return expected;
 }
-if (hasBuild && expected.length === 0) throw new Error("源码里没有找到测试");
 
-const dir = join(root, "tmp", `local-${id}`);
+const scratch = join(root, "tmp");
+mkdirSync(scratch, { recursive: true });
+const dir = mkdtempSync(join(scratch, `local-${arg}-`));
+let id;
+let expected;
 const ran = [];
 let failed = 0;
-rmSync(dir, { recursive: true, force: true });
 try {
-  mkdirSync(join(dir, "home"), { recursive: true });
-  if (hasBuild) out("gh", "run", "download", id, "-n", "build", "-D", dir);
-  if (hasUi) {
-    out("gh", "run", "download", id, "-n", "ui", "-D", dir);
-    readFileSync(join(dir, "ui", "index.html"));
-  }
+  const build = await downloadBuild(arg, dir);
+  const { manifest, tests } = build;
+  id = build.id;
+  expected = sourceTests(manifest.checkout_sha);
+  const unknown = wanted.filter((name) => !expected.includes(name));
+  if (unknown.length) throw new Error(`没有这个测试：${unknown.join(" ")}。可选：${expected.join(" ")}`);
+  const chosen = (name) => !wanted.length || wanted.includes(short(name));
+  expected = expected.filter(chosen);
   const home = join(dir, "home");
+  mkdirSync(home);
   const env = { ...process.env, TEMP: home, TMP: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home };
   const run = (exe, args, cwd) => spawnSync(exe, args, { cwd, env, encoding: "utf8", timeout: 120_000, windowsHide: true, maxBuffer: 1 << 26 });
-  const programs = hasBuild ? JSON.parse(readFileSync(join(dir, "tests.json"), "utf8")) : [];
-  for (const { file, dir: pkg } of programs) {
+  for (const { file, dir: pkg } of tests) {
     const exe = join(dir, file);
     const cwd = join(root, pkg);
     const list = run(exe, ["--list"], cwd);
@@ -76,11 +68,11 @@ try {
       console.log(`失败 ${file} 没有列出测试：${list.error?.message ?? list.stderr}`);
       continue;
     }
-    for (const name of names) {
+    for (const name of names.filter(chosen)) {
       const start = Date.now();
       const result = run(exe, ["--exact", name], cwd);
       const ok = result.status === 0 && /^test result: ok\. 1 passed/m.test(result.stdout);
-      ran.push(name.split("::").pop());
+      ran.push(short(name));
       console.log(`${ok ? "通过" : "失败"} ${name}，${((Date.now() - start) / 1000).toFixed(1)} 秒`);
       if (!ok) {
         failed++;
@@ -89,18 +81,20 @@ try {
     }
   }
 } finally {
-  if (flag === "--keep") console.log(`保留 ${dir}`);
+  if (keep) console.log(`保留 ${dir}`);
   else rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
 
-// 按个数对，同名的测试少跑一个也看得出来。
-const left = [...ran];
-const missing = expected.filter((name) => {
-  const at = left.indexOf(name);
-  if (at < 0) return true;
-  left.splice(at, 1);
-  return false;
-});
+const counts = new Map();
+for (const name of ran) counts.set(name, (counts.get(name) ?? 0) + 1);
+const missing = [];
+for (const name of expected) {
+  const count = counts.get(name) ?? 0;
+  if (count === 0) missing.push(name);
+  else if (count === 1) counts.delete(name);
+  else counts.set(name, count - 1);
+}
+const left = [...counts].flatMap(([name, count]) => Array(count).fill(name));
 if (missing.length || left.length) console.log(`和源码对不上。没跑：${missing.join(" ") || "无"}；源码里没有：${left.join(" ") || "无"}`);
-console.log(`运行 ${id}：跑了 ${ran.length} 个测试，源码里有 ${expected.length} 个，失败 ${failed} 个`);
+console.log(`运行 ${id}：跑了 ${ran.length} 个测试，${wanted.length ? "点名" : "源码里有"} ${expected.length} 个，失败 ${failed} 个`);
 if (failed || missing.length || left.length) process.exitCode = 1;

@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -38,7 +40,20 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",
 event: response.completed\n\
 data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":5}}}\n\n";
 
+const CREATED: &str = "event: response.created\n\
+data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_waiting\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+const ANSWER: &str = "event: response.created\n\
+data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_answer\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n\
+event: response.output_text.delta\n\
+data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n\
+event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_answer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_answer\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n";
+const KEEPALIVE: &str = "data: {\"type\":\"keepalive\"}\n\n";
+
 const CANARY: &str = "canary-5f1e7c0a9b";
+const NOTE: &str = "plain-note";
+const LIMITED_STATE: &str = "turn-limited-fixture";
+const LIMITED_COOKIE: &str = "sid=limited-fixture";
 const SECRET_NAMES: [&str; 30] = [
     "authorization",
     "proxy-authorization",
@@ -93,7 +108,7 @@ struct Seen {
 /// 慢上游收到请求和测试放行，两个信号。
 type Gate = Arc<[Notify; 2]>;
 
-async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate) {
+async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate, response_id: &'static str) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
         let (seen, gate) = (seen.clone(), gate.clone());
@@ -121,16 +136,30 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     } else if path.starts_with("/moved/") {
                         *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
-                    } else if path.starts_with("/limited/") {
+                    } else if path.starts_with("/limited/") && body.windows(12).any(|w| w == br#""rate-limit""#) {
                         *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
                         response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
                     } else if path.ends_with("/responses/compact") {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                    } else if path == "/early-answer/v1/responses" {
+                        *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if matches!(path.as_str(), "/limited/v1/responses" | "/spare/v1/responses") {
+                        let id = if path.starts_with("/limited/") {
+                            response.headers_mut().insert("x-codex-turn-state", LIMITED_STATE.parse().expect("header"));
+                            response.headers_mut().insert("set-cookie", LIMITED_COOKIE.parse().expect("header"));
+                            "resp_limited"
+                        } else {
+                            "resp_spare"
+                        };
+                        *response.body_mut() = Full::new(Bytes::from(ANSWER.replace("resp_answer", id)));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.ends_with("/responses") {
                         // 不会压缩的上游当成普通对话回答。
                         let plain = body.windows(7).any(|w| w == br#""plain""#);
                         let kind = if plain { "function_call" } else { "compaction" };
-                        *response.body_mut() = Full::new(COMPACTED.replace("compaction", kind).into());
+                        let reply = COMPACTED.replace("compaction", kind).replacen("r1", response_id, 1);
+                        *response.body_mut() = Full::new(reply.into());
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.starts_with("/bad/") {
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
@@ -249,16 +278,17 @@ fn failover_stream_usage_and_restart() {
     let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let mock = format!("http://{}", listener.local_addr().expect("addr"));
     let gate = Gate::default();
-    api.rt.spawn(upstream(seen.clone(), listener, gate.clone()));
+    api.rt.spawn(upstream(seen.clone(), listener, gate.clone(), "r1"));
     // Codex 账号固定走官方地址，这里换成另一个假上游。单独的端口，免得别的渠道也被当成官方的。
     let codex = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let address = codex.local_addr().expect("addr");
     // SAFETY: CI 让每个测试各占一个进程，运行时的线程都还没有读过环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", format!("http://{address}")) };
-    api.rt.spawn(upstream(seen.clone(), codex, gate.clone()));
+    api.rt.spawn(upstream(seen.clone(), codex, gate.clone(), "r2"));
 
     let dir = std::env::temp_dir().join(format!("elainahub-flow-{}", std::process::id()));
     let gateway = start(&dir);
+    api.set(&gateway, "/server/retry_delay_ms", &json!(1));
     // 管理页按预设登录时发的就是这种请求，以前一律被配置层拒掉。建完就删，不影响下面的选路。
     // 接下连接就断开。连没人听的端口，Windows 要重试约两秒才报错。
     let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("dead");
@@ -298,28 +328,30 @@ fn failover_stream_usage_and_restart() {
     let mut headers = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
     headers.push(("anthropic-beta", "oauth-2025-04-20,context-1m"));
     headers.extend(SECRET_NAMES[1..].iter().map(|name| (*name, CANARY)));
-    // 不认识的头现在存原值：普通值要查得到，夹着密钥的照样不能落盘。
+    // 白名单以外的头保留名字，值只记字节数。
     // 以前只有 Codex 的会话头才认，别的客户端的两场对话会混成一场。
-    headers.extend([("x-note", "plain-note"), ("x-leak", CANARY), ("session_id", "talk-7")]);
+    headers.extend([("x-note", NOTE), ("x-leak", CANARY), ("session_id", "talk-7")]);
     let (status, received) = api.send("POST", &format!("{base}/v1/messages"), &headers, sent.clone());
     assert_eq!(status, 200);
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
     {
         let seen = seen.lock().expect("lock");
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[1].path, "/good/v1/messages");
-        assert_eq!(seen[1].body, sent.replace("my-alias", "real-model"));
-        assert!(seen[1].headers.contains("sk-upstream-good"));
+        let paths: Vec<_> = seen.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["/bad/v1/messages", "/bad/v1/messages", "/bad/v1/messages", "/good/v1/messages"]);
+        let good = &seen[3];
+        assert_eq!(good.body, sent.replace("my-alias", "real-model"));
+        assert!(good.headers.contains("sk-upstream-good"));
         assert!(!seen.iter().any(|s| s.headers.contains(&key)));
         // 会话状态只能给签发它的账号，换了渠道就不能带过去。
         // 客户端自己的登录谁都拿不到，除非渠道用的就是它。
         for login in ["chatgpt-account-id", "oauth-"] {
             assert!(!seen.iter().any(|s| s.headers.contains(login)), "{login}");
         }
-        // 编译进了 turnstate，来历不明的状态第一次就不带。
-        assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "turnstate")));
-        assert!(!seen[1].headers.contains("x-codex-turn-state"));
-        assert!(seen[1].headers.contains("context-1m"));
+        // 来历不明的状态第一次就不带。
+        assert!(!seen[0].headers.contains("x-codex-turn-state"));
+        assert!(!good.headers.contains("x-codex-turn-state"));
+        assert!(seen.iter().all(|s| !s.headers.contains("\"cookie\"")));
+        assert!(good.headers.contains("context-1m"));
     }
 
     let check = |items: Vec<Value>| {
@@ -327,7 +359,7 @@ fn failover_stream_usage_and_restart() {
         let r = &items[0];
         assert_eq!(r["model"], "my-alias");
         assert_eq!(r["status"], 200);
-        assert_eq!(r["attempts"], 2);
+        assert_eq!(r["attempts"], 4);
         assert_eq!(r["aborted"], false);
         assert_eq!(r["model_mismatch"], false);
         assert_eq!(r["usage"]["input"], 11);
@@ -337,10 +369,28 @@ fn failover_stream_usage_and_restart() {
     };
     let items = api.records(&gateway);
     let path = format!("/api/requests/{}", items[0]["id"]);
-    let shown = api.admin(&gateway, "GET", &path, json!(null)).to_string();
-    for real in ["plain-note", "content-length", "\"host\"", "authorization"] {
+    let detail = api.admin(&gateway, "GET", &path, json!(null));
+    let tries = detail["tries"].as_array().expect("tries");
+    assert_eq!(tries.len(), 4);
+    for (index, attempt) in tries.iter().enumerate() {
+        assert_eq!(attempt["seq"], index + 1);
+        assert!(attempt["started_ms"].is_number());
+        assert_eq!(attempt["status"], 200);
+    }
+    for attempt in &tries[..3] {
+        assert_eq!(attempt["channel_id"], first["id"]);
+        assert!(attempt["error"].to_string().contains("busy"));
+        assert_eq!(attempt["usage"]["input"], 1);
+    }
+    assert_eq!(tries[3]["channel_id"], second["id"]);
+    let req_headers = detail["req_headers"].as_array().expect("request headers");
+    let note = req_headers.iter().find(|header| header[0] == "x-note").expect("x-note");
+    assert_eq!(note[1], "•••• (10 B)");
+    let shown = detail.to_string();
+    for real in ["content-length", "\"host\"", "authorization"] {
         assert!(shown.contains(real), "{real}");
     }
+    assert!(!shown.contains(NOTE), "x-note 原值出现在详情里");
     assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good"));
     let session = check(items);
     for (path, count) in [
@@ -450,19 +500,51 @@ fn failover_stream_usage_and_restart() {
         assert!(Instant::now() < deadline, "没有入账：{tried}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // 上游说了歇多久的账号，期间不再选它。
+    // 限流期间绕开原账号，旧轮次状态只回给签发方。客户端 Cookie 从不发给上游。
     for name in ["limited", "spare"] {
         let mut one = channel(format!("{mock}/{name}/v1"));
+        one["key"] = json!(format!("sk-{name}-fixture"));
         one["discovery"]["models"] = json!(["limit-model"]);
+        one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
         api.admin(&gateway, "POST", "/api/upstreams", one);
     }
-    let before = seen.lock().expect("lock").len();
-    for _ in 0..2 {
-        let ask = r#"{"model":"limit-model","stream":true}"#;
-        assert_eq!(api.send("POST", &messages, &headers, ask.into()).0, 200);
+    api.admin(&gateway, "POST", "/api/clients", json!({"id": "isolation", "models": ["limit-model"]}));
+    let isolation = api.admin(&gateway, "GET", "/api/clients/isolation/key", json!(null));
+    let isolation_key = isolation["key"].as_str().expect("second key");
+    assert!(key != isolation_key, "两把下游密钥必须不同");
+    let isolation_bearer = format!("Bearer {isolation_key}");
+    let send_limit = |authorization, input, state, expected: &[(&str, bool)]| {
+        let before = seen.lock().expect("lock").len();
+        let headers = [
+            ("authorization", authorization),
+            ("session_id", "account-isolation"),
+            ("x-codex-turn-state", state),
+            ("cookie", LIMITED_COOKIE),
+        ];
+        let ask = json!({"model": "limit-model", "input": input, "stream": true});
+        let (status, body) = api.send("POST", &responses, &headers, ask.to_string());
+        assert_eq!(status, 200, "{input}");
+        assert!(body.windows(b"response.completed".len()).any(|w| w == b"response.completed"), "{input}");
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, expected.len(), "{input}");
+        for (got, &(account, state)) in seen[before..].iter().zip(expected) {
+            assert_eq!(got.path, format!("/{account}/v1/responses"));
+            assert!(got.headers.contains(&format!("sk-{account}-fixture")), "{input}: {account}");
+            assert_eq!(got.headers.contains("x-codex-turn-state"), state, "{input}: {account}");
+            assert_eq!(got.headers.contains(LIMITED_STATE), state, "{input}: {account}");
+            assert!(!got.headers.contains("\"cookie\""), "{input}: {account}");
+            assert!(!got.headers.contains(LIMITED_COOKIE), "{input}: {account}");
+        }
+    };
+    // 两把下游密钥各自用同一个会话在 limited 上完成一轮。未知的 turn-state 仍要清除。
+    for auth in [bearer.as_str(), isolation_bearer.as_str()] {
+        send_limit(auth, "seed", "unknown-turn-fixture", &[("limited", false)]);
+        send_limit(auth, "same-account", LIMITED_STATE, &[("limited", true)]);
     }
-    let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
-    assert_eq!(paths, ["/limited/v1/messages", "/spare/v1/messages", "/spare/v1/messages"]);
+    send_limit(bearer.as_str(), "rate-limit", LIMITED_STATE, &[("limited", true), ("spare", false)]);
+    // 第二把密钥的上一轮仍在 limited，这次首选 spare，没有请求内重试可帮它删头。
+    send_limit(isolation_bearer.as_str(), "next-request", LIMITED_STATE, &[("spare", false)]);
+    send_limit(isolation_bearer.as_str(), "replay-after-switch", LIMITED_STATE, &[("spare", false)]);
     // 官方渠道没有模型列表时什么名字都接，别家的除外。
     let mut official = channel(format!("{mock}/official/v1"));
     official["channel"] = json!("anthropic");
@@ -508,6 +590,51 @@ fn failover_stream_usage_and_restart() {
             assert!(got.headers.contains(key), "{key}");
         }
     }
+    #[cfg(feature = "translate")]
+    {
+        let [bad, good] = ["bad", "good"].map(|name| {
+            let prefix = format!("{mock}/{name}/search/v1");
+            let mut one = channel(prefix.clone());
+            one["discovery"]["models"] = json!(["search-origin"]);
+            one["aliases"] = json!({"search-alias": "search-origin"});
+            one["discovery"]["messages_web_search"] = json!({
+                "prefix": if name == "good" { prefix.clone() } else { format!("{prefix}/other") },
+                "models": {"search-origin": true}
+            });
+            api.admin(&gateway, "POST", "/api/upstreams", one)["id"].clone()
+        });
+        api.set(&gateway, "/feature/translate/claude_search", &json!(true));
+        let good_search = format!("/upstream/{good}/web_search");
+        api.set(&gateway, &good_search, &json!({
+            "messages": {"prefix": format!("{mock}/good/search/v1"), "models": {"search-origin": false}}
+        }));
+        let ask = json!({"model": "search-alias", "input": "hi", "stream": true,
+            "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
+        let talk = [headers[0], ("session_id", "search-route")];
+        let before = seen.lock().expect("lock").len();
+        assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 400);
+        assert_eq!(seen.lock().expect("lock").len(), before);
+        // 移除配置的否定后，只有同前缀的发现记录能放行。
+        api.set(&gateway, &good_search, &Value::Null);
+        assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 200);
+        {
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len() - before, 1);
+            assert_eq!(seen[before].path, "/good/search/v1/messages");
+            let body: Value = serde_json::from_str(&seen[before].body).expect("json");
+            assert_eq!(body["model"], "search-origin");
+            assert_eq!(body["tools"][1]["type"], "web_search_20250305");
+        }
+        api.set(&gateway, &format!("/upstream/{bad}/web_search"), &json!({
+            "messages": {"prefix": format!("{mock}/bad/search/v1"), "models": {"search-origin": true}}
+        }));
+        let talk = [headers[0], ("session_id", "search-error")];
+        let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
+        assert_eq!(status, 529, "{}", String::from_utf8_lossy(&body));
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 2);
+        assert_eq!(seen[before + 1].path, "/bad/search/v1/messages");
+    }
     // `stream` 排在大段正文后面：网关曾当成非流式回一段 JSON，客户端一直重发，每次都计费。
     let made = api.admin(&gateway, "POST", "/api/upstreams", json!({"preset": "codex", "login": "oauth"}));
     let account = json!({"type": "codex", "access_token": "a", "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"});
@@ -517,9 +644,142 @@ fn failover_stream_usage_and_restart() {
     let (status, received) = api.send("POST", &messages.replace("messages", "responses"), &headers, late);
     assert_eq!(status, 200);
     assert!(received.starts_with(b"event: "), "{}", String::from_utf8_lossy(&received));
+
+    for (field, value) in [
+        ("stream_header_after", 1),
+        ("stream_keepalive", 1),
+        ("stream_preamble_idle", 3),
+        ("stream_progress_timeout", 4),
+        ("max_same_channel_retries", 0),
+    ] {
+        api.set(&gateway, &format!("/server/{field}"), &json!(value));
+    }
+    let waiting = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("waiting upstream");
+    let waiting_addr = waiting.local_addr().expect("waiting address");
+    let release = Arc::new(Notify::new());
+    let close = release.clone();
+    let created_sent = Arc::new(AtomicBool::new(false));
+    let sent_created = created_sent.clone();
+    let waiting = api.rt.spawn(async move {
+        let mut cases = ["early-cut", "early-stall"].into_iter().peekable();
+        while cases.peek().is_some() {
+            let (socket, _) = waiting.accept().await.expect("waiting request");
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.expect("request line");
+            let request = std::mem::take(&mut line);
+            let mut length = None;
+            loop {
+                line.clear();
+                let read = socket.read_line(&mut line).await.expect("request headers");
+                assert_ne!(read, 0, "upstream request headers closed");
+                if line == "\r\n" {
+                    break;
+                }
+                let (key, value) = line.split_once(':').expect("request header");
+                if key.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().expect("content length"));
+                }
+            }
+            if request.starts_with("HEAD ") {
+                socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await.expect("reply to warmup");
+                continue;
+            }
+            let name = cases.next().expect("response case");
+            assert_eq!(request, format!("POST /{name}/v1/responses HTTP/1.1\r\n"));
+            let mut body = vec![0; length.expect("content length")];
+            socket.read_exact(&mut body).await.expect("request body");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{CREATED}\r\n",
+                CREATED.len()
+            );
+            socket.get_mut().write_all(head.as_bytes()).await.expect("write created");
+            sent_created.store(true, Ordering::Release);
+            close.notified().await;
+            if name == "early-cut" {
+                // 省略终止块，模拟上游回 200 后意外断开。
+                socket.get_mut().shutdown().await.expect("disconnect");
+            }
+        }
+    });
+    let channels = [
+        ("early-cut", format!("http://{waiting_addr}/early-cut/v1"), "early-retry-model"),
+        ("early-answer", format!("{mock}/early-answer/v1"), "early-retry-model"),
+        ("early-stall", format!("http://{waiting_addr}/early-stall/v1"), "early-stall-model"),
+    ].map(|(name, prefix, model)| {
+        let mut one = channel(prefix);
+        one["name"] = json!(name);
+        one["key"] = json!(format!("sk-{name}-fixture"));
+        one["discovery"]["models"] = json!([model]);
+        one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+        api.admin(&gateway, "POST", "/api/upstreams", one)
+    });
+    for model in ["early-retry-model", "early-stall-model"] {
+        let request = Request::builder().method(Method::POST).uri(responses.as_str())
+            .header("authorization", bearer.as_str())
+            .header("content-type", "application/json")
+            .header("user-agent", "codex-test")
+            .body(Bytes::from(json!({"model": model, "stream": true, "input": "hi"}).to_string()).into())
+            .expect("responses request");
+        api.rt.block_on(async {
+            let response = tokio::time::timeout(Duration::from_secs(2), api.client.request(request))
+                .await.expect("early response headers").expect("responses");
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["content-type"], "text/event-stream");
+            assert!(created_sent.swap(false, Ordering::AcqRel), "upstream did not send response.created first");
+            let mut body = response.into_body();
+            let ping = tokio::time::timeout(Duration::from_secs(1), body.frame())
+                .await.expect("early keepalive").expect("keepalive frame").expect("read keepalive");
+            assert_eq!(ping.into_data().expect("keepalive data"), KEEPALIVE.as_bytes());
+            if model == "early-retry-model" {
+                release.notify_one();
+            }
+            let bytes = tokio::time::timeout(Duration::from_secs(4), body.collect())
+                .await.expect("stream terminates").expect("read stream").to_bytes();
+            if model == "early-retry-model" {
+                assert_eq!(bytes, ANSWER.as_bytes());
+            } else {
+                let stream = std::str::from_utf8(&bytes).expect("SSE");
+                assert!(stream.starts_with(KEEPALIVE), "{stream}");
+                assert!(stream.contains("event: response.failed\n"), "{stream}");
+                release.notify_one();
+            }
+        });
+    }
+    api.rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), waiting).await })
+        .expect("upstream connections closed").expect("waiting upstream task");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let detail = loop {
+        let items = api.admin(&gateway, "GET", "/api/requests?model=early-retry-model", json!(null));
+        let records = items["items"].as_array().expect("requests");
+        if let [row] = records.as_slice() {
+            assert_eq!(row["attempts"], 2);
+            break api.admin(&gateway, "GET", &format!("/api/requests/{}", row["id"]), json!(null));
+        }
+        assert!(records.is_empty() && Instant::now() < deadline, "{items}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let tries = detail["tries"].as_array().expect("attempts");
+    assert_eq!(tries.len(), 2);
+    assert_eq!(tries[0]["channel_id"], channels[0]["id"]);
+    assert_eq!(tries[0]["status"], 200);
+    let reason = tries[0]["error"]["key"].as_str();
+    assert!(matches!(reason, Some("attempt.stream_broken" | "attempt.reply_closed")), "{detail}");
+    assert_eq!(tries[1]["channel_id"], channels[1]["id"]);
+    assert_eq!(tries[0]["account_id"], channels[0]["accounts"]["added"][0]);
+    assert_eq!(tries[1]["account_id"], channels[1]["accounts"]["added"][0]);
+    assert_ne!(tries[0]["account_id"], tries[1]["account_id"]);
+    assert_eq!(tries[1]["usage"]["output"], 1);
+    let failed_bill = &detail["bill"][0];
+    assert_eq!(failed_bill["seq"], 1);
+    assert_eq!(failed_bill["state"], "unknown", "{detail}");
+    assert_eq!(failed_bill.get("usd"), Some(&Value::Null), "{detail}");
+
     gateway.shutdown();
     for secret in [CANARY, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {
         assert!(!contains(&dir, secret.as_bytes()), "{secret} 落盘了");
     }
+    assert!(!contains(&dir, NOTE.as_bytes()), "x-note 原值落盘了");
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }

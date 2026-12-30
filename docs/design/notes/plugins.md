@@ -9,7 +9,6 @@
 | agent-codex | 认出 Codex | 开 | 内置 | 请求列表的客户端 | 是 | 否 | 否 | 97 | 留 | 很小，别处要靠它 | src/lib.rs:52 (REQUEST) |
 | ft-affinity | 会话固定账号 | 开 | 内置 | 请求详情的账号 | 是 | 是 | 否 | 142 | 并进主程序 | 选路本来是主程序的事 | src/lib.rs:96 (PICK|END) |
 | ft-quota-window | 避开快用完的账号 | 开 | 内置 | 请求详情的选路原因 | 是 | 是 | 否 | 59 | 并进主程序 | 做成一种选号策略 | src/lib.rs:31 (PICK) |
-| turnstate | 会话状态隔离 | 开 | 内置 | 请求详情 | 是 | 是 | 否 | 80 | 留 | Codex 专用，防串号 | src/lib.rs:39 (OUTBOUND|HEAD|RECORD) |
 | ft-empty-guard | 空回复换一家 | 关 | 内置 | 请求详情的尝试 | 是 | 是 | 是 | 20 | 并进主程序 | 只有一个判断，做成开关 | src/lib.rs:8 (END) |
 | scene | 按用途换模型 | 开 | 内置 | 请求详情的模型 | 是 | 是 | 否 | 51 | 留 | 省钱；不填模型就不生效 | src/lib.rs:27 (REQUEST) |
 | codex-guard | Codex 防降智 | 开 | 内置 | 渠道账号、任务栏面板 | 是 | 是 | 是 | 869 | 留 | 常用 Codex 就有用 | src/lib.rs:453 (PICK|RECORD|TASK), :244 发检测请求 |

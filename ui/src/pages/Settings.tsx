@@ -66,10 +66,17 @@ const Forward = () => (
     </Card>
     <Card title={t("settings.failing")} flush>
       <Amounts path="/server/max_tries" value={state()!.max_tries} title={t("settings.max_tries")} note={t("settings.max_tries_note")} options={[0, 1, 2, 4, 10]} unit={unlimited((n) => t("settings.attempts_n", { n }))} />
+      <Amounts path="/server/max_same_channel_retries" value={state()!.max_same_channel_retries} title={t("settings.max_same_channel_retries")} note={t("settings.max_same_channel_retries_note")} options={[0, 1, 2, 3, 5, 10]} unit={orOff((n) => t("settings.attempts_n", { n }))} />
+      <Amounts path="/server/retry_delay_ms" value={state()!.retry_delay_ms} title={t("settings.retry_delay")} note={t("settings.retry_delay_note")} options={[0, 500, 1000, 5000, 15000, 30000]} unit={T.duration} />
       <Amounts path="/server/first_timeout" value={state()!.first_timeout} title={t("settings.first_timeout")} note={t("settings.first_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
       <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={timeouts.stream_timeout} unit={timeoutLabel} />
       <Flag path="/server/retry_empty" value={state()!.retry_empty} title={t("settings.retry_empty")} note={t("settings.retry_empty_note")} />
-      <Flag path="/server/replay_unknown" value={state()!.replay_unknown} title={t("settings.replay")} note={t("settings.replay_note")} />
+    </Card>
+    <Card title={t("settings.stream_timing")} flush>
+      <Amounts path="/server/stream_header_after" value={state()!.stream_header_after} title={t("settings.stream_header_after")} note={t("settings.stream_header_after_note")} options={[0, 30, 60, 120, 300]} unit={timeoutLabel} />
+      <Amounts path="/server/stream_keepalive" value={state()!.stream_keepalive} title={t("settings.stream_keepalive")} note={t("settings.stream_keepalive_note")} options={[0, 15, 30, 60, 120]} unit={timeoutLabel} />
+      <Amounts path="/server/stream_preamble_idle" value={state()!.stream_preamble_idle} title={t("settings.stream_preamble_idle")} note={t("settings.stream_preamble_idle_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
+      <Amounts path="/server/stream_progress_timeout" value={state()!.stream_progress_timeout} title={t("settings.stream_progress_timeout")} note={t("settings.stream_progress_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
     </Card>
   </>
 );
@@ -142,7 +149,6 @@ function Updates() {
 
 function Advanced() {
   const now = () => state()!.headers;
-  const words = (): { value: "value" | "length"; text: string }[] => [{ value: "value", text: t("settings.header_value") }, { value: "length", text: t("settings.header_length") }];
   return (
     <>
       <Card flush>
@@ -152,9 +158,6 @@ function Advanced() {
       </Card>
       <Card title={t("settings.part_headers")} flush>
         <Flag path="/headers/enabled" value={now().enabled} title={t("settings.headers_on")} />
-        <Either path="/headers/unknown_response" value={now().unknown_response} title={t("settings.unknown_response")} options={words()} />
-        <Either path="/headers/unknown_request" value={now().unknown_request} title={t("settings.unknown_request")} options={words()} />
-        <Names path="/headers/record" value={now().record} title={t("settings.headers_record")} note={t("settings.headers_record_note")} />
       </Card>
     </>
   );

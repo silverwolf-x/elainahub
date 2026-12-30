@@ -1,12 +1,13 @@
 //! `GET /api/live`：把变化推给界面。没有人连着时完全不花时间。
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use elaina_plugin::operation;
 use hyper::Response;
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
@@ -18,8 +19,11 @@ use crate::App;
 use crate::config::Channel;
 use crate::notice::{Banner, frame};
 use crate::plugins::Event;
+use crate::secrets::Secrets;
 use crate::server::Body;
-use crate::types::{AccountView, Check, Origin, Protocol, RequestRecord};
+use crate::store::parse::MAX_NAME;
+use crate::store::redact::{self, Known};
+use crate::types::{AccountView, Check, Origin, Protocol, RequestRecord, RequestState};
 
 /// 有界面连着时，每隔多久比一次内存里的状态。
 const TICK: Duration = Duration::from_millis(250);
@@ -36,6 +40,7 @@ pub(crate) struct Flight {
     pub(crate) id: u64,
     time_ms: i64,
     protocol: Protocol,
+    task_query: bool,
     origin: Origin,
     /// 客户端密钥的编号和客户端程序。
     key: Arc<str>,
@@ -46,6 +51,7 @@ pub(crate) struct Flight {
     /// `u32::MAX` 表示首字还没到。
     ttft_ms: AtomicU32,
     bytes: AtomicU64,
+    visible: AtomicBool,
     /// 上次推送之后变过。
     dirty: AtomicBool,
 }
@@ -53,6 +59,9 @@ pub(crate) struct Flight {
 struct Routed {
     model: String,
     stream: bool,
+    effort: Option<String>,
+    tier: Option<String>,
+    session: Option<u64>,
     upstream: Option<Protocol>,
     channel: u32,
     account: u32,
@@ -71,6 +80,9 @@ impl Flights {
         let route = Routed {
             model: req.model.clone(),
             stream: req.stream,
+            effort: None,
+            tier: None,
+            session: None,
             upstream: tried.map(|t| t.protocol),
             channel: tried.map_or(0, |t| t.channel_id),
             account: tried.map_or(0, |t| t.account_id),
@@ -81,6 +93,7 @@ impl Flights {
             id,
             time_ms: record.time_ms,
             protocol: req.protocol,
+            task_query: req.operation == operation::TASK_QUERY,
             origin: record.origin.clone(),
             key: req.client.clone(),
             client: crate::store::parse::program(&req.headers),
@@ -88,6 +101,7 @@ impl Flights {
             route: Mutex::new(route),
             ttft_ms: AtomicU32::new(u32::MAX),
             bytes: AtomicU64::new(0),
+            visible: AtomicBool::new(tried.is_some()),
             dirty: AtomicBool::new(true),
         });
         lock(&self.0).insert(id, flight.clone());
@@ -103,18 +117,29 @@ impl Flights {
     }
 
     fn all(&self) -> Vec<Arc<Flight>> {
-        lock(&self.0).values().cloned().collect()
+        lock(&self.0).values().filter(|f| f.visible.load(Acquire)).cloned().collect()
     }
 }
 
 impl Flight {
-    /// 读到了模型名。
-    pub(crate) fn named(&self, model: &str, stream: bool) {
+    pub(crate) fn named(&self, req: &RequestState, credentials: &hyper::HeaderMap, secrets: &Secrets) {
+        let (effort, tier) = if req.complete && (req.facts.effort.is_some() || req.facts.tier.is_some()) {
+            let known = Known::new(secrets, [&req.headers, credentials]);
+            let clean = |value: &str| redact::text(value.to_owned(), &known, MAX_NAME);
+            (req.facts.effort.as_deref().map(clean), req.facts.tier.as_deref().map(clean))
+        } else {
+            (None, None)
+        };
+        let session = (req.complete && req.facts.session_known).then_some(req.facts.session);
         let mut route = lock(&self.route);
-        model.clone_into(&mut route.model);
-        route.stream = stream;
+        route.model.clone_from(&req.model);
+        route.stream = req.stream;
+        route.effort = effort;
+        route.tier = tier;
+        route.session = session;
         drop(route);
         self.dirty.store(true, Relaxed);
+        self.visible.store(true, Release);
     }
 
     /// 选定了渠道和账号，每次尝试一次。
@@ -150,6 +175,7 @@ impl Flight {
             "id": self.id,
             "time_ms": self.time_ms,
             "protocol": self.protocol,
+            "task_query": self.task_query,
             "origin": self.origin.name(),
             "plugin": self.origin.plugin(),
             "key": &*self.key,
@@ -157,6 +183,9 @@ impl Flight {
             "upstream_protocol": route.upstream,
             "model": route.model,
             "stream": route.stream,
+            "effort": route.effort,
+            "tier": route.tier,
+            "session": route.session.map(|id| format!("{id:016x}")),
             "channel_id": route.channel,
             "channel": channel.map_or("", |c| c.name.as_str()),
             "account_id": route.account,
@@ -184,10 +213,12 @@ impl Feed {
 }
 
 /// `phone` 是请求用的手机口令，电脑上的页面是 None。
-pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
+pub(super) fn open(app: &App, phone: Option<&str>, ui_digest: Option<&str>) -> Response<Body> {
     let config = app.config();
     let version = env!("ELAINA_VERSION");
-    let hello = frame("hello", &json!({ "revision": config.revision, "language": config.language, "version": version }));
+    let hello = frame("hello", &json!({
+        "revision": config.revision, "language": config.language, "version": version, "ui_digest": ui_digest,
+    }));
     // 新打开的页面先拿到全部在途。
     let flying = app.flights.all();
     let ids: Vec<u64> = flying.iter().map(|f| f.id).collect();
@@ -206,6 +237,10 @@ pub(super) fn open(app: &App, phone: Option<&str>) -> Response<Body> {
 fn push(app: &App, event: &str, mut data: Value) {
     app.secrets.mask_json(&mut data);
     app.live.send(Bytes::from(frame(event, &data)));
+}
+
+pub(super) fn plugin_changed(app: &App, id: &str) {
+    push(app, "plugin", json!({ "plugin": id }));
 }
 
 /// 上次推出去的样子。

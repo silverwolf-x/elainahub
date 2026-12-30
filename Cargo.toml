@@ -3,7 +3,7 @@ members = ["sdk", "plugins/*"]
 
 [package]
 name = "elainahub"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license-file = "LICENSE"
 # tests/ 只编成 tests/main.rs 这一个测试程序。
@@ -33,9 +33,9 @@ default = [
     "cost",
     "model-check",
     "model-fingerprint",
+    "prompt-rules",
     "scene",
     "translate",
-    "turnstate",
 ]
 agent-claude-code = ["dep:agent-claude-code"]
 agent-codex = ["dep:agent-codex"]
@@ -45,10 +45,10 @@ cost = ["dep:cost"]
 model-check = ["dep:model-check"]
 model-fingerprint = ["dep:model-fingerprint"]
 notify = ["dep:notify"]
+prompt-rules = ["dep:prompt-rules"]
 sample = ["dep:sample"]
 scene = ["dep:scene"]
 translate = ["dep:translate"]
-turnstate = ["dep:turnstate"]
 
 [dependencies]
 agent-claude-code = { path = "plugins/agent-claude-code", optional = true }
@@ -71,6 +71,7 @@ model-check = { path = "plugins/model-check", optional = true }
 model-fingerprint = { path = "plugins/model-fingerprint", optional = true }
 notify = { path = "plugins/notify", optional = true }
 percent-encoding = "2"
+prompt-rules = { path = "plugins/prompt-rules", optional = true }
 regex-lite = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sample = { path = "plugins/sample", optional = true }
@@ -78,11 +79,10 @@ scene = { path = "plugins/scene", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 socket2 = "0.6"
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
-turnstate = { path = "plugins/turnstate", optional = true }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

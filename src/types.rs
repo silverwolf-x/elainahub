@@ -1,4 +1,5 @@
 //! 模块之间共享的类型。序列化形状就是管理 API 的契约。
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -8,7 +9,7 @@ use serde_json::Value;
 
 use crate::plugins::Plugins;
 use crate::said::Said;
-use crate::store::cost::CostState;
+use crate::store::cost::{CostCounts, CostState};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +47,21 @@ pub struct Endpoint {
     pub manual: bool,
 }
 
+/// 一个端点前缀对模型原生联网搜索的明确声明。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebSearchModels {
+    pub prefix: String,
+    pub models: BTreeMap<String, bool>,
+}
+
+/// 交给转换器的候选能力。没有结论时不传这一项。
+#[derive(Serialize)]
+pub(crate) struct WebSearchSupport {
+    pub supported: bool,
+    pub source: &'static str,
+    pub max_uses: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Discovery {
     pub base_url: String,
@@ -53,6 +69,8 @@ pub struct Discovery {
     pub vendor: String,
     pub endpoints: Vec<Endpoint>,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages_web_search: Option<WebSearchModels>,
     /// 检测时查到的余额，或没查到的原因。
     pub quota: Vec<Said>,
     pub latency_ms: Option<u32>,
@@ -114,6 +132,7 @@ pub struct RequestView {
     pub id: u64,
     pub time_ms: i64,
     pub protocol: Protocol,
+    pub task_query: bool,
     pub channel: String,
     pub model: String,
     pub reported_model: String,
@@ -125,6 +144,8 @@ pub struct RequestView {
     pub gw_us: u32,
     /// 首字用了多久。没等到内容、或不是流式的为空。
     pub ttft_ms: Option<u32>,
+    #[serde(flatten)]
+    pub generation: Generation,
     pub duration_ms: u32,
     pub usage: Usage,
     /// 一句 `Said`，没有错误时是空串。
@@ -163,6 +184,11 @@ pub struct RequestView {
     /// 官方价折合多少美元，由 `cost` 填。没算出来时为空。
     pub cost_usd: Option<f64>,
     pub cost_state: CostState,
+    pub cost_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_peak: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_over: Option<u64>,
 }
 
 /// 查花费的设置。密钥本身不给，只说有没有。
@@ -406,8 +432,17 @@ pub enum AccountStatus {
 }
 
 /// 上游自报的一个额度窗口。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
+    /// 整份窗口额度折合的美元金额。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_usd: Option<f64>,
+    /// 金额来源标明自估、借值、下界或待估。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_source: Option<String>,
+    /// 上游报告的已用百分数，统一保留六位小数。
+    #[serde(skip)]
+    pub used_percent: f64,
     /// `5h`、`7d`，或上游给的名字。
     pub label: String,
     pub used_permille: u16,
@@ -496,16 +531,14 @@ pub enum Next {
     Candidate,
     Route,
     Endpoint,
-    /// 同一候选换一条新连接，全程至多一次。
-    SameOnce,
     /// 剥掉加密推理后同一候选重试，全程至多一次。
     StripOnce,
     /// 刷新登录后同一账号重试，全程至多一次。
     RefreshOnce,
     /// 同一账号改用新写法压缩，全程至多一次。
     CompactOnce,
-    /// 可能已送达。允许换候选重放一次。
-    UnknownOnce,
+    /// 暂态失败。先试原候选，额度用完后按失败范围换候选。
+    Retry,
 }
 
 /// 判定表的一行结果。
@@ -543,6 +576,53 @@ pub enum Transport {
     Sse,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Generation {
+    pub gen_ms: u32,
+    pub gen_tokens: u64,
+    pub gen_reason: Option<String>,
+}
+
+/// 相对请求到达的原始毫秒。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AttemptTiming {
+    pub sent_ms: Option<u32>,
+    pub first_byte_ms: Option<u32>,
+    pub first_content_ms: Option<u32>,
+    pub first_text_ms: Option<u32>,
+    pub last_output_ms: Option<u32>,
+    pub upstream_end_ms: Option<u32>,
+    pub cleanup_ms: Option<u32>,
+    #[serde(skip)]
+    pub blocks: u8,
+    #[serde(skip)]
+    pub uncertain: bool,
+    #[serde(skip)]
+    pub hidden: bool,
+    #[serde(skip)]
+    pub decoded: bool,
+    pub unknown_event: Option<Box<str>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum HeaderSend {
+    NotSent = 0,
+    #[default]
+    Unknown = 1,
+    Http = 2,
+    Websocket = 3,
+    ReusedWebsocket = 4,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HeaderTrace {
+    pub send: HeaderSend,
+    pub ws_request: Vec<(String, String)>,
+    pub ws_response: Vec<(String, String)>,
+}
+
 /// 热路径交给写线程的一次尝试。写线程解析后得到 `AttemptFacts`。
 #[derive(Clone, Debug)]
 pub struct Try {
@@ -558,19 +638,24 @@ pub struct Try {
     pub official: Option<Arc<str>>,
     /// 0 表示没有收到响应头。
     pub status: u16,
+    pub started_ms: i64,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
+    pub timing: AttemptTiming,
     pub rule: u8,
+    pub error: Option<Said>,
     /// 为什么选它，是语言文件里 `attempt.` 开头的键。
     pub why: &'static str,
     pub body_bytes: u64,
-    /// 不含凭据。
+    /// 准备发给上游的头。写线程脱敏后才入库。
     pub req_headers: HeaderMap,
+    pub head_send: HeaderSend,
+    pub ws_head: Option<(HeaderMap, HeaderMap)>,
     pub res_headers: HeaderMap,
     /// 元数据与结束事件的切片，至多 8 条、256 KiB。
     pub events: Vec<Bytes>,
+    pub interaction: Option<Box<crate::store::parse::InteractionUsage>>,
     pub partial: bool,
-    pub turnstate_removed: bool,
     pub losses: Vec<Box<str>>,
     /// 这次走的是上游 WebSocket。
     pub upstream_ws: bool,
@@ -801,6 +886,7 @@ pub struct RequestRecord {
     pub duration_ms: u32,
     /// 发给客户端的头。
     pub res_headers: HeaderMap,
+    pub early_headers: bool,
     pub tries: Vec<Try>,
     /// 选路时跳过了谁：账号、规则或功能给出的原因。
     pub skipped: Vec<(u32, Said)>,
@@ -810,8 +896,11 @@ pub struct RequestRecord {
     pub body: Vec<Bytes>,
     /// 失败时的上游错误正文，至多 64 KiB。
     pub error_body: Bytes,
+    /// 官方 Messages 上游可能回显的元数据值，只用于遮罩错误。
+    pub(crate) error_identifiers: Option<Vec<String>>,
     /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
     pub efforts: Vec<(u32, Option<Box<str>>)>,
+    pub body_rules: Vec<(u32, Box<str>)>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -828,12 +917,15 @@ impl RequestRecord {
             gw_us: 0,
             duration_ms: 0,
             res_headers: HeaderMap::new(),
+            early_headers: false,
             tries: Vec::new(),
             skipped: Vec::new(),
             error: None,
             body: Vec::new(),
             error_body: Bytes::new(),
+            error_identifiers: None,
             efforts: Vec::new(),
+            body_rules: Vec::new(),
             plugins,
         }
     }
@@ -854,19 +946,32 @@ pub struct TryView {
     /// 归到的官方名。没有归类和旧记录是 `None`。
     pub official: Option<String>,
     pub status: u16,
+    pub started_ms: Option<i64>,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
+    pub timing: Option<AttemptTiming>,
+    pub gen_reason: Option<String>,
     /// 一句 `Said`，没有命中规则时是 0。
     pub rule: Value,
     pub why: Value,
+    pub error: Option<Value>,
     pub usage: Usage,
     pub usage_state: UsageState,
     pub channel_id: u32,
     pub account_id: u32,
     pub body_bytes: u64,
-    /// 网关发给上游的头，不含凭据。过了保留期为空。
+    /// 准备给上游的头，值已脱敏。过了保留期为空。
     pub req_headers: Vec<(String, String)>,
+    pub header_trace: Option<HeaderTrace>,
     pub res_headers: Vec<(String, String)>,
+    pub effort_sent: Option<String>,
+    pub effort_reported: Option<String>,
+    pub model_last: Option<String>,
+    pub model_matches_sent: bool,
+    pub tier_sent: Option<String>,
+    pub tier_reported: Option<String>,
+    pub top_p_sent: Option<f64>,
+    pub top_p_reported: Option<f64>,
     /// 流内事件带来的头。
     pub stream_headers: Vec<(String, String)>,
     /// 发往上游的协议。和请求的不同就是经过了转换。旧记录没有。
@@ -948,8 +1053,7 @@ pub struct RequestQuery {
     pub key: Option<String>,
     /// 模型、渠道、账号的名字或报错里有这一段，会话编号以它开头，或就是这个请求编号。不分英文字母的大小写。
     pub q: Option<String>,
-    /// 只要没算出价钱的，口径同 `RequestTotals::cost_unknown`。
-    pub unpriced: bool,
+    pub cost_state: Option<CostState>,
 }
 
 /// 符合条件的全部请求的合计，不受翻页影响。
@@ -959,12 +1063,9 @@ pub struct RequestTotals {
     /// 口径和小时汇总的 `errors` 相同。
     pub failed: u64,
     pub usage: Usage,
-    /// 算得出的那些加起来。一次都没算出来，或没有开计价时为空。
+    /// 已知金额的合计。
     pub cost_usd: Option<f64>,
-    /// 没算出价钱的请求数。没有开计价时为空。
-    pub cost_unknown: Option<u64>,
-    /// 金额不能当准的请求数：用量不全，或该层级没有价、按标准价算的。
-    pub cost_partial: Option<u64>,
+    pub cost_counts: CostCounts,
     /// 压缩了几次，含边答边压的。
     pub compactions: u64,
     /// 压缩花的钱。边答边压的算整个请求的。什么时候为空同 `cost_usd`。
@@ -973,6 +1074,8 @@ pub struct RequestTotals {
     pub ttft_sum_ms: u64,
     pub ttft_n: u64,
     pub duration_sum_ms: u64,
+    pub gen_ms: u64,
+    pub gen_tokens: u64,
     /// 最早和最晚一条的开始时间。
     pub first_ms: Option<i64>,
     pub last_ms: Option<i64>,
@@ -989,6 +1092,7 @@ pub struct RequestDetail {
     pub req_headers: Vec<(String, String)>,
     /// 网关发给客户端的头。
     pub sent_headers: Vec<(String, String)>,
+    pub early_headers: Option<bool>,
     pub operation: u8,
     pub agent: u8,
     /// 编号见 `elaina_plugin::outcome`。
@@ -1003,7 +1107,7 @@ pub struct RequestDetail {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageBy {
-    /// `key` 是请求完成的那一分钟的起点。只看最近一小时，从请求表现算，不给速度。
+    /// `key` 是请求完成的那一分钟的起点。只看最近一小时，从请求表现算。
     Minute,
     Hour,
     /// `key` 是网关这台机器当天零点的毫秒数。
@@ -1081,10 +1185,10 @@ pub struct UsageRow {
     /// 首字之后的毫秒数，和这段时间里输出的 token。
     pub gen_ms: u64,
     pub gen_tokens: u64,
-    /// 官方价折合多少美元。一次都没算出来，或没有开计价时为空。
+    /// 已知金额的合计。
     pub cost_usd: Option<f64>,
-    /// 没算出价钱的次数。没有开计价时为空。
-    pub unpriced: Option<u64>,
+    pub cost_counts: CostCounts,
+    pub cost_listed: CostCounts,
 }
 
 /// 对比页的一行：渠道、账号、上游模型。按尝试统计，不按请求。

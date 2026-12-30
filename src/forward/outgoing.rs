@@ -2,12 +2,12 @@
 use bytes::Bytes;
 use hyper::Uri;
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::channels::discover;
 use crate::config::Channel;
 use crate::said::Said;
-use crate::types::Protocol;
+use crate::types::{Protocol, WebSearchSupport};
 
 pub(crate) const HOP_BY_HOP: [&str; 8] = [
     "connection",
@@ -26,14 +26,18 @@ pub(crate) const TURN_STATE: &str = "x-codex-turn-state";
 const NATIVE_PREFIXES: [&str; 8] =
     ["anthropic-", "openai-", "x-openai-", "x-stainless-", "x-codex-", "x-claude-", "x-goog-", "content-type"];
 
-/// 转换插件要知道的渠道信息：预设里的怪癖，加上厂商名。通用预设说不出是哪家，就不写厂商。O(怪癖数)。
-pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool) -> String {
-    let id = if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset };
+pub(crate) fn provider_id(channel: &Channel) -> &str {
+    if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset }
+}
+
+/// 转换用的预设兼容规则及本次候选的联网搜索能力。O(规则数)。
+pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>) -> String {
+    let id = provider_id(channel);
     let mut all = match discover::preset(id) {
         Some(preset) => {
             let mut all = preset.quirks.clone();
             if !id.ends_with("-compatible") {
-                all.insert("vendor".into(), id.as_str().into());
+                all.insert("vendor".into(), id.into());
             }
             all
         }
@@ -44,6 +48,11 @@ pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool) -> 
     }
     if !auto_cache {
         all.insert("auto_cache".into(), false.into());
+    }
+    if let Some(support) = web_search {
+        all.insert("web_search".into(), json!(support));
+    } else {
+        all.remove("web_search");
     }
     Value::Object(all).to_string()
 }
@@ -84,8 +93,7 @@ pub(crate) fn upstream_uri(url: &str, fresh: bool, headers: &mut HeaderMap) -> R
 }
 
 /// 从客户端的头得到发给上游的头，还没有凭据。`moved` 表示这个请求已经换过账号。
-/// 返回值第二项表示删掉了别的账号的会话状态。
-pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, bool) {
+pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> HeaderMap {
     let listed: Vec<&str> = client
         .get_all(CONNECTION)
         .iter()
@@ -94,20 +102,18 @@ pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, b
         .map(str::trim)
         .collect();
     let mut out = HeaderMap::with_capacity(client.len() + 3);
-    let mut removed = false;
     for (name, value) in client {
         let n = name.as_str();
         if HOP_BY_HOP.contains(&n) || NOT_FORWARDED.contains(&n) || listed.iter().any(|l| l.eq_ignore_ascii_case(n)) {
             continue;
         }
         if moved && n == TURN_STATE {
-            removed = true;
             continue;
         }
         out.append(name.clone(), value.clone());
     }
     out.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    (out, removed)
+    out
 }
 
 /// 换协议时，只留下和协议无关的头。

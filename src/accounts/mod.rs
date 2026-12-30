@@ -160,13 +160,18 @@ impl HeaderSet {
     pub fn apply(&self, protocol: Protocol, headers: &mut HeaderMap) {
         match &self.auth {
             Auth::Key { key, bearer, only } => match (only, protocol) {
+                (Some(AuthHeader::Bedrock), Protocol::Messages) => {
+                    headers.insert(X_API_KEY, key.clone());
+                    headers.entry(HeaderName::from_static("anthropic-version"))
+                        .or_insert(HeaderValue::from_static("2023-06-01"));
+                }
                 (Some(AuthHeader::XApiKey), _) => {
                     headers.insert(X_API_KEY, key.clone());
                 }
                 (Some(AuthHeader::XGoogApiKey), _) | (None, Protocol::Gemini) => {
                     headers.insert(X_GOOG_API_KEY, key.clone());
                 }
-                (Some(AuthHeader::Bearer), _) | (None, Protocol::Chat | Protocol::Responses) => {
+                (Some(AuthHeader::Bearer | AuthHeader::Bedrock), _) | (None, Protocol::Chat | Protocol::Responses) => {
                     headers.insert(AUTHORIZATION, bearer.clone());
                 }
                 // 不知道对方读哪个，两个都给。
@@ -348,6 +353,7 @@ use queue::Queues;
 
 pub struct Account {
     pub id: u32,
+    pub(crate) generation: u64,
     pub channel: u32,
     pub kind: AccountKind,
     /// 官方 Anthropic 渠道上的 API 密钥：它查的是限额，不是余额。
@@ -400,8 +406,10 @@ impl Account {
             _ => 0,
         };
         let headers = HeaderSet::new(version, config, &channel.preset, secret.as_ref()).map(Arc::new);
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Account {
             id: config.id,
+            generation: NEXT_GENERATION.fetch_add(1, Relaxed),
             channel: channel.id,
             kind: config.kind,
             official: AtomicBool::new(official_key(channel, config)),
@@ -501,9 +509,13 @@ impl Account {
         }
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        !self.active.load(Relaxed) || self.stopped.load(Relaxed)
+    }
+
     /// 停用、冷却和令牌，不看上限。
     pub(crate) fn unfit(&self, job: &Job<'_>, now_ms: i64) -> Option<Unfit> {
-        if !self.active.load(Relaxed) || self.stopped.load(Relaxed) {
+        if self.is_stopped() {
             return Some(Unfit::Stopped);
         }
         let (expires, retry) = (self.expires_ms.load(Relaxed), self.retry_ms.load(Relaxed));
@@ -511,6 +523,11 @@ impl Account {
             return Some(Unfit::Token(retry));
         }
         self.cooling.check(self.key(job, Scope::AccountModel), now_ms).map(Unfit::Cooling)
+    }
+
+    pub(crate) fn accepts_reference(&self, now_ms: i64) -> bool {
+        let expires = self.expires_ms.load(Relaxed);
+        !self.is_stopped() && (expires == 0 || expires > now_ms)
     }
 
     pub(crate) fn inflight(&self) -> u32 {
@@ -534,13 +551,22 @@ impl Account {
         (used, reset_ms)
     }
 
-    fn windows(&self, seen: Vec<QuotaWindow>, bad: u32, now_ms: i64) {
+    fn windows(&self, store: Option<&crate::store::Store>, seen: Vec<QuotaWindow>, bad: u32, now_ms: i64) {
         if seen.is_empty() && bad == 0 {
             return;
         }
+        let group = match &read(&self.live).secret {
+            Some(Secret::OAuth(t)) => Some(format!("{:?}:{}", self.kind, t.plan)),
+            _ => None,
+        };
         let mut state = self.state();
         state.bad_quota = state.bad_quota.saturating_add(bad);
         for window in seen {
+            if let (Some(store), Some(group)) = (store, &group)
+                && matches!(self.kind, AccountKind::Claude | AccountKind::Codex)
+            {
+                store.quota_reading(self.id, group, &window);
+            }
             match state.windows.iter_mut().find(|w| w.label == window.label) {
                 Some(old) => *old = window,
                 None => {
@@ -733,6 +759,7 @@ struct Core {
     wake: Notify,
     queues: Arc<Queues>,
     sticky: Arc<Sticky>,
+    quota_store: OnceLock<crate::store::Store>,
     /// 存一条要跨重启的冷却。
     save: OnceLock<Box<dyn Fn(HealthRow) + Send + Sync>>,
 }
@@ -771,6 +798,7 @@ impl Pool {
             wake: Notify::new(),
             queues: Arc::default(),
             sticky: Arc::default(),
+            quota_store: OnceLock::new(),
             save: OnceLock::new(),
         }))
     }
@@ -1101,7 +1129,7 @@ impl Pool {
             }
             match result {
                 Ok(windows) => {
-                    a.windows(windows, 0, now_ms());
+                    a.windows(self.0.quota_store.get(), windows, 0, now_ms());
                     if a.kind == AccountKind::Codex {
                         self.codex_extras(a, &client).await;
                     }
@@ -1175,7 +1203,7 @@ impl Pool {
             let (windows, bad) = quota::read(&reply.headers, now_ms());
             let accepted = reply.ok() || reply.status == 429;
             if accepted && !windows.is_empty() {
-                a.windows(windows, bad, now_ms());
+                a.windows(self.0.quota_store.get(), windows, bad, now_ms());
                 return Ok(None);
             }
             let refused = || {
@@ -1394,9 +1422,17 @@ impl Pool {
 
     /// 从响应头里读额度窗口。失败的响应也读。
     pub fn observe(&self, a: &Account, headers: &HeaderMap) {
+        // 客户端登录的额度属于当前工作区，不能写入共用账号。
+        if a.kind == AccountKind::ClientLogin {
+            return;
+        }
         let now_ms = now_ms();
         let (windows, bad) = quota::read(headers, now_ms);
-        a.windows(windows, bad, now_ms);
+        a.windows(self.0.quota_store.get(), windows, bad, now_ms);
+    }
+
+    pub(crate) fn attach_quota(&self, store: crate::store::Store) {
+        self.0.quota_store.get_or_init(|| store);
     }
 
     /// 按编号直接取，O(这个渠道的账号数)。
@@ -1406,6 +1442,9 @@ impl Pool {
         let now_ms = now_ms();
         let mine = channel.accounts.iter().filter_map(|a| accounts.get(&a.id));
         let mut views: Vec<AccountView> = mine.map(|a| a.view(&gates, now_ms)).collect();
+        if let Some(store) = self.0.quota_store.get() {
+            store.quota_totals(&mut views);
+        }
         // 稳定排序，同优先级照配置里的先后。
         views.sort_by_key(|v| v.priority);
         views

@@ -1,4 +1,4 @@
-import { windowSize } from "nsh";
+import { View, windowSize } from "nsh";
 import { t } from "nsh/i18n";
 import { EditField, Field, IconButton, Segmented, Select, Switch } from "../../ui";
 import { Pick, timeoutLabel, timeouts, UINT_MAX } from "../settings/Row";
@@ -11,6 +11,15 @@ interface Props<T> { targets: Target<T>[]; changes: Changes }
 export function Form<T>(props: Props<T> & { settings: Setting<T>[] }) {
   const shown = () => props.settings.filter((one) => (one.own ? props.targets.length === 1 : fitting(one, props.targets).length > 0));
   return <Each of={shown()} key={(one) => one.name}>{(one) => <Line setting={one()} targets={props.targets} changes={props.changes} />}</Each>;
+}
+/** 同一组设置，split 时分两列。 */
+export function FormColumns<T>(props: Props<T> & { settings: Setting<T>[]; split: boolean }) {
+  const half = Math.ceil(props.settings.length / 2);
+  return (
+    <View class={props.split ? "flex-row gap-10" : "gap-3"}>
+      <Each of={[props.settings.slice(0, half), props.settings.slice(half)]}>{(settings) => <View class={props.split ? "min-w-0 flex-1 gap-3" : "gap-3"}><Form settings={settings()} targets={props.targets} changes={props.changes} /></View>}</Each>
+    </View>
+  );
 }
 
 function Line<T>(props: Props<T> & { setting: Setting<T> }) {

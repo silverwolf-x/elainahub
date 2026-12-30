@@ -9,7 +9,7 @@ use elaina_plugin::Entry;
 use serde_json::Value;
 
 use super::instance::Instance;
-use super::manifest::Manifest;
+use super::manifest::{Manifest, OnError};
 use super::{BUILTIN, Core, PIN, Plugins, coded, dll, said};
 use crate::config::FeatureConfig;
 use crate::said::Said;
@@ -253,7 +253,9 @@ impl Plugins {
         let refused = refused.map(|r| (r.id.clone(), r.refused.clone())).collect();
         let mut next = Plugins { core: core.clone(), features: features.clone(), refused, ..Plugins::default() };
         for row in rows.into_iter().filter(Row::runs) {
-            let old = self.all.iter().find(|p| row.is(p) && !p.stopped());
+            let old = self.all.iter().find(|p| {
+                row.is(p) && !p.stopped() && (p.vtable.body.is_none() || p.has_settings(&row.settings))
+            });
             let id = row.id.clone();
             let made = match old {
                 Some(old) => {
@@ -464,6 +466,9 @@ fn bad_plugin(id: &str, why: &str) -> Said {
 fn start_or_default(core: &Arc<Core>, row: &Row) -> Result<Instance, String> {
     start(core, row, row.settings.clone()).or_else(|why| {
         let Some(manifest) = &row.manifest else { return Err(why) };
+        if manifest.on_error == OnError::Fail {
+            return Err(why);
+        }
         let (defaults, _) = manifest.settings(&Default::default())?;
         let plugin = start(core, row, defaults)?;
         plugin.run_on_defaults(&why);
@@ -487,6 +492,9 @@ fn start(core: &Arc<Core>, row: &Row, settings: Value) -> Result<Instance, Strin
     let manifest = row.manifest.clone().ok_or_else(|| coded(Said::new("error.plugin.no_manifest")))?;
     if vtable.hooks & elaina_plugin::hook::CONVERT != 0 && manifest.pairs.is_empty() {
         return Err(coded(Said::new("error.plugin.no_converts")));
+    }
+    if vtable.body.is_some() != vtable.body_close.is_some() {
+        return Err(coded(Said::new("error.plugin.body_slots")));
     }
     Instance::create(core, manifest, vtable, sha256, settings)
 }

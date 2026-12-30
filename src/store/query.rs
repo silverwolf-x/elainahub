@@ -4,26 +4,27 @@ use std::fs;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use elaina_plugin::{class, outcome};
+use elaina_plugin::{class, operation, outcome};
 use serde::Serialize;
 
 use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
-use crate::forward::scan::class_name;
+use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::routing::rules::describe;
 use crate::said::Said;
-use crate::store::cost::{self, Cost, CostState, NANO};
-use crate::store::redact::HeaderList;
+use crate::secrets::Secrets;
+use crate::store::cost::{self, CostCounts, CostState, NANO};
+use crate::store::redact::{HeaderList, read_back};
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
-    Compact, CompactKind, CompareRow, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
+    AttemptTiming, Compact, CompactKind, CompareRow, Generation, HeaderSend, HeaderTrace, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
     RequestView, ResultFilter, StorageView, Transport, TransportFilter, TryView, Usage, UsageBy, UsageRow, UsageState,
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
-/// 一条请求在列表里的样子，按编号取。压缩后多大，看同一个会话里下一条正常的主对话。
-const ONE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mismatch, r.status, i.attempts, r.stream,
+/// 按页中编号取请求。压缩后多大，看同一个会话里下一条正常的主对话。
+const PAGE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mismatch, r.status, i.attempts, r.stream,
     r.outcome, i.gw_us, r.ttft_ms, r.duration_ms, i.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
     r.in_cache_write_1h, r.out_tokens, r.out_reasoning, i.plugin, r.origin, r.key, r.client, r.channel_id,
     r.account_id, i.account, r.sent, i.sent_protocol, i.transport, r.effort, i.effort_sent, i.tier, i.tier_used,
@@ -31,8 +32,13 @@ const ONE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mi
         SELECT n.in_uncached + n.in_cache_read + n.in_cache_write
             - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
-            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws, r.cost_nano, r.cost_state
-    FROM request r JOIN request_info i ON i.id = r.id WHERE r.id = ?1";
+            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws,
+    r.cost_nano, c.state, c.pending, t.gen_ms, t.gen_tokens, t.gen_reason, r.operation
+    FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value CROSS JOIN request_info i ON i.id = r.id
+    LEFT JOIN request_cost c ON c.request_id = r.id
+    LEFT JOIN attempt_timing t ON t.request_id = r.id AND t.seq = i.attempts ORDER BY j.key";
+const LAST_TIMING: &str = "LEFT JOIN attempt_timing t ON t.request_id = r.id
+    AND t.seq = (SELECT attempts FROM request_info WHERE id = r.id)";
 
 /// 占用的一类。`bytes` 的算法见 docs/plans/91-backend-backlog.md。
 #[derive(Serialize)]
@@ -106,7 +112,7 @@ fn protocol(row: &Stmt<'_>, at: i32) -> Option<Protocol> {
     known.filter(|_| !row.is_null(at))
 }
 
-fn usage_state(code: i64) -> UsageState {
+pub(super) fn usage_state(code: i64) -> UsageState {
     let known = [UsageState::Complete, UsageState::Partial];
     known.into_iter().find(|s| state_code(*s) == code).unwrap_or(UsageState::Missing)
 }
@@ -148,13 +154,14 @@ pub(super) fn each_pair<'a>(blob: &'a [u8], mut each: impl FnMut(i64, Option<&'a
 
 struct Pairs<'a> {
     lookup: Stmt<'a>,
+    secrets: &'a Secrets,
     seen: HashMap<i64, (String, String)>,
 }
 
 impl<'a> Pairs<'a> {
-    fn new(db: &'a Db) -> Result<Pairs<'a>, DbError> {
+    fn new(db: &'a Db, secrets: &'a Secrets) -> Result<Pairs<'a>, DbError> {
         let lookup = db.prepare("SELECT name, value FROM header_pair WHERE id = ?1")?;
-        Ok(Pairs { lookup, seen: HashMap::new() })
+        Ok(Pairs { lookup, secrets, seen: HashMap::new() })
     }
 
     fn decode(&mut self, value: Value<'_>) -> Result<HeaderList, DbError> {
@@ -166,12 +173,17 @@ impl<'a> Pairs<'a> {
             if id != 0 && !self.seen.contains_key(&id) {
                 self.lookup.bind(1, Value::Int(id))?;
                 let found = self.lookup.step()?;
-                let pair = if found { (self.lookup.text(0), self.lookup.text(1)) } else { Default::default() };
+                let pair = if found {
+                    (self.lookup.text(0), self.lookup.text(1))
+                } else {
+                    ("[缺少头字段字典项]".into(), String::new())
+                };
                 self.lookup.reset();
                 self.seen.insert(id, pair);
             }
             let (known_name, known_value) = self.seen.get(&id).map_or(("", ""), |(n, v)| (n, v));
-            out.push((name.unwrap_or(known_name).to_owned(), value.unwrap_or(known_value).to_owned()));
+            let name = name.unwrap_or(known_name);
+            out.push((name.to_owned(), read_back(name, value.unwrap_or(known_value), self.secrets)));
         }
         Ok(out)
     }
@@ -185,15 +197,16 @@ fn compact(row: &Stmt<'_>, at: i32) -> Option<Compact> {
 }
 
 /// `priced` 是花费插件开着。关掉就不显示花费。
-fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
+fn view(row: &Stmt<'_>) -> RequestView {
     let model = row.text(3);
     let attempts: u32 = small(row, 7);
     let sent = maybe_text(row, 27).unwrap_or_else(|| if attempts > 0 { model.clone() } else { String::new() });
-    let cost = if priced { cost::cost(row, 41) } else { Cost::default() };
+    let cost = cost::cost(row, 41);
     RequestView {
         id: small(row, 0),
         time_ms: row.int(0) >> 10,
         protocol: protocol(row, 1).unwrap_or(Protocol::Chat),
+        task_query: row.int(47) == i64::from(operation::TASK_QUERY),
         channel: row.text(2),
         model,
         reported_model: row.text(4),
@@ -204,6 +217,11 @@ fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
         aborted: [outcome::CANCELED, outcome::INCOMPLETE].map(i64::from).contains(&row.int(9)),
         gw_us: small(row, 10),
         ttft_ms: maybe(row, 11),
+        generation: Generation {
+            gen_ms: small(row, 44),
+            gen_tokens: small(row, 45),
+            gen_reason: maybe_text(row, 46),
+        },
         duration_ms: small(row, 12),
         error: said(row.text(13)),
         usage: usage(row, 14),
@@ -227,18 +245,59 @@ fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
         session: (!row.is_null(34)).then(|| format!("{:016x}", row.int(34))),
         cost_usd: cost.usd(),
         cost_state: cost.state,
+        cost_pending: cost.pending,
+        cost_peak: None,
+        cost_over: None,
         upstream_ws: row.int(40) != 0,
     }
 }
 
-/// 一条请求的几组头：第几次尝试，发出、收到、流内。
-fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<Vec<(u32, [HeaderList; 3])>, DbError> {
-    let mut rows = db.prepare("SELECT key, req, res, stream FROM headers WHERE key BETWEEN ?1 AND ?2 ORDER BY key")?;
+#[derive(Default)]
+struct Heads {
+    req: HeaderList,
+    res: HeaderList,
+    stream: HeaderList,
+    trace: Option<HeaderTrace>,
+    early: Option<bool>,
+}
+
+fn headers(db: &Db, pairs: &mut Pairs<'_>, id: i64) -> Result<HashMap<u32, Heads>, DbError> {
+    let mut rows = db.prepare(
+        "SELECT h.key, h.req, h.res, h.stream, t.early, t.ws, t.send
+         FROM headers h LEFT JOIN header_trace t ON h.key = t.key
+         WHERE h.key BETWEEN ?1 AND ?2",
+    )?;
     rows.bind_all(&[Value::Int(header_key(id, 0)), Value::Int(header_key(id, u8::MAX))])?;
-    let mut out = Vec::new();
+    let mut out = HashMap::new();
     while rows.step()? {
-        let lists = [pairs.decode(rows.column(1))?, pairs.decode(rows.column(2))?, pairs.decode(rows.column(3))?];
-        out.push(((rows.int(0) & 0xff) as u32, lists));
+        let trace = if rows.is_null(6) {
+            None
+        } else {
+            let send = match rows.int(6) {
+                n if n == HeaderSend::NotSent as i64 => HeaderSend::NotSent,
+                n if n == HeaderSend::Http as i64 => HeaderSend::Http,
+                n if n == HeaderSend::Websocket as i64 => HeaderSend::Websocket,
+                n if n == HeaderSend::ReusedWebsocket as i64 => HeaderSend::ReusedWebsocket,
+                _ => HeaderSend::Unknown,
+            };
+            let (mut ws_request, mut ws_response): (HeaderList, HeaderList) = if rows.is_null(5) {
+                Default::default()
+            } else {
+                serde_json::from_str(&rows.text(5)).map_err(|_| DbError::new(1, Said::new("error.db.header_trace")))?
+            };
+            for (name, value) in ws_request.iter_mut().chain(&mut ws_response) {
+                *value = read_back(name, value, pairs.secrets);
+            }
+            Some(HeaderTrace { send, ws_request, ws_response })
+        };
+        let groups = Heads {
+            req: pairs.decode(rows.column(1))?,
+            res: pairs.decode(rows.column(2))?,
+            stream: pairs.decode(rows.column(3))?,
+            early: (!rows.is_null(4)).then(|| rows.int(4) != 0),
+            trace,
+        };
+        out.insert((rows.int(0) & 0xff) as u32, groups);
     }
     Ok(out)
 }
@@ -310,7 +369,7 @@ const FAILED: &str = "(r.outcome <> 0 OR r.status = 0 OR r.status >= 400)";
 /// 最后一次尝试走上游 WebSocket 的。条件要和 `writer::open` 里的部分索引一字不差，才用得上它。
 const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
 
-fn conditions(q: &RequestQuery, priced: bool) -> Filter {
+fn conditions(q: &RequestQuery) -> Filter {
     // 边答边压的是主对话，按压缩筛时也要有它。
     let kind = if q.class == Some(class::COMPACTION) { "r.compact IS NOT NULL AND ? >= 0" } else { "r.class = ?" };
     let number = |v: Option<i64>| v.map(Bound::Int);
@@ -357,9 +416,8 @@ fn conditions(q: &RequestQuery, priced: bool) -> Filter {
     if q.origin.as_deref() == Some("external") {
         filter.and("r.origin NOT IN ('probe','hidden','test')", []);
     }
-    if q.unpriced {
-        // 没开花费插件就没有“没算出价钱”这回事。
-        filter.and(if priced { "r.cost_nano IS NULL" } else { "0" }, []);
+    if let Some(state) = q.cost_state {
+        filter.and("c.state = ?", [Bound::Int(state as i64)]);
     }
     if let Some(q) = &q.q {
         words(&mut filter, q);
@@ -382,42 +440,47 @@ fn sort_key(sort: RequestSort) -> &'static str {
 }
 
 /// 一页。先在 `request` 上挑出编号，再按编号取要显示的。没有数的排最后，一样的新的在前。
-fn search(db: &Db, q: &RequestQuery, priced: bool) -> Result<Vec<RequestView>, DbError> {
-    let mut filter = conditions(q, priced);
+fn search(db: &Db, q: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
+    let mut filter = conditions(q);
     let key = sort_key(q.sort);
     let way = if q.asc { "ASC" } else { "DESC" };
     let order = if q.sort == RequestSort::Time { format!("r.id {way}") } else { format!("{key} IS NULL, {key} {way}, r.id DESC") };
     filter.values.extend([Bound::Int(i64::try_from(q.limit).unwrap_or(i64::MAX)), Bound::Int(q.offset.into())]);
-    let sql = format!("SELECT r.id FROM request r WHERE {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
+    let source = if q.cost_state.is_some() { "request_cost c JOIN request r ON r.id = c.request_id" } else { "request r" };
+    let sql = format!("SELECT r.id FROM {source} WHERE {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
     let ids = db.rows(&sql, &filter.values(), |r| r.int(0))?;
-    let mut one = db.prepare(ONE)?;
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        one.bind(1, Value::Int(id))?;
-        // 两次查询之间可能被清理掉了。
-        if one.step()? {
-            out.push(view(&one, priced));
-        }
-        one.reset();
+    by_ids(db, &ids)
+}
+
+pub(super) fn by_ids(db: &Db, ids: &[i64]) -> Result<Vec<RequestView>, DbError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
+    let ids = serde_json::json!(ids).to_string();
+    let mut out = db.rows(PAGE, &[Value::Text(&ids)], view)?;
+    cost::marks(db, &mut out)?;
     Ok(out)
 }
 
-fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbError> {
-    let filter = conditions(q, priced);
+fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
+    let filter = conditions(q);
+    let states = CostState::ALL.map(|state| format!("sum(c.state = {})", state as i64)).join(", ");
     let sql = format!(
         "SELECT count(*), sum({FAILED}), sum(in_uncached), sum(in_cache_read),
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), sum(ttft_ms), count(ttft_ms),
-         sum(duration_ms), min(id) >> 10, max(id) >> 10, total(cost_nano), count(*) - count(cost_nano),
+         sum(duration_ms), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
          count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
-         count(CASE WHEN cost_state = {PARTIAL} THEN 1 END)
-         FROM request r WHERE {}",
-        filter.sql,
-        PARTIAL = CostState::Partial as i64
+         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(t.gen_ms), sum(t.gen_tokens), {states}
+         FROM request r LEFT JOIN request_cost c ON c.request_id = r.id {LAST_TIMING} WHERE {}",
+        filter.sql
     );
     let row = |r: &Stmt<'_>| {
-        let (count, unknown): (u64, u64) = (small(r, 0), small(r, 14));
-        let known = priced && (count > unknown || count == 0);
+        let count: u64 = small(r, 0);
+        let mut costs = CostCounts::default();
+        for (state, column) in CostState::ALL.into_iter().zip(20..) {
+            costs.add(state, small(r, column));
+        }
+        costs.add(CostState::Unclassified, count.saturating_sub(costs.total()));
         RequestTotals {
             count,
             failed: small(r, 1),
@@ -425,13 +488,14 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
             ttft_sum_ms: small(r, 8),
             ttft_n: small(r, 9),
             duration_sum_ms: small(r, 10),
+            gen_ms: small(r, 18),
+            gen_tokens: small(r, 19),
             first_ms: (!r.is_null(11)).then(|| r.int(11)),
             last_ms: (!r.is_null(12)).then(|| r.int(12)),
-            cost_usd: known.then(|| cost::real(r, 13) / NANO),
-            cost_unknown: priced.then_some(unknown),
-            cost_partial: priced.then(|| small(r, 17)),
+            cost_usd: (r.int(14) > 0).then(|| cost::real(r, 13) / NANO),
+            cost_counts: costs,
             compactions: small(r, 15),
-            compaction_cost_usd: known.then(|| cost::real(r, 16) / NANO),
+            compaction_cost_usd: (r.int(17) > 0).then(|| cost::real(r, 16) / NANO),
             account_changes: None,
         }
     };
@@ -440,7 +504,7 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
         // 没有选出账号的不算换过。
         let sql = format!(
             "SELECT count(*) FROM (SELECT r.account_id AS now, lag(r.account_id) OVER (ORDER BY r.id) AS old
-             FROM request r WHERE {} AND r.account_id <> 0) WHERE now <> old",
+             FROM request r LEFT JOIN request_cost c ON c.request_id = r.id WHERE {} AND r.account_id <> 0) WHERE now <> old",
             filter.sql
         );
         all.account_changes = u64::try_from(db.int(&sql, &filter.values())?).ok();
@@ -448,52 +512,87 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
     Ok(all)
 }
 
-fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbError> {
+fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let key = i64::try_from(id).unwrap_or(i64::MAX);
-    let mut views = db.rows(ONE, &[Value::Int(key)], |r| view(r, priced))?;
+    let mut views = by_ids(db, &[key])?;
     let Some(view) = views.pop() else { return Ok(None) };
-    let mut all: HashMap<u32, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
+    let mut all = headers(db, &mut Pairs::new(db, secrets)?, key)?;
     let sql = format!(
-        "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request_info WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.ttft_ms, a.rule, a.why, a.usage_state,
+        "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request_info WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.rule, a.why, a.usage_state,
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
-         a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error FROM attempt a
+         a.upstream_ws, a.ws_conn, a.ws_fallback, a.ws_error,
+         t.seq, t.sent_ms, t.first_byte_ms, t.first_content_ms, t.first_text_ms, t.last_output_ms,
+         t.upstream_end_ms, t.cleanup_ms, t.unknown_event, t.gen_reason, x.started_ms, x.error, a.effort_sent, a.effort_reported,
+         a.model_last, a.tier_sent, a.tier_reported, a.top_p_sent, a.top_p_reported
+         FROM attempt a
+         LEFT JOIN attempt_timing t ON t.request_id = a.request_id AND t.seq = a.seq
+         LEFT JOIN attempt_result x ON x.request_id = a.request_id AND x.seq = a.seq
          LEFT JOIN label c ON c.kind = 0 AND c.id = a.channel_id
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
          WHERE a.request_id = ?1 ORDER BY a.seq"
     );
     let tries = db.rows(&sql, &[Value::Int(key)], |r| {
         let seq = small(r, 0);
-        let [req_headers, res_headers, stream_headers] = all.remove(&seq).unwrap_or_default();
+        let heads = all.remove(&seq).unwrap_or_default();
+        let timing = (!r.is_null(24)).then(|| AttemptTiming {
+            sent_ms: maybe(r, 25),
+            first_byte_ms: maybe(r, 26),
+            first_content_ms: maybe(r, 27),
+            first_text_ms: maybe(r, 28),
+            last_output_ms: maybe(r, 29),
+            upstream_end_ms: maybe(r, 30),
+            cleanup_ms: maybe(r, 31),
+            unknown_event: maybe_text(r, 32).map(String::into_boxed_str),
+            ..AttemptTiming::default()
+        });
+        let ttft_ms = timing.as_ref().and_then(|t| t.first_content_ms?.checked_sub(t.sent_ms?));
+        let model_sent = r.text(3);
+        let model_last = maybe_text(r, 38);
+        let model_matches_sent = !model_sent.is_empty()
+            && model_last.as_deref().is_some_and(|model| same_model(&model_sent, model));
         TryView {
             seq,
             channel: r.text(1),
             account: r.text(2),
-            model_sent: r.text(3),
-            official: (!r.is_null(20)).then(|| r.text(20)),
+            model_sent,
+            official: (!r.is_null(19)).then(|| r.text(19)),
             status: small(r, 4),
+            started_ms: (!r.is_null(34)).then(|| r.int(34)),
             duration_ms: small(r, 5),
-            ttft_ms: maybe(r, 6),
-            rule: match small::<u8>(r, 7) {
+            ttft_ms,
+            timing,
+            gen_reason: maybe_text(r, 33),
+            rule: match small::<u8>(r, 6) {
                 0 => 0.into(),
                 id => describe(id).into(),
             },
-            why: said(r.text(8)),
-            usage: usage(r, 13),
-            usage_state: usage_state(r.int(9)),
-            channel_id: small(r, 10),
-            account_id: small(r, 11),
-            body_bytes: small(r, 12),
-            req_headers,
-            res_headers,
-            stream_headers,
-            protocol: protocol(r, 19),
-            upstream_ws: r.int(21) != 0,
-            ws_conn: r.int(22).unsigned_abs(),
-            ws_fallback: small(r, 23),
-            ws_error: maybe_text(r, 24),
+            why: said(r.text(7)),
+            error: maybe_text(r, 35).map(said),
+            usage: usage(r, 12),
+            usage_state: usage_state(r.int(8)),
+            channel_id: small(r, 9),
+            account_id: small(r, 10),
+            body_bytes: small(r, 11),
+            req_headers: heads.req,
+            res_headers: heads.res,
+            stream_headers: heads.stream,
+            header_trace: heads.trace,
+            protocol: protocol(r, 18),
+            upstream_ws: r.int(20) != 0,
+            ws_conn: r.int(21).unsigned_abs(),
+            ws_fallback: small(r, 22),
+            ws_error: maybe_text(r, 23),
+            effort_sent: maybe_text(r, 36),
+            effort_reported: maybe_text(r, 37),
+            model_last,
+            model_matches_sent,
+            tier_sent: maybe_text(r, 39),
+            tier_reported: maybe_text(r, 40),
+            top_p_sent: (!r.is_null(41)).then(|| cost::real(r, 41)),
+            top_p_reported: (!r.is_null(42)).then(|| cost::real(r, 42)),
         }
     })?;
-    let [req_headers, sent_headers, _] = all.remove(&0).unwrap_or_default();
+    let client = all.remove(&0).unwrap_or_default();
     let mut rest =
         db.prepare("SELECT r.operation, i.agent, r.outcome, i.body_bytes, i.skipped
             FROM request r JOIN request_info i ON i.id = r.id WHERE r.id = ?1")?;
@@ -506,8 +605,9 @@ fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbErr
     let skipped = if rest.is_null(4) { Vec::new() } else { serde_json::from_str(&rest.text(4)).map_err(bad)? };
     Ok(Some(RequestDetail {
         view,
-        req_headers,
-        sent_headers,
+        req_headers: client.req,
+        sent_headers: client.res,
+        early_headers: client.early,
         operation: small(&rest, 0),
         agent: small(&rest, 1),
         outcome: small(&rest, 2),
@@ -523,25 +623,30 @@ fn usage_rows(
     (from_ms, to_ms): (i64, i64),
     own: bool,
     rename: &dyn Fn(String) -> String,
-    priced: bool,
 ) -> Result<Vec<UsageRow>, DbError> {
     let ((key, name), group) = (by.columns(), by.group());
-    let (source, which) = if by == UsageBy::Minute {
+    let (source, charges, which) = if by == UsageBy::Minute {
         // 主键的高位就是开始时间，只碰这段里开始的行。列名照小时汇总。
         let rows = format!(
-            "(SELECT ((id >> 10) + duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
+            "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
               cost_nano IS NULL AS n_unpriced, {TOKENS}, ttft_ms AS ttft_sum_ms, ttft_ms IS NOT NULL AS ttft_n,
-              0 AS gen_sum_ms, 0 AS gen_tokens, cost_nano FROM request r
-              WHERE id BETWEEN ?1 AND ?2 AND (origin IN ('probe', 'hidden', 'test')) = ?3)"
+              t.gen_ms AS window_ms, t.gen_tokens AS generated_tokens, cost_nano
+              FROM request r {LAST_TIMING}
+              WHERE r.id BETWEEN ?1 AND ?2 AND (origin IN ('probe', 'hidden', 'test')) = ?3)"
         );
-        (rows, [id_at(from_ms), id_at(to_ms.min(i64::MAX >> 11)) | 1023, own.into()])
+        let charges = "SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute,
+            c.state, 1 AS n, 1 AS listed FROM request r JOIN request_cost c ON c.request_id = r.id
+            WHERE r.id BETWEEN ?1 AND ?2 AND (r.origin IN ('probe', 'hidden', 'test')) = ?3";
+        (rows, format!("({charges})"), [id_at(from_ms), id_at(to_ms.min(i64::MAX >> 11)) | 1023, own.into()])
     } else {
-        let rows = "usage_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3";
-        (rows.to_owned(), [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()])
+        let rows = "usage_hourly LEFT JOIN usage_timing_hourly USING (hour, channel_id, account_id, model, key, protocol, own)
+                    WHERE hour BETWEEN ?1 AND ?2 AND own = ?3";
+        let charges = "(SELECT * FROM usage_cost_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3)";
+        (rows.to_owned(), charges.to_owned(), [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()])
     };
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_unpriced), {},
-         sum(ttft_sum_ms), sum(ttft_n), sum(gen_sum_ms), sum(gen_tokens), total(cost_nano)
+         sum(ttft_sum_ms), sum(ttft_n), sum(window_ms), sum(generated_tokens), total(cost_nano)
          FROM {source} GROUP BY {group} ORDER BY {group}",
         TOKENS.split(", ").map(|column| format!("sum({column})")).collect::<Vec<_>>().join(", ")
     );
@@ -550,7 +655,7 @@ fn usage_rows(
         let sums = Hour {
             n: small(r, 2),
             errors: small(r, 3),
-            unpriced: small(r, 4),
+            without_cost: small(r, 4),
             usage: usage(r, 5),
             ttft_sum: small(r, 11),
             ttft_n: small(r, 12),
@@ -571,27 +676,46 @@ fn usage_rows(
             all.push((key, name, sums));
         }
     }
-    let row = |(key, name, sums): (String, String, Hour)| UsageRow {
-        key,
-        name,
-        requests: sums.n,
-        errors: sums.errors,
-        usage: sums.usage,
-        ttft_sum_ms: sums.ttft_sum,
-        ttft_n: sums.ttft_n,
-        gen_ms: sums.gen_ms,
-        gen_tokens: sums.gen_tokens,
-        cost_usd: (priced && sums.n > sums.unpriced).then_some(sums.cost as f64 / NANO),
-        unpriced: priced.then_some(sums.unpriced),
+    let mut counts = vec![(CostCounts::default(), CostCounts::default()); all.len()];
+    let sql = format!(
+        "SELECT CAST({key} AS TEXT), {name}, state, sum(n), sum(listed) FROM {charges} GROUP BY {group}, state",
+    );
+    let mut charges = db.prepare(&sql)?;
+    charges.bind_all(&which)?;
+    while charges.step()? {
+        let (id, _, _) = by.merged(charges.text(0), charges.text(1), rename);
+        if let Some(at) = at.get(&id) {
+            let state = CostState::from_code(charges.int(2));
+            counts[*at].0.add(state, small(&charges, 3));
+            counts[*at].1.add(state, small(&charges, 4));
+        }
+    }
+    let row = |((key, name, sums), (mut counts, listed)): ((String, String, Hour), (CostCounts, CostCounts))| {
+        counts.add(CostState::Unclassified, sums.n.saturating_sub(counts.total()));
+        UsageRow {
+            key,
+            name,
+            requests: sums.n,
+            errors: sums.errors,
+            usage: sums.usage,
+            ttft_sum_ms: sums.ttft_sum,
+            ttft_n: sums.ttft_n,
+            gen_ms: sums.gen_ms,
+            gen_tokens: sums.gen_tokens,
+            cost_usd: (sums.n > sums.without_cost).then_some(sums.cost as f64 / NANO),
+            cost_counts: counts,
+            cost_listed: listed,
+        }
     };
-    Ok(all.into_iter().map(row).collect())
+    Ok(all.into_iter().zip(counts).map(row).collect())
 }
 
 /// O(窗口内的尝试数)。
 fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
     let sql = format!(
-        "SELECT channel_id, account_id, model_sent, status, rule, ttft_ms, usage_state, {TOKENS} FROM attempt
-         WHERE request_id >= ?1"
+        "SELECT channel_id, account_id, model_sent, status, rule, t.first_content_ms - t.sent_ms, usage_state, {TOKENS}
+         FROM attempt a LEFT JOIN attempt_timing t ON t.request_id = a.request_id AND t.seq = a.seq
+         WHERE a.request_id >= ?1"
     );
     let mut stmt = db.prepare(&sql)?;
     stmt.bind(1, Value::Int(id_at(from_ms)))?;
@@ -623,18 +747,26 @@ fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
 
 impl Store {
     /// 一页请求，顺序和起点见 `RequestQuery`。按时间排时走主键，O(offset + limit + 没筛中的)；按别的列排要扫一遍
-    /// 筛出来的 k 条，O(k log(offset + limit))。`priced` 是花费插件开着，下同。
-    pub fn search(&self, query: &RequestQuery, priced: bool) -> Result<Vec<RequestView>, DbError> {
-        self.read(|db| search(db, query, priced))
+    /// 按费用分类、时间排序使用分类和请求编号的复合索引。
+    pub fn search(&self, query: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
+        self.read(|db| db.snapshot(|db| search(db, query)))
     }
 
     /// 全部符合条件的合计，不管翻到哪一页。扫一遍窄表里的 k 条，O(k)；空间 O(1)，按会话筛时 O(k)。
-    pub fn totals(&self, query: &RequestQuery, priced: bool) -> Result<RequestTotals, DbError> {
-        self.read(|db| totals(db, query, priced))
+    pub fn totals(&self, query: &RequestQuery) -> Result<RequestTotals, DbError> {
+        self.read(|db| db.snapshot(|db| totals(db, query)))
     }
 
-    pub fn detail(&self, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbError> {
-        self.read(|db| detail(db, id, priced))
+    pub fn detail(&self, id: u64, plugins: &crate::plugins::Plugins) -> Result<Option<serde_json::Value>, DbError> {
+        self.read(|db| db.snapshot(|db| {
+            let Some(detail) = detail(db, &self.shared.secrets, id)? else { return Ok(None) };
+            let mut result = serde_json::json!(detail);
+            result["bill"] = cost::bill(db, plugins, id)?.into();
+            result["can_reprice"] = (plugins.prices_running() && db.int(
+                "SELECT EXISTS (SELECT 1 FROM attempt_cost_input WHERE request_id = ?1)", &[Value::Int(id as i64)],
+            )? != 0).into();
+            Ok(Some(result))
+        }))
     }
 
     /// 发给过上游的模型名。O(小时汇总的行数)。
@@ -656,9 +788,8 @@ impl Store {
         range: (i64, i64),
         own: bool,
         rename: &dyn Fn(String) -> String,
-        priced: bool,
     ) -> Result<Vec<UsageRow>, DbError> {
-        self.read(|db| usage_rows(db, by, range, own, rename, priced))
+        self.read(|db| db.snapshot(|db| usage_rows(db, by, range, own, rename)))
     }
 
     /// 各类各占多少字节。要扫一遍头和正文、列一遍数据目录，只在打开存储页时调。O(头和正文的行数 + 文件数)。
@@ -667,7 +798,7 @@ impl Store {
             let headers = db.int(
                 "SELECT (SELECT ifnull(sum(ifnull(length(req), 0) + ifnull(length(res), 0) + ifnull(length(stream), 0)), 0)
                  FROM headers) + (SELECT ifnull(sum(length(CAST(name AS BLOB)) + ifnull(length(CAST(value AS BLOB)), 0)), 0)
-                 FROM header_pair)",
+                 FROM header_pair) + (SELECT ifnull(sum(length(CAST(ws AS BLOB))), 0) FROM header_trace)",
                 &[],
             )?;
             let made = db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_bodies'", &[])? > 0;
@@ -732,12 +863,17 @@ impl Store {
                 self.write(move |tx| {
                     tx.run("DELETE FROM headers", &[])?;
                     if all {
+                        tx.run("DELETE FROM attempt_timing", &[])?;
+                        tx.run("DELETE FROM attempt_result", &[])?;
                         tx.run("DELETE FROM attempt", &[])?;
                         tx.run("DELETE FROM request_info", &[])?;
                         tx.run("DELETE FROM request", &[])?;
                     }
                     Ok(())
                 })?;
+                if all {
+                    let _ = self.shared.live.send(None);
+                }
                 // 头字典和空出来的页由清理收走。
                 self.clean();
             }

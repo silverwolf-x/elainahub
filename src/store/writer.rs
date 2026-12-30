@@ -9,11 +9,11 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use elaina_plugin::outcome;
+use elaina_plugin::{operation, outcome};
 
 use super::clean::Cleaner;
 use super::query::{result_name, said};
-use super::{HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock, next_id, owed};
+use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, request_hour};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
@@ -22,7 +22,7 @@ use crate::store::cost::{self, Cost};
 use crate::store::parse::{Parsed, ParsedTry, parse};
 use crate::store::redact::{HeaderList, HeaderRules};
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Transport, Usage, UsageState};
+use crate::types::{Finding, Generation, HealthRow, ReqFacts, RequestView, StorageConfig, Transport, Usage, UsageState};
 
 /// 一个事务至多写这么多条。
 const BATCH: usize = 256;
@@ -189,7 +189,31 @@ fn open(path: &Path) -> Result<Db, DbError> {
         })?;
     }
     // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
-    db.exec("CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1")?;
+    db.exec(
+        "CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1;
+         CREATE TABLE IF NOT EXISTS attempt_timing (
+            request_id INTEGER NOT NULL, seq INTEGER NOT NULL, sent_ms INTEGER, first_byte_ms INTEGER,
+            first_content_ms INTEGER, first_text_ms INTEGER, last_output_ms INTEGER, upstream_end_ms INTEGER,
+            cleanup_ms INTEGER, unknown_event TEXT, gen_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL, gen_reason TEXT,
+            PRIMARY KEY (request_id, seq)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS attempt_result (
+            request_id INTEGER NOT NULL, seq INTEGER NOT NULL, started_ms INTEGER NOT NULL, error TEXT,
+            PRIMARY KEY (request_id, seq)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS usage_timing_hourly (
+            hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+            model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
+            window_ms INTEGER NOT NULL, generated_tokens INTEGER NOT NULL,
+            PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS header_trace (key INTEGER PRIMARY KEY, early INTEGER, ws TEXT, send INTEGER);
+         CREATE TRIGGER IF NOT EXISTS header_trace_cleanup AFTER DELETE ON headers BEGIN
+           DELETE FROM header_trace WHERE key = OLD.key;
+         END",
+    )?;
+    db.transaction(cost::open)?;
+    db.exec(super::estimate::SCHEMA)?;
     Ok(db)
 }
 
@@ -327,7 +351,45 @@ fn reported(t: &ParsedTry) -> (&str, bool) {
 
 /// 首字用了多久。不是流式的，首字和整段回答一起到，不算首字。
 fn first(p: &Parsed) -> Option<u32> {
-    p.tries.last().filter(|_| p.stream).and_then(|t| t.facts.ttft_ms)
+    p.tries.last().filter(|_| p.stream).and_then(|t| t.timing.first_content_ms)
+}
+
+fn generation(p: &Parsed, t: &ParsedTry) -> Generation {
+    let missing = |reason: &str| Generation { gen_reason: Some(reason.to_owned()), ..Generation::default() };
+    if !p.stream {
+        return missing("non_stream");
+    }
+    if p.tries.last().is_some_and(|last| last.seq != t.seq) {
+        return missing("failed");
+    }
+    match p.outcome {
+        outcome::OK => {}
+        outcome::CANCELED => return missing("canceled"),
+        outcome::INCOMPLETE => return missing("incomplete"),
+        _ => return missing("failed"),
+    }
+    if t.usage.reasoning != 0 || t.timing.hidden {
+        return missing("reasoning");
+    }
+    if t.timing.uncertain {
+        return missing("unknown_window");
+    }
+    let Some((first, last)) = t.timing.first_content_ms.zip(t.timing.last_output_ms) else {
+        return missing("unknown_window");
+    };
+    if t.timing.blocks < 2 {
+        return missing("single_chunk");
+    }
+    let Some(gen_ms) = last.checked_sub(first).filter(|ms| *ms >= 100) else {
+        return missing("short_window");
+    };
+    let Some(gen_tokens) = t.final_output.filter(|tokens| *tokens != 0 && *tokens == t.usage.output) else {
+        return missing("usage_unknown");
+    };
+    if t.usage_state != UsageState::Complete || t.compacted.is_some() {
+        return missing("usage_unknown");
+    }
+    Generation { gen_ms, gen_tokens, gen_reason: None }
 }
 
 /// 列表里的一行，不带头。
@@ -340,6 +402,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         id: p.id,
         time_ms: p.time_ms,
         protocol: p.protocol,
+        task_query: p.operation == operation::TASK_QUERY,
         channel: last.map(|t| t.channel.as_ref().to_owned()).unwrap_or_default(),
         model: p.model.clone(),
         reported_model: reported_model.to_owned(),
@@ -350,6 +413,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
         gw_us: p.gw_us,
         ttft_ms: first(p),
+        generation: last.map_or_else(Generation::default, |t| generation(p, t)),
         duration_ms: p.duration_ms,
         usage: p.usage,
         error: said(p.error.clone()),
@@ -373,19 +437,21 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         session: p.facts.session_known.then(|| format!("{:016x}", p.facts.session)),
         cost_usd: cost.usd(),
         cost_state: cost.state,
+        cost_pending: cost.pending,
+        cost_peak: None,
+        cost_over: None,
     }
 }
 
 fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let last = p.tries.last();
     let ttft = first(p);
-    // 不是流式的，速度按总用时算。
-    let timed = ttft.or_else(|| last.and_then(|t| t.facts.ttft_ms).map(|_| 0));
+    let generation = last.map_or_else(Generation::default, |t| generation(p, t));
     let key = HourKey {
-        hour: p.time_ms.div_euclid(HOUR_MS),
+        hour: request_hour(p.id as i64),
         channel: p.channel_id,
         account: p.account_id,
-        model: last.map_or(&p.model, |t| &t.facts.model_sent).clone(),
+        model: last.map(|t| &t.facts.model_sent).filter(|name| !name.is_empty()).unwrap_or(&p.model).clone(),
         client: p.client.clone(),
         origin: p.origin.clone(),
         protocol: p.protocol,
@@ -396,8 +462,8 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
-        gen_ms: timed.map_or(0, |t| p.duration_ms.saturating_sub(t)).into(),
-        gen_tokens: if timed.is_some() { p.usage.output } else { 0 },
+        gen_ms: generation.gen_ms.into(),
+        gen_tokens: generation.gen_tokens,
         ..Hour::default()
     };
     (key, hour)
@@ -411,7 +477,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         time_ms: key.hour * HOUR_MS,
         client: key.client.clone(),
         protocol: key.protocol,
-        operation: 0,
+        operation: operation::GENERATE,
         agent: 0,
         class: 0,
         path: String::new(),
@@ -423,8 +489,10 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         status: 0,
         gw_us: 0,
         duration_ms: 0,
+        body_rules: Vec::new(),
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
+        early_headers: false,
         complete: false,
         app: String::new(),
         tries: Vec::new(),
@@ -435,7 +503,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         channel_id: key.channel,
         account_id: key.account,
         usage: hour.usage,
-        usage_state: UsageState::Partial,
+        usage_state: if hour.usage == Usage::default() { UsageState::Missing } else { UsageState::Partial },
         compact: None,
         request_body: String::new(),
         error_body: String::new(),
@@ -447,7 +515,10 @@ struct Inserts<'a> {
     request: Stmt<'a>,
     info: Stmt<'a>,
     attempt: Stmt<'a>,
+    timing: Stmt<'a>,
+    result: Stmt<'a>,
     headers: Stmt<'a>,
+    trace: Stmt<'a>,
     pair: Stmt<'a>,
 }
 
@@ -465,7 +536,10 @@ impl<'a> Inserts<'a> {
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
                  ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43)",
             )?,
+            timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?,
+            result: tx.cached("INSERT INTO attempt_result VALUES (?1,?2,?3,?4)")?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
+            trace: tx.cached("INSERT INTO header_trace (key, early, ws, send) VALUES (?1,?2,?3,?4)")?,
             pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
         })
     }
@@ -579,24 +653,54 @@ impl<'a> Inserts<'a> {
                 // 位模式不变。0 是不知道。
                 if p.facts.prefix == 0 { Value::Null } else { Value::Int(p.facts.prefix as i64) },
             ])?;
+            let timing = &t.timing;
+            let rate = if Some(t.seq) == p.tries.last().map(|last| last.seq) {
+                view.generation.clone()
+            } else {
+                generation(p, t)
+            };
+            self.timing.run(&[
+                Value::Int(id), Value::Int(t.seq.into()), maybe(timing.sent_ms), maybe(timing.first_byte_ms),
+                maybe(timing.first_content_ms), maybe(timing.first_text_ms), maybe(timing.last_output_ms),
+                maybe(timing.upstream_end_ms), maybe(timing.cleanup_ms),
+                timing.unknown_event.as_deref().map_or(Value::Null, Value::Text),
+                Value::Int(rate.gen_ms.into()), int(rate.gen_tokens), optional(&rate.gen_reason),
+            ])?;
+            if let Some(started) = t.started_ms {
+                self.result.run(&[Value::Int(id), Value::Int(t.seq.into()), Value::Int(started), optional(&t.error)])?;
+            }
         }
         if !keep_headers {
             return Ok(());
         }
         let none = HeaderList::new();
-        let client = [(0, &p.req_headers, &p.res_headers, &none)];
-        for (seq, req, res, stream) in
-            client.into_iter().chain(p.tries.iter().map(|t| (t.seq, &t.req_headers, &t.res_headers, &t.stream_headers)))
+        let client = [(0, &p.req_headers, &p.res_headers, &none, None)];
+        for (seq, req, res, stream, trace) in client.into_iter().chain(
+            p.tries.iter().map(|t| (t.seq, &t.req_headers, &t.res_headers, &t.stream_headers, t.header_trace.as_ref())),
+        )
         {
             // 库版本 7 的 headers 键只留 8 位序号，后续尝试仅省略头，明细和费用照存。
             let Ok(seq) = u8::try_from(seq) else { continue };
-            if req.is_empty() && res.is_empty() && stream.is_empty() {
+            if req.is_empty() && res.is_empty() && stream.is_empty() && trace.is_none() {
                 continue;
             }
             let req = cache.encode(req, &mut self.pair)?;
             let res = cache.encode(res, &mut self.pair)?;
             let stream = cache.encode(stream, &mut self.pair)?;
-            self.headers.run(&[Value::Int(header_key(id, seq)), blob(&req), blob(&res), blob(&stream)])?;
+            let key = Value::Int(header_key(id, seq));
+            self.headers.run(&[key, blob(&req), blob(&res), blob(&stream)])?;
+            if let Some(trace) = trace {
+                let maps = if trace.ws_request.is_empty() && trace.ws_response.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&(&trace.ws_request, &trace.ws_response)).map_err(|_| {
+                        DbError::new(1, Said::new("error.db.header_trace"))
+                    })?)
+                };
+                self.trace.run(&[key, Value::Null, optional(&maps), Value::Int(trace.send as i64)])?;
+            } else if seq == 0 {
+                self.trace.run(&[key, Value::Int(p.early_headers.into()), Value::Null, Value::Null])?;
+            }
         }
         Ok(())
     }
@@ -607,12 +711,16 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
         return Ok(());
     }
     let mut upsert = tx.cached(
-        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,0,?19)
          ON CONFLICT DO UPDATE SET n = n + ?8, n_err = n_err + ?9, n_unpriced = n_unpriced + ?10,
          in_uncached = in_uncached + ?11, in_cache_read = in_cache_read + ?12, in_cache_write = in_cache_write + ?13,
          in_cache_write_1h = in_cache_write_1h + ?14, out_tokens = out_tokens + ?15,
          out_reasoning = out_reasoning + ?16, ttft_sum_ms = ttft_sum_ms + ?17, ttft_n = ttft_n + ?18,
-         gen_sum_ms = gen_sum_ms + ?19, gen_tokens = gen_tokens + ?20, cost_nano = cost_nano + ?21",
+         cost_nano = cost_nano + ?19",
+    )?;
+    let mut timing = tx.cached(
+        "INSERT INTO usage_timing_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+         ON CONFLICT DO UPDATE SET window_ms = window_ms + ?8, generated_tokens = generated_tokens + ?9",
     )?;
     for (key, h) in hours {
         let [a, b, c, d, e, f] = tokens(&h.usage);
@@ -626,7 +734,7 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
             Value::Int(key.origin.is_own().into()),
             int(h.n),
             int(h.errors),
-            int(h.unpriced),
+            int(h.without_cost),
             a,
             b,
             c,
@@ -635,10 +743,15 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
             f,
             int(h.ttft_sum),
             int(h.ttft_n),
-            int(h.gen_ms),
-            int(h.gen_tokens),
             Value::Int(h.cost),
         ])?;
+        if h.gen_ms != 0 {
+            timing.run(&[
+                Value::Int(key.hour), Value::Int(key.channel.into()), Value::Int(key.account.into()),
+                Value::Text(&key.model), Value::Text(&key.client), Value::Int(key.protocol as i64),
+                Value::Int(key.origin.is_own().into()), int(h.gen_ms), int(h.gen_tokens),
+            ])?;
+        }
     }
     Ok(())
 }
@@ -682,8 +795,7 @@ pub(super) fn put_finding(tx: &Tx<'_>, f: &Finding) -> Result<(), DbError> {
 /// 丢了明细的用量、要存的冷却，跟着下一个事务写。
 #[derive(Default)]
 struct Extra {
-    lost: Hours,
-    plugins: Option<Arc<Plugins>>,
+    lost: LostHours,
     health: HashMap<(String, String), HealthRow>,
 }
 
@@ -691,14 +803,6 @@ impl Extra {
     fn is_empty(&self) -> bool {
         self.lost.is_empty() && self.health.is_empty()
     }
-}
-
-/// 插件记完账之后，这个请求花了多少。没开花费插件的是 `Off`。
-fn cost_of(tx: &Tx<'_>, p: &Parsed, made: bool) -> Result<Cost, DbError> {
-    if !p.plugins.prices_wanted() {
-        return Ok(Cost::default());
-    }
-    cost::settled(tx, p.id as i64, owed::billed(p).next().is_some(), made)
 }
 
 /// 一个事务：插件的行、记录、小时汇总、冷却。时间 O(记录数 × 尝试数 × 头数)。
@@ -726,6 +830,7 @@ fn save(
     };
     if !records.is_empty() {
         let mut inserts = Inserts::new(tx)?;
+        let mut input = tx.cached("INSERT INTO attempt_cost_input VALUES (?1,?2,?3,?4)")?;
         for p in records {
             let (key, mut hour) = hour_of(p);
             // 插件先记，请求那一行就能带上钱。
@@ -735,23 +840,46 @@ fn save(
             if done.unbilled {
                 owed::put(tx, p, &key)?;
             }
-            let cost = cost_of(tx, p, made)?;
+            let mut billed = false;
+            for (_, attempt) in p.billable_tries() {
+                billed = true;
+                input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context), Value::Int(p.time_ms)])?;
+            }
+            let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted(), p.multiple_for_cost())?;
             inserts.add(tx, p, cost, cache, keep_headers)?;
+            cost::classify(tx, p.id as i64, cost)?;
+            cost::count_hour(tx, &cost::Cell::from(&key), key.hour, cost.state, 1, 1)?;
             hour.bill(cost);
             hours.entry(key).or_default().add(&hour);
         }
     }
-    if let Some(plugins) = &extra.plugins {
-        for (key, hour) in &extra.lost {
-            let lost = lost_record(key, hour, next_id(), plugins);
-            let done = plugins.record(&lost, tx);
+    for (plugins, folded) in extra.lost.values() {
+        for ((key, folded_cost), hour) in folded {
+            let billed = *folded_cost != FoldedCost::Free;
+            let mut lost = lost_record(key, hour, next_id(), plugins);
+            if matches!(folded_cost, FoldedCost::Search | FoldedCost::SearchUnknown) {
+                lost.operation = operation::ALPHA_SEARCH;
+                if *folded_cost == FoldedCost::SearchUnknown {
+                    lost.outcome = outcome::CANCELED;
+                }
+            }
+            let done = plugins.record_folded(&lost, tx, billed);
             errors.extend(done.errors);
             alive()?;
             if done.unbilled {
                 owed::put(tx, &lost, key)?;
             }
             let mut hour = *hour;
-            hour.bill(cost_of(tx, &lost, made)?);
+            let cost = cost::settled(tx, lost.id as i64, billed, made && plugins.prices_wanted(), false)?;
+            let cost = if *folded_cost == FoldedCost::Estimate && cost.nano.is_some() {
+                Cost { state: cost::CostState::Partial, ..cost }
+            } else {
+                cost
+            };
+            hour.bill(cost);
+            cost::count_hour(
+                tx, &cost::Cell::from(key), key.hour, cost.state, i64::try_from(hour.n).unwrap_or(i64::MAX), 0,
+            )?;
             hours.entry(key.clone()).or_default().add(&hour);
         }
     }
@@ -765,17 +893,25 @@ const READER_IDLE: Duration = Duration::from_secs(60);
 
 /// 关掉空闲的读连接，返回下一次该来看的时间。
 fn close_idle(shared: &Shared, now: Instant) -> Option<Instant> {
-    let due = shared.readers.iter().filter_map(|reader| {
-        // 正在查的过一会儿再看。
-        let Ok(mut slot) = reader.try_lock() else { return Some(now + READER_IDLE) };
-        let at = slot.as_ref()?.1 + READER_IDLE;
-        if at > now {
-            return Some(at);
+    let mut readers = lock(&shared.readers);
+    let mut closing = [const { None }; super::READERS];
+    let busy = readers.free.len() != super::READERS;
+    let mut due = busy.then_some(now + READER_IDLE);
+    for (at, gone) in (0..readers.free.len()).rev().zip(&mut closing) {
+        if let Some((_, used)) = &readers.free[at] {
+            let expiry = *used + READER_IDLE;
+            if expiry <= now {
+                *gone = Some(super::Reader { shared, idle: readers.free.swap_remove(at) });
+            } else {
+                due = Some(due.map_or(expiry, |next| next.min(expiry)));
+            }
         }
-        *slot = None;
-        None
-    });
-    due.min()
+    }
+    drop(readers);
+    for mut reader in closing.into_iter().flatten() {
+        drop(reader.idle.take());
+    }
+    due
 }
 
 pub(super) struct Writer {
@@ -946,10 +1082,15 @@ impl Writer {
             for (key, row) in queue.health.drain() {
                 self.extra.health.insert(key, row);
             }
-            for (key, hour) in queue.lost.drain() {
-                self.extra.lost.entry(key).or_default().add(&hour);
+            for (at, (plugins, folded)) in queue.lost.drain() {
+                if let Some((_, saved)) = self.extra.lost.get_mut(&at) {
+                    for (key, hour) in folded {
+                        saved.entry(key).or_default().add(&hour);
+                    }
+                } else {
+                    self.extra.lost.insert(at, (plugins, folded));
+                }
             }
-            self.extra.plugins = queue.lost_plugins.take().or(self.extra.plugins.take());
             if std::mem::take(&mut queue.clean) {
                 self.cleaner.force();
             }
@@ -976,8 +1117,8 @@ impl Writer {
 
     fn parse(&mut self, taken: VecDeque<Box<Item>>) {
         for item in taken {
-            let (secrets, rules) = (&self.shared.secrets, &self.headers);
-            let Ok(p) = catch_unwind(AssertUnwindSafe(|| parse(item.record, secrets, rules))) else {
+            let secrets = &self.shared.secrets;
+            let Ok(p) = catch_unwind(AssertUnwindSafe(|| parse(item.record, secrets))) else {
                 self.shared.details_lost.fetch_add(1, Relaxed);
                 self.shared.parse_errors.fetch_add(1, Relaxed);
                 self.shared.note(Said::new("error.db.parse"));
@@ -1002,14 +1143,9 @@ impl Writer {
 
     fn connect(&mut self) -> Result<Db, DbError> {
         let shared = self.shared.clone();
-        let opened = {
-            // 同一进程的连接共用一份 WAL 索引。只读时打开的读连接还在的话，新连接也只能读。
-            // 界面随时会重开读连接，所以打开期间一直占着它的锁。
-            let mut readers = shared.readers.each_ref().map(lock);
-            readers.iter_mut().for_each(|reader| **reader = None);
-            open(&shared.path)
-        };
-        let checked = opened.and_then(|db| {
+        // 同一进程的连接共用 WAL 索引。先关掉只读连接，打开或换库期间暂停借出。
+        let paused = shared.pause_readers(false);
+        let checked = open(&shared.path).and_then(|db| {
             if self.suspect && db.rows("PRAGMA quick_check(1)", &[], |r| r.text(0))? != ["ok"] {
                 return Err(DbError::new(11, Said::new("error.db.damaged")));
             }
@@ -1022,6 +1158,8 @@ impl Writer {
             }
             checked => checked?,
         };
+        drop(paused);
+        shared.reload_quota(&db);
         self.suspect = false;
         self.cache = None;
         self.migrated.clear();
@@ -1056,12 +1194,13 @@ impl Writer {
     fn save(&mut self, db: &Db) -> Result<(), DbError> {
         let mut fresh: Vec<Arc<Plugins>> = self.plugins.iter().cloned().collect();
         fresh.extend(self.batch.iter().map(|p| p.plugins.clone()));
+        fresh.extend(self.extra.lost.values().map(|(plugins, _)| plugins.clone()));
         for plugins in fresh {
             if !self.is_migrated(&plugins) {
                 self.migrated.retain(|old| old.strong_count() > 0);
                 self.migrated.push(Arc::downgrade(&plugins));
                 let errors = plugins.migrate(db);
-                self.report(errors);
+                self.shared.report_plugins(errors);
             }
         }
         if !self.careful {
@@ -1093,7 +1232,7 @@ impl Writer {
             }
             let Some(p) = self.current.take() else { continue };
             match result {
-                Ok(errors) => self.written(db, &p, errors),
+                Ok(errors) => self.written(db, std::slice::from_ref(&p), errors),
                 Err(e) if e.is_environment() => {
                     self.batch.push_front(p);
                     return Err(e);
@@ -1103,8 +1242,9 @@ impl Writer {
                     self.shared.details_lost.fetch_add(1, Relaxed);
                     self.shared.note(Said::new("error.db.one").with("detail", e.to_string()));
                     let (key, hour) = hour_of(&p);
-                    self.extra.lost.entry(key).or_default().add(&hour);
-                    self.extra.plugins = Some(p.plugins.clone());
+                    let billable = p.billable_tries().next().is_some();
+                    let cost = FoldedCost::of(p.operation, p.outcome, billable, &hour.usage);
+                    fold_hour(&mut self.extra.lost, &p.plugins, key, &hour, cost);
                 }
             }
         }
@@ -1118,11 +1258,9 @@ impl Writer {
         let (extra, cache, keep) = (&self.extra, &mut self.cache, self.headers.enabled);
         match db.transaction(|tx| save(tx, records, extra, cache, keep)) {
             Ok(errors) => {
-                self.report(errors);
+                let written = self.batch.drain(..n).collect::<Vec<_>>();
                 self.extra = Extra::default();
-                for p in self.batch.drain(..n).collect::<Vec<_>>() {
-                    self.written(db, &p, Vec::new());
-                }
+                self.written(db, &written, errors);
                 Ok(())
             }
             Err(e) => {
@@ -1133,23 +1271,27 @@ impl Writer {
     }
 
     /// 提交之后才叫它：花费和请求在同一个事务里写，这时已经查得到。
-    fn written(&self, db: &Db, p: &Parsed, errors: Vec<PluginError>) {
-        self.report(errors);
-        if self.shared.live.receiver_count() > 0 {
-            let cost = cost::of(db, p.id).unwrap_or_else(|e| {
-                self.shared.note(Said::new("error.db.cost").with("detail", e.to_string()));
-                None
-            });
-            // 发送失败只会是最后一个订阅者刚走。
-            let _ = self.shared.live.send(Some(Arc::new(summary(p, cost.unwrap_or_default()))));
+    fn written(&self, db: &Db, records: &[Box<Parsed>], errors: Vec<PluginError>) {
+        let mut refreshed = HashSet::new();
+        for p in records {
+            if refreshed.insert(p.account_id) {
+                self.shared.refresh_quota(db, p.account_id);
+            }
         }
-    }
-
-    pub(super) fn report(&self, errors: Vec<PluginError>) {
-        for e in errors {
-            self.shared.plugin_errors.fetch_add(1, Relaxed);
-            let why = crate::plugins::said(&e.plugin, &e.reason);
-            self.shared.note(Said::new("error.db.plugin").with("plugin", e.plugin).with("why", why));
+        self.shared.report_plugins(errors);
+        if self.shared.live.receiver_count() == 0 {
+            return;
+        }
+        let ids = records.iter().map(|p| p.id as i64).collect::<Vec<_>>();
+        let page = super::query::by_ids(db, &ids).unwrap_or_else(|e| {
+            self.shared.note(Said::new("error.db.cost").with("detail", e.to_string()));
+            records.iter().map(|p| summary(p, Cost::default())).collect()
+        });
+        for row in page {
+            // 发送失败只会是最后一个订阅者刚走。
+            if self.shared.live.send(Some(Arc::new(row))).is_err() {
+                break;
+            }
         }
     }
 
@@ -1223,11 +1365,15 @@ impl Writer {
 
     fn leave(&mut self) {
         let queue = lock(&self.shared.queue);
-        let folded = |hours: &Hours| hours.values().map(|h| h.n).sum::<u64>();
+        let folded = |hours: &LostHours| hours.values().flat_map(|(_, buckets)| buckets.values()).map(|h| h.n).sum::<u64>();
         let left = (self.batch.len() + queue.items.len()) as u64 + folded(&self.extra.lost) + folded(&queue.lost);
         let file = self.shared.dir.join(UNSAVED);
-        // 改不掉也不用报：文件里还是 `RUNNING`，下次启动会说出来。
-        let _ = if left > 0 { fs::write(file, left.to_string()) } else { fs::remove_file(file) };
+        let result = if left > 0 { fs::write(&file, left.to_string()) } else { fs::remove_file(&file) };
+        if let Err(e) = result
+            && (left > 0 || e.kind() != ErrorKind::NotFound)
+        {
+            self.shared.note(Said::new("error.db.write").with("path", file.display().to_string()).with("detail", e.to_string()));
+        }
     }
 }
 
@@ -1239,8 +1385,6 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 
 /// 别的版本建的库和损坏的库都改名留存，不覆盖。
 fn set_aside(shared: &Shared, damaged: bool) -> Result<(), DbError> {
-    // 读连接占着文件就改不了名。
-    shared.readers.iter().for_each(|reader| *lock(reader) = None);
     let failed = |e: std::io::Error| DbError::new(14, Said::new("error.db.rename").with("detail", e.to_string()));
     let kept = shared.dir.join(format!("telemetry.{}.bad", now_ms()));
     let size = fs::metadata(&shared.path).map_err(failed)?.len();

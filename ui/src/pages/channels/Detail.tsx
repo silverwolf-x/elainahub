@@ -3,11 +3,13 @@ import { computed, List, signal, View, windowSize } from "nsh";
 import { type Channel, firstOf, paceOf, rateOf } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { FAILURES, toRequests } from "../../shell/routes";
+import { HOUR, midnight } from "../../span";
 import * as T from "../../text";
-import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone, widthOf } from "../../ui";
+import { Button, Card, Dialog, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone, widthOf } from "../../ui";
+import { CostBreakdown } from "../requests/Cost";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
-import { channelFaces, Fleet, gaugeOf, Level, PrintLine, printOf, pursesOf, sharingSite, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
+import { channelFaces, Fleet, PrintLine, printOf, pursesOf, sharingSite, SIGN, usable, Windows } from "./cells";
 import { FacesDialog } from "./Faces";
 import { redetect, redetectable } from "./List";
 import { Setup } from "./Setup";
@@ -31,17 +33,12 @@ function numbers(channel: Channel): StatItem[] {
   const see = (hint: string, sort = "") => (now?.requests ? { hint, press: () => toRequests({ ...mine, sort }) } : {});
   return [
     { key: "count", ...see(t("common.see_today")), label: t("channels.requests_today"), icon: "requests", value: T.count(now?.requests ?? 0), note: now?.requests ? <If when={now.errors}><Jump label={t("board.see_failed")} query={{ ...mine, ...FAILURES }}><Mini icon="bad" tone="red" text={T.count(now.errors)} tip={t("board.see_failed")} /></Jump></If> : undefined },
-    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
-      note: now?.requests ? <If when={now.unpriced}><Jump label={t("common.see_unpriced")} query={{ ...mine, unpriced: "1" }}><Mini icon="warn" tone="yellow" text={T.count(now.unpriced)} tip={t("common.see_unpriced")} /></Jump></If> : undefined },
+    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("channels.cost_today"), icon: "cost", tip: t("common.cost_note"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
+      note: now ? <CostBreakdown counts={now.cost_counts} listed={now.cost_listed} onPick={(state) =>
+        toRequests({ ...mine, since: String(Math.floor(midnight() / HOUR) * HOUR), cost_state: state })} /> : undefined },
     { key: "rate", ...see(t("common.see_today")), label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },
     { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.ttft"), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: now?.requests ? <If when={pace != null}><Mini icon="speed" tone={T.level.speed(pace!)} text={T.speed(pace!)} tip={t("channels.speed")} /></If> : undefined },
     { key: "ok", label: t("channels.usable_accounts"), icon: "account", value: String(good), unit: `/${channel.accounts.length}`, tone: good ? undefined : "red", note: channel.accounts.length ? <View class="flex-1"><Fleet accounts={channel.accounts} /></View> : undefined },
-    ...windowsOf(channel.accounts).slice(0, 3).flatMap((label): StatItem[] => {
-      const one = gaugeOf(channel.accounts, label);
-      if (!one) return [];
-      const tone = windowTone(one.used);
-      return [{ key: label, label: windowName(label), icon: "quota", value: (one.used / 10).toFixed(0), unit: "%", tone, tip: one.tip, note: <><View class="flex-1"><Level value={one.used / 1000} tone={tone} /></View><If when={one.reset > Date.now()}><Mini icon="refresh" text={T.brief(one.reset - Date.now())} tip={t("channels.resets", { when: T.until(one.reset) })} /></If></> }];
-    }),
     ...pursesOf(sharingSite(channel.id) === undefined ? channel.accounts : []).slice(0, 2).map((one): StatItem => {
       const checked = Math.max(0, ...channel.accounts.map((account) => account.balance?.checked_ms ?? 0));
       return { key: one.currency, label: t("common.balance"), icon: "balance", sign: SIGN[one.currency] ?? `${one.currency} `, value: T.cash(one.left), tone: one.low ? "yellow" : undefined, note: checked ? <Mini icon="time" text={T.brief(Date.now() - checked)} tip={t("channels.checked_at", { ago: T.ago(checked) })} /> : undefined };
@@ -162,12 +159,43 @@ function Chip(props: { channel: Channel; tag: Tag; onDrop: (name: string) => voi
   );
 }
 
+const QUOTA_PREVIEW = 4;
+
+function QuotaComparison(props: { channel: Channel }) {
+  const open = signal(false);
+  const accounts = computed(() => props.channel.accounts.filter((one) => one.windows.length));
+  const columns = () => Math.min(accounts().length, narrow() ? 2 : windowSize().width < 1180 ? 3 : QUOTA_PREVIEW);
+  const title = () => t("channels.quota_used");
+  return (
+    <If when={accounts().length}>
+      <Card title={title()} icon="quota" actions={<If when={accounts().length > QUOTA_PREVIEW}><Button size="sm" text={t("channels.quota_all", { n: accounts().length })} onPress={() => open.set(true)} /></If>}>
+        <View class="flex-row flex-wrap gap-y-2">
+          <Each of={accounts().slice(0, QUOTA_PREVIEW)} key={(one) => one.id}>
+            {(one) => <View class="min-w-0 gap-1.5 pr-3" style={{ width: accounts().length === 1 ? "100%" : `${100 / columns()}%` }}>
+              <Label strong text={T.accountName(one())} tip={T.accountName(one())} />
+              <Windows account={one()} stacked={accounts().length > 1} resetTime />
+            </View>}
+          </Each>
+        </View>
+      </Card>
+      <Dialog title={title()} open={open()} onClose={() => open.set(false)}>
+        <If when={open()}>
+          <Each of={accounts()} key={(one) => one.id}>
+            {(one) => <View class="gap-1"><Label strong text={T.accountName(one())} tip={T.accountName(one())} /><Windows account={one()} resetTime /></View>}
+          </Each>
+        </If>
+      </Dialog>
+    </If>
+  );
+}
+
 export function Detail(props: { channel: Channel }) {
   const items = () => numbers(props.channel);
   return (
     <>
       <Page class="pb-20">
         <Stats columns={narrow() ? 2 : windowSize().width < 1180 ? 4 : items().length} items={items()}><Facts channel={props.channel} /></Stats>
+        <QuotaComparison channel={props.channel} />
         <Accounts channel={props.channel} />
         <If when={props.channel.spend}><Spend channel={props.channel} /></If>
         <Models channel={props.channel} />

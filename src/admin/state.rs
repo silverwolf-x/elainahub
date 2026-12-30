@@ -26,7 +26,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         own_stream_timeout: channel.own_stream_timeout,
         own_first_timeout: channel.own_first_timeout,
         proxy: mask_proxy(&channel.proxy),
-        discovery: upstreams::shown(channel),
+        discovery: discover::shown(channel),
         aliases: channel.aliases.clone(),
         base_url: channel.base_url.clone(),
         preset: channel.preset.clone(),
@@ -123,11 +123,6 @@ pub(super) fn totals(app: &App) -> Value {
     })
 }
 
-/// 不认识的头存原值还是只存长度，和配置文件里的写法一样。
-fn shown(value: bool) -> &'static str {
-    if value { "value" } else { "length" }
-}
-
 pub(super) fn state(app: &App) -> Value {
     let snapshot = app.snapshot();
     let config = &snapshot.config;
@@ -151,24 +146,26 @@ pub(super) fn state(app: &App) -> Value {
         "address": app.addr.to_string(),
         "allowed_hosts": config.allowed_hosts,
         "proxy": mask_proxy(&config.proxy),
-        "replay_unknown": config.replay_unknown,
         "auto_enable_models": config.auto_enable_models,
         "sticky_minutes": config.sticky_minutes,
         "quota_percent": config.quota_percent,
         "headers": {
             "enabled": config.headers.enabled,
             "keep_days": config.headers.keep_days,
-            "unknown_response": shown(config.headers.show_unknown_response),
-            "unknown_request": shown(config.headers.show_unknown_request),
-            "record": config.headers.record,
         },
         "retry_empty": config.retry_empty,
         "max_body_mb": config.max_body_mb,
         "max_total_body_mb": config.max_total_body_mb,
         "wait_timeout": config.wait_timeout,
         "max_tries": config.max_tries,
+        "max_same_channel_retries": config.max_same_channel_retries,
+        "retry_delay_ms": config.retry_delay_ms,
         "stream_timeout": config.stream_timeout,
         "first_timeout": config.first_timeout,
+        "stream_header_after": config.stream_header_after,
+        "stream_keepalive": config.stream_keepalive,
+        "stream_preamble_idle": config.stream_preamble_idle,
+        "stream_progress_timeout": config.stream_progress_timeout,
         "strategy": config.strategy,
         "sticky": config.sticky,
         "close_to_tray": config.close_to_tray,

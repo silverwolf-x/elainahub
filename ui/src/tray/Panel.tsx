@@ -6,7 +6,7 @@ import { type Account, adminToken, type Banner, call, configure, firstOf, follow
 import { paced } from "../pace";
 import { cacheOf, sumOf, type Sum } from "../pages/board/data";
 import { quotas } from "../pages/board/Quota";
-import { balances, brandsOf, Level, Money, SIGN, troubled, windowName, windowTone } from "../pages/channels/cells";
+import { balances, brandsOf, Money, SIGN, troubled, Windows } from "../pages/channels/cells";
 import { channels, follow, phase } from "../pages/channels/state";
 import { followPlugins } from "../pages/plugins/data";
 import { errorText, RESULT } from "../pages/requests/cells";
@@ -120,25 +120,16 @@ function Quota() {
   const cooling = computed(() => channels().filter((one) => one.enabled).flatMap((one) => one.accounts).filter((one): one is Account & { status: { until_ms: number } } => one.enabled && one.status.state === "cooling"));
   return (
     <If when={quotas().length || cooling().length}>
-      <Part icon="quota" title={t("common.quota")} rest={quotas().length - 3} page="board">
+      <Part icon="quota" title={t("channels.quota_used")} rest={quotas().length - 3} page="board">
         <Each of={quotas().slice(0, 3)} key={(one) => one.id}>
           {(one) => (
             <Line tall label={one().channel.name} page={channelAt(one().id)}>
               <View class="flex-row items-center gap-2"><Brands names={brandsOf(one().channel)} /><Label grow text={one().channel.name} /><If when={one().channel.accounts.length > 1}><Mini icon="account" text={String(one().channel.accounts.length)} tip={t("channels.accounts_n", { n: one().channel.accounts.length })} /></If></View>
-              <View class="h-4 flex-row items-center gap-3 pl-6.5">
-                <Each of={one().windows.slice(0, 3)} key={(window) => window.label}>
-                  {(window) => {
-                    const tone = () => windowTone(window().now.used);
-                    return (
-                      <View tooltip={tip(window().now.tip)} class="flex-row items-center gap-1">
-                        <Label size="xs" tone={tone() === "default" ? "muted" : tone()} text={windowName(window().label)} />
-                        <View class="w-5"><Level value={window().now.used / 1000} tone={tone()} /></View>
-                        <Label size="xs" tone={tone() === "default" ? "muted" : tone()} text={T.percent(window().now.used / 1000)} />
-                        <If when={window().now.reset > Date.now() && (one().windows.length < 3 || tone() !== "default")}><Mini icon="refresh" text={T.brief(window().now.reset - Date.now())} tip={t("channels.resets", { when: T.until(window().now.reset) })} /></If>
-                      </View>
-                    );
-                  }}
+              <View class="gap-0.5 pl-6.5">
+                <Each of={one().accounts.slice(0, 2)} key={(account) => account.id}>
+                  {(account) => <View><Label size="xs" tone="muted" text={T.accountName(account())} /><Windows account={account()} /></View>}
                 </Each>
+                <If when={one().accounts.length > 2}><Label size="xs" tone="muted" text={`+${one().accounts.length - 2}`} /></If>
               </View>
             </Line>
           )}

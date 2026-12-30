@@ -79,8 +79,8 @@ export function DataTable<T extends { id: string | number }>(props: {
   rowHeight?: number;
   /** 离顶上多远。 */
   onOffset?: (offset: number) => void;
-  /** 换一个就滚到离顶上 y 的地方，0 是最上面。 */
-  jump?: { y: number };
+  /** 换一个就等行排好后恢复位置。 */
+  jump?: { to: () => number; done: () => void };
   /** 现在按哪列排。行由外面排时给 onSort，点表头就问它；不给 onSort 就在这里排，sort 是一开始的。 */
   sort: Sort;
   onSort?: (sort: Sort | null) => void;
@@ -90,10 +90,14 @@ export function DataTable<T extends { id: string | number }>(props: {
   let table: DataTableRef | undefined;
   let list: ListRef | undefined;
   effect(() => {
-    const y = props.jump?.y ?? 0;
-    const go = () => { table?.scrollToOffset({ x: 0, y }, false); list?.scrollTo({ y, animated: false }); };
-    if (!y) return go();
-    const later = setTimeout(go); // 等新的行排好，不然滚不到那么远
+    const jump = props.jump;
+    if (!jump) return;
+    const later = setTimeout(() => {
+      const y = jump.to();
+      table?.scrollToOffset({ x: 0, y }, false);
+      list?.scrollTo({ y, animated: false });
+      jump.done();
+    });
     cleanup(() => clearTimeout(later));
   });
   const own = signal<Sort | null>(null);

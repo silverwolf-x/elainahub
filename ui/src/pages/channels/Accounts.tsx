@@ -6,7 +6,7 @@ import * as T from "../../text";
 import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, pageWidth, Pill, SearchField, Select, Switch, toast } from "../../ui";
 import { accountMenu, canRefresh, noLimits, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
-import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
+import { AccountGuard, kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
 import { busy, load, prints, removeAccounts, run, save, today } from "./state";
 import { counted } from "./submit";
 import { keyOf, test, testAll, testing } from "./test";
@@ -43,7 +43,7 @@ function Name(props: { account: Account; channel: Channel }) {
   const under = () => props.account.note || (props.account.email === name() ? "" : props.account.email);
   return (
     <View class={`w-full min-w-0 ${props.account.enabled ? "" : "opacity-50"}`}>
-      <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><PrintIcon print={prints().get(props.account.id)} run={keyOf(props.channel.id, props.account.id)} /></View>
+      <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><PrintIcon print={prints().get(props.account.id)} run={keyOf(props.channel.id, props.account.id)} /><AccountGuard account={props.account} /></View>
       <If when={under()}>{(text) => <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={text()} tip={text()} /></View>}</If>
     </View>
   );
@@ -72,7 +72,7 @@ const Load = (props: { account: Account }) => {
   );
 };
 /** 查限额的账号写各个窗口，没有窗口就写原因，悬停看全文；其余写余额；站点共用的余额不在账号上写。 */
-const Usage = (props: { channel: Channel; account: Account; most?: number }) => (
+const Usage = (props: { channel: Channel; account: Account }) => (
   <If when={props.account.windows.length} else={
     <View class="w-full min-w-0 items-start">
       <If when={props.account.plan_quota} else={<If when={sharingSite(props.channel.id) === undefined}><View class="h-5 justify-center"><Left accounts={[props.account]} /></View></If>}>
@@ -80,7 +80,7 @@ const Usage = (props: { channel: Channel; account: Account; most?: number }) => 
       </If>
       <If when={props.account.balance?.rate != null && props.account.balance!.rate !== 1}><View class="h-5 justify-center"><Mini icon="ratio" text={`×${props.account.balance!.rate}`} tip={t("channels.multiplier")} /></View></If>
     </View>
-  }><Windows account={props.account} most={props.most} /></If>
+  }><Windows account={props.account} narrow /></If>
 );
 /** 现在最该做的那件事，然后是更多。 */
 function Actions(props: { channel: Channel; account: Account }) {
@@ -129,7 +129,7 @@ export function Accounts(props: { channel: Channel }) {
     { key: "load", get title() { return t("channels.concurrency_short"); }, get note() { return t("channels.concurrency_note"); }, width: 64, whole: true, asc: false, sort: (one) => one.inflight, cell: (row) => <Load account={row()} /> },
     { key: "state", get title() { return t("common.status"); }, get width() { return T.wide(108, 128); }, whole: true, asc: false, sort: (one) => STATES.findIndex((state) => state.value === kindOf(one)), cell: (row) => <State account={row()} /> },
     { key: "on", get title() { return t("common.enable"); }, width: 50, share: 0, whole: true, cell: (row) => <Enable channel={props.channel} account={row()} /> },
-    { key: "usage", get title() { return t("common.quota"); }, get note() { return t("channels.quota_note"); }, get width() { return T.wide(174, 164); }, whole: true, asc: false, sort: (one) => Math.max(0, ...one.windows.map((window) => window.used_permille)) || null, cell: (row) => <Usage channel={props.channel} account={row()} /> },
+    { key: "usage", get title() { return t("channels.quota_used"); }, get note() { return t("channels.quota_note"); }, get width() { return T.wide(174, 164); }, whole: true, asc: false, sort: (one) => Math.max(0, ...one.windows.map((window) => window.used_permille)) || null, cell: (row) => <Usage channel={props.channel} account={row()} /> },
     { key: "priority", get title() { return t("common.priority"); }, get note() { return t("channels.priority_help"); }, width: 84, share: 0, whole: true, sort: (one) => one.priority,
       cell: (row) => (
         <View class="-ml-1.5 flex-row items-center">
@@ -149,16 +149,19 @@ export function Accounts(props: { channel: Channel }) {
   /** 默认的列放不下就画卡片，不然开关和操作会被切掉。用户自己多开的列不算，那时横着滚。 */
   const cards = computed(() => usable().reduce((sum, one) => sum + (one.hidden ? 0 : one.width), 2) > pageWidth());
   const card = (row: () => Account) => (
-    <View class="h-40.5 gap-1.5">
+    <View class="min-h-40.5 gap-1.5">
       <View class="h-10 flex-row items-center gap-3"><Pick account={row()} /><View class="min-w-0 flex-1"><Name account={row()} channel={props.channel} /></View><Actions channel={props.channel} account={row()} /><Enable channel={props.channel} account={row()} /></View>
       <View class="h-5 flex-row items-center gap-2 pl-7"><Label text={T.KIND[row().kind]} /><If when={row().plan}><Plan account={row()} /></If></View>
       <View class="h-10 flex-row gap-4 pl-7"><View class="min-w-0 flex-1"><State account={row()} /></View><Load account={row()} /><Today usd={spent(row())?.cost_usd} n={spent(row())?.requests} query={{ account: String(row().id) }} /></View>
-      <View class="pl-7"><Usage channel={props.channel} account={row()} most={2} /></View>
+      <View class="pl-7"><Usage channel={props.channel} account={row()} /></View>
     </View>
   );
-  /** 有第三个窗口时行要高一点。 */
-  const tall = () => (list().some((one) => one.windows.length > 2) ? 66 : 52);
-  const height = () => (cards() ? CARD * Math.min(MANY, Math.max(1, shown().length)) : 36 + tall() * Math.min(MANY, Math.max(1, shown().length)));
+  const countWindows = computed(() => list().reduce((high, one) => Math.max(high, one.windows.length + one.windows.filter((w) => w.total_usd != null).length), 0));
+  const tall = () => Math.max(52, 12 + 18 * countWindows());
+  const height = () => {
+    const visible = Math.min(MANY, Math.max(1, shown().length));
+    return cards() ? (CARD + Math.max(0, countWindows() - 2) * 18) * visible : 36 + tall() * visible;
+  };
   return (
     <Card flush title={t("channels.accounts_title", { n: list().length })} icon="account" actions={
       <>

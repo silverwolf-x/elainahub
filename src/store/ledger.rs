@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use elaina_plugin::{agent, class, outcome};
+use elaina_plugin::{agent, class, outcome, uncertain};
 use http_body_util::BodyExt;
 use hyper::header::CONTENT_TYPE;
 use hyper::{HeaderMap, Request};
@@ -91,17 +91,22 @@ impl<'a> Payer<'a> {
             transport: Transport::Http,
             model_sent: model,
             status: 0,
+            started_ms: record.time_ms,
             duration_ms: 0,
             ttft_ms: None,
+            timing: Default::default(),
             rule: 0,
+            error: None,
             official,
             why: "attempt.own",
             body_bytes: body.len() as u64,
             req_headers: headers.clone(),
+            head_send: crate::types::HeaderSend::Unknown,
+            ws_head: None,
             res_headers: HeaderMap::new(),
             events: Vec::new(),
+            interaction: None,
             partial: false,
-            turnstate_removed: false,
             losses: Vec::new(),
             upstream_ws: false,
             ws_conn: 0,
@@ -221,7 +226,11 @@ fn note(log: &mut Log, got: &Got, stream: Option<&Tap>) {
         },
         None => None,
     };
-    let rule = error.map_or(0, |body| log.rejection(body).rule);
+    let rule = if got.status == 0 && !got.unreachable && got.error.is_some() {
+        uncertain::TIMEOUT
+    } else {
+        error.map_or(0, |body| log.rejection(body).rule)
+    };
     let record = log.record();
     record.status = got.status;
     record.outcome = if !ok || error.is_some() && first.is_none() {
@@ -239,6 +248,7 @@ fn note(log: &mut Log, got: &Got, stream: Option<&Tap>) {
     }
     let this = log.this();
     this.status = got.status;
+    this.error.clone_from(&got.error);
     this.duration_ms = took;
     this.rule = rule;
     this.ttft_ms = first;

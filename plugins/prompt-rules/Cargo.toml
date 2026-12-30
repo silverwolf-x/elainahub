@@ -1,9 +1,9 @@
 [package]
-name = "turnstate"
+name = "prompt-rules"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../LICENSE"
-description = "换账号时清掉上一家的会话状态"
+description = "提示词规则"
 
 [lib]
 doctest = false
@@ -15,3 +15,6 @@ dll = []
 
 [dependencies]
 elaina-plugin = { path = "../../sdk" }
+regex-lite = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }

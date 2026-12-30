@@ -178,7 +178,7 @@ function ModelRow(props: { name: string }) {
 }
 
 const priceName = (field: string) => { const key = KEYS.find((one) => one[0] === field); return key ? t(key[1]) : field; };
-const moves = (one: Held) => one.changes.map((c) => `${c.over ? `${t("models.long")} ` : ""}${c.week ? `${t("models.peak")} ` : ""}${priceName(c.field)} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model");
+const moves = (one: Held) => one.changes.map((c) => `${c.over ? `${t("models.long")} ` : ""}${c.week ? `${t("models.time_pricing")} ` : ""}${priceName(c.field)} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model");
 /** 新价差得太多，先不用，等人确认。 */
 function HeldRow(props: { name: string }) {
   const one = () => heldByName().get(props.name);

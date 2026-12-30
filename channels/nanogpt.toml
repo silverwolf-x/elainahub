@@ -1,0 +1,9 @@
+# https://docs.nano-gpt.com/api-reference/endpoint/chat-completion
+id = "nanogpt"
+name = "NanoGPT"
+base_url = "https://nano-gpt.com/api"
+hosts = ["nano-gpt.com"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://nano-gpt.com/api/v1"
