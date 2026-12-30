@@ -19,6 +19,8 @@ converts = [
 ]
 
 [text]
+aisdk_field = { zh = "AI SDK 请求中的 %{field} 无效或无法转换", en = "The AI SDK request has an invalid or unsupported %{field} field" }
+aisdk_disabled = { zh = "AI SDK 流转换已关闭", en = "AI SDK stream conversion is disabled" }
 losses_bad = { zh = "丢失字段列表解析失败：%{detail}", en = "Cannot read the list of losses: %{detail}" }
 search_limits = { zh = "该渠道的协议无法保留所需的联网搜索工具、选择或限制", en = "This channel's protocol cannot preserve the requested web search tool, choice, or limits" }
 search_version = { zh = "无法转换联网搜索工具版本 %{kind}，请使用原生渠道", en = "Cannot convert web search tool version %{kind}. Use a native route" }
@@ -107,6 +109,12 @@ commit = "718e0ef1efcce6eeec84948c45bd72705d3bf3a0"
 path = "crates/switchyard-translation/src/codecs/responses/mod.rs:85-103"
 license = "Apache-2.0"
 how = { zh = "重写：Claude 签名与原文一并封装", en = "Rewritten: Claude signatures are wrapped together with the original text" }
+
+[[setting]]
+key = "ai_sdk"
+type = "bool"
+default = true
+label = { zh = "接受 AI SDK UI 消息并返回 v1 消息流", en = "Accept AI SDK UI messages and return a v1 message stream" }
 
 [[setting]]
 key = "signature"

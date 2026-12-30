@@ -25,6 +25,28 @@
 - 转换只管生成回复的请求。数 Token、图片生成、语音、向量等接口不转换。
 - 客户端要整段回复、上游只给流时，网关收齐后拼成一份。
 
+### 单次请求接口
+
+这些接口沿用鉴权、模型选路、账号名额和费用记录。它们使用 Chat 渠道的 API 密钥和对应的原生端点。只有登录账号时按无兼容候选处理。
+
+| 接口 | 转发约定 | 状态 |
+|---|---|---|
+| `/v1/completions` | 保留 `prompt`、`suffix`、流事件和用量。流的内容从 `choices[].text` 识别 | 源码核对 |
+| `/v1/moderations` | 保留输入和输出数组顺序。缺省模型为 `omni-moderation-latest`。不计 Token 费用 | 源码核对 |
+| `/v1/rerank`、`/jina/v1/rerank` | 共用选路，保留文档和结果下标 | 源码核对 |
+| `/ai-sdk`、`/v1/ai-sdk` | 转换插件将 UI 消息发给 Chat API 密钥渠道，并返回 [AI SDK UI Message Stream v1](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)。请求体须提供 `model`。启用丢失记录时，记录转换省略的 `source-url`、`source-document`、`data-*` 部件。收到有效的 Chat `[DONE]`，或正常读完且已收到停止原因，都可以收尾。提前断流及错误只返回 `error` 事件。上游错误原因经凭据遮罩后放入 `errorText`，缺少原因时使用固定文案。`strict` 和 logprobs 的完整回复校验用于四协议转换 | 源码核对 |
+| `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code`。成功按次计费，失败免费。单价取费用插件的 `alpha_search_prices`，缺价记未定价 | 源码核对 |
+| `/v1/decisions` | 要求 `input` 和非空 `questions` 数组，拒绝 `stream: true` | 源码核对 |
+| `/v1/systemone`、`/typesafe/v1/systemone` | JSON 请求使用 `state` 和非空 `questions` 对象。可在请求体或 URL 查询参数中指定模型，两处同时指定时须一致。保留答案的键 | 源码核对 |
+| `/v1/audio/speech` | 按块读写音频，保留内容类型。SSE 识别 `speech.audio.done` | 源码核对 |
+| `/v1/images/edits` | 保留图片和蒙版的原始字节，识别 `image_edit.completed`。带 `previous_request_id` 的续接拒绝 | 源码核对 |
+| `/v1/audio/transcriptions`、`/v1/audio/translations` | 按内容类型返回 JSON、纯文本、字幕或原生 SSE。转写 SSE 识别 `transcript.text.done` | 源码核对 |
+
+multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB 文件块读写临时文件，收完正文并检查单一 `model` 后才发给上游。临时磁盘空间为 O(上传字节)，容量限制沿用 `max_body_mb` 和 `max_total_body_mb`。本地文件读写失败返回 HTTP 507。
+
+原生 JSON 接口和 AI SDK 共用 Codex 正文元数据过滤。multipart 请求应用同一套出站头过滤，正文继续按块读取。
+`Api::of` 识别的请求级接口跳过引用扫描、解析和登记。唯一引用归属与普通选路共用原生接口和厂商的候选过滤条件。
+
 ## 2. 请求怎么转
 
 | 功能 | 我们怎么做 | 状态 | 依据 |

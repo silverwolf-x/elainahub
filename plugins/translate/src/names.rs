@@ -15,6 +15,7 @@ pub struct Name {
 }
 
 /// 键是发给上游的名字。
+#[derive(Default)]
 pub struct Names(HashMap<String, Name>);
 
 impl Names {
