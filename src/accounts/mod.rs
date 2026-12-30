@@ -270,8 +270,13 @@ pub struct Gate {
 }
 
 impl Gate {
-    pub(crate) fn blocked(&self, job: &Job<'_>, now_ms: i64) -> Option<Block> {
-        self.cooling.check(Key { login: 0, model: job.model, op: job.op }, now_ms)
+    /// `alone` 是没有别家可用，推算的冷却只等到下一次试探。
+    pub(crate) fn blocked(&self, job: &Job<'_>, now_ms: i64, alone: bool) -> Option<Block> {
+        self.cooling.check(Key { login: 0, model: job.model, op: job.op }, now_ms, alone)
+    }
+
+    pub(crate) fn enter(&self, job: &Job<'_>, now_ms: i64) -> bool {
+        self.cooling.enter(Key { login: 0, model: job.model, op: job.op }, now_ms)
     }
 }
 
@@ -522,7 +527,7 @@ impl Account {
         if expires != 0 && expires <= now_ms && retry > now_ms {
             return Some(Unfit::Token(retry));
         }
-        self.cooling.check(self.key(job, Scope::AccountModel), now_ms).map(Unfit::Cooling)
+        self.cooling.check(self.key(job, Scope::AccountModel), now_ms, false).map(Unfit::Cooling)
     }
 
     pub(crate) fn accepts_reference(&self, now_ms: i64) -> bool {
@@ -585,7 +590,7 @@ impl Account {
         let config = self.config();
         let trouble = self.trouble();
         let job = Job { model: "", op: ANY_OP, login: 0 };
-        let whole = self.cooling.check(self.key(&job, Scope::Account), now_ms).map(|b| AccountStatus::Cooling {
+        let whole = self.cooling.check(self.key(&job, Scope::Account), now_ms, false).map(|b| AccountStatus::Cooling {
             until_ms: b.until_ms,
             rule: b.rule,
             reason: if b.rule == 31 { self.refused_reason() } else { rules::describe(b.rule) },
@@ -1422,7 +1427,9 @@ impl Pool {
     pub fn succeed(&self, a: &Account, gate: &Gate, job: &Job<'_>, headers: &HeaderMap) {
         self.observe(a, headers);
         let now_ms = now_ms();
-        gate.cooling.succeed(Key { login: 0, model: job.model, op: job.op }, now_ms);
+        if gate.cooling.succeed(Key { login: 0, model: job.model, op: job.op }, now_ms) {
+            self.0.queues.recovered();
+        }
         let mut s = a.state();
         a.cooling.succeed(a.key(job, Scope::AccountModel), now_ms);
         s.authenticated(now_ms);
@@ -1491,6 +1498,7 @@ impl Pool {
         for gate in lock(&self.0.gates).get(&account.channel).into_iter().flatten() {
             gate.cooling.reset(|key| self.0.save_cooldown(Owner::Gate(gate), key, 0, 0));
         }
+        self.0.queues.recovered();
         self.0.wake.notify_one();
     }
 

@@ -222,6 +222,7 @@ impl Core {
         drop(live);
         a.expires_ms.store(expires_ms, Relaxed);
         a.retry_ms.store(0, Relaxed);
+        self.queues.recovered();
         {
             let mut state = a.state();
             let token = &mut state.token;

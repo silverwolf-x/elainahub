@@ -149,11 +149,13 @@ pub static RULES: &[Rule] = rules! {
         f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
     50 Route        Retry       cool(10, 300, 3), |f| {
-        matches!(f.seen.status, 503 | 529) || f.seen.status >= 500 && f.says(&["overloaded", "at capacity"])
+        // Cloudflare 的 5xx 网页会猜“源站可能 overloaded”，那不是上游说的。
+        matches!(f.seen.status, 503 | 529)
+            || f.seen.status >= 500 && !page(f.seen.body) && f.says(&["overloaded", "at capacity"])
     };
     REQUEST_TIMEOUT None Retry  None, |f| f.seen.status == 408;
     42 None         Stop        None, |f| (400..500).contains(&f.seen.status);
-    51 Route        Route       cool(10, 300, 3), |f| f.seen.status >= 500;
+    51 Route        Retry       cool(10, 300, 3), |f| f.seen.status >= 500;
     99 None         Route       None, |_| true;
 };
 
@@ -211,6 +213,29 @@ fn strings<'a>(json: &'a Value, at: &'a [&'a str]) -> impl Iterator<Item = &'a s
 /// 上游错误正文里给人看的那句话，不论哪种协议。
 pub fn message(body: &[u8]) -> Option<String> {
     parse(body).and_then(|json| strings(&json, &MESSAGES).next().map(str::to_owned))
+}
+
+/// 上游该回接口的错误，却回了一张网页。
+pub(crate) fn page(body: &[u8]) -> bool {
+    let body = body.trim_ascii_start();
+    let starts = |tag: &[u8]| body.get(..tag.len()).is_some_and(|head| head.eq_ignore_ascii_case(tag));
+    starts(b"<!doctype html") || starts(b"<html")
+}
+
+/// 上游或它前面的网关明说现在服务不了，隔一会儿再发一般不会重复收费。
+pub(crate) fn unavailable(rule: u8, status: u16) -> bool {
+    rule == 50 || matches!(status, 502 | 503 | 520..=523 | 529)
+}
+
+/// 上游回的不是能读的错误时，按状态码替它说一句。
+pub(crate) fn unsaid(status: u16, body: &[u8]) -> Said {
+    let key = match status {
+        _ if !page(body) => "attempt.status",
+        504 | 524 => "attempt.page_timeout",
+        502 | 520..=523 | 525 | 526 => "attempt.page_down",
+        _ => "attempt.page",
+    };
+    Said::new(key).with("status", status)
 }
 
 /// 在任意深度找一个键。
@@ -384,7 +409,14 @@ impl<'a> Facts<'a> {
         // 负数和写错的当作没有。
         let plain = || match self.header("retry-after")?.parse::<u64>() {
             Ok(secs) => self.after((secs as f64).max(1.0)),
-            Err(_) => self.future(date_ms(self.header("retry-after")?)?),
+            Err(_) => {
+                let text = self.header("retry-after")?;
+                let at = date_ms(text);
+                if at.is_none() {
+                    log::warn!("上游的 Retry-After 读不懂，按推算的时间冷却：{text}");
+                }
+                self.future(at?)
+            }
         };
         let millis = || self.after(f64::from(self.header("retry-after-ms")?.parse::<u32>().ok()?) / 1000.0);
         let delay = || self.after(duration(find(self.json.as_ref()?, "retryDelay")?.as_str()?)?);
@@ -515,14 +547,11 @@ pub fn classify(seen: &Seen<'_>) -> Decision {
             Some((until, false)) => (Scope::Account, Some(until)),
             None => (rule.scope, None),
         },
-        22 | 50 => (rule.scope, facts.retry_after()),
+        // 5xx 的 `Retry-After` 不算：它多半是 Cloudflare 的错误页自带的固定值，不是上游说的限流。
+        22 => (rule.scope, facts.retry_after()),
         _ => (rule.scope, None),
     };
-    let next = if (500..=504).contains(&seen.status) && matches!(rule.id, 32 | 51) {
-        Next::Retry
-    } else {
-        rule.next
-    };
+    let next = if rule.id == 32 && seen.status == 503 { Next::Retry } else { rule.next };
     Decision { rule: rule.id, scope, next, until_ms }
 }
 

@@ -331,11 +331,20 @@ impl Log {
     /// 上游给出了可用的响应。
     pub(crate) fn succeed(&mut self, headers: &HeaderMap) {
         let Some(live) = &self.live else { return };
-        let Some(record) = self.record.as_deref() else { return };
-        let Some(this) = record.tries.last() else { return };
-        let pick = &live.pick;
-        let job = Job { model: &this.model_sent, op: op_of(&record.req, pick.protocol), login: record.req.login };
-        self.app.pool.succeed(&pick.account, &pick.gate, &job, headers);
+        let Some(job) = self.job(&live.pick) else { return };
+        self.app.pool.succeed(&live.pick.account, &live.pick.gate, &job, headers);
+    }
+
+    /// 最近一次尝试在账号和地址上算哪一格。
+    fn job(&self, pick: &Pick) -> Option<Job<'_>> {
+        let record = self.record.as_deref()?;
+        let this = record.tries.last()?;
+        Some(Job { model: &this.model_sent, op: op_of(&record.req, pick.protocol), login: record.req.login })
+    }
+
+    /// 能不能马上再发给它。地址正被别的请求试探时不能。
+    pub(crate) fn enter(&self, pick: &Pick) -> bool {
+        self.job(pick).is_none_or(|job| pick.gate.enter(&job, crate::now_ms()))
     }
 
     /// 请求自己的错和还能就地修好的，不算账号的错。
@@ -346,16 +355,17 @@ impl Log {
                 Next::Stop | Next::Retry | Next::StripOnce | Next::RefreshOnce | Next::CompactOnce
             );
         let guessed = decision.rule != 31 && decision.scope != Scope::None && decision.until_ms.is_none();
-        let enough = guessed && self.guesses >= MAX_GUESSES;
-        if harmless || enough {
+        let last = self.record.as_deref().and_then(|r| r.tries.last()).map(|t| (t.status, t.started_ms));
+        let Some((status, started_ms)) = last else { return };
+        // 连不上和明说服务不了的，错不在请求，不限次数。
+        let counted = guessed && decision.rule != 10 && !rules::unavailable(decision.rule, status);
+        if harmless || counted && self.guesses >= MAX_GUESSES {
             return;
         }
-        self.guesses += u8::from(guessed);
-        let (Some(live), Some(record)) = (&self.live, self.record.as_deref()) else { return };
-        let Some(this) = record.tries.last() else { return };
-        let pick = &live.pick;
-        let job = Job { model: &this.model_sent, op: op_of(&record.req, pick.protocol), login: record.req.login };
-        self.app.pool.punish(&pick.account, &pick.gate, &job, decision, this.started_ms);
+        self.guesses += u8::from(counted);
+        let Some(live) = &self.live else { return };
+        let Some(job) = self.job(&live.pick) else { return };
+        self.app.pool.punish(&live.pick.account, &live.pick.gate, &job, decision, started_ms);
     }
 
     /// 当前这次尝试结束，每次尝试只有第一次调用有效。返回归还的候选。

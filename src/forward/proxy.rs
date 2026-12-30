@@ -41,7 +41,7 @@ use crate::forward::upload::{SendBody, Unread, Upload, UploadReadError};
 use crate::forward::upstream::{HttpClient, explain, first_proxy, permanent_connect_error, unwritten};
 use crate::forward::{compact, ws};
 use crate::plugins::{BodyEdit, BodyStates, Opening};
-use crate::routing::route::{CLOSED, Pick, PickError, Queue, Route, Tried, bare};
+use crate::routing::route::{CLOSED, PATIENCE, Pick, PickError, Queue, Route, Tried, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
 use crate::server::{Body, coded_reply, json_reply};
@@ -52,7 +52,6 @@ use crate::{App, Snapshot, admin, now_ms};
 
 /// 大正文同步解析和转换会占用异步工作线程。沿用 256 KiB 调度门槛，实际开销还取决于节点数和转义密度。
 const BLOCKING_BODY: usize = 256 * 1024;
-const UNSENT_RETRY_WINDOW: Duration = Duration::from_secs(60);
 const MIN_RECOVERY_DELAY: Duration = Duration::from_secs(1);
 const AUTH_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
 const WORKSPACE_HEADERS: [&str; 3] = ["openai-organization", "openai-project", "x-goog-user-project"];
@@ -650,7 +649,8 @@ enum Step {
     Exclude(u32, Next),
     /// 同一个候选再来一次，以及为什么。
     Same(Pick, &'static str),
-    Retry { pick: Pick, scope: Scope, unsent: bool },
+    /// `again` 是候选用尽后等一会儿还能再轮一遍。
+    Retry { pick: Pick, scope: Scope, unsent: bool, again: bool },
     /// 不再试了，交付手上最好的结果。
     Stop,
     Deliver(Box<Answer>, u8),
@@ -821,7 +821,8 @@ impl Flow {
                         if matches!(error, PickError::LoginModel) && self.sent == 0 {
                             return reject_missing_model(self.log, &self.engine.app, &self.snapshot, true);
                         }
-                        if retry_by.is_some() && self.tried.restart() {
+                        if self.tried.restart() {
+                            retry_by = recovery_end;
                             retry_at = restart_at.take();
                             continue;
                         }
@@ -847,18 +848,22 @@ impl Flow {
                 Step::Next => self.tried.insert(slot, false),
                 Step::Exclude(slot, next) => route.exclude(slot, next, &mut self.tried, false),
                 Step::Same(pick, why) => same = Some((pick, why)),
-                Step::Retry { pick, scope, unsent } => {
+                Step::Retry { pick, scope, unsent, again } => {
                     let now = Instant::now();
-                    retry_by = unsent.then(|| *recovery_end.get_or_insert(now + UNSENT_RETRY_WINDOW));
                     let pinned = bound || self.log.compacts() == Some(CompactKind::Remote);
                     // 未发出的失败允许再轮一遍，但已经用掉的重发次数仍然计入。
                     let can_replay = unsent || replays.get(&slot).copied().unwrap_or(0) < max_retries;
+                    let left = retries < max_retries && can_replay;
+                    if left && !unsent {
+                        *replays.entry(slot).or_insert(0) += 1;
+                    }
+                    // 别的请求正在试探这个地址就不凑上去，这一次留到下一轮。
+                    let replay = left && (pinned || self.log.enter(&pick));
+                    let again = again || left && !replay;
+                    retry_by = again.then(|| *recovery_end.get_or_insert(now + PATIENCE));
                     retry_at = Some(now + retry_delay);
-                    if retries < max_retries && can_replay {
+                    if replay {
                         retries += 1;
-                        if !unsent {
-                            *replays.entry(slot).or_insert(0) += 1;
-                        }
                         same = Some((pick, REPLAY));
                     } else if pinned {
                         if !unsent {
@@ -872,8 +877,10 @@ impl Flow {
                             Scope::Route => Next::Route,
                             _ => Next::Candidate,
                         };
-                        route.exclude(slot, next, &mut self.tried, unsent);
-                        if unsent {
+                        route.exclude(slot, next, &mut self.tried, again);
+                        // 换别家时不受这个期限管，重新轮选时才算。
+                        retry_by = None;
+                        if again {
                             restart_at = Some(now + recovery_delay);
                         }
                     }
@@ -1599,7 +1606,7 @@ impl Flow {
                 .with("status", status);
                 return self.fail(seen, None, message).await;
             }
-            let message = body_error.unwrap_or_else(|| told(&mut self.log, &body, Said::new("attempt.status").with("status", status)));
+            let message = body_error.unwrap_or_else(|| told(&mut self.log, &body, rules::unsaid(status, &body)));
             return self.fail(seen, Some(answer), message).await;
         }
 
@@ -2032,6 +2039,8 @@ impl Flow {
         self.log.this().error = Some(message.clone());
         let may_have_sent = !matches!(self.log.this().head_send, HeaderSend::NotSent);
         let unsent = !may_have_sent && matches!(seen.lost, Some(Lost::Connect | Lost::Reused | Lost::UnsentTimeout));
+        // 超时的上游可能还在做，500 可能是请求本身的错，这些只按次数重试，免得重复收费。
+        let again = unsent || rules::unavailable(decision.rule, seen.status);
         // 上游嫌正文不合规矩、没开始回答，搜索也没有做过，改好正文再发不会重复收费。
         let refused = matches!(decision.rule, 41 | 46 | 47 | 48);
         if (self.no_replay && !refused || self.api.is_some()) && may_have_sent {
@@ -2107,7 +2116,7 @@ impl Flow {
         match decision.next {
             // 换新写法的已经在上面走了。
             Next::Stop | Next::CompactOnce => Step::Stop,
-            Next::Retry => Step::Retry { pick, scope: decision.scope, unsent },
+            Next::Retry => Step::Retry { pick, scope: decision.scope, unsent, again },
             Next::Candidate => Step::Next,
             Next::Route | Next::Endpoint => Step::Exclude(pick.slot, decision.next),
             Next::RefreshOnce => Step::Same(self.renewed_pick(pick), "attempt.refresh"),
@@ -2398,6 +2407,9 @@ impl Flow {
                 && let Some(after) = retry_after
             {
                 answer.head.headers.insert(RETRY_AFTER, after);
+            } else if answer.head.status.is_server_error() {
+                // Cloudflare 错误页固定写 120 秒，网关几秒后就会再试，不能让客户端照着白等。
+                answer.head.headers.remove(RETRY_AFTER);
             }
             return self.deliver(*answer, outcome::ERROR);
         }
@@ -2445,7 +2457,7 @@ impl Flow {
             } else {
                 answer.head.status
             };
-            let reason = told(&mut self.log, &answer.error, Said::new("attempt.status").with("status", status.as_u16()));
+            let reason = told(&mut self.log, &answer.error, rules::unsaid(status.as_u16(), &answer.error));
             self.log.record().error_body = answer.error;
             return reject(self.log, status, reason);
         }
@@ -2455,7 +2467,7 @@ impl Flow {
                 true => StatusCode::from_u16(rules::normalize(&answer.error)).unwrap_or(StatusCode::BAD_GATEWAY),
                 false => answer.head.status,
             };
-            let message = told(&mut self.log, &answer.error, Said::new("attempt.status").with("status", status.as_u16()));
+            let message = told(&mut self.log, &answer.error, rules::unsaid(status.as_u16(), &answer.error));
             // 客户端靠错误码决定压缩还是重试。时间和空间 O(错误正文)，上限 MAX_ERROR_BODY。
             // 不是 JSON 的正文没有错误码，原文仍记在请求记录里。
             let code = serde_json::from_slice::<serde_json::Value>(&answer.error).ok().and_then(|body| {
