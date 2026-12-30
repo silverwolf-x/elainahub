@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, watch};
 use crate::accounts::client_login::Login;
 use crate::admin::webui::Site;
 use crate::config::Role;
+use crate::forward::native;
 use crate::forward::proxy::{Call, Engine};
 use crate::forward::relay::{KEEPALIVE, Relay};
 use crate::said::Said;
@@ -176,7 +177,7 @@ fn protocol_of(path: &str) -> Option<(Protocol, &str)> {
     let rest = path.strip_prefix("/v1").filter(|r| r.starts_with('/')).unwrap_or(path);
     let under = |base: &str| rest.strip_prefix(base).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'));
     // 向量和图片没有自己的协议，走 Chat 的地址，原样转发。
-    if matches!(rest, "/chat/completions" | "/embeddings" | "/images/generations") {
+    if matches!(rest, "/chat/completions" | "/embeddings" | "/images/generations" | "/realtime") {
         Some((Protocol::Chat, rest))
     } else if under("/responses") {
         Some((Protocol::Responses, rest))
@@ -354,7 +355,9 @@ pub(crate) fn plugin_reply(plugin: crate::plugins::Reply) -> Response<Body> {
     response
 }
 
-async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Response<Body> {
+async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, alive: mpsc::Sender<()>) -> Response<Body> {
+    let live = matches!(request.uri().path(), "/v1/realtime" | "/realtime")
+        .then(|| hyper::upgrade::on(&mut request));
     let (parts, body) = request.into_parts();
     let (method, uri, mut headers) = (parts.method, parts.uri, parts.headers);
     let lists_models = method == Method::GET && matches!(uri.path(), "/v1/models" | "/models");
@@ -395,10 +398,13 @@ async fn infer(engine: &Arc<Engine>, id: u64, request: Request<Incoming>) -> Res
     if lists_models {
         return list_models(&engine.app, &snapshot, call).await;
     }
+    if let Some(upgrade) = live {
+        return native::realtime(engine, &snapshot, call, body, upgrade, alive).await;
+    }
     proxy::forward(engine, &snapshot, call, body).await
 }
 
-async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, loopback: bool) -> Response<Body> {
+async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, loopback: bool, alive: mpsc::Sender<()>) -> Response<Body> {
     let path = request.uri().path();
     if path.starts_with("/api/") {
         return admin::handle(engine.app.clone(), request, loopback).await;
@@ -413,7 +419,7 @@ async fn route(engine: &Arc<Engine>, site: &Site, request: Request<Incoming>, lo
             return page;
         }
     }
-    infer(engine, next_id(), request).await
+    infer(engine, next_id(), request, alive).await
 }
 
 pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: watch::Receiver<bool>) {
@@ -449,13 +455,15 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
         let alive = alive.clone();
         let mut stopped = stopped.clone();
         tokio::spawn(async move {
+            let serving = alive.clone();
             let service = service_fn(move |request| {
                 let engine = engine.clone();
                 let site = site.clone();
-                async move { Ok::<_, Infallible>(route(&engine, &site, request, loopback).await) }
+                let alive = serving.clone();
+                async move { Ok::<_, Infallible>(route(&engine, &site, request, loopback, alive).await) }
             });
             // 不给 hyper 定时器：它会在空闲 30 秒后关掉客户端的长连接。
-            let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+            let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades();
             let mut connection = std::pin::pin!(connection);
             // 连接级错误基本是客户端断开，请求记录里已经标记 aborted。
             tokio::select! {

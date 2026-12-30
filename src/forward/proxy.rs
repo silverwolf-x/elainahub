@@ -67,7 +67,7 @@ const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
 /// 跨请求共用的转发状态。
 pub(crate) struct Engine {
     pub(crate) app: Arc<App>,
-    stopped: tokio::sync::watch::Receiver<bool>,
+    pub(crate) stopped: tokio::sync::watch::Receiver<bool>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
 }
@@ -350,7 +350,7 @@ fn shutting_down(log: Log) -> Response<Body> {
     reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down"))
 }
 
-fn reject(log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
+pub(crate) fn reject(log: Log, status: StatusCode, say: impl Into<Said>) -> Response<Body> {
     refused(log, status, say, None, None)
 }
 
@@ -1739,7 +1739,7 @@ fn origin(headers: &HeaderMap) -> Option<String> {
 }
 
 /// 只保留错误正文开头。截断时立即释放连接，转发前仍须遮掉不完整的尾部。
-async fn read_error(answer: &mut Answer) {
+pub(crate) async fn read_error(answer: &mut Answer) {
     let until = Instant::now() + ERROR_BODY_WAIT;
     let mut text = Vec::new();
     while text.len() < MAX_ERROR_BODY

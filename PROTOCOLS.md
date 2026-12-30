@@ -24,6 +24,7 @@
 - 直通保留原文，按需换模型名、清理签名标记，修正 Messages 的非法工具编号。客户端归属头原样透传，Codex 也一样。
 - 转换只管生成回复的请求。数 Token、图片生成、语音、向量等接口不转换。
 - 客户端要整段回复、上游只给流时，网关收齐后拼成一份。
+- OpenAI Realtime 的 WebSocket 入口是 GET /v1/realtime，简写 /realtime，仅使用支持原生 Chat 地址的 API 密钥账号。
 
 ## 2. 请求怎么转
 
@@ -93,6 +94,7 @@
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
 | 上游走 WebSocket | 请求超过 1 MiB 分片发，期间照常回心跳；空闲连接 50 分钟才关 | 已实测（假上游） | #147，src/forward/ws.rs |
 | WebSocket 只发新增内容 | Codex 同一条上游连接、参数相同且新 input 前缀匹配上一轮输入和输出时，只发 previous_response_id 和新增 input。否则发全量 | 已实测（假上游） | #150 历史记录，匹配条件本轮只读 src/forward/ws.rs |
+| Realtime 双向连接 | 校验上游握手后升级下游，双向原样传事件及关闭帧。每方向一个固定缓冲，连接断开或满 60 分钟归还账号名额。一次建连对应一个上游账号 | 只读过代码 | OpenAI Realtime WebSocket 指南，src/forward/native.rs |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
 ## 5. 出错

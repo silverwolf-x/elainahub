@@ -31,7 +31,7 @@ use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
 use crate::forward::upstream::HttpClient;
 
-const HANDSHAKE: Duration = Duration::from_secs(15);
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(15);
 /// 上游限一条连接的寿命，提前关。
 const LIFETIME: Duration = Duration::from_secs(50 * 60);
 /// 空闲的连接留多久。和 AxonHub 的默认值一样（`llm/transformer/openai/responses/websocket_executor.go` 的
@@ -72,7 +72,7 @@ fn handshake(headers: &mut HeaderMap) -> io::Result<String> {
 }
 
 /// 101 回应里的 `sec-websocket-accept` 对不对。
-fn accepted(headers: &HeaderMap, key: &str) -> bool {
+pub(crate) fn accepted(headers: &HeaderMap, key: &str) -> bool {
     let text = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     let want = STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes()));
     headers.get("sec-websocket-accept").is_some_and(|v| v.as_bytes() == want.as_bytes())
