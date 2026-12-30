@@ -1,7 +1,7 @@
 //! OpenAI Responses，Codex 用的协议。
 //! 移植自 pansy `proto/responses.rs`（MIT，提交 2c32011）。自定义工具的输入改成边到边写，
 //! 补了 MCP 工具分组、工具返回的图片、结构化输出和丢失报告。
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use elaina_plugin::protocol;
 
