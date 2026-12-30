@@ -129,7 +129,7 @@ pub struct Known<'a> {
     given: Vec<String>,
 }
 
-/// 短于它的客户端头值不当作凭据去匹配正文，否则 `1` 这样的值会盖掉普通文字。它在头里照样隐藏。
+/// 短于它的客户端头值和元数据标识不参与正文匹配，否则 `1` 这样的值会盖掉普通文字。凭据头照样隐藏。
 const MIN_GIVEN: usize = 6;
 
 fn is_scheme(word: &str) -> bool {
@@ -159,7 +159,7 @@ impl<'a> Known<'a> {
     }
 
     pub(crate) fn with_values(mut self, values: &[String]) -> Self {
-        self.given.extend_from_slice(values);
+        self.given.extend(values.iter().filter(|value| value.len() >= MIN_GIVEN).cloned());
         self
     }
 
