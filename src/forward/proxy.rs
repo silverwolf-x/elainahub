@@ -620,48 +620,30 @@ impl Flow {
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         let target = pick.protocol;
-        if target != Protocol::Chat
+        let cloud_error = if target != Protocol::Chat
             && let Some(cloud) = Cloud::of(&channel.preset)
         {
             if self.method != Method::POST {
-                return Step::Reject(StatusCode::METHOD_NOT_ALLOWED, Said::new("attempt.cloud_native_operation"));
+                Some("attempt.cloud_native_operation")
+            } else {
+                let upload = &self.upload;
+                let body = self.cloud_body.get_or_insert_with(|| NativeRequest::read(target, &upload.whole()));
+                match body {
+                    Ok(body) => body.check(cloud, target).err(),
+                    Err(why) => return Step::Reject(StatusCode::BAD_REQUEST, Said::new(*why)),
+                }
             }
-            let upload = &self.upload;
-            let body = self.cloud_body.get_or_insert_with(|| NativeRequest::read(target, &upload.whole()));
-            let checked = match body {
-                Ok(body) => body.check(cloud, target),
-                Err(why) => Err(*why),
-            };
-            if let Err(why) = checked {
-                return Step::Reject(StatusCode::BAD_REQUEST, Said::new(why));
-            }
-        }
+        } else {
+            None
+        };
         let started_ms = now_ms();
-        let first = *self.first.get_or_insert(account.id);
-        // 同协议的 Codex 客户端本来就合要求，不为它读整个正文。
-        let req = &self.log.record().req;
-        let forced = (account.kind == AccountKind::Codex
-            && req.operation == operation::GENERATE
-            && (target != self.protocol || req.agent != agent::CODEX))
-            .then(|| discover::preset("codex").map(|p| &p.forced))
-            .flatten();
         self.tried.insert(pick.slot);
 
         let record = self.log.record();
         let seq = record.tries.len() as u32 + 1;
         let req = &record.req;
         let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
-        let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
-        if target != self.protocol {
-            translate_headers(&mut headers, target);
-        }
-        let attempt =
-            AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
-        let carried = headers.contains_key(TURN_STATE);
-        let allowed = plugins.outbound(&attempt, &mut headers);
-        // 第一次尝试时由插件删：客户端带来的状态不是这个账号签发的。
-        let turnstate_removed = turnstate_removed || carried && !headers.contains_key(TURN_STATE);
-        let entry = Try {
+        let mut entry = Try {
             seq,
             channel_id: channel.id,
             account_id: account.id,
@@ -682,13 +664,36 @@ impl Flow {
             res_headers: HeaderMap::new(),
             events: Vec::new(),
             partial: false,
-            turnstate_removed,
+            turnstate_removed: false,
             losses: Vec::new(),
             upstream_ws: false,
             ws_conn: 0,
             ws_fallback: 0,
             ws_error: None,
         };
+        if let Some(why) = cloud_error {
+            let message = Said::new(why);
+            record.skipped.push((account.id, message.clone()));
+            self.log.begin(pick, entry, started_ms);
+            return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
+        }
+        let first = *self.first.get_or_insert(account.id);
+        // 同协议的 Codex 客户端本来就合要求，不为它读整个正文。
+        let forced = (account.kind == AccountKind::Codex
+            && req.operation == operation::GENERATE
+            && (target != self.protocol || req.agent != agent::CODEX))
+            .then(|| discover::preset("codex").map(|p| &p.forced))
+            .flatten();
+        let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
+        if target != self.protocol {
+            translate_headers(&mut headers, target);
+        }
+        let attempt =
+            AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
+        let carried = headers.contains_key(TURN_STATE);
+        let allowed = plugins.outbound(&attempt, &mut headers);
+        // 第一次尝试时由插件删：客户端带来的状态不是这个账号签发的。
+        entry.turnstate_removed = turnstate_removed || carried && !headers.contains_key(TURN_STATE);
         let prefix = pick.prefix.clone();
         self.log.begin(pick, entry, started_ms);
         if let Err(message) = allowed {
@@ -1630,7 +1635,19 @@ impl Flow {
             }
             return self.deliver(*answer, outcome::ERROR);
         }
-        if let Some((status, message)) = self.lost.take() {
+        if let Some((status, mut message)) = self.lost.take() {
+            if status == StatusCode::BAD_REQUEST && self.sent == 0
+                && let Some((_, why)) = self.log.record().skipped.iter().rev().find(|(_, why)| {
+                    [
+                        "attempt.cloud_native_operation",
+                        "attempt.cloud_reference",
+                        "attempt.cloud_store",
+                        "attempt.cloudflare_responses",
+                    ].into_iter().any(|key| *why == Said::new(key))
+                })
+            {
+                message = why.clone();
+            }
             return reject(self.log, status, message);
         }
         let RequestRecord { req, skipped, .. } = self.log.record();
