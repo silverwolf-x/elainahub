@@ -13,7 +13,7 @@ use crate::forward::scan::class_name;
 use crate::now_ms;
 use crate::routing::rules::describe;
 use crate::said::Said;
-use crate::store::cost::{self, Cost, CostState, NANO};
+use crate::store::cost::{self, CostCounts, CostState, NANO};
 use crate::store::redact::HeaderList;
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
@@ -31,8 +31,8 @@ const ONE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mi
         SELECT n.in_uncached + n.in_cache_read + n.in_cache_write
             - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
-            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws, r.cost_nano, r.cost_state
-    FROM request r JOIN request_info i ON i.id = r.id WHERE r.id = ?1";
+            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws, r.cost_nano, c.state, c.pending
+    FROM request r JOIN request_info i ON i.id = r.id LEFT JOIN request_cost c ON c.request_id = r.id WHERE r.id = ?1";
 
 /// 占用的一类。`bytes` 的算法见 docs/plans/91-backend-backlog.md。
 #[derive(Serialize)]
@@ -106,7 +106,7 @@ fn protocol(row: &Stmt<'_>, at: i32) -> Option<Protocol> {
     known.filter(|_| !row.is_null(at))
 }
 
-fn usage_state(code: i64) -> UsageState {
+pub(super) fn usage_state(code: i64) -> UsageState {
     let known = [UsageState::Complete, UsageState::Partial];
     known.into_iter().find(|s| state_code(*s) == code).unwrap_or(UsageState::Missing)
 }
@@ -185,11 +185,11 @@ fn compact(row: &Stmt<'_>, at: i32) -> Option<Compact> {
 }
 
 /// `priced` 是花费插件开着。关掉就不显示花费。
-fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
+fn view(row: &Stmt<'_>) -> RequestView {
     let model = row.text(3);
     let attempts: u32 = small(row, 7);
     let sent = maybe_text(row, 27).unwrap_or_else(|| if attempts > 0 { model.clone() } else { String::new() });
-    let cost = if priced { cost::cost(row, 41) } else { Cost::default() };
+    let cost = cost::cost(row, 41);
     RequestView {
         id: small(row, 0),
         time_ms: row.int(0) >> 10,
@@ -227,6 +227,7 @@ fn view(row: &Stmt<'_>, priced: bool) -> RequestView {
         session: (!row.is_null(34)).then(|| format!("{:016x}", row.int(34))),
         cost_usd: cost.usd(),
         cost_state: cost.state,
+        cost_pending: cost.pending,
         upstream_ws: row.int(40) != 0,
     }
 }
@@ -310,7 +311,7 @@ const FAILED: &str = "(r.outcome <> 0 OR r.status = 0 OR r.status >= 400)";
 /// 最后一次尝试走上游 WebSocket 的。条件要和 `writer::open` 里的部分索引一字不差，才用得上它。
 const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
 
-fn conditions(q: &RequestQuery, priced: bool) -> Filter {
+fn conditions(q: &RequestQuery) -> Filter {
     // 边答边压的是主对话，按压缩筛时也要有它。
     let kind = if q.class == Some(class::COMPACTION) { "r.compact IS NOT NULL AND ? >= 0" } else { "r.class = ?" };
     let number = |v: Option<i64>| v.map(Bound::Int);
@@ -357,9 +358,8 @@ fn conditions(q: &RequestQuery, priced: bool) -> Filter {
     if q.origin.as_deref() == Some("external") {
         filter.and("r.origin NOT IN ('probe','hidden','test')", []);
     }
-    if q.unpriced {
-        // 没开花费插件就没有“没算出价钱”这回事。
-        filter.and(if priced { "r.cost_nano IS NULL" } else { "0" }, []);
+    if let Some(state) = q.cost_state {
+        filter.and("c.state = ?", [Bound::Int(state as i64)]);
     }
     if let Some(q) = &q.q {
         words(&mut filter, q);
@@ -382,42 +382,46 @@ fn sort_key(sort: RequestSort) -> &'static str {
 }
 
 /// 一页。先在 `request` 上挑出编号，再按编号取要显示的。没有数的排最后，一样的新的在前。
-fn search(db: &Db, q: &RequestQuery, priced: bool) -> Result<Vec<RequestView>, DbError> {
-    let mut filter = conditions(q, priced);
+fn search(db: &Db, q: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
+    let mut filter = conditions(q);
     let key = sort_key(q.sort);
     let way = if q.asc { "ASC" } else { "DESC" };
     let order = if q.sort == RequestSort::Time { format!("r.id {way}") } else { format!("{key} IS NULL, {key} {way}, r.id DESC") };
     filter.values.extend([Bound::Int(i64::try_from(q.limit).unwrap_or(i64::MAX)), Bound::Int(q.offset.into())]);
-    let sql = format!("SELECT r.id FROM request r WHERE {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
+    let source = if q.cost_state.is_some() { "request_cost c JOIN request r ON r.id = c.request_id" } else { "request r" };
+    let sql = format!("SELECT r.id FROM {source} WHERE {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
     let ids = db.rows(&sql, &filter.values(), |r| r.int(0))?;
     let mut one = db.prepare(ONE)?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         one.bind(1, Value::Int(id))?;
-        // 两次查询之间可能被清理掉了。
         if one.step()? {
-            out.push(view(&one, priced));
+            out.push(view(&one));
         }
         one.reset();
     }
     Ok(out)
 }
 
-fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbError> {
-    let filter = conditions(q, priced);
+fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
+    let filter = conditions(q);
+    let states = CostState::ALL.map(|state| format!("sum(c.state = {})", state as i64)).join(", ");
     let sql = format!(
         "SELECT count(*), sum({FAILED}), sum(in_uncached), sum(in_cache_read),
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), sum(ttft_ms), count(ttft_ms),
-         sum(duration_ms), min(id) >> 10, max(id) >> 10, total(cost_nano), count(*) - count(cost_nano),
+         sum(duration_ms), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
          count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
-         count(CASE WHEN cost_state = {PARTIAL} THEN 1 END)
-         FROM request r WHERE {}",
-        filter.sql,
-        PARTIAL = CostState::Partial as i64
+         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), {states}
+         FROM request r LEFT JOIN request_cost c ON c.request_id = r.id WHERE {}",
+        filter.sql
     );
     let row = |r: &Stmt<'_>| {
-        let (count, unknown): (u64, u64) = (small(r, 0), small(r, 14));
-        let known = priced && (count > unknown || count == 0);
+        let count: u64 = small(r, 0);
+        let mut costs = CostCounts::default();
+        for (state, column) in CostState::ALL.into_iter().zip(18..) {
+            costs.add(state, small(r, column));
+        }
+        costs.add(CostState::Unclassified, count.saturating_sub(costs.total()));
         RequestTotals {
             count,
             failed: small(r, 1),
@@ -427,11 +431,10 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
             duration_sum_ms: small(r, 10),
             first_ms: (!r.is_null(11)).then(|| r.int(11)),
             last_ms: (!r.is_null(12)).then(|| r.int(12)),
-            cost_usd: known.then(|| cost::real(r, 13) / NANO),
-            cost_unknown: priced.then_some(unknown),
-            cost_partial: priced.then(|| small(r, 17)),
+            cost_usd: (r.int(14) > 0).then(|| cost::real(r, 13) / NANO),
+            cost_counts: costs,
             compactions: small(r, 15),
-            compaction_cost_usd: known.then(|| cost::real(r, 16) / NANO),
+            compaction_cost_usd: (r.int(17) > 0).then(|| cost::real(r, 16) / NANO),
             account_changes: None,
         }
     };
@@ -440,7 +443,7 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
         // 没有选出账号的不算换过。
         let sql = format!(
             "SELECT count(*) FROM (SELECT r.account_id AS now, lag(r.account_id) OVER (ORDER BY r.id) AS old
-             FROM request r WHERE {} AND r.account_id <> 0) WHERE now <> old",
+             FROM request r LEFT JOIN request_cost c ON c.request_id = r.id WHERE {} AND r.account_id <> 0) WHERE now <> old",
             filter.sql
         );
         all.account_changes = u64::try_from(db.int(&sql, &filter.values())?).ok();
@@ -448,9 +451,9 @@ fn totals(db: &Db, q: &RequestQuery, priced: bool) -> Result<RequestTotals, DbEr
     Ok(all)
 }
 
-fn detail(db: &Db, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbError> {
+fn detail(db: &Db, id: u64) -> Result<Option<RequestDetail>, DbError> {
     let key = i64::try_from(id).unwrap_or(i64::MAX);
-    let mut views = db.rows(ONE, &[Value::Int(key)], |r| view(r, priced))?;
+    let mut views = db.rows(ONE, &[Value::Int(key)], view)?;
     let Some(view) = views.pop() else { return Ok(None) };
     let mut all: HashMap<u32, [HeaderList; 3]> = headers(db, &mut Pairs::new(db)?, key)?.into_iter().collect();
     let sql = format!(
@@ -523,10 +526,9 @@ fn usage_rows(
     (from_ms, to_ms): (i64, i64),
     own: bool,
     rename: &dyn Fn(String) -> String,
-    priced: bool,
 ) -> Result<Vec<UsageRow>, DbError> {
     let ((key, name), group) = (by.columns(), by.group());
-    let (source, which) = if by == UsageBy::Minute {
+    let (source, charges, which) = if by == UsageBy::Minute {
         // 主键的高位就是开始时间，只碰这段里开始的行。列名照小时汇总。
         let rows = format!(
             "(SELECT ((id >> 10) + duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
@@ -534,10 +536,14 @@ fn usage_rows(
               0 AS gen_sum_ms, 0 AS gen_tokens, cost_nano FROM request r
               WHERE id BETWEEN ?1 AND ?2 AND (origin IN ('probe', 'hidden', 'test')) = ?3)"
         );
-        (rows, [id_at(from_ms), id_at(to_ms.min(i64::MAX >> 11)) | 1023, own.into()])
+        let charges = "SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute,
+            c.state, 1 AS n, 1 AS listed FROM request r JOIN request_cost c ON c.request_id = r.id
+            WHERE r.id BETWEEN ?1 AND ?2 AND (r.origin IN ('probe', 'hidden', 'test')) = ?3";
+        (rows, format!("({charges})"), [id_at(from_ms), id_at(to_ms.min(i64::MAX >> 11)) | 1023, own.into()])
     } else {
         let rows = "usage_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3";
-        (rows.to_owned(), [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()])
+        let charges = "(SELECT * FROM usage_cost_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3)";
+        (rows.to_owned(), charges.to_owned(), [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()])
     };
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_unpriced), {},
@@ -550,7 +556,7 @@ fn usage_rows(
         let sums = Hour {
             n: small(r, 2),
             errors: small(r, 3),
-            unpriced: small(r, 4),
+            without_cost: small(r, 4),
             usage: usage(r, 5),
             ttft_sum: small(r, 11),
             ttft_n: small(r, 12),
@@ -571,20 +577,38 @@ fn usage_rows(
             all.push((key, name, sums));
         }
     }
-    let row = |(key, name, sums): (String, String, Hour)| UsageRow {
-        key,
-        name,
-        requests: sums.n,
-        errors: sums.errors,
-        usage: sums.usage,
-        ttft_sum_ms: sums.ttft_sum,
-        ttft_n: sums.ttft_n,
-        gen_ms: sums.gen_ms,
-        gen_tokens: sums.gen_tokens,
-        cost_usd: (priced && sums.n > sums.unpriced).then_some(sums.cost as f64 / NANO),
-        unpriced: priced.then_some(sums.unpriced),
+    let mut counts = vec![(CostCounts::default(), CostCounts::default()); all.len()];
+    let sql = format!(
+        "SELECT CAST({key} AS TEXT), {name}, state, sum(n), sum(listed) FROM {charges} GROUP BY {group}, state",
+    );
+    let mut charges = db.prepare(&sql)?;
+    charges.bind_all(&which)?;
+    while charges.step()? {
+        let (id, _, _) = by.merged(charges.text(0), charges.text(1), rename);
+        if let Some(at) = at.get(&id) {
+            let state = CostState::from_code(charges.int(2));
+            counts[*at].0.add(state, small(&charges, 3));
+            counts[*at].1.add(state, small(&charges, 4));
+        }
+    }
+    let row = |((key, name, sums), (mut counts, listed)): ((String, String, Hour), (CostCounts, CostCounts))| {
+        counts.add(CostState::Unclassified, sums.n.saturating_sub(counts.total()));
+        UsageRow {
+            key,
+            name,
+            requests: sums.n,
+            errors: sums.errors,
+            usage: sums.usage,
+            ttft_sum_ms: sums.ttft_sum,
+            ttft_n: sums.ttft_n,
+            gen_ms: sums.gen_ms,
+            gen_tokens: sums.gen_tokens,
+            cost_usd: (sums.n > sums.without_cost).then_some(sums.cost as f64 / NANO),
+            cost_counts: counts,
+            cost_listed: listed,
+        }
     };
-    Ok(all.into_iter().map(row).collect())
+    Ok(all.into_iter().zip(counts).map(row).collect())
 }
 
 /// O(窗口内的尝试数)。
@@ -623,18 +647,26 @@ fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
 
 impl Store {
     /// 一页请求，顺序和起点见 `RequestQuery`。按时间排时走主键，O(offset + limit + 没筛中的)；按别的列排要扫一遍
-    /// 筛出来的 k 条，O(k log(offset + limit))。`priced` 是花费插件开着，下同。
-    pub fn search(&self, query: &RequestQuery, priced: bool) -> Result<Vec<RequestView>, DbError> {
-        self.read(|db| search(db, query, priced))
+    /// 按费用分类、时间排序使用分类和请求编号的复合索引。
+    pub fn search(&self, query: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
+        self.read(|db| db.snapshot(|db| search(db, query)))
     }
 
     /// 全部符合条件的合计，不管翻到哪一页。扫一遍窄表里的 k 条，O(k)；空间 O(1)，按会话筛时 O(k)。
-    pub fn totals(&self, query: &RequestQuery, priced: bool) -> Result<RequestTotals, DbError> {
-        self.read(|db| totals(db, query, priced))
+    pub fn totals(&self, query: &RequestQuery) -> Result<RequestTotals, DbError> {
+        self.read(|db| db.snapshot(|db| totals(db, query)))
     }
 
-    pub fn detail(&self, id: u64, priced: bool) -> Result<Option<RequestDetail>, DbError> {
-        self.read(|db| detail(db, id, priced))
+    pub fn detail(&self, id: u64, plugins: &crate::plugins::Plugins) -> Result<Option<serde_json::Value>, DbError> {
+        self.read(|db| db.snapshot(|db| {
+            let Some(detail) = detail(db, id)? else { return Ok(None) };
+            let mut result = serde_json::json!(detail);
+            result["bill"] = cost::bill(db, plugins, id)?.into();
+            result["can_reprice"] = (plugins.prices_running() && db.int(
+                "SELECT EXISTS (SELECT 1 FROM attempt_cost_input WHERE request_id = ?1)", &[Value::Int(id as i64)],
+            )? != 0).into();
+            Ok(Some(result))
+        }))
     }
 
     /// 发给过上游的模型名。O(小时汇总的行数)。
@@ -656,9 +688,8 @@ impl Store {
         range: (i64, i64),
         own: bool,
         rename: &dyn Fn(String) -> String,
-        priced: bool,
     ) -> Result<Vec<UsageRow>, DbError> {
-        self.read(|db| usage_rows(db, by, range, own, rename, priced))
+        self.read(|db| db.snapshot(|db| usage_rows(db, by, range, own, rename)))
     }
 
     /// 各类各占多少字节。要扫一遍头和正文、列一遍数据目录，只在打开存储页时调。O(头和正文的行数 + 文件数)。
@@ -738,6 +769,9 @@ impl Store {
                     }
                     Ok(())
                 })?;
+                if all {
+                    let _ = self.shared.live.send(None);
+                }
                 // 头字典和空出来的页由清理收走。
                 self.clean();
             }

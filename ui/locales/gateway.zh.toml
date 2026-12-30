@@ -257,6 +257,7 @@ fetch = "获取 %{url} 失败：%{why}"
 nothing = "插件未返回可保存的内容"
 
 [bill]
+reprice_missing = "该请求缺少重算费用所需的用量明细"
 late_own = "补算（%{date} 的自定义价格）"
 late = "补算（%{date} 的价格表）"
 off_peak = "低谷价格"

@@ -13,7 +13,7 @@ use elaina_plugin::outcome;
 
 use super::clean::Cleaner;
 use super::query::{result_name, said};
-use super::{HOUR_MS, Hour, HourKey, Hours, Item, Job, Settings, Shared, failed, lock, next_id, owed};
+use super::{HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
@@ -190,6 +190,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
     }
     // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
     db.exec("CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1")?;
+    db.transaction(cost::open)?;
     Ok(db)
 }
 
@@ -373,6 +374,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         session: p.facts.session_known.then(|| format!("{:016x}", p.facts.session)),
         cost_usd: cost.usd(),
         cost_state: cost.state,
+        cost_pending: cost.pending,
     }
 }
 
@@ -385,7 +387,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         hour: p.time_ms.div_euclid(HOUR_MS),
         channel: p.channel_id,
         account: p.account_id,
-        model: last.map_or(&p.model, |t| &t.facts.model_sent).clone(),
+        model: last.map(|t| &t.facts.model_sent).filter(|name| !name.is_empty()).unwrap_or(&p.model).clone(),
         client: p.client.clone(),
         origin: p.origin.clone(),
         protocol: p.protocol,
@@ -626,7 +628,7 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
             Value::Int(key.origin.is_own().into()),
             int(h.n),
             int(h.errors),
-            int(h.unpriced),
+            int(h.without_cost),
             a,
             b,
             c,
@@ -682,8 +684,7 @@ pub(super) fn put_finding(tx: &Tx<'_>, f: &Finding) -> Result<(), DbError> {
 /// 丢了明细的用量、要存的冷却，跟着下一个事务写。
 #[derive(Default)]
 struct Extra {
-    lost: Hours,
-    plugins: Option<Arc<Plugins>>,
+    lost: LostHours,
     health: HashMap<(String, String), HealthRow>,
 }
 
@@ -691,14 +692,6 @@ impl Extra {
     fn is_empty(&self) -> bool {
         self.lost.is_empty() && self.health.is_empty()
     }
-}
-
-/// 插件记完账之后，这个请求花了多少。没开花费插件的是 `Off`。
-fn cost_of(tx: &Tx<'_>, p: &Parsed, made: bool) -> Result<Cost, DbError> {
-    if !p.plugins.prices_wanted() {
-        return Ok(Cost::default());
-    }
-    cost::settled(tx, p.id as i64, owed::billed(p).next().is_some(), made)
 }
 
 /// 一个事务：插件的行、记录、小时汇总、冷却。时间 O(记录数 × 尝试数 × 头数)。
@@ -726,6 +719,7 @@ fn save(
     };
     if !records.is_empty() {
         let mut inserts = Inserts::new(tx)?;
+        let mut input = tx.cached("INSERT INTO attempt_cost_input VALUES (?1,?2,?3)")?;
         for p in records {
             let (key, mut hour) = hour_of(p);
             // 插件先记，请求那一行就能带上钱。
@@ -735,14 +729,21 @@ fn save(
             if done.unbilled {
                 owed::put(tx, p, &key)?;
             }
-            let cost = cost_of(tx, p, made)?;
+            let mut billed = false;
+            for attempt in owed::billed(p) {
+                billed = true;
+                input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context)])?;
+            }
+            let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted())?;
             inserts.add(tx, p, cost, cache, keep_headers)?;
+            cost::classify(tx, p.id as i64, cost)?;
+            cost::count_hour(tx, cost::Cell::from(&key).key(p.time_ms), cost.state, 1, 1)?;
             hour.bill(cost);
             hours.entry(key).or_default().add(&hour);
         }
     }
-    if let Some(plugins) = &extra.plugins {
-        for (key, hour) in &extra.lost {
+    for (plugins, folded) in extra.lost.values() {
+        for (key, hour) in folded {
             let lost = lost_record(key, hour, next_id(), plugins);
             let done = plugins.record(&lost, tx);
             errors.extend(done.errors);
@@ -751,7 +752,12 @@ fn save(
                 owed::put(tx, &lost, key)?;
             }
             let mut hour = *hour;
-            hour.bill(cost_of(tx, &lost, made)?);
+            let cost = cost::settled(tx, lost.id as i64, true, made && plugins.prices_wanted())?;
+            let cost = if cost.nano.is_some() { Cost { state: cost::CostState::Partial, ..cost } } else { cost };
+            hour.bill(cost);
+            cost::count_hour(
+                tx, cost::Cell::from(key).key(lost.time_ms), cost.state, i64::try_from(hour.n).unwrap_or(i64::MAX), 0,
+            )?;
             hours.entry(key.clone()).or_default().add(&hour);
         }
     }
@@ -946,10 +952,15 @@ impl Writer {
             for (key, row) in queue.health.drain() {
                 self.extra.health.insert(key, row);
             }
-            for (key, hour) in queue.lost.drain() {
-                self.extra.lost.entry(key).or_default().add(&hour);
+            for (at, (plugins, folded)) in queue.lost.drain() {
+                if let Some((_, saved)) = self.extra.lost.get_mut(&at) {
+                    for (key, hour) in folded {
+                        saved.entry(key).or_default().add(&hour);
+                    }
+                } else {
+                    self.extra.lost.insert(at, (plugins, folded));
+                }
             }
-            self.extra.plugins = queue.lost_plugins.take().or(self.extra.plugins.take());
             if std::mem::take(&mut queue.clean) {
                 self.cleaner.force();
             }
@@ -1056,6 +1067,7 @@ impl Writer {
     fn save(&mut self, db: &Db) -> Result<(), DbError> {
         let mut fresh: Vec<Arc<Plugins>> = self.plugins.iter().cloned().collect();
         fresh.extend(self.batch.iter().map(|p| p.plugins.clone()));
+        fresh.extend(self.extra.lost.values().map(|(plugins, _)| plugins.clone()));
         for plugins in fresh {
             if !self.is_migrated(&plugins) {
                 self.migrated.retain(|old| old.strong_count() > 0);
@@ -1103,8 +1115,7 @@ impl Writer {
                     self.shared.details_lost.fetch_add(1, Relaxed);
                     self.shared.note(Said::new("error.db.one").with("detail", e.to_string()));
                     let (key, hour) = hour_of(&p);
-                    self.extra.lost.entry(key).or_default().add(&hour);
-                    self.extra.plugins = Some(p.plugins.clone());
+                    fold_hour(&mut self.extra.lost, &p.plugins, key, &hour);
                 }
             }
         }

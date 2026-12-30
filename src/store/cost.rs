@@ -1,13 +1,13 @@
 //! 花费。钱由 `cost` 插件算好，每次尝试一行，存在它自己的表里。写线程在同一个事务里把它加进请求那一行和小时汇总，
 //! 列表、合计、排序和看板只读那两处。只有账单的算式还读插件的表。
-//! 用户开着花费插件却出错没算成的，记在主程序的 `unbilled` 里，算作没有价格，补算后再加（见 `owed.rs`）。
-use serde::Serialize;
+//! `unbilled` 记录尚未完成的计价。请求分类和小时统计随金额在同一个事务更新。
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value as Json, json};
 
-use super::writer::state_code;
+use super::{HOUR_MS, HourKey, writer::state_code};
 use crate::plugins::Plugins;
 use crate::said::Said;
-use crate::store::sqlite::{Db, DbError, Stmt, Value};
+use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
 use crate::types::UsageState;
 
 pub(super) const NANO: f64 = 1e9;
@@ -20,8 +20,7 @@ const CAPPED: i64 = 5;
 /// 插件会计价的操作：生成和压缩。别的不花钱。
 const PRICED: &str = "r.operation IN (0, 2)";
 
-/// 数字是 `request.cost_state` 存的。
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CostState {
     Ok = 0,
@@ -31,17 +30,53 @@ pub enum CostState {
     Unpriced = 2,
     /// 上游没报用量。
     Unknown = 3,
-    /// 没有花费数据。
-    #[default]
+    /// 当时没开计价。
     Off = 4,
+    Pending = 5,
+    #[default]
+    Unclassified = 6,
+}
+
+impl CostState {
+    pub(super) const ALL: [Self; 7] = [
+        Self::Ok, Self::Partial, Self::Unpriced, Self::Unknown, Self::Off, Self::Pending, Self::Unclassified,
+    ];
+
+    pub(super) fn from_code(code: i64) -> Self {
+        Self::ALL.get(code as usize).copied().unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CostCounts([u64; 7]);
+
+impl CostCounts {
+    pub(super) fn add(&mut self, state: CostState, count: u64) {
+        self.0[state as usize] += count;
+    }
+
+    pub(super) fn total(self) -> u64 {
+        self.0.into_iter().sum()
+    }
+}
+
+impl Serialize for CostCounts {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_map(None)?;
+        for (state, n) in CostState::ALL.into_iter().zip(self.0).filter(|(_, n)| *n > 0) {
+            out.serialize_entry(&state, &n)?;
+        }
+        out.end()
+    }
 }
 
 /// 一个请求的钱，含每一次尝试。
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Cost {
-    /// 十亿分之一美元。只有 `Ok` 和 `Partial` 有。
+    /// 十亿分之一美元。旧记录的金额可能有值但分类已不可考。
     pub nano: Option<i64>,
     pub state: CostState,
+    pub pending: bool,
 }
 
 impl Cost {
@@ -59,17 +94,22 @@ pub(super) fn real(row: &Stmt<'_>, at: i32) -> f64 {
     }
 }
 
-/// 从第 `at` 列起：`cost_nano`、`cost_state`。
+/// 从第 `at` 列起：金额、分类、是否待补算。
 pub(super) fn cost(row: &Stmt<'_>, at: i32) -> Cost {
-    use CostState::{Ok, Partial, Unknown, Unpriced};
-    let known = [Ok, Partial, Unpriced, Unknown].into_iter().find(|state| *state as i64 == row.int(at + 1));
-    Cost { nano: (!row.is_null(at)).then(|| row.int(at)), state: known.unwrap_or_default() }
+    Cost {
+        nano: (!row.is_null(at)).then(|| row.int(at)),
+        state: if row.is_null(at + 1) { CostState::Unclassified } else { CostState::from_code(row.int(at + 1)) },
+        pending: row.int(at + 2) != 0,
+    }
 }
 
 /// 一个请求花了多少。还没落盘是 `None`。
 pub fn of(db: &Db, id: u64) -> Result<Option<Cost>, DbError> {
     let id = Value::Int(i64::try_from(id).unwrap_or(i64::MAX));
-    Ok(db.rows("SELECT cost_nano, cost_state FROM request WHERE id = ?1", &[id], |r| cost(r, 0))?.pop())
+    Ok(db.rows(
+        "SELECT r.cost_nano, c.state, c.pending FROM request r LEFT JOIN request_cost c ON c.request_id = r.id WHERE r.id = ?1",
+        &[id], |r| cost(r, 0),
+    )?.pop())
 }
 
 /// 插件的表建好了没有。`ft_cost_price` 最后建。
@@ -77,42 +117,202 @@ pub(super) fn made(db: &Db) -> Result<bool, DbError> {
     Ok(db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_price'", &[])? > 0)
 }
 
-/// 把一个请求已经算好的各次尝试加起来。`billed` 是它有没有该计价的尝试，`made` 见上。按主键读，O(尝试数)。
+/// 按主键扫描一次已记账的尝试。每条只访问一次，金额用整数累加。
 pub(super) fn settled(db: &Db, id: i64, billed: bool, made: bool) -> Result<Cost, DbError> {
-    let one = |sql: &str, values: &[Value<'_>]| {
-        let mut stmt = db.cached(sql)?;
-        stmt.bind_all(values)?;
-        stmt.step()?;
-        Ok::<_, DbError>((stmt.int(0), stmt.int(1), stmt.int(2), stmt.int(3), real(&stmt, 4)))
+    let pending = db.int("SELECT EXISTS (SELECT 1 FROM unbilled WHERE request_id = ?1)", &[Value::Int(id)])? != 0;
+    let (mut sum, mut estimated, mut missing_price, mut missing_usage, mut unclassified) =
+        (None::<i64>, false, false, false, false);
+    if made {
+        let mut rows = db.cached("SELECT cost_nano, state FROM ft_cost WHERE time_ms = ?1 AND request_id = ?2")?;
+        rows.bind_all(&[Value::Int(id >> 10), Value::Int(id)])?;
+        while rows.step()? {
+            if rows.is_null(0) {
+                missing_price |= rows.int(1) == UNPRICED;
+                missing_usage |= rows.int(1) == UNKNOWN;
+                unclassified |= !matches!(rows.int(1), UNPRICED | UNKNOWN);
+            } else {
+                let total = sum.unwrap_or_default();
+                let nano = rows.int(0);
+                estimated |= state_of(rows.int(1)) != CostState::Ok || total.checked_add(nano).is_none();
+                sum = Some(total.saturating_add(nano));
+            }
+        }
+    }
+    use CostState::{Off, Ok as Exact, Partial, Pending, Unknown, Unpriced};
+    let (state, nano) = match sum {
+        None if missing_price => (Unpriced, None),
+        None if missing_usage => (Unknown, None),
+        None if pending => (Pending, None),
+        None if unclassified => (CostState::Unclassified, None),
+        None if billed => (Off, None),
+        None => (Exact, Some(0)),
+        Some(_) if missing_price || missing_usage || pending || estimated || unclassified => (Partial, sum),
+        Some(_) => (Exact, sum),
     };
-    let (owed, ..) = one("SELECT count(*) FROM unbilled WHERE request_id = ?1", &[Value::Int(id)])?;
-    let (tries, priced, partial, unpriced, sum) = if made {
-        let sql = "SELECT count(*), count(cost_nano), sum(state IN (1, 5)), sum(state = 2), total(cost_nano)
-            FROM ft_cost WHERE time_ms = ?1 AND request_id = ?2";
-        one(sql, &[Value::Int(id >> 10), Value::Int(id)])?
-    } else {
-        Default::default()
-    };
-    let state = match (tries + owed, priced) {
-        // 该计价却没有记录，是插件那时没开。
-        (0, _) if billed => CostState::Off,
-        (0, _) => CostState::Ok,
-        (_, 0) if unpriced + owed > 0 => CostState::Unpriced,
-        (_, 0) => CostState::Unknown,
-        (tries, priced) if priced < tries || partial > 0 => CostState::Partial,
-        _ => CostState::Ok,
-    };
-    let known = matches!(state, CostState::Ok | CostState::Partial);
-    Ok(Cost { nano: known.then_some(sum as i64), state })
+    Ok(Cost { nano, state, pending })
 }
 
 fn state_of(code: i64) -> CostState {
     match code {
-        PARTIAL | CAPPED => CostState::Partial,
+        PARTIAL | CACHE_GUESSED | CAPPED => CostState::Partial,
         UNPRICED => CostState::Unpriced,
         UNKNOWN => CostState::Unknown,
-        _ => CostState::Ok,
+        0 => CostState::Ok,
+        _ => CostState::Unclassified,
     }
+}
+
+pub(super) const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS request_cost (
+  request_id INTEGER PRIMARY KEY, state INTEGER NOT NULL, pending INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS request_cost_state ON request_cost (state, request_id);
+CREATE TABLE IF NOT EXISTS attempt_cost_input (
+  request_id INTEGER NOT NULL, seq INTEGER NOT NULL, context INTEGER NOT NULL,
+  PRIMARY KEY (request_id, seq)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS usage_cost_hourly (
+  hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+  model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
+  state INTEGER NOT NULL, n INTEGER NOT NULL, listed INTEGER NOT NULL,
+  PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own, state)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS request_cost_delete BEFORE DELETE ON request BEGIN
+  UPDATE usage_cost_hourly SET listed = listed - 1
+   WHERE hour = (OLD.id >> 10) / 3600000 AND channel_id = OLD.channel_id AND account_id = OLD.account_id
+     AND model = coalesce(OLD.sent, OLD.model) AND key = OLD.key AND protocol = OLD.protocol
+     AND own = (OLD.origin IN ('probe', 'hidden', 'test'))
+     AND state = (SELECT state FROM request_cost WHERE request_id = OLD.id);
+  DELETE FROM request_cost WHERE request_id = OLD.id;
+  DELETE FROM attempt_cost_input WHERE request_id = OLD.id;
+END;";
+
+pub(super) fn open(tx: &Tx<'_>) -> Result<(), DbError> {
+    tx.exec(TABLES)?;
+    tx.run("INSERT OR IGNORE INTO meta SELECT 'cost_history_end', coalesce(max(id), 0) FROM request", &[])?;
+    tx.run("INSERT OR IGNORE INTO meta VALUES ('cost_history_after', 0)", &[])
+}
+
+/// 从留存的请求和尝试重建分类。只推进本次提交的数据范围。
+pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
+    const CHUNK: usize = 256;
+    let from = db.int("SELECT value FROM meta WHERE key = 'cost_history_after'", &[])?;
+    let stop = db.int("SELECT value FROM meta WHERE key = 'cost_history_end'", &[])?;
+    if from >= stop {
+        return Ok(None);
+    }
+    db.transaction(|tx| {
+        let sql = "SELECT r.id, r.cost_nano, r.cost_state, r.operation IN (0, 2),
+             r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test')
+             FROM request r WHERE r.id > ?1 AND r.id <= ?2 AND NOT EXISTS
+               (SELECT 1 FROM request_cost c WHERE c.request_id = r.id)
+             ORDER BY r.id LIMIT ?3";
+        let rows = tx.rows(sql, &[Value::Int(from), Value::Int(stop), Value::Int(CHUNK as i64)], |r| {
+            (r.int(0), (!r.is_null(1)).then(|| r.int(1)), CostState::from_code(r.int(2)), r.int(3) != 0,
+                Cell { channel: r.int(4) as u32, account: r.int(5) as u32, model: r.text(6), key: r.text(7),
+                    protocol: r.int(8) as u8, own: r.int(9) != 0 })
+        })?;
+        let made = made(tx)?;
+        let mut attempts = tx.cached("SELECT status, rule, ttft_ms, usage_state FROM attempt WHERE request_id = ?1")?;
+        for (id, nano, old, chargeable, cell) in &rows {
+            let mut billed = false;
+            if *chargeable {
+                attempts.bind_all(&[Value::Int(*id)])?;
+                while attempts.step()? {
+                    if elaina_plugin::billed(attempts.int(0) as u16, attempts.int(1) as u8, !attempts.is_null(2),
+                        attempts.int(3) != state_code(UsageState::Missing))
+                    {
+                        billed = true;
+                        break;
+                    }
+                }
+                attempts.reset();
+            }
+            let observed = settled(tx, *id, billed, made)?;
+            let state = match (nano, observed.state) {
+                (Some(_), state) if *nano == observed.nano => state,
+                (Some(_), _) if *old == CostState::Partial => CostState::Partial,
+                (Some(_), _) | (None, CostState::Ok | CostState::Partial) => CostState::Unclassified,
+                (None, CostState::Off) if matches!(old, CostState::Off | CostState::Unknown | CostState::Unpriced) => *old,
+                (None, CostState::Off) => CostState::Unclassified,
+                (None, state) => state,
+            };
+            classify(tx, *id, Cost { state, nano: *nano, ..observed })?;
+            count_hour(tx, cell.key(id >> 10), state, 1, 1)?;
+        }
+        let more = rows.len() == CHUNK;
+        let after = if more { rows[CHUNK - 1].0 } else { stop };
+        tx.run("UPDATE meta SET value = ?1 WHERE key = 'cost_history_after'", &[Value::Int(after)])?;
+        Ok(Some(more))
+    })
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Cell {
+    pub(super) channel: u32,
+    pub(super) account: u32,
+    pub(super) model: String,
+    pub(super) key: String,
+    pub(super) protocol: u8,
+    pub(super) own: bool,
+}
+
+impl From<&HourKey> for Cell {
+    fn from(key: &HourKey) -> Self {
+        Self {
+            channel: key.channel, account: key.account, model: key.model.clone(), key: key.client.to_string(),
+            protocol: key.protocol as u8, own: key.origin.is_own(),
+        }
+    }
+}
+
+impl Cell {
+    pub(super) fn key(&self, time_ms: i64) -> [Value<'_>; 7] {
+        [
+            Value::Int(time_ms.div_euclid(HOUR_MS)), Value::Int(self.channel.into()), Value::Int(self.account.into()),
+            Value::Text(&self.model), Value::Text(&self.key), Value::Int(self.protocol.into()), Value::Int(self.own.into()),
+        ]
+    }
+}
+
+pub(super) fn count_hour(
+    tx: &Tx<'_>, key: [Value<'_>; 7], state: CostState, n: i64, listed: i64,
+) -> Result<(), DbError> {
+    if state == CostState::Unclassified {
+        return Ok(());
+    }
+    let [hour, channel, account, model, client, protocol, own] = key;
+    let add = "INSERT INTO usage_cost_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+        ON CONFLICT DO UPDATE SET n = n + excluded.n, listed = listed + excluded.listed";
+    tx.cached(add)?.run(&[hour, channel, account, model, client, protocol, own, Value::Int(state as i64), Value::Int(n), Value::Int(listed)])
+}
+
+pub(super) fn classify(tx: &Tx<'_>, id: i64, cost: Cost) -> Result<(), DbError> {
+    let sql = "INSERT INTO request_cost VALUES (?1,?2,?3)
+        ON CONFLICT (request_id) DO UPDATE SET state = excluded.state, pending = excluded.pending";
+    tx.cached(sql)?.run(&[Value::Int(id), Value::Int(cost.state as i64), Value::Int(cost.pending.into())])
+}
+
+pub(super) fn replace(
+    tx: &Tx<'_>, id: i64, cell: &Cell, time_ms: i64, n: i64, listed: i64, old: Cost, now: Cost,
+) -> Result<(), DbError> {
+    let key = cell.key(time_ms);
+    if old.state != now.state {
+        count_hour(tx, key, old.state, -n, -listed)?;
+        count_hour(tx, key, now.state, n, listed)?;
+    }
+    let [hour, channel, account, model, client, protocol, own] = key;
+    let diff = now.nano.unwrap_or_default().saturating_sub(old.nano.unwrap_or_default());
+    let unknown = i64::from(now.nano.is_none()) - i64::from(old.nano.is_none());
+    if diff != 0 || unknown != 0 {
+        tx.cached(
+            "UPDATE usage_hourly SET cost_nano = cost_nano + ?1, n_unpriced = n_unpriced + ?2
+             WHERE hour = ?3 AND channel_id = ?4 AND account_id = ?5 AND model = ?6 AND key = ?7 AND protocol = ?8 AND own = ?9",
+        )?.run(&[Value::Int(diff), Value::Int(unknown * n), hour, channel, account, model, client, protocol, own])?;
+    }
+    if listed > 0 {
+        tx.cached("UPDATE request SET cost_nano = ?1, cost_state = ?2 WHERE id = ?3")?
+            .run(&[now.nano.map_or(Value::Null, Value::Int), Value::Int(now.state as i64), Value::Int(id)])?;
+        classify(tx, id, now)?;
+    }
+    Ok(())
 }
 
 /// 每百万 token 的美元价：缓存读和输入。只有计过价的模型才有，插件关掉后仍按最后一次的价。
@@ -172,9 +372,9 @@ fn lines(tokens: [i64; 5], rates: &Json, stored: i64) -> Option<Vec<Json>> {
     (nano(sum) == stored).then_some(all)
 }
 
-/// 一个请求的计价算式，每次尝试一项。没开时是空的。
+/// 一个请求的计价算式，每次尝试一项。
 pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
-    if !plugins.prices_wanted() || !made(db)? {
+    if !made(db)? {
         return Ok(Vec::new());
     }
     let sql = format!(
@@ -182,9 +382,10 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
            a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
            EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
            a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
-           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1)
+           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
+         LEFT JOIN request_cost rc ON rc.request_id = a.request_id
          LEFT JOIN ft_cost_price p ON p.id = c.price_id WHERE a.request_id = ?1 ORDER BY a.seq"
     );
     let id = Value::Int(i64::try_from(id).unwrap_or(i64::MAX));
@@ -199,7 +400,7 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
             "note": [], "lines": [] });
         if r.is_null(2) {
             if r.int(12) != 0 {
-                one["state"] = json!(CostState::Unpriced);
+                one["state"] = json!(CostState::Pending);
                 one["pending"] = true.into();
                 one["note"] = json!([Said::new(owed)]);
             } else if r.int(1) == 0 || !elaina_plugin::billed(
@@ -211,6 +412,8 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
                 one["state"] = json!(CostState::Ok);
                 one["usd"] = 0.0.into();
                 one["note"] = json!([Said::new("bill.free")]);
+            } else if r.is_null(19) || r.int(19) != CostState::Off as i64 {
+                one["state"] = json!(CostState::Unclassified);
             }
             return Ok(one);
         }

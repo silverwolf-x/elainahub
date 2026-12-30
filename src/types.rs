@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::plugins::Plugins;
 use crate::said::Said;
-use crate::store::cost::CostState;
+use crate::store::cost::{CostCounts, CostState};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -163,6 +163,7 @@ pub struct RequestView {
     /// 官方价折合多少美元，由 `cost` 填。没算出来时为空。
     pub cost_usd: Option<f64>,
     pub cost_state: CostState,
+    pub cost_pending: bool,
 }
 
 /// 查花费的设置。密钥本身不给，只说有没有。
@@ -948,8 +949,7 @@ pub struct RequestQuery {
     pub key: Option<String>,
     /// 模型、渠道、账号的名字或报错里有这一段，会话编号以它开头，或就是这个请求编号。不分英文字母的大小写。
     pub q: Option<String>,
-    /// 只要没算出价钱的，口径同 `RequestTotals::cost_unknown`。
-    pub unpriced: bool,
+    pub cost_state: Option<CostState>,
 }
 
 /// 符合条件的全部请求的合计，不受翻页影响。
@@ -959,12 +959,9 @@ pub struct RequestTotals {
     /// 口径和小时汇总的 `errors` 相同。
     pub failed: u64,
     pub usage: Usage,
-    /// 算得出的那些加起来。一次都没算出来，或没有开计价时为空。
+    /// 已知金额的合计。
     pub cost_usd: Option<f64>,
-    /// 没算出价钱的请求数。没有开计价时为空。
-    pub cost_unknown: Option<u64>,
-    /// 金额不能当准的请求数：用量不全，或该层级没有价、按标准价算的。
-    pub cost_partial: Option<u64>,
+    pub cost_counts: CostCounts,
     /// 压缩了几次，含边答边压的。
     pub compactions: u64,
     /// 压缩花的钱。边答边压的算整个请求的。什么时候为空同 `cost_usd`。
@@ -1081,10 +1078,10 @@ pub struct UsageRow {
     /// 首字之后的毫秒数，和这段时间里输出的 token。
     pub gen_ms: u64,
     pub gen_tokens: u64,
-    /// 官方价折合多少美元。一次都没算出来，或没有开计价时为空。
+    /// 已知金额的合计。
     pub cost_usd: Option<f64>,
-    /// 没算出价钱的次数。没有开计价时为空。
-    pub unpriced: Option<u64>,
+    pub cost_counts: CostCounts,
+    pub cost_listed: CostCounts,
 }
 
 /// 对比页的一行：渠道、账号、上游模型。按尝试统计，不按请求。

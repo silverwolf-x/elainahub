@@ -545,28 +545,30 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let held = records.remove(4);
     let id = held.req.id;
     records.into_iter().for_each(|r| store.submit(r));
-    // 写不进花费表的请求算作没有价格，不会悄悄少一笔；修好后清理时补算，下面的合计里就有它。
+    // 写不进花费表的请求标为待补算。修好后，下一次清理把费用计入合计。
     let run = |sql: &'static str| store.write(move |tx| tx.exec(sql)).expect("sql");
     run("CREATE TRIGGER broken BEFORE INSERT ON ft_cost BEGIN SELECT RAISE(ABORT, 'broken'); END");
     store.submit(held);
     run("DROP TRIGGER broken");
+    let classified = |counts: &cost::CostCounts, state: &str| serde_json::to_value(counts).expect("counts")[state].as_u64().unwrap_or(0);
     let missing = || {
-        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, &|key| key, true).expect("usage");
+        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, &|key| key).expect("usage");
         let one = store.read(|db| cost::of(db, id)).expect("of").expect("held");
-        (hours.iter().filter_map(|r| r.unpriced).sum::<u64>(), one.state)
+        let count = |state| hours.iter().map(|r| classified(&r.cost_counts, state)).sum::<u64>();
+        (count("unpriced"), count("pending"), one.state, one.pending)
     };
-    assert_eq!(missing(), (2, CostState::Unpriced));
+    assert_eq!(missing(), (1, 1, CostState::Pending, true));
     store.clean();
     let started = Instant::now();
-    while missing() != (1, CostState::Ok) {
+    while missing() != (1, 0, CostState::Ok, false) {
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", missing());
         std::thread::sleep(Duration::from_millis(5));
     }
 
     let nano = |usd: f64| (usd * 1e9).round() as i64;
     let page = RequestQuery { limit: 100, ..RequestQuery::default() };
-    let list = |query: &RequestQuery, priced| store.search(query, priced).expect("list");
-    let items = list(&page, true);
+    let list = |query: &RequestQuery| store.search(query).expect("list");
+    let items = list(&page);
     assert_eq!(items.len(), count);
     let compact: Vec<_> = items.iter().filter_map(|r| r.compact).map(|c| (c.kind, c.before, c.out)).collect();
     assert_eq!(compact, [(CompactKind::Inline, 180_000, 3500)]);
@@ -588,38 +590,40 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {
         let range = (items[0].time_ms - HOUR, items[0].time_ms);
-        let rows = store.usage(by, range, false, &rename, true).expect("usage");
+        let rows = store.usage(by, range, false, &rename).expect("usage");
         assert_eq!(rows.iter().map(|r| r.requests).sum::<u64>(), count as u64, "{by:?}");
         let sum: i64 = rows.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum();
-        assert_eq!((sum, rows.iter().filter_map(|r| r.unpriced).sum::<u64>()), (spent, 1), "{by:?}");
+        assert_eq!((sum, rows.iter().map(|r| classified(&r.cost_counts, "unpriced")).sum::<u64>()), (spent, 1), "{by:?}");
+        assert_eq!(rows.iter().map(|r| classified(&r.cost_listed, "unpriced")).sum::<u64>(), 1, "{by:?}");
     }
-    let totals = store.totals(&page, true).expect("totals");
-    assert_eq!((totals.count, totals.cost_usd.map(nano), totals.cost_unknown), (count as u64, Some(spent), Some(1)));
+    let totals = store.totals(&page).expect("totals");
+    assert_eq!((totals.count, totals.cost_usd.map(nano), classified(&totals.cost_counts, "unpriced")), (count as u64, Some(spent), 1));
+    let unpriced = RequestQuery { cost_state: Some(CostState::Unpriced), ..page.clone() };
+    assert_eq!(list(&unpriced).len(), 1);
+    assert_eq!(store.totals(&unpriced).expect("totals").count, 1);
     // 按花费排，一页两条接着翻，不丢不重。没有价格的排最后，一样多的新的在前。
     // 翻完第一页进来一个排在前面的新请求，钉住了 `upto`，后面的页不能错位。
     let first = RequestQuery { limit: 2, sort: RequestSort::Cost, ..RequestQuery::default() };
     let pinned = RequestQuery { upto: Some(items[0].id), ..first.clone() };
-    let mut paged: Vec<RequestView> = list(&pinned, true);
+    let mut paged: Vec<RequestView> = list(&pinned);
     let late = record(8, "by-hand", samples[2].0, &plugins);
     let late_id = late.req.id;
     store.submit(late);
     // 写线程先写完排着的请求，才轮到它。
     store.write(|_| Ok(())).expect("written");
-    assert!(list(&first, true).iter().any(|r| r.id == late_id));
+    assert!(list(&first).iter().any(|r| r.id == late_id));
     loop {
-        let next = list(&RequestQuery { offset: paged.len() as u32, ..pinned.clone() }, true);
+        let next = list(&RequestQuery { offset: paged.len() as u32, ..pinned.clone() });
         if next.is_empty() {
             break;
         }
         paged.extend(next);
     }
-    assert_eq!(store.totals(&pinned, true).expect("totals").count, count as u64);
+    assert_eq!(store.totals(&pinned).expect("totals").count, count as u64);
     let rank = |r: &RequestView| (Reverse(r.cost_usd.map(nano)), Reverse(r.id));
     let mut sorted: Vec<_> = items.iter().map(rank).collect();
     sorted.sort_unstable();
     assert_eq!(paged.iter().map(rank).collect::<Vec<_>>(), sorted);
-    // 关掉插件就没有花费，不是 0。
-    assert!(list(&page, false).iter().all(|r| r.cost_usd.is_none() && r.cost_state == CostState::Off));
 
     // WebSocket 建连成功，流里报错。第一字即使在 0 ms 到达，也不能把随后断掉的尝试当成免费。
     for (n, delta, state, first) in [(9, "", CostState::Ok, "ok"), (10, "hi", CostState::Partial, "unknown")] {

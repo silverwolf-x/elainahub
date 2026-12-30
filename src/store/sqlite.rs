@@ -265,7 +265,15 @@ impl Db {
 
     /// 出错就整个回滚。
     pub fn transaction<T>(&self, work: impl FnOnce(&Tx<'_>) -> Result<T, DbError>) -> Result<T, DbError> {
-        self.exec("BEGIN IMMEDIATE")?;
+        self.transact("BEGIN IMMEDIATE", work)
+    }
+
+    pub(super) fn snapshot<T>(&self, work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
+        self.transact("BEGIN", |tx| work(tx))
+    }
+
+    fn transact<T>(&self, begin: &str, work: impl FnOnce(&Tx<'_>) -> Result<T, DbError>) -> Result<T, DbError> {
+        self.exec(begin)?;
         let result = work(&Tx(self)).and_then(|value| self.exec("COMMIT").map(|()| value));
         result.map_err(|mut error| {
             // 磁盘满这类错误，SQLite 自己已经回滚了。

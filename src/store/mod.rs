@@ -75,7 +75,7 @@ struct Hour {
     n: u64,
     errors: u64,
     /// 没算出价钱的条数。
-    unpriced: u64,
+    without_cost: u64,
     usage: Usage,
     /// 只算流式的：不是流式的，首字和整段回答一起到。
     ttft_sum: u64,
@@ -91,7 +91,7 @@ impl Hour {
     fn add(&mut self, o: &Hour) {
         self.n += o.n;
         self.errors += o.errors;
-        self.unpriced += o.unpriced;
+        self.without_cost += o.without_cost;
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;
         self.ttft_n += o.ttft_n;
@@ -102,11 +102,18 @@ impl Hour {
 
     fn bill(&mut self, cost: Cost) {
         self.cost = cost.nano.unwrap_or_default();
-        self.unpriced = if cost.nano.is_none() { self.n } else { 0 };
+        self.without_cost = if cost.nano.is_none() { self.n } else { 0 };
     }
 }
 
 type Hours = HashMap<HourKey, Hour>;
+type LostHours = HashMap<usize, (Arc<Plugins>, Hours)>;
+
+fn fold_hour(lost: &mut LostHours, plugins: &Arc<Plugins>, key: HourKey, hour: &Hour) {
+    lost.entry(Arc::as_ptr(plugins) as usize)
+        .or_insert_with(|| (plugins.clone(), Hours::new()))
+        .1.entry(key).or_default().add(hour);
+}
 
 pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
     all.input = all.input.saturating_add(u.input);
@@ -184,8 +191,7 @@ struct Queue {
     body_at: usize,
     header_at: usize,
     /// 丢了明细的请求只剩用量。
-    lost: Hours,
-    lost_plugins: Option<Arc<Plugins>>,
+    lost: LostHours,
     health: HashMap<(String, String), HealthRow>,
     jobs: VecDeque<Job>,
     settings: Option<Settings>,
@@ -237,14 +243,13 @@ impl Queue {
             hour: r.time_ms.div_euclid(HOUR_MS),
             channel: last.map_or(0, |t| t.channel_id),
             account: last.map_or(0, |t| t.account_id),
-            model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
+            model: last.map(|t| &t.model_sent).filter(|name| !name.is_empty()).unwrap_or(&r.req.model).clone(),
             client: r.req.client.clone(),
             origin: r.origin.clone(),
             protocol: r.req.protocol,
         };
         let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), usage, ..Hour::default() };
-        self.lost.entry(key).or_default().add(&one);
-        self.lost_plugins = Some(r.plugins.clone());
+        fold_hour(&mut self.lost, &r.plugins, key, &one);
     }
 
     fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {

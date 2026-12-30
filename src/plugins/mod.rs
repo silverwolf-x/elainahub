@@ -577,7 +577,7 @@ impl Plugins {
         self.running(PRICES).is_ok()
     }
 
-    /// 用户开着算花费的插件。它可能因为出错没在运行，那时的请求要算作没有价格，不能当作没开。
+    /// 用户开着算花费的插件。插件出错停用时，符合条件的请求还会等着补算。
     pub(crate) fn prices_wanted(&self) -> bool {
         self.all.iter().any(|p| p.id() == PRICES)
             || self.refused.contains_key(PRICES)
@@ -852,7 +852,7 @@ impl Plugins {
         self.tell(record, tx, false)
     }
 
-    /// 补算一次尝试的花费：让花费插件再算，再告诉跟着花费走的插件（预算）。
+    /// 按当前价格补算请求的尝试。
     pub(crate) fn price(&self, record: &Parsed, tx: &Tx<'_>) -> Recorded {
         self.tell(record, tx, true)
     }
