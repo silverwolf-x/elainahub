@@ -890,17 +890,25 @@ const READER_IDLE: Duration = Duration::from_secs(60);
 
 /// 关掉空闲的读连接，返回下一次该来看的时间。
 fn close_idle(shared: &Shared, now: Instant) -> Option<Instant> {
-    let due = shared.readers.iter().filter_map(|reader| {
-        // 正在查的过一会儿再看。
-        let Ok(mut slot) = reader.try_lock() else { return Some(now + READER_IDLE) };
-        let at = slot.as_ref()?.1 + READER_IDLE;
-        if at > now {
-            return Some(at);
+    let mut readers = lock(&shared.readers);
+    let mut closing = [const { None }; super::READERS];
+    let busy = readers.free.len() != super::READERS;
+    let mut due = busy.then_some(now + READER_IDLE);
+    for (at, gone) in (0..readers.free.len()).rev().zip(&mut closing) {
+        if let Some((_, used)) = &readers.free[at] {
+            let expiry = *used + READER_IDLE;
+            if expiry <= now {
+                *gone = Some(super::Reader { shared, idle: readers.free.swap_remove(at) });
+            } else {
+                due = Some(due.map_or(expiry, |next| next.min(expiry)));
+            }
         }
-        *slot = None;
-        None
-    });
-    due.min()
+    }
+    drop(readers);
+    for mut reader in closing.into_iter().flatten() {
+        drop(reader.idle.take());
+    }
+    due
 }
 
 pub(super) struct Writer {
@@ -1132,14 +1140,9 @@ impl Writer {
 
     fn connect(&mut self) -> Result<Db, DbError> {
         let shared = self.shared.clone();
-        let opened = {
-            // 同一进程的连接共用一份 WAL 索引。只读时打开的读连接还在的话，新连接也只能读。
-            // 界面随时会重开读连接，所以打开期间一直占着它的锁。
-            let mut readers = shared.readers.each_ref().map(lock);
-            readers.iter_mut().for_each(|reader| **reader = None);
-            open(&shared.path)
-        };
-        let checked = opened.and_then(|db| {
+        // 同一进程的连接共用 WAL 索引。先关掉只读连接，打开或换库期间暂停借出。
+        let paused = shared.pause_readers(false);
+        let checked = open(&shared.path).and_then(|db| {
             if self.suspect && db.rows("PRAGMA quick_check(1)", &[], |r| r.text(0))? != ["ok"] {
                 return Err(DbError::new(11, Said::new("error.db.damaged")));
             }
@@ -1152,6 +1155,7 @@ impl Writer {
             }
             checked => checked?,
         };
+        drop(paused);
         self.suspect = false;
         self.cache = None;
         self.migrated.clear();
@@ -1367,8 +1371,6 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 
 /// 别的版本建的库和损坏的库都改名留存，不覆盖。
 fn set_aside(shared: &Shared, damaged: bool) -> Result<(), DbError> {
-    // 读连接占着文件就改不了名。
-    shared.readers.iter().for_each(|reader| *lock(reader) = None);
     let failed = |e: std::io::Error| DbError::new(14, Said::new("error.db.rename").with("detail", e.to_string()));
     let kept = shared.dir.join(format!("telemetry.{}.bad", now_ms()));
     let size = fs::metadata(&shared.path).map_err(failed)?.len();

@@ -24,8 +24,9 @@ const MAX_HOURS: u64 = 24 * 3660;
 
 impl From<DbError> for Failure {
     fn from(e: DbError) -> Failure {
+        let code = if e.is_interrupted() { "timeout" } else { "storage" };
         let say = Said::new("error.storage").with("detail", e.message);
-        Failure::new(StatusCode::SERVICE_UNAVAILABLE, "storage", say)
+        Failure::new(StatusCode::SERVICE_UNAVAILABLE, code, say)
     }
 }
 

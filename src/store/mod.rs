@@ -46,8 +46,9 @@ const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// 估算内存用，一个头连同哈希表的开销。
 const HEADER_BYTES: usize = 128;
 const RECORD_BYTES: usize = 1024;
-/// 单次查询的上限，免得一条慢查询占住读连接。
+/// 等待读连接和执行查询共用的时限。
 const READ_LIMIT: Duration = Duration::from_secs(5);
+const READERS: usize = 2;
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DAY_MS: i64 = 86_400_000;
@@ -334,6 +335,40 @@ struct Status {
     keep_headers_days: u32,
 }
 
+struct Readers {
+    // 空闲槽里没有连接时，借出后再打开。借出的槽暂时不在这里。
+    free: Vec<Option<(Db, Instant)>>,
+    waiting: usize,
+    paused: bool,
+    closed: bool,
+}
+
+struct Reader<'a> {
+    shared: &'a Shared,
+    idle: Option<(Db, Instant)>,
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let mut readers = lock(&self.shared.readers);
+        readers.free.push(self.idle.take());
+        if readers.paused && readers.free.len() == READERS {
+            self.shared.read_ready.notify_all();
+        } else if !readers.paused && readers.waiting > 0 {
+            self.shared.read_ready.notify_one();
+        }
+    }
+}
+
+struct PausedReaders<'a>(&'a Shared);
+
+impl Drop for PausedReaders<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.readers).paused = false;
+        self.0.read_ready.notify_all();
+    }
+}
+
 struct Shared {
     dir: PathBuf,
     path: PathBuf,
@@ -342,7 +377,8 @@ struct Shared {
     wake: Condvar,
     status: Mutex<Status>,
     /// 两条只读连接：合计在扫全表时，列表和详情不用等它。
-    readers: [Mutex<Option<(Db, Instant)>>; 2],
+    readers: Mutex<Readers>,
+    read_ready: Condvar,
     live: broadcast::Sender<Option<Arc<RequestView>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     bodies_lost: AtomicU64,
@@ -359,6 +395,50 @@ struct Shared {
 }
 
 impl Shared {
+    fn take_reader(&self, end: Instant) -> Result<Reader<'_>, DbError> {
+        let mut readers = lock(&self.readers);
+        loop {
+            if readers.closed {
+                return Err(DbError::new(14, Said::new("error.db.closed")));
+            }
+            let wait = end.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                // 连接若刚空出来，超时的等待者把唤醒交给下一个。
+                if !readers.paused && !readers.free.is_empty() && readers.waiting > 0 {
+                    self.read_ready.notify_one();
+                }
+                return Err(DbError::read_timeout());
+            }
+            if !readers.paused && !readers.free.is_empty() {
+                let at = readers.free.iter().rposition(Option::is_some).unwrap_or(readers.free.len() - 1);
+                return Ok(Reader { shared: self, idle: readers.free.swap_remove(at) });
+            }
+            readers.waiting += 1;
+            readers = self.read_ready.wait_timeout(readers, wait).unwrap_or_else(PoisonError::into_inner).0;
+            readers.waiting -= 1;
+        }
+    }
+
+    fn pause_readers(&self, close: bool) -> PausedReaders<'_> {
+        let mut readers = lock(&self.readers);
+        if close {
+            readers.closed = true;
+            self.read_ready.notify_all();
+        }
+        while readers.paused {
+            readers = self.read_ready.wait(readers).unwrap_or_else(PoisonError::into_inner);
+        }
+        readers.paused = true;
+        while readers.free.len() != READERS {
+            readers = self.read_ready.wait(readers).unwrap_or_else(PoisonError::into_inner);
+        }
+        let idle: [_; READERS] = std::array::from_fn(|at| readers.free[at].take());
+        drop(readers);
+        let paused = PausedReaders(self);
+        drop(idle);
+        paused
+    }
+
     fn report_plugins(&self, errors: Vec<PluginError>) {
         for e in errors {
             self.plugin_errors.fetch_add(1, Relaxed);
@@ -389,7 +469,13 @@ impl Store {
             queue: Mutex::default(),
             wake: Condvar::new(),
             status: Mutex::default(),
-            readers: Default::default(),
+            readers: Mutex::new(Readers {
+                free: Vec::from([const { None }; READERS]),
+                waiting: 0,
+                paused: false,
+                closed: false,
+            }),
+            read_ready: Condvar::new(),
             live: broadcast::channel(256).0,
             writer: Mutex::default(),
             bodies_lost: AtomicU64::new(0),
@@ -429,25 +515,42 @@ impl Store {
         }
     }
 
-    /// 只读查询，不占写线程，也不占转发线程。至多 5 秒。
+    /// 只读查询，排队和查询共用 5 秒时限。同步磁盘调用返回后才能补判超时。
     pub fn read<T>(&self, work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
+        let start = Instant::now();
+        let end = start + READ_LIMIT;
         block_in_place(|| {
-            let free = self.shared.readers.iter().find_map(|reader| reader.try_lock().ok());
-            let mut slot = free.unwrap_or_else(|| lock(&self.shared.readers[0]));
-            let (db, opened) = match slot.take() {
-                Some((db, _)) => (db, false),
-                None => (Db::open(&self.shared.path, true)?, true),
-            };
-            let result = db.bounded(READ_LIMIT, work);
-            // 库坏了会被换掉，不留着旧连接。
-            if result.as_ref().err().is_none_or(|e| !e.is_corrupt()) {
-                *slot = Some((db, Instant::now()));
-            }
-            drop(slot);
+            let reader = self.shared.take_reader(end);
+            let acquired = Instant::now();
+            let mut finished = acquired;
+            let mut opened = false;
+            let result = reader.and_then(|mut reader| {
+                let db = match reader.idle.take() {
+                    Some((db, _)) => Ok(db),
+                    None => Db::open_until(&self.shared.path, true, Some(end)).inspect(|_| opened = true),
+                };
+                let result = db.and_then(|db| {
+                    let result = db.bounded_until(end, work);
+                    // 库坏了或事务回滚失败时关掉连接。
+                    if result.as_ref().err().is_none_or(|e| !e.is_corrupt()) && !db.in_transaction() {
+                        reader.idle = Some((db, Instant::now()));
+                    }
+                    result
+                });
+                finished = Instant::now();
+                if finished >= end && result.as_ref().err().is_none_or(|e| e.is_busy()) {
+                    Err(DbError::read_timeout())
+                } else {
+                    result
+                }
+            });
             if opened {
                 // 叫醒写线程，让它记下什么时候关这条连接。先过一下队列锁，免得叫在它睡着之前。
                 drop(lock(&self.shared.queue));
                 self.shared.wake.notify_one();
+            }
+            if finished.duration_since(start) > Duration::from_secs(1) {
+                log::warn!("数据库读取较慢：等待 {:.3?}，执行 {:.3?}", acquired.duration_since(start), finished.duration_since(acquired));
             }
             result
         })
@@ -515,7 +618,7 @@ impl Store {
         let mut writer = lock(&self.shared.writer);
         let Some(handle) = writer.take() else { return };
         // 写线程最后一个关连接，WAL 才会并回主文件。
-        self.shared.readers.iter().for_each(|reader| *lock(reader) = None);
+        drop(self.shared.pause_readers(true));
         lock(&self.shared.queue).closing = Some(Instant::now() + EXIT_LIMIT);
         self.shared.wake.notify_one();
         if handle.join().is_err() {

@@ -1,5 +1,5 @@
 //! 系统自带 `winsqlite3.dll` 的薄封装。一个连接只在一个线程上用。
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
@@ -16,6 +16,11 @@ mod ffi {
         pub fn sqlite3_open_v2(path: *const c_char, db: *mut *mut c_void, flags: c_int, vfs: *const c_char) -> c_int;
         pub fn sqlite3_close_v2(db: *mut c_void) -> c_int;
         pub fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
+        pub fn sqlite3_busy_handler(
+            db: *mut c_void,
+            check: Option<unsafe extern "system" fn(*mut c_void, c_int) -> c_int>,
+            ctx: *mut c_void,
+        ) -> c_int;
         pub fn sqlite3_errmsg(db: *mut c_void) -> *const c_char;
         pub fn sqlite3_changes(db: *mut c_void) -> c_int;
         pub fn sqlite3_get_autocommit(db: *mut c_void) -> c_int;
@@ -59,6 +64,7 @@ mod ffi {
 
 const ROW: c_int = 100;
 const DONE: c_int = 101;
+const INTERRUPT: c_int = 9;
 const TOO_BIG: c_int = 18;
 const MISUSE: c_int = 21;
 const OPEN_READONLY: c_int = 1;
@@ -81,6 +87,14 @@ pub struct DbError {
 impl DbError {
     pub fn new(code: i32, message: Said) -> DbError {
         DbError { code, message }
+    }
+
+    pub(super) fn read_timeout() -> DbError {
+        DbError::new(INTERRUPT, Said::new("error.detail").with("detail", "interrupted"))
+    }
+
+    pub(crate) fn is_interrupted(&self) -> bool {
+        self.code & 0xff == INTERRUPT
     }
 
     /// 带上 SQLite 错误码的整句。
@@ -122,6 +136,8 @@ pub enum Value<'a> {
 
 pub struct Db {
     raw: *mut c_void,
+    read_only: bool,
+    deadline: Cell<Option<Instant>>,
     /// 编译好、现在没人用的语句。
     kept: RefCell<HashMap<Box<str>, *mut c_void>>,
 }
@@ -135,6 +151,10 @@ fn c_text(text: &str) -> Result<CString, DbError> {
 
 impl Db {
     pub fn open(path: &Path, read_only: bool) -> Result<Db, DbError> {
+        Db::open_until(path, read_only, None)
+    }
+
+    pub(super) fn open_until(path: &Path, read_only: bool, deadline: Option<Instant>) -> Result<Db, DbError> {
         let name = path.to_str().ok_or_else(|| DbError { code: MISUSE, message: Said::new("error.db.path") })?;
         let name = c_text(name)?;
         let flags = OPEN_NOMUTEX | if read_only { OPEN_READONLY } else { OPEN_READWRITE_CREATE };
@@ -142,12 +162,16 @@ impl Db {
         // SAFETY: `name` outlives the call and `raw` is a valid out pointer.
         let code = unsafe { ffi::sqlite3_open_v2(name.as_ptr(), &mut raw, flags, ptr::null()) };
         // Even a failed open returns a handle that has to be closed, which `Db` does on drop.
-        let db = Db { raw, kept: RefCell::default() };
+        let db = Db { raw, read_only, deadline: Cell::new(None), kept: RefCell::default() };
         db.check(code)?;
-        // SAFETY: the handle is open.
-        db.check(unsafe { ffi::sqlite3_busy_timeout(db.raw, 5000) })?;
         // 每个连接最多缓存 256 KiB 的页，默认是 2 MiB。
-        db.exec("PRAGMA cache_size = -256")?;
+        let cache = |db: &Db| db.exec("PRAGMA cache_size = -256");
+        if let Some(end) = deadline {
+            db.bounded_until(end, cache)?;
+        } else {
+            db.busy_timeout(Duration::from_secs(5))?;
+            cache(&db)?;
+        }
         Ok(db)
     }
 
@@ -239,21 +263,63 @@ impl Db {
 
     /// 里面的语句总共超过 `limit` 就中断，返回 `SQLITE_INTERRUPT`。
     pub fn bounded<T>(&self, limit: Duration, work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
-        unsafe extern "system" fn late(end: *mut c_void) -> c_int {
-            // SAFETY: `end` points to the Instant below, which outlives the handler.
-            c_int::from(Instant::now() >= unsafe { *end.cast::<Instant>() })
+        self.bounded_until(Instant::now() + limit, work)
+    }
+
+    fn deadline_ptr(&self) -> *mut c_void {
+        (&raw const self.deadline).cast_mut().cast()
+    }
+
+    unsafe extern "system" fn wait_busy(end: *mut c_void, _: c_int) -> c_int {
+        // SAFETY: SQLite calls back synchronously while the connection is borrowed.
+        let end = unsafe { &*end.cast::<Cell<Option<Instant>>>() };
+        let Some(end) = end.get() else { return 0 };
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return 0;
         }
-        struct Clear<'a>(&'a Db);
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        c_int::from(Instant::now() < end)
+    }
+
+    pub(super) fn bounded_until<T>(&self, end: Instant, work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
+        unsafe extern "system" fn late(end: *mut c_void) -> c_int {
+            // SAFETY: SQLite calls back synchronously while the connection is borrowed.
+            let end = unsafe { &*end.cast::<Cell<Option<Instant>>>() };
+            c_int::from(end.get().is_some_and(|end| Instant::now() >= end))
+        }
+        struct Clear<'a>(&'a Db, Option<Instant>);
         impl Drop for Clear<'_> {
             fn drop(&mut self) {
-                // SAFETY: the handle is open; a null callback removes the handler.
-                unsafe { ffi::sqlite3_progress_handler(self.0.raw, 0, None, ptr::null_mut()) };
+                self.0.deadline.set(self.1);
+                if self.1.is_none() {
+                    // SAFETY: The handle is open. A null callback removes the handler.
+                    unsafe { ffi::sqlite3_progress_handler(self.0.raw, 0, None, ptr::null_mut()) };
+                    if self.0.read_only {
+                        // SAFETY: On this open handle, SQLite clears the callback before returning.
+                        let code = unsafe { ffi::sqlite3_busy_handler(self.0.raw, None, ptr::null_mut()) };
+                        if code != 0 {
+                            log::warn!("取消数据库读取等待回调失败，SQLite 错误码 {code}");
+                        }
+                    }
+                }
             }
         }
-        let mut end = Instant::now() + limit;
-        // SAFETY: the handle is open, and `Clear` removes the handler before `end` goes away.
-        unsafe { ffi::sqlite3_progress_handler(self.raw, STEPS_PER_CHECK, Some(late), (&raw mut end).cast()) };
-        let _clear = Clear(self);
+        let previous = self.deadline.get();
+        let end = previous.map_or(end, |old| old.min(end));
+        if Instant::now() >= end {
+            return Err(DbError::read_timeout());
+        }
+        self.deadline.set(Some(end));
+        let _clear = Clear(self, previous);
+        if previous.is_none() {
+            let deadline = self.deadline_ptr();
+            // SAFETY: The handle is open and Clear removes both callbacks before the borrow ends.
+            unsafe { ffi::sqlite3_progress_handler(self.raw, STEPS_PER_CHECK, Some(late), deadline) };
+            if self.read_only {
+                self.check(unsafe { ffi::sqlite3_busy_handler(self.raw, Some(Self::wait_busy), deadline) })?;
+            }
+        }
         work(self)
     }
 
