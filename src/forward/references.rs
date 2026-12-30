@@ -68,15 +68,20 @@ pub(super) struct Bound {
 
 #[derive(Default)]
 struct Index {
-    owned: BTreeMap<Key, (Owner, Instant)>,
+    // 冲突的键保留到期时间，续接时无法选到其中任一账号。
+    owned: BTreeMap<Key, (Option<Owner>, Instant)>,
     expiry: BTreeSet<(Instant, Key)>,
 }
 
 impl Index {
+    fn evict_first(&mut self) {
+        let (_, key) = self.expiry.pop_first().expect("the reference index is not empty");
+        self.owned.remove(&key);
+    }
+
     fn sweep(&mut self, now: Instant) {
         while self.expiry.first().is_some_and(|(until, _)| *until <= now) {
-            let (_, key) = self.expiry.pop_first().expect("an expired key exists");
-            self.owned.remove(&key);
+            self.evict_first();
         }
     }
 }
@@ -99,9 +104,7 @@ impl References {
         let mut bound: Option<Bound> = None;
         for (kind, id) in ids {
             let (owner, until) = index.owned.get(&Key(scope, (*kind, id.clone()))).ok_or(*kind)?;
-            if *until <= now {
-                return Err(*kind);
-            }
+            let owner = owner.as_ref().filter(|_| *until > now).ok_or(*kind)?;
             if let Some(bound) = &mut bound {
                 if !bound.owner.same_route(owner)
                     || matches!((bound.owner.socket, owner.socket), (Some(a), Some(b)) if a != b)
@@ -126,34 +129,32 @@ impl References {
         }
         let mut index = self.lock();
         let now = Instant::now();
-        let mut new = 0;
-        for id in &ids {
-            match index.owned.get(&Key(scope, id.clone())) {
-                Some((old, until)) if *until > now
-                    && (!old.same_route(owner) || id.0 == Kind::Response && old.socket != owner.socket) =>
-                {
-                    return Err(Said::new("attempt.reference_conflict"));
-                }
-                Some(_) => {}
-                None => new += 1,
-            }
-        }
-        if new > CAPACITY - index.owned.len() {
-            return Err(Said::new("attempt.reference_full"));
-        }
-        let until = now + TTL;
+        let mut conflict = false;
+        let mut entries = Vec::with_capacity(ids.len());
         for id in ids {
             let mut owner = owner.clone();
             if id.0 != Kind::Response {
                 owner.socket = None;
             }
             let key = Key(scope, id);
-            if let Some((_, old)) = index.owned.insert(key.clone(), (owner, until)) {
-                index.expiry.remove(&(old, key.clone()));
-            }
+            let conflicted = if let Some((old, until)) = index.owned.remove(&key) {
+                index.expiry.remove(&(until, key.clone()));
+                until > now && old.as_ref().is_none_or(|old| !old.same_route(&owner) || old.socket != owner.socket)
+            } else {
+                false
+            };
+            conflict |= conflicted;
+            entries.push((key, (!conflicted).then_some(owner)));
+        }
+        while index.owned.len() + entries.len() > CAPACITY {
+            index.evict_first();
+        }
+        let until = now + TTL;
+        for (key, owner) in entries {
+            index.owned.insert(key.clone(), (owner, until));
             index.expiry.insert((until, key));
         }
-        Ok(())
+        if conflict { Err(Said::new("attempt.reference_conflict")) } else { Ok(()) }
     }
 }
 
@@ -161,16 +162,29 @@ pub(super) struct Publish {
     pub(super) index: Arc<References>,
     pub(super) scope: Scope,
     pub(super) owner: Owner,
+    pub(super) request_id: u64,
 }
 
 impl Publish {
-    pub(super) fn response(&self, raw: &[u8]) -> Result<(), Said> {
+    pub(super) fn response(&self, raw: &[u8], completed_event: bool) {
+        if let Err(reason) = self.record_response(raw, completed_event) {
+            self.warn(reason);
+        }
+    }
+
+    pub(super) fn warn(&self, reason: Said) {
+        log::warn!("请求 {} 的引用登记有缺失：{}", self.request_id, reason.text(crate::said::DEFAULT));
+    }
+
+    fn record_response(&self, raw: &[u8], completed_event: bool) -> Result<(), Said> {
         let response: serde_json::Value = serde_json::from_slice(raw)
-            .map_err(|error| Said::new("error.detail").with("detail", error.to_string()))?;
+            .map_err(|_| Said::new("attempt.bad_reference_reply"))?;
         if !response.is_object() {
             return Err(Said::new("attempt.bad_reference_reply"));
         }
-        if !response["error"].is_null() || matches!(response["status"].as_str(), Some("failed" | "cancelled" | "canceled")) {
+        let status = &response["status"];
+        let completed = status.as_str() == Some("completed") || status.is_null() && completed_event;
+        if !completed || !response["error"].is_null() {
             return Ok(());
         }
         let mut ids = BTreeSet::new();

@@ -353,7 +353,6 @@ bad_reference = "引用字段格式错误，或正文里的引用数量超出上
 reference_unavailable = "{field} 无法使用。引用可能已过期，签发它的账号也可能不可用"
 reference_account = "这个账号没有签发请求中的引用"
 reference_conflict = "上游签发的引用与该密钥已有的绑定冲突"
-reference_full = "引用绑定已满。请在旧引用过期后重试"
 bad_reference_reply = "上游返还的引用格式错误，或引用数量超出上限"
 whole_reply_large = "需要完整读取的上游回复超过 32 MiB"
 invalid_terminal = "上游流的结束事件格式错误，或事件名与完成状态不一致"

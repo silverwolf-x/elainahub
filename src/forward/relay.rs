@@ -126,7 +126,12 @@ impl Log {
         let live = self.live.as_ref()?;
         let req = &self.record.as_ref()?.req;
         (live.pick.protocol == Protocol::Responses && req.protocol == Protocol::Responses && req.path == "/responses")
-            .then(|| Publish { index, scope, owner: references::Owner::new(&live.pick, req.login, socket) })
+            .then(|| Publish {
+                index,
+                scope,
+                owner: references::Owner::new(&live.pick, req.login, socket),
+                request_id: req.id,
+            })
     }
 
     /// 当前渠道的流中断超时，取自请求开始时的配置快照。
@@ -515,9 +520,7 @@ impl Answer {
             if result.is_ok() && publish.is_some() && type_of(frame.name, frame.data) == b"response.completed"
                 && let Some(writer) = publish.take()
             {
-                result = member(frame.data, "response")
-                    .ok_or_else(|| Said::new("attempt.bad_reference_reply"))
-                    .and_then(|body| writer.response(body));
+                writer.response(member(frame.data, "response").unwrap_or_default(), true);
             }
             if result.is_ok() && let Pipe::Convert(convert) = &mut *pipe {
                 let name = std::str::from_utf8(frame.name)
@@ -600,12 +603,12 @@ impl Answer {
         convert.event(event::BODY, &body.concat(), &mut self.ready)
     }
 
-    pub(super) fn publish_body(&mut self) -> Result<(), Said> {
-        let Some(publish) = self.publish.take() else { return Ok(()) };
+    pub(super) fn publish_body(&mut self) {
+        let Some(publish) = self.publish.take() else { return };
         match self.ready.make_contiguous() {
-            [] => Ok(()),
-            [body] => publish.response(body),
-            chunks => publish.response(&chunks.concat()),
+            [] => {}
+            [body] => publish.response(body, false),
+            chunks => publish.response(&chunks.concat(), false),
         }
     }
 

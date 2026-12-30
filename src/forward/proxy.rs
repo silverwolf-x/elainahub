@@ -1127,10 +1127,7 @@ impl Flow {
                 if let Err(message) = answer.convert_body() {
                     return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
                 }
-                if let Err(message) = answer.publish_body() {
-                    self.log.end(outcome::ERROR, 1);
-                    return Step::Reject(StatusCode::BAD_GATEWAY, message);
-                }
+                answer.publish_body();
                 self.log.this().losses = answer.take_losses();
                 self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
             }
@@ -1152,9 +1149,8 @@ impl Flow {
                     return Step::Reject(StatusCode::BAD_GATEWAY, message);
                 }
                 let retry = self.snapshot.config.retry_empty && self.bound.is_none() && !self.log.this().upstream_ws;
-                if !retry && !answer.sse && let Err(message) = answer.publish_body() {
-                    self.log.end(outcome::ERROR, 1);
-                    return Step::Reject(StatusCode::BAD_GATEWAY, message);
+                if !retry && !answer.sse {
+                    answer.publish_body();
                 }
                 if let Err(step) = self.end(outcome::EMPTY, 0) {
                     return step;
@@ -1199,10 +1195,18 @@ impl Flow {
     /// 扣住响应，直到能判定提交还是换人。
     async fn hold(&mut self, answer: &mut Answer) -> Held {
         let header = |name: HeaderName| answer.head.headers.get(name).map(HeaderValue::as_bytes);
+        let compacting = self.rewritten || self.log.compacts() == Some(CompactKind::Remote);
         if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
-                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect && answer.publish.is_none() => Held::Commit,
+                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect
+                    && (!compacting || answer.publish.is_none()) =>
+                {
+                    if let Some(publish) = answer.publish.take() {
+                        publish.warn(Said::new("attempt.reply_compressed"));
+                    }
+                    Held::Commit
+                }
                 _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed")),
             };
         }
@@ -1215,7 +1219,7 @@ impl Flow {
         if answer.sse && matches!(answer.pipe, Pipe::Convert(_)) && !self.streaming() {
             self.collect = true;
         }
-        let needs_whole = self.collect || self.rewritten || self.log.compacts() == Some(CompactKind::Remote);
+        let needs_whole = self.collect || compacting;
         let mut heard = None;
         let mut total = 0;
         let mut waiting = None;
@@ -1307,10 +1311,13 @@ impl Flow {
                 waiting = None;
             }
             total += chunk.len();
-            if total > MAX_WHOLE
-                && (needs_whole || !answer.sse && (answer.publish.is_some() || matches!(answer.pipe, Pipe::Convert(_))))
-            {
-                return Held::Lost(Lost::Undecodable, Said::new("attempt.whole_reply_large"));
+            if total > MAX_WHOLE {
+                if needs_whole || !answer.sse && matches!(answer.pipe, Pipe::Convert(_)) {
+                    return Held::Lost(Lost::Undecodable, Said::new("attempt.whole_reply_large"));
+                }
+                if !answer.sse && let Some(publish) = answer.publish.take() {
+                    publish.warn(Said::new("attempt.whole_reply_large"));
+                }
             }
             if answer.sse {
                 if let Err(message) = answer.feed(chunk, &mut self.log) {

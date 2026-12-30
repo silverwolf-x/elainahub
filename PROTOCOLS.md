@@ -95,7 +95,7 @@
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
 | 上游走 WebSocket | 发送仍按 1 MiB 分片。按 RFC 7692 协商 `permessage-deflate`，整条消息解压并检查 UTF-8 后再交给 SSE。单消息压缩前后各限 8 MiB | 部分实测 | #147 验证原有发送分片。本次接收、解压及超限路径为源码核对。forward/ws.rs |
 | WebSocket 只发新增内容 | Codex 同一连接、参数和历史前缀吻合时只发 `previous_response_id` 和新增 `input`。自动续接的首条消息明确回 `previous_response_not_found` 时可用原完整历史再发一次 | 部分实测 | #150 验证自动续接。新改动为源码核对。forward/proxy.rs socket、forward/ws.rs |
-| Responses 引用 | 原生回复登记响应 ID 和文件引用。使用原下游密钥、渠道、账号和地址。引用 WebSocket 回复时还要使用原连接。HTTP 请求使用 `Accept-Encoding: identity`，完整 JSON 回复限 32 MiB | 源码核对 | R12、R24、H28、R92、C4、C9、T45、T46、GT49。forward/references.rs、forward/scan.rs、routing/route.rs。允许的文件引用来自响应里的 `file_citation` 和 `file_path` |
+| Responses 引用 | 仅原生 `/responses` 的已完成回复登记响应 ID 和文件引用。流式以 `response.completed` 为完成证据，非流式要求 `status: completed`。`incomplete` 不登记。登记失败写日志，回复照常交付。绑定使用原下游密钥、渠道、账号、地址及适用的 WebSocket 连接 | 源码核对 | R12、R24、H28、R92、C4、C9、T45、T46、GT49。文件引用来自 `file_citation` 和 `file_path`。HTTP 用 `Accept-Encoding: identity`，直通回复整体压缩或完整 JSON 超过 32 MiB 时跳过登记。[OpenAI Responses 状态](https://developers.openai.com/api/reference/resources/responses/methods/create) |
 | Gemini 缓存引用 | 识别 `cachedContent` 和 `cached_content`。作用域未知时在本地拒绝 | 源码核对 | G12。当前基线没有创建 Gemini 缓存的入口 |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
@@ -169,7 +169,7 @@
 
 ## 7. 速度
 
-请求先校验 UTF-8，再边检查语法边建树，平均时间和空间 O(正文长度)。流式时间按输入和写出的字节线性，跨协议转换最多读 32 MiB 事件，写给 Responses 客户端时保留整份输出。工具配对 O(消息块数)。引用索引最多 16,384 条，每条到 30 分钟立即失效。单项查写 O(log N)，空间 O(N)，每分钟回收到期条目所占名额。每份正文最多提取 64 个引用，每个 ID 最多 512 字节。
+请求先校验 UTF-8，再边检查语法边建树，平均时间和空间 O(正文长度)。流式时间按输入和写出的字节线性，跨协议转换最多读 32 MiB 事件，写给 Responses 客户端时保留整份输出。工具配对 O(消息块数)。引用索引在内存最多存 16,384 条，每条 30 分钟到期，每分钟回收到期记录。满时按最早到期淘汰，网关重启清空。单项查写及淘汰为 O(log N)，空间 O(N)。每份正文最多提取 64 个引用，每个 ID 最多 512 字节。
 
 | 项目 | 行为 | 状态 | 依据 |
 |---|---|---|---|
