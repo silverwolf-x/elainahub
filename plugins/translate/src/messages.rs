@@ -785,7 +785,7 @@ fn cite(citation: &Node<'_>, flow: &mut Flow) {
 impl Upstream {
     fn block(&mut self, index: u64, block: &Node<'_>, flow: &mut Flow) {
         match block.str("type").unwrap_or_default() {
-            "server_tool_use" if block.str("name") == Some("web_search") => self.searches.start(index, block),
+            "server_tool_use" if block.str("name") == Some("web_search") => self.searches.start(index, block, flow),
             "web_search_tool_result" => self.searches.result(block, flow),
             "tool_use" => {
                 self.tools.push(index);
@@ -864,7 +864,10 @@ impl Reader for Upstream {
                     stop_at(reason, flow);
                 }
             }
-            "message_stop" => flow.finish(),
+            "message_stop" => {
+                self.done(flow);
+                flow.finish();
+            }
             "error" => {
                 flow.code_from(data);
                 flow.fail(message_of(data));
@@ -900,8 +903,13 @@ impl Reader for Upstream {
             }
         }
         stop_at(stop, flow);
+        self.done(flow);
         flow.finish();
         Ok(())
+    }
+
+    fn done(&mut self, flow: &mut Flow) {
+        self.searches.finish(flow);
     }
 }
 

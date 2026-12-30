@@ -58,14 +58,21 @@ impl Cite {
     }
 }
 
-/// 上游做过的一次联网搜索。
+/// 上游报告的一次联网搜索及其结果状态。
 #[derive(Clone)]
 pub struct Searched {
     pub id: String,
     pub queries: Vec<String>,
     /// 网址和标题。
     pub sources: Vec<(String, String)>,
-    pub failed: bool,
+    pub status: SearchStatus,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SearchStatus {
+    Completed,
+    Failed,
+    Incomplete,
 }
 
 /// 按客户端的协议写。每个方法都把字节追加到 `out`。块一个一个来，不会交错。
@@ -379,6 +386,7 @@ impl Flow {
         if self.queued(|| Waiting::Search(found.clone())) {
             return;
         }
+        self.start("", "");
         self.end_thought();
         self.writer.searched(&found, &mut self.out);
     }

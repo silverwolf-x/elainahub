@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use elaina_plugin::protocol;
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Writer as Write, data_url, now};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, SearchStatus, Writer as Write, data_url, now};
 use crate::ir::{
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop, Text,
     Thinking, Tool, ToolResult, Usage, joined, push, source_of, write_url,
@@ -284,7 +284,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         }
         "web_search_call" => {
             let action = item.take("action");
-            let text = search::call_history(action.as_ref());
+            let text = search::call_history(action.as_ref(), status.as_deref());
             (Role::Assistant, vec![Part::Text(Block::new(text))])
         }
         "compaction" | "compaction_summary" | "context_compaction" => {
@@ -966,7 +966,7 @@ impl Reader for Upstream {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
-    WebSearch { failed: bool },
+    WebSearch(SearchStatus),
     Message,
     Refusal,
     Reasoning,
@@ -992,7 +992,7 @@ struct Item {
 impl Item {
     fn new(shape: Shape, ids: &mut Ids) -> Item {
         let prefix = match shape {
-            Shape::WebSearch { .. } => "ws_elaina:",
+            Shape::WebSearch(_) => "ws_elaina:",
             Shape::Message | Shape::Refusal => "msg_",
             Shape::Reasoning => "rs_",
             Shape::Image => "ig_",
@@ -1008,7 +1008,7 @@ impl Item {
     }
 
     fn search(found: &crate::flow::Searched, ids: &mut Ids) -> Item {
-        let mut item = Item::new(Shape::WebSearch { failed: found.failed }, ids);
+        let mut item = Item::new(Shape::WebSearch(found.status), ids);
         json::object(&mut item.text, |o| {
             o.str("type", "search");
             search::input(o, found);
@@ -1038,7 +1038,7 @@ impl Item {
 
     fn write(&self, o: &mut Object<'_>, done: bool, logprobs: Option<&str>) {
         let kind = match self.shape {
-            Shape::WebSearch { .. } => "web_search_call",
+            Shape::WebSearch(_) => "web_search_call",
             Shape::Message | Shape::Refusal => "message",
             Shape::Reasoning => "reasoning",
             Shape::Image => "image_generation_call",
@@ -1046,15 +1046,18 @@ impl Item {
         };
         o.str("id", &self.id);
         o.str("type", kind);
-        if done && matches!(self.shape, Shape::WebSearch { failed: true }) {
-            o.str("status", "failed");
-        } else if self.shape != Shape::Reasoning {
-            o.str("status", if done { "completed" } else { "in_progress" });
+        match self.shape {
+            Shape::WebSearch(SearchStatus::Failed) if done => o.str("status", "failed"),
+            Shape::WebSearch(SearchStatus::Incomplete) if done => o.str("status", "incomplete"),
+            Shape::Reasoning => {}
+            _ => o.str("status", if done { "completed" } else { "in_progress" }),
         }
         match self.shape {
-            Shape::WebSearch { .. } => {
+            Shape::WebSearch(_) => {
                 if done {
                     o.raw("action", &self.text);
+                } else {
+                    o.object("action", |o| o.str("type", "search"));
                 }
             }
             Shape::Image => {
@@ -1308,7 +1311,7 @@ impl Client {
             Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
             }
-            Shape::Reasoning | Shape::Refusal | Shape::Image | Shape::Call(_) | Shape::WebSearch { .. } => {}
+            Shape::Reasoning | Shape::Refusal | Shape::Image | Shape::Call(_) | Shape::WebSearch(_) => {}
         }
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
@@ -1364,9 +1367,9 @@ impl Write for Client {
         let item = Item::search(found, &mut self.ids);
         let id = item.id.clone();
         self.begin(item, out);
-        self.about("response.web_search_call.in_progress", &id, out, |_| {});
-        self.about("response.web_search_call.searching", &id, out, |_| {});
-        if !found.failed {
+        if found.status == SearchStatus::Completed {
+            self.about("response.web_search_call.in_progress", &id, out, |_| {});
+            self.about("response.web_search_call.searching", &id, out, |_| {});
             self.about("response.web_search_call.completed", &id, out, |_| {});
         }
         self.close(out);

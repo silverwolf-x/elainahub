@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Searched, Writer as Write, data_url};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, SearchStatus, Searched, Writer as Write, data_url};
 use crate::ir::{
     status_of_code,
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop,
@@ -756,7 +756,7 @@ impl Reader for Upstream {
         let id = format!("{}{}", search::OURS, self.calls);
         let queries = std::mem::take(&mut self.queries);
         let sources = std::mem::take(&mut self.found);
-        flow.searched(Searched { id, queries, sources, failed: false });
+        flow.searched(Searched { id, queries, sources, status: SearchStatus::Completed });
     }
 
     fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {

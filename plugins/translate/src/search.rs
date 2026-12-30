@@ -1,8 +1,10 @@
 //! 联网搜索：Claude 的 `web_search_*`、Responses 的 `web_search`、Gemini 的 `googleSearch` 互转。
 //! 客户端回传的合成搜索结果转成历史文字。时间和空间 O(来源总长)。
+use std::collections::HashMap;
+
 use elaina_plugin::protocol;
 
-use crate::flow::{Flow, Searched};
+use crate::flow::{Flow, SearchStatus, Searched};
 use crate::ir::{Choice, Losses, Request, Text};
 use crate::json::{self, Fields, Kind, List, Node, Object};
 use crate::Context;
@@ -163,20 +165,32 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
 }
 
 /// Claude 的参数增量按块收集，结果按 tool_use_id 配对。只提取公开字段。
+struct ClaudeCall {
+    id: String,
+    query: Option<String>,
+    returned: bool,
+}
+
 #[derive(Default)]
 pub struct Claude {
-    active: Option<(u64, String, String)>,
-    queries: std::collections::HashMap<String, String>,
+    active: Option<(u64, usize, String)>,
+    calls: Vec<ClaudeCall>,
+    positions: HashMap<String, usize>,
 }
 
 impl Claude {
-    pub fn start(&mut self, index: u64, block: &Node<'_>) {
-        let id = block.str("id").unwrap_or_default().to_owned();
-        if let Some(query) = block.at(&["input", "query"]).and_then(Node::text) {
-            self.queries.insert(id, query.to_owned());
-        } else {
-            self.active = Some((index, id, String::new()));
+    pub fn start(&mut self, index: u64, block: &Node<'_>, flow: &mut Flow) {
+        let Some(id) = block.str("id").filter(|id| !id.is_empty()) else {
+            return flow.losses.add("response.server_tool_use.id");
+        };
+        if self.positions.contains_key(id) {
+            return;
         }
+        let at = self.calls.len();
+        let query = block.at(&["input", "query"]).and_then(Node::text).filter(|q| !q.is_empty()).map(str::to_owned);
+        self.calls.push(ClaudeCall { id: id.to_owned(), query, returned: false });
+        self.positions.insert(id.to_owned(), at);
+        self.active = Some((index, at, String::new()));
     }
 
     pub fn delta(&mut self, index: u64, text: &str, flow: &mut Flow) {
@@ -188,25 +202,67 @@ impl Claude {
     }
 
     pub fn end(&mut self, index: u64) -> Result<(), String> {
-        if let Some((_, id, input)) = self.active.take_if(|(at, ..)| *at == index) {
+        if let Some((_, at, input)) = self.active.take_if(|(at, ..)| *at == index) && !input.is_empty() {
             let node = json::parse(input.as_bytes())?;
-            self.queries.insert(id, node.str("query").unwrap_or_default().to_owned());
+            if let Some(query) = node.str("query").filter(|q| !q.is_empty()) {
+                self.calls[at].query = Some(query.to_owned());
+            }
         }
         Ok(())
     }
 
     pub fn result(&mut self, block: &Node<'_>, flow: &mut Flow) {
-        let id = block.str("tool_use_id").unwrap_or_default();
-        let query = self.queries.remove(id).unwrap_or_else(|| {
+        let Some(id) = block.str("tool_use_id").filter(|id| !id.is_empty()) else {
+            return flow.losses.add("response.web_search_tool_result.tool_use_id");
+        };
+        let at = *self.positions.entry(id.to_owned()).or_insert_with(|| {
             flow.losses.add("response.web_search_tool_result.tool_use_id");
-            String::new()
+            self.calls.push(ClaudeCall { id: id.to_owned(), query: None, returned: false });
+            self.calls.len() - 1
         });
-        let sources = block.list("content").iter().filter_map(|result| {
-            let url = result.str("url").filter(|u| web(u))?;
-            Some((url.to_owned(), result.str("title").unwrap_or(url).to_owned()))
-        }).collect();
-        let failed = !matches!(block.get("content").map(|n| &n.kind), Some(Kind::List(_)));
-        flow.searched(Searched { id: id.to_owned(), queries: vec![query], sources, failed });
+        let call = &mut self.calls[at];
+        if std::mem::replace(&mut call.returned, true) {
+            return;
+        }
+        let mut sources = Sources::default();
+        let status = match block.get("content") {
+            Some(Node { kind: Kind::List(results), .. }) => {
+                for result in results {
+                    if !sources.add(result) {
+                        flow.losses.add("response.web_search_tool_result.content[].url");
+                    }
+                }
+                SearchStatus::Completed
+            }
+            Some(error) if error.str("type") == Some("web_search_tool_result_error") => {
+                let field = "response.web_search_tool_result.content.error_code";
+                match error.str("error_code") {
+                    Some(code @ ("too_many_requests" | "invalid_tool_input" | "max_uses_exceeded" | "query_too_long"
+                        | "request_too_large" | "unavailable")) => flow.losses.add(&format!("{field}.{code}")),
+                    _ => flow.losses.add(field),
+                }
+                SearchStatus::Failed
+            }
+            _ => {
+                flow.losses.add("response.web_search_tool_result.content");
+                SearchStatus::Incomplete
+            }
+        };
+        flow.searched(Searched {
+            id: id.to_owned(), queries: call.query.take().into_iter().collect(), sources: sources.rows, status,
+        });
+    }
+
+    pub fn finish(&mut self, flow: &mut Flow) {
+        self.active = None;
+        self.positions.clear();
+        for call in self.calls.drain(..).filter(|call| !call.returned) {
+            flow.losses.add("response.server_tool_use.result");
+            flow.searched(Searched {
+                id: call.id, queries: call.query.into_iter().collect(), sources: Vec::new(),
+                status: SearchStatus::Incomplete,
+            });
+        }
     }
 }
 
@@ -239,12 +295,17 @@ pub fn history(block: &Node<'_>) -> Option<String> {
 }
 
 /// Codex 历史里的 `web_search_call`。
-pub fn call_history(action: Option<&Node<'_>>) -> String {
+pub fn call_history(action: Option<&Node<'_>>, status: Option<&str>) -> String {
+    let label = match status {
+        Some("failed") => "Web search failed",
+        Some("incomplete" | "in_progress" | "searching") => "Web search incomplete",
+        _ => "Web search",
+    };
     let queries = action.map(|a| a.list("queries")).unwrap_or_default();
     let mut text = if !queries.is_empty() {
-        format!("[Web search: {}]", queries.iter().filter_map(Node::text).collect::<Vec<_>>().join(", "))
+        format!("[{label}: {}]", queries.iter().filter_map(Node::text).collect::<Vec<_>>().join(", "))
     } else {
-        action.and_then(|a| a.str("query")).map_or_else(|| "[Web search]".to_owned(), |q| format!("[Web search: {q}]"))
+        action.and_then(|a| a.str("query")).map_or_else(|| format!("[{label}]"), |q| format!("[{label}: {q}]"))
     };
     for source in action.map(|a| a.list("sources")).unwrap_or_default() {
         if let Some(url) = source.str("url") {
@@ -277,8 +338,8 @@ struct Sources {
 }
 
 impl Sources {
-    fn add(&mut self, node: &Node<'_>) {
-        let Some(url) = node.str("url").filter(|u| web(u)) else { return };
+    fn add(&mut self, node: &Node<'_>) -> bool {
+        let Some(url) = node.str("url").filter(|u| web(u)) else { return false };
         let title = node.str("title").unwrap_or_default().trim();
         let at = self.positions.entry(url.to_owned()).or_insert_with(|| {
             self.rows.push((url.to_owned(), String::new()));
@@ -287,6 +348,7 @@ impl Sources {
         if !title.is_empty() {
             title.clone_into(&mut self.rows[*at].1);
         }
+        true
     }
 }
 
@@ -322,7 +384,9 @@ impl Found {
             call.queries.push(q.to_owned());
         }
         for source in action.list("sources") {
-            call.sources.add(source);
+            if !call.sources.add(source) {
+                flow.losses.add("response.web_search_call.action.sources");
+            }
         }
     }
 
@@ -335,9 +399,13 @@ impl Found {
         let titles: std::collections::HashMap<String, &str> = self.cited.rows.iter()
             .filter(|c| !c.1.is_empty()).map(|(url, title)| (bare_url(url), title.as_str())).collect();
         for call in self.calls.drain(..).filter(|c| !c.skip) {
-            let failed = !matches!(&*call.status, "" | "completed");
+            let status = match call.status.as_str() {
+                "" | "completed" => SearchStatus::Completed,
+                "failed" => SearchStatus::Failed,
+                _ => SearchStatus::Incomplete,
+            };
             let mut sources = call.sources.rows;
-            if sources.is_empty() && only && !failed {
+            if sources.is_empty() && only && status == SearchStatus::Completed {
                 sources.clone_from(&self.cited.rows);
             }
             for (url, title) in &mut sources {
@@ -346,7 +414,7 @@ impl Found {
                 }
             }
             let id = format!("{OURS}{}", crate::signature::plain_id(&call.id));
-            flow.searched(Searched { id, queries: call.queries, sources, failed });
+            flow.searched(Searched { id, queries: call.queries, sources, status });
         }
     }
 }
@@ -377,7 +445,7 @@ pub fn citation(o: &mut Object<'_>, cite: &crate::flow::Cite) {
 pub fn result_block(o: &mut Object<'_>, found: &Searched) {
     o.str("type", "web_search_tool_result");
     o.str("tool_use_id", &found.id);
-    if found.failed {
+    if found.status != SearchStatus::Completed {
         return o.object("content", |o| {
             o.str("type", "web_search_tool_result_error");
             o.str("error_code", "unavailable");

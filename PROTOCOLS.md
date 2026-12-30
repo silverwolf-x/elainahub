@@ -76,6 +76,7 @@
 | 完整回复的图片 | Responses 的 PNG、JPEG、WebP 结果转成有类型的内嵌图。Gemini 的内嵌图可转 Chat 和 Responses，Gemini 的 HTTP(S) 图片网址可转 Chat。目标放不下图片、原厂图片任务失败或缺少结果时返回错误。 | 源码核对 | [Responses 图片项](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_item.py)、[Gemini Part](https://ai.google.dev/api/caching#Part) |
 | 图片给 Claude 客户端 | 转换 HTTP 完整回复时拒绝图片。流式仍记丢失。 | 源码核对 | [Messages 输出块](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/content_block.py)、[Claude 收图草稿 #152](https://github.com/silverwolf-x/elainahub/pull/152) |
 | 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。混合路由下带 elaina: 标记的历史才进入清洗，未知厂商保留原生 Claude 搜索密文 | 部分实测 | #154 559b7eb 验证同网址跨块独立标题，#153 7d5cbd4 验证四种客户端单块引用。直通策略变更见 PR。flow.rs、signature.rs |
+| Messages 联网搜索结果转 Responses | 流式和完整回复按工具调用编号配对。同一调用只交付一次，网址按收到顺序去重。工具错误转 `failed`，只有调用却没有结果转 `incomplete`。原厂错误码写进转换丢失记录，来源写进 `web_search_call.action.sources`。已经返回的搜索换成带状态和来源的历史文字。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[Messages 工具错误与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)、[Responses 搜索结果](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_web_search.py) |
 | Responses 流式正文去重 | 增量缺编号时沿用 added 的位置，content_part.done 只补引用，output_item.done 不重发已有正文。已有增量或输出项时，末帧只补引用和搜索来源 | 已实测（假上游） | #153，b89f83f，responses.rs Upstream::event。测过标准流、缺编号、仅末帧引用；已有推理项且正文仅在末帧出现时仍返回空正文 |
 | Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 已实测（假上游） | #154，559b7eb 只测停止原因和用量同到后仍收到迟到正文。其余只读代码。lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
 | Responses 客户端收到空回复 | 普通非流式空回复给一条空消息。内容过滤且没有输出时保留空输出列表 | 源码核对 | #154，responses.rs answer |
@@ -233,8 +234,8 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 ## 9. 没做的和没验证的
 
 没做：
-- Chat 客户端只能收 annotations，不向 Chat 上游推测搜索专用型号。Gemini 不混用函数和搜索。没有价表能力、仅缓存搜索或未知渠道混用可选搜索时，按原厂工具策略处理。打开网页、页内查找不转成搜索。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，转换只映射可保留的搜索工具。超限时的上游错误内容及按次费用还需核对。
-- Claude 搜索单独收费，[官方价格](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)为每千次 10 美元，另计 Token。跨协议转 Claude 默认关闭。费用插件只收到 Token，未计搜索次数。跨协议遇到 pause_turn 保留正文并按未完成收尾，记录停止原因损失，不自动续跑。未验证真实厂商、计费或客户端对无密文引用的处理。
+- Chat 客户端通过 annotations 接收网址引用。跨协议转 Chat 不提供搜索工具。转 Gemini 仅支持单独声明的搜索及自动选择。仅缓存搜索、打开网页和页内查找没有对应转换。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，转换只映射可保留的搜索工具。
+- Claude 搜索按次收费，另计 Token。费用插件目前只计 Token。`pause_turn` 保留正文并按未完成收尾，记停止原因损失。与普通工具并列时，等待后续请求的搜索以未完成返回，跨协议历史只保留文字。真实厂商扣费、Pi Desktop 的请求和回包及客户端对无密文引用的处理尚未实测。[Claude 搜索计费与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)
 - Claude 客户端收图（另有人在做）。
 - 切换中转站后旧思考签名让官方 Claude 回 400：现在靠去掉思考重试和固定标记，没专门实测。
 - 大请求在没有分片的路径上的发送、客户端侧长时间空闲的关闭时间。

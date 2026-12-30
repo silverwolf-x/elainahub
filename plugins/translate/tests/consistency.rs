@@ -304,6 +304,19 @@ fn claude(blocks: &[Value]) -> Vec<Value> {
                 json!({"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}),
                 vec![json!({"type": "input_json_delta", "partial_json": block["input"].to_string()})],
             ),
+            "server_tool_use" => {
+                let mut start = block.clone();
+                start["input"] = json!({});
+                let fragments = if block["input"] == json!({}) {
+                    Vec::new()
+                } else {
+                    let input = block["input"].to_string();
+                    let (head, tail) = input.split_at(input.floor_char_boundary(input.len() / 2));
+                    [head, tail].map(|text| json!({"type": "input_json_delta", "partial_json": text})).into()
+                };
+                (start, fragments)
+            }
+            "web_search_tool_result" => (block.clone(), Vec::new()),
             _ => (json!({"type": "text", "text": ""}), vec![json!({"type": "text_delta", "text": block["text"]})]),
         };
         events.push(json!({"type": "content_block_start", "index": index, "content_block": start}));
@@ -603,6 +616,58 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(output[1]["content"][0]["text"], deltas("response.output_text.delta"));
     same!(output[2]["arguments"], deltas("response.function_call_arguments.delta"));
     same!(output[2]["arguments"], json!("{\"n\":1}"));
+
+    let search = |id: &str, input: Value| json!({"type": "server_tool_use", "id": id, "name": "web_search", "input": input});
+    let sources = json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_a", "content": [
+        {"type": "web_search_result", "title": "主页", "url": "https://example.test/page"},
+        {"type": "web_search_result", "title": "重复来源", "url": "https://example.test/page"},
+        {"type": "web_search_result", "title": "非网页来源", "url": "ftp://example.test/page"},
+    ]});
+    let searches = [
+        search("srvtoolu_a", json!({"query": "查询"})),
+        sources.clone(),
+        sources,
+        search("srvtoolu_b", json!({})),
+        json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_b",
+            "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}}),
+        search("srvtoolu_c", json!({"query": "稍后查询"})),
+    ];
+    let search_kit = Kit::new(&json!({}));
+    let mut stream = search_kit.open((RESPONSES, MESSAGES), "m", true, &ask(RESPONSES))?;
+    let events = stream.play(&claude(&searches))?;
+    let snapshot = &events.last().ok_or("没有搜索快照")?["response"]["output"];
+    let mut complete = search_kit.open((RESPONSES, MESSAGES), "m", false, &ask(RESPONSES))?;
+    let reply = complete.whole(&json!({"id": "msg_1", "model": "m", "content": searches, "stop_reason": "end_turn"}))?;
+    let calls = |output: &Value| {
+        output.as_array().map(|items| items.iter().map(|item| {
+            json!({"type": item["type"], "status": item["status"], "action": item["action"]})
+        }).collect::<Vec<_>>())
+    };
+    same!(calls(snapshot), calls(&reply["output"]));
+    same!(calls(snapshot), Some(vec![
+        json!({"type": "web_search_call", "status": "completed",
+            "action": {"type": "search", "query": "查询", "sources": [{"type": "url", "url": "https://example.test/page"}]}}),
+        json!({"type": "web_search_call", "status": "failed", "action": {"type": "search", "sources": []}}),
+        json!({"type": "web_search_call", "status": "incomplete", "action": {"type": "search", "query": "稍后查询", "sources": []}}),
+    ]));
+    same!(events.iter().filter(|event| event["type"] == "response.web_search_call.completed").count(), 1);
+    same!(events.iter().filter(|event| event["type"] == "response.output_item.added")
+        .map(|event| &event["item"]["action"]["type"]).collect::<Vec<_>>(), [&json!("search"); 3]);
+    same!(complete.losses, [
+        "response.web_search_tool_result.content[].url",
+        "response.web_search_tool_result.content.error_code.max_uses_exceeded",
+        "response.server_tool_use.result",
+    ]);
+    same!(stream.losses, complete.losses);
+    let history = json!({"input": [
+        snapshot[1], snapshot[2], {"role": "user", "content": "接着回答"}
+    ]}).to_string();
+    let turn = kit.open((RESPONSES, MESSAGES), "m", false, &history)?;
+    holds!(turn.sent.get("tools").is_none(), "{}", turn.raw);
+    holds!(turn.raw.contains("[Web search failed]") && turn.raw.contains("[Web search incomplete: 稍后查询]"), "{}", turn.raw);
+    let turn = kit.open((RESPONSES, RESPONSES), "m", false, &history)?;
+    same!(turn.sent["input"][1]["role"], "assistant");
+
     let whole = json!({"status": "completed", "error": null, "output": [
         {"type": "message", "content": [{"type": "output_text", "text": "前言"},
             {"type": "refusal", "refusal": "无法回答"}]}
