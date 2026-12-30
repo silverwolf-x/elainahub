@@ -15,8 +15,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     checks.push({name,model,options,expected,scenario});
   }
   async function send(model, scenario, options = {}) {
-    const { protocol = 'responses', stream = false, extra = {}, kind, signal } = options;
-    const prompt = '[demo:'+scenario+'] Summarize December invoice reconciliation for finance.';
+    const { protocol = 'responses', stream = false, extra = {}, kind, signal, demoLive } = options;
+    const prompt = '[demo:'+scenario+']'+(demoLive?' [demo-live]':'')+' Summarize December invoice reconciliation for finance.';
     const message = [{role:'user',content:prompt}];
     const paths = {responses:'/v1/responses',chat:'/v1/chat/completions',messages:'/v1/messages',
       gemini:'/v1beta/models/'+encodeURIComponent(model)+':generateContent'};
@@ -105,12 +105,16 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   for(const id of ['codex-guard','cost'])if(!plugins.find(p=>p.id===id)?.enabled){
     try { await admin('POST','/api/plugins/'+id+'/enable',{}); } catch(error) { fail(id, error); }
   }
+  const safeFailures = new Set(['http-400','http-404','cancel','empty']);
+  const incidents = checks.filter(c=>c.scenario==='incomplete' ||
+    c.scenario.startsWith('http-') && !safeFailures.has(c.scenario));
+  const isolated = new Set(incidents);
   for(const [i,protocol] of protocols.entries()){
     const prefix=F+'/demo/'+protocol+'/v1';
     const aliases={};
     for(const check of checks){
       const target=check.options.target ?? check.options.protocol ?? 'responses';
-      if(target===protocol&&!check.special)aliases[check.model]=check.scenario.startsWith('guard-')?'gpt-6.3-astra':
+      if(target===protocol&&!check.special&&!isolated.has(check))aliases[check.model]=check.scenario.startsWith('guard-')?'gpt-6.3-astra':
         check.scenario==='unlisted'?'atlas-legal-embedding-preview':models[i];
     }
     if(i===0) {
@@ -123,6 +127,13 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
       proxy:'direct',allow_private:true,discovery:capability})).id;
     await set({['upstream.'+id+'.aliases']:aliases,['upstream.'+id+'.endpoints']:{[protocol]:prefix}});
   }
+  // 每个会触发冷却的样例独占账号和选路，连其他启动样例也不共用。
+  const incidentRoutes = {};
+  for (const {name,model} of incidents) {
+    const upstream = await addSpecial('Northstar Inference · '+name,'demo-'+model,'gpt-5.4');
+    incidentRoutes['model.'+model] = {targets:[{upstream,model:'gpt-5.4'}]};
+  }
+  await set(incidentRoutes);
   async function exercise(check){
     const {model,scenario,options}=check;
     try {
@@ -169,7 +180,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   const partialLimit=await addSpecial('Harbor AI · Model cooldown','demo-partial-limit,Research account','claude-sonnet-4-6','messages');
   const flex=await addSpecial('Atlas Compute · Flex billing','demo-flex,Deferred jobs','gpt-4.1');
   await set({
-    ...Object.fromEntries(checks.filter(c=>c.showcase).map(c=>['model.'+c.model,{targets:[{upstream:tierChannel,model:c.scenario==='guard-combined-fast'?'gpt-6.3-astra':'gpt-5.4'}]}])),
+    ...Object.fromEntries(checks.filter(c=>c.showcase&&!isolated.has(c)).map(c=>['model.'+c.model,{targets:[{upstream:tierChannel,model:c.scenario==='guard-combined-fast'?'gpt-6.3-astra':'gpt-5.4'}]}])),
     'model.invoice-close-failover':{targets:[{upstream:primary,model:'gpt-5.4'},{upstream:fallback,model:'gpt-5.4'}]},
     'model.atlas-account-switch':{targets:[{upstream:accountSwitch,model:'gpt-5.4'}]},
     'model.atlas-websocket':{targets:[{upstream:websocket,model:'gpt-5.4'}]},
@@ -192,6 +203,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
 
   const page = (await admin('GET','/api/requests?limit=100')).items;
   const rowsByModel = new Map();
+  const successful = [];
+  const unusual = [];
   for (const row of page) {
     const rows = rowsByModel.get(row.model) ?? [];
     rows.push(row);
@@ -201,6 +214,9 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     try {
       const row = rowsByModel.get(check.model)?.find(check.expected);
       if (!row) { fail(check.name); continue; }
+      if (safeFailures.has(check.scenario)) unusual.push(check);
+      else if (row.result==='ok' && (!check.special ||
+        ['atlas-websocket','atlas-flex-billing','engineering-ledger-review'].includes(check.model))) successful.push(check);
       if (check.scenario==='account-switch') {
         const {tries} = await admin('GET','/api/requests/'+row.id);
         if (tries?.[0]?.status!==429 || tries?.[1]?.status!==200) fail(check.name);
@@ -229,26 +245,54 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     console.log('请求 '+totals.count+' 条，历史 '+days+' 天，验证 '+checks.length+' 种请求');
   } catch (error) { fail('30 天历史及排行榜',error); }
 
-  for (const model of ['atlas-close-review','atlas-tax-review','atlas-payout-review']) {
-    void send(model,'pending',{stream:true,signal:stop}).catch(error=>{
-      if (!stop.aborted) { fail('进行中 '+model,error); process.exitCode=1; }
-    });
-  }
+  const startup = new AbortController();
+  const pendingModels = ['atlas-close-review','atlas-tax-review','atlas-payout-review'];
+  const startupRequests = pendingModels.map(model =>
+    send(model,'pending',{stream:true,signal:startup.signal}).catch(error=>{
+      if (!stop.aborted && !startup.signal.aborted) { fail('进行中 '+model,error); process.exitCode=1; }
+    }));
   try {
     const live = await request(G+'/api/live',{headers:{'x-elaina-admin':token},signal:AbortSignal.timeout(2000)});
     if (!live.ok) throw new Error('HTTP '+live.status);
     const reader = live.body.getReader();
     let events = '';
     try {
-      while (!['atlas-close-review','atlas-tax-review','atlas-payout-review'].every(model=>events.includes(model)) && events.length < 200000) {
+      while (!pendingModels.every(model=>events.includes(model)) && events.length < 200000) {
         const chunk = await reader.read();
         if (chunk.done) break;
         events += new TextDecoder().decode(chunk.value);
       }
     } finally { await reader.cancel(); }
-    for (const model of ['atlas-close-review','atlas-tax-review','atlas-payout-review'])
+    for (const model of pendingModels)
       if (!events.includes(model)) fail('进行中 '+model);
   } catch (error) { fail('进行中请求',error); }
+
+  return async function runLiveRequests() {
+    startup.abort();
+    await Promise.all(startupRequests);
+    if (!successful.length || !unusual.length) throw new Error('缺少已验证的实时请求样例');
+    const pending = new Set();
+    try {
+      while (!stop.aborted) {
+        await sleep(1500 + Math.random() * 6500, undefined, {signal:stop});
+        if (pending.size >= 3) continue;
+        const pool = Math.random() < 0.18 ? unusual : successful;
+        const {name, model, scenario, options} = pool[Math.floor(Math.random() * pool.length)];
+        const timeout = AbortSignal.timeout(scenario === 'cancel' ? 1200 : 8500);
+        const task = send(model, scenario, {...options, demoLive:true, signal:timeout}).then(status => {
+          const expected = scenario.startsWith('http-') ? Number(scenario.slice(5)) : 200;
+          if (status!==expected) throw new Error('HTTP '+status+'，预期 '+expected);
+        }).catch(error => {
+          if (!stop.aborted && !(scenario === 'cancel' && timeout.aborted)) console.error('演示实时请求 '+name, error);
+        }).finally(() => pending.delete(task));
+        pending.add(task);
+      }
+    } catch (error) {
+      if (!stop.aborted) throw error;
+    } finally {
+      await Promise.all(pending);
+    }
+  };
 }
 
 // 从 request、request_info、attempt 复制样本，并给 usage_hourly 写对应的小时汇总。
