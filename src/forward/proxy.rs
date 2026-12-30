@@ -740,6 +740,13 @@ impl Flow {
             None
         };
         let privacy = MessagesPrivacy::new(target, &prefix, account.kind);
+        if self.method == Method::POST && self.protocol == Protocol::Messages
+            && privacy.may_echo(&self.upload.scan) && self.log.record().error_identifiers.is_none()
+        {
+            let size = self.upload.size() as usize;
+            let identifiers = apart(size, || privacy::error_identifiers(&self.upload.whole()));
+            self.log.record().error_identifiers = Some(identifiers);
+        }
         let edited = if self.method == Method::POST && self.protocol == Protocol::Messages
             && privacy.needs_body(&self.upload.scan, edited.is_some())
         {
@@ -1109,7 +1116,7 @@ impl Flow {
                 .with("status", status);
                 return self.fail(seen, None, message).await;
             }
-            let message = told(&body, Said::new("attempt.status").with("status", status), self.log.prompt_rules_hit());
+            let message = told(&mut self.log, &body, Said::new("attempt.status").with("status", status));
             return self.fail(seen, Some(answer), message).await;
         }
 
@@ -1180,7 +1187,7 @@ impl Flow {
                 let headers = answer.head.headers.clone();
                 let op = self.log.record().req.operation;
                 let status = rules::normalize(&error);
-                let message = told(&error, Said::new("attempt.stream_error"), self.log.prompt_rules_hit());
+                let message = told(&mut self.log, &error, Said::new("attempt.stream_error"));
                 if self.rewritten || self.collect {
                     // 客户端等的是一段 JSON，不能给它事件流。
                     let body = serde_json::json!({"error": {"message": message.text(&self.log.language())}}).to_string();
@@ -1801,7 +1808,7 @@ impl Flow {
         let failed = outcome == outcome::ERROR;
         if self.log.early && failed {
             let status = answer.head.status;
-            let reason = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()), self.log.prompt_rules_hit());
+            let reason = told(&mut self.log, &answer.error, Said::new("attempt.status").with("status", status.as_u16()));
             self.log.record().error_body = answer.error;
             return reject(self.log, status, reason);
         }
@@ -1811,7 +1818,7 @@ impl Flow {
                 true => StatusCode::from_u16(rules::normalize(&answer.error)).unwrap_or(StatusCode::BAD_GATEWAY),
                 false => answer.head.status,
             };
-            let message = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()), self.log.prompt_rules_hit());
+            let message = told(&mut self.log, &answer.error, Said::new("attempt.status").with("status", status.as_u16()));
             // 客户端靠错误码决定压缩还是重试。时间和空间 O(错误正文)，上限 MAX_ERROR_BODY。
             // 不是 JSON 的正文没有错误码，原文仍记在请求记录里。
             let code = serde_json::from_slice::<serde_json::Value>(&answer.error).ok().and_then(|body| {
@@ -1883,11 +1890,11 @@ impl Flow {
 }
 
 /// 上游的原话。它什么都没说时用 `silent`。
-fn told(body: &[u8], silent: Said, private: bool) -> Said {
-    if private {
+fn told(log: &mut Log, body: &[u8], silent: Said) -> Said {
+    if log.prompt_rules_hit() {
         return silent;
     }
-    rules::message(body).map_or(silent, |detail| Said::new("error.detail").with("detail", detail))
+    rules::message(body).map_or(silent, |detail| Said::new("error.detail").with("detail", log.masked(detail)))
 }
 
 /// 跳转去的协议、主机和端口。跳到同一主机的别的路径时是 `None`。

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bytes::Bytes;
 use hyper::header::{HeaderMap, HeaderValue};
@@ -50,6 +50,10 @@ impl MessagesPrivacy {
     pub(super) fn needs_body(self, scan: &Scan, edited: bool) -> bool {
         self.strip_billing && (edited || scan.billing_candidate())
             || self.strip_user && (edited || scan.messages_user())
+    }
+
+    pub(super) fn may_echo(self, scan: &Scan) -> bool {
+        !self.strip_user && (scan.messages_user() || scan.billing_candidate())
     }
 
     pub(super) fn body(self, input: Bytes, cache: &mut BodyCache) -> Result<Adapted, Said> {
@@ -203,6 +207,66 @@ struct Messages<'a> {
 struct Metadata<'a> {
     #[serde(borrow)]
     user_id: Option<&'a RawValue>,
+}
+
+pub(super) fn error_identifiers(raw: &[u8]) -> Vec<String> {
+    let Ok(request) = serde_json::from_slice::<Messages<'_>>(raw).inspect_err(|error| {
+        log::debug!("无法读取错误遮罩所需的 Messages 字段，位置 {}:{}", error.line(), error.column());
+    }) else {
+        return Vec::new();
+    };
+    let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).inspect_err(|error| {
+        log::debug!("无法读取错误遮罩所需的元数据，位置 {}:{}", error.line(), error.column());
+    }).ok();
+    let mut identifiers = HashSet::new();
+    let mut remember = |value: &str| {
+        if !value.is_empty() {
+            identifiers.insert(value.to_owned());
+        }
+    };
+    if let Some(metadata) = request.metadata.and_then(|raw| parse(raw.get()))
+        && let Some(user) = metadata.get("user_id").and_then(serde_json::Value::as_str)
+    {
+        remember(user);
+        if user.trim_start().starts_with('{') {
+            if let Some(fields) = parse(user) {
+                for name in ["device_id", "account_uuid", "account_id", "session_id"] {
+                    if let Some(value) = fields.get(name).and_then(serde_json::Value::as_str) {
+                        remember(value);
+                    }
+                }
+            }
+        } else if let Some(user) = user.strip_prefix("user_")
+            && (user.contains("_account_") || user.contains("_session_"))
+        {
+            let (owner, session) = user.rsplit_once("_session_").unwrap_or((user, ""));
+            let (device, account) = owner.split_once("_account_").unwrap_or((owner, ""));
+            for value in [device, account, session] {
+                remember(value);
+            }
+        }
+    }
+    if let Some(system) = request.system.filter(|raw| might_have_billing(raw.get().as_bytes()))
+        .and_then(|raw| parse(raw.get()))
+    {
+        let blocks = system.as_array().into_iter().flatten().filter_map(|block| {
+            if block.get("type")?.as_str()? == "text" { block.get("text")?.as_str() } else { None }
+        });
+        for text in system.as_str().into_iter().chain(blocks) {
+            if let Some(rest) = strip_billing(text) {
+                for line in text[..text.len() - rest.len()].lines() {
+                    let Some(value) = line.trim_start().get(BILLING.len()..).map(str::trim) else { continue };
+                    remember(value);
+                    for (name, value) in value.split(';').filter_map(|part| part.split_once('=')) {
+                        if name.trim().eq_ignore_ascii_case("cch") {
+                            remember(value.trim().trim_matches('"'));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    identifiers.into_iter().collect()
 }
 
 fn project_messages(raw: &[u8], strip_billing: bool, strip_user: bool) -> Result<Adapted, Said> {

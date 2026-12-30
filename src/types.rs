@@ -832,6 +832,8 @@ pub struct RequestRecord {
     pub body: Vec<Bytes>,
     /// 失败时的上游错误正文，至多 64 KiB。
     pub error_body: Bytes,
+    /// 官方 Messages 上游可能回显的元数据值，只用于遮罩错误。
+    pub(crate) error_identifiers: Option<Vec<String>>,
     /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
     pub efforts: Vec<(u32, Option<Box<str>>)>,
     pub body_rules: Vec<(u32, Box<str>)>,
@@ -857,6 +859,7 @@ impl RequestRecord {
             error: None,
             body: Vec::new(),
             error_body: Bytes::new(),
+            error_identifiers: None,
             efforts: Vec::new(),
             body_rules: Vec::new(),
             plugins,

@@ -158,6 +158,11 @@ impl<'a> Known<'a> {
         Known { secrets, given }
     }
 
+    pub(crate) fn with_values(mut self, values: &[String]) -> Self {
+        self.given.extend_from_slice(values);
+        self
+    }
+
     fn found_in(&self, text: &str) -> bool {
         mask::appears(text, &self.given) || self.secrets.found_in(text)
     }

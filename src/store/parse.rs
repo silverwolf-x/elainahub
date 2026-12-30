@@ -844,11 +844,14 @@ pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
         cut: cut_short(r.outcome),
     };
     let known = &ctx.known;
-    let error_body = body(std::slice::from_ref(&r.error_body), known, MAX_ERROR_BODY);
+    let private_errors = r.error_identifiers.as_deref().filter(|values| !values.is_empty())
+        .map(|values| Known::new(secrets, [&r.req.headers, &r.credentials]).with_values(values));
+    let error_known = private_errors.as_ref().unwrap_or(known);
+    let error_body = body(std::slice::from_ref(&r.error_body), error_known, MAX_ERROR_BODY);
     let told = (!error_body.is_empty()).then(|| Said::new("error.detail").with("detail", error_body.as_str()));
     let mut error = r.error.or(told).map(Value::from);
     if let Some(error) = &mut error {
-        hide(error, known);
+        hide(error, error_known);
     }
     let mut unread = 0;
     let total = r.tries.len();

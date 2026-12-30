@@ -283,7 +283,9 @@ impl Log {
     pub(crate) fn masked(&mut self, text: String) -> String {
         let app = self.app.clone();
         let record = self.record();
-        redact::text(text, &Known::new(&app.secrets, [&record.req.headers, &record.credentials]), MAX_ERROR)
+        let known = Known::new(&app.secrets, [&record.req.headers, &record.credentials])
+            .with_values(record.error_identifiers.as_deref().unwrap_or_default());
+        redact::text(text, &known, MAX_ERROR)
     }
 }
 
@@ -300,6 +302,9 @@ impl Drop for Log {
         if !record.body_rules.is_empty() && !record.error_body.is_empty() {
             record.error_body = Bytes::new();
             record.error.get_or_insert_with(|| Said::new("attempt.private_error"));
+        }
+        if record.error_body.is_empty() && record.error.is_none() {
+            record.error_identifiers = None;
         }
         let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。
