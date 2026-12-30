@@ -3,6 +3,8 @@
 name = "English"
 
 [error]
+private_metadata = "Cannot read request field %{field}. The body was not sent upstream"
+body_rule_denied = "Prompt rule “%{name}” denied the request"
 site_missing = "No such site"
 local_only = "Credentials can only be viewed in an admin page signed in on this computer, not from a mobile device"
 detail = "%{detail}"
@@ -333,6 +335,7 @@ model_not_text = "The model field is not a string"
 model_twice = "The model field appears twice"
 model_bad_text = "The model field is not a valid JSON string"
 body_too_large = "The request body is over %{mib} MiB"
+private_error = "The upstream returned an error. Its original text was hidden"
 bodies_too_large = "Requests in progress add up to more than %{mib} MiB. Try again shortly"
 body_cut = "The request body was cut off"
 url_invalid = "Invalid upstream address: %{detail}"
@@ -638,6 +641,8 @@ nothing_listed = "No working endpoint at this address. The model list returned: 
 crashed = "The check failed because of an internal error"
 
 [error.plugin]
+body_slots = "The body hook is missing its matching state cleanup function"
+body_close = "The body hook failed while releasing its request state"
 write = "Can’t write %{path}: %{detail}"
 no_table = "The manifest has no table %{name}"
 finding = "Couldn’t save the finding: %{detail}"
@@ -763,6 +768,7 @@ regex = "Bad regular expression: %{detail}"
 model_regex = "Model name %{name}: %{why}"
 
 [error.db]
+header_trace = "Could not read or write the request header trace"
 sqlite = "SQLite %{code}: %{why}"
 rollback = "%{why}; rollback failed too: %{then}"
 nul = "Text contains a null character"

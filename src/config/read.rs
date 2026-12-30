@@ -649,22 +649,11 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         config.update.auto = update.flag("auto")?.unwrap_or(true);
     }
     if let Some(node) = root.child("headers")? {
-        node.known(&["enabled", "keep_days", "unknown_response", "unknown_request", "record"]);
-        let show = |key: &str| match node.text(key)?.as_str() {
-            "" | "value" => Ok(true),
-            "length" => Ok(false),
-            _ => {
-                let say = Said::new("config.need_choice").with("options", &["value", "length"][..]);
-                Err(node.wrong(key, say.with("key", key)))
-            }
-        };
+        node.known(&["enabled", "keep_days"]);
         let usual = HeaderRules::default();
         config.headers = HeaderRules {
             enabled: node.flag("enabled")?.unwrap_or(true),
             keep_days: node.number("keep_days", usual.keep_days, 1..=3650)?,
-            show_unknown_response: show("unknown_response")?,
-            show_unknown_request: show("unknown_request")?,
-            record: node.list("record")?.unwrap_or_default().iter().map(|name| name.to_ascii_lowercase()).collect(),
         };
     }
     if let Some(storage) = root.child("storage")? {
