@@ -203,6 +203,12 @@ fn claude_adaptation() {
         "tools": [{"name": "Read", "input_schema": {"type": "object"}}]
     });
 
+    // 官方客户端透传用独立正文：不带第三方会话 metadata，便于断言适配没有凭空添加字段。
+    let native_ask = {
+        let mut body = ask.clone();
+        body.as_object_mut().expect("ask object").remove("metadata");
+        body
+    };
     // 默认关：非官方客户端原样发送，不补身份句、不改地址、不改工具名。
     let (status, reply) = api.send(
         "POST",
@@ -344,7 +350,7 @@ fn claude_adaptation() {
         "POST",
         &messages,
         &[("authorization", &auth), ("user-agent", "claude-cli/9.9.9 (external, cli)")],
-        ask.to_string(),
+        native_ask.to_string(),
     );
     assert_eq!(status, 200);
     let native = last(&seen);
