@@ -91,6 +91,10 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   }
   const codes=[400,401,403,404,429,500,502,503,529];
   for(const status of codes)record('HTTP '+status,'atlas-incident-'+status,{},r=>r.result==='error'&&r.status===status,'http-'+status);
+  // 失败请求留存的正文是一行 JSON，约 10 万字节，中间没有能换行的空格。
+  record('超长单行请求内容','atlas-ledger-archive',{extra:{input:'[demo:http-400]'+
+    Array.from({length:1600},(_,i)=>JSON.stringify({invoice:'INV-2026-'+(10000+i),region:'taipei',amount:i*17.25})).join(',')}},
+    r=>r.result==='error'&&r.status===400,'http-400');
   for (const [name,model,scenario,options,expected] of [
     ['重试两次以上、换渠道后成功','invoice-close-failover','regional-retry',{},r=>r.result==='ok'&&r.attempts>=3],
     ['同渠道换账号','atlas-account-switch','account-switch',{},r=>r.result==='ok'&&r.attempts===2],
