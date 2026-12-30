@@ -176,6 +176,14 @@ fn official_model(from: Protocol, model: &str) -> bool {
     official_preset(from).is_some_and(|p| p.login_models.iter().any(|start| model.starts_with(start.as_str())))
 }
 
+fn login_block(req: &RequestState, lane: &Lane, seat: &Seat, model: &str) -> Option<&'static str> {
+    if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
+        return Some("attempt.login_missing");
+    }
+    (seat.account.kind != AccountKind::ApiKey && !lane.listed && !official_model(seat.protocol, model))
+        .then_some("attempt.login_model")
+}
+
 impl Lane {
     /// 发给上游的名字：客户端要的强度有带后缀的写法就用它，否则是 `rename`。
     fn upstream(&self, req: &RequestState) -> Option<&Arc<str>> {
@@ -293,6 +301,25 @@ impl Route {
         self.lanes.iter().flat_map(|lane| lane.seats.iter()).any(|seat| seat.protocol != self.from)
     }
 
+    pub(crate) fn sole_reference_owner(&self, req: &RequestState) -> Option<Owner> {
+        let mut sole: Option<&Seat> = None;
+        for lane in &self.lanes {
+            let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
+            for seat in &*lane.seats {
+                if seat.protocol != self.from || seat.account.is_stopped()
+                    || login_block(req, lane, seat, model).is_some()
+                {
+                    continue;
+                }
+                if sole.is_some_and(|other| !Arc::ptr_eq(&other.account, &seat.account)) {
+                    return None;
+                }
+                sole = sole.or(Some(seat));
+            }
+        }
+        sole.map(|seat| Owner::route(&seat.account, &seat.prefix, seat.protocol, req.login))
+    }
+
     /// 只在选不到时登记。仅队首为 RPM 定时，其余等待交接或状态变化。
     pub(crate) async fn pick(
         &self,
@@ -401,14 +428,8 @@ impl Route {
         }
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
-        if seat.account.kind != AccountKind::ApiKey {
-            // 存着的登录给任何客户端用；客户端自带的登录只能用请求里带来的。
-            if seat.account.kind == AccountKind::ClientLogin && req.login == 0 {
-                return Some(Skip::Never("attempt.login_missing"));
-            }
-            if !lane.listed && !official_model(seat.protocol, model) {
-                return Some(Skip::Never("attempt.login_model"));
-            }
+        if let Some(reason) = login_block(req, lane, seat, model) {
+            return Some(Skip::Never(reason));
         }
         if seat.protocol != self.from {
             if req.operation != operation::GENERATE {

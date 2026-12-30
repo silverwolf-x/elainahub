@@ -224,7 +224,7 @@ pub(crate) async fn forward(
         return reject(log, StatusCode::BAD_REQUEST, Said::new("attempt.bad_reference"));
     }
     let scope = (!ids.is_empty() || req.path == "/responses").then(|| crate::sha256(&client.key));
-    let bound = if let Some(scope) = scope.filter(|_| !ids.is_empty()) {
+    let mut bound = if let Some(scope) = scope.filter(|_| !ids.is_empty()) {
         match engine.references.resolve(scope, &ids) {
             Ok(bound) => bound,
             Err(kind) => return missing_reference(log, kind),
@@ -232,6 +232,7 @@ pub(crate) async fn forward(
     } else {
         None
     };
+    let reference = ids.iter().map(|(kind, _)| *kind).min();
     let offers = |name: &str| found.is_none() || snapshot.routes.find(protocol, name).is_some();
     if let Some(reply) = plugins.request(&mut log.record().req, &offers) {
         let response = crate::server::plugin_reply(reply);
@@ -251,8 +252,8 @@ pub(crate) async fn forward(
         None => return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field")),
     };
     let Some(route) = route else {
-        if let Some(bound) = &bound {
-            return missing_reference(log, bound.kind);
+        if let Some(kind) = bound.as_ref().map(|bound| bound.kind).or(reference) {
+            return missing_reference(log, kind);
         }
         let message = if snapshot.routes.is_off(&req.model) {
             Said::new("error.model_off").with("model", req.model.as_str())
@@ -265,6 +266,27 @@ pub(crate) async fn forward(
         };
         return reject(log, StatusCode::NOT_FOUND, message);
     };
+    if let Some(kind) = reference {
+        let selected = match bound {
+            Some(bound) => bound,
+            None => {
+                let Some(owner) = route.sole_reference_owner(req) else {
+                    if kind == Kind::Response {
+                        return missing_reference(log, kind);
+                    }
+                    return unavailable_reference(log, kind, "attempt.reference_account_unknown");
+                };
+                Bound { owner, kind, until: None }
+            }
+        };
+        if kind == Kind::Response
+            && (selected.until.is_none() || selected.kind != Kind::Response)
+            && selected.owner.codex_login()
+        {
+            return missing_reference(log, kind);
+        }
+        bound = Some(Bound { kind, ..selected });
+    }
     let generates = generates(&req.path);
     let mut queue = Queue::default();
     if bound.is_none() && req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
@@ -418,11 +440,15 @@ fn refused(
     response
 }
 
+fn unavailable_reference(log: Log, kind: Kind, reason: &'static str) -> Response<Body> {
+    let field = if kind == Kind::File { "file_id" } else { "cachedContent" };
+    reject(log, StatusCode::BAD_REQUEST, Said::new(reason).with("field", field))
+}
+
 /// OpenAI 客户端看到这个 code 后会重发完整历史。
 fn missing_reference(log: Log, kind: Kind) -> Response<Body> {
     if kind != Kind::Response {
-        let field = if kind == Kind::File { "file_id" } else { "cachedContent" };
-        return reject(log, StatusCode::BAD_REQUEST, Said::new("attempt.reference_unavailable").with("field", field));
+        return unavailable_reference(log, kind, "attempt.reference_unavailable");
     }
     let say = Said::new("attempt.no_continuation");
     if log.early { return reject(log, StatusCode::BAD_REQUEST, say) }
@@ -586,7 +612,7 @@ impl Flow {
         let mut same: Option<(Pick, &'static str)> = None;
         let mut until = 0;
         while self.snapshot.config.max_tries == 0 || self.sent < self.snapshot.config.max_tries {
-            let expiry = self.bound.as_ref().map(|bound| (bound.until, bound.kind));
+            let expiry = self.bound.as_ref().and_then(|bound| bound.until.map(|until| (until, bound.kind)));
             let (pick, why) = match same.take() {
                 Some(again) => again,
                 None => {
@@ -668,7 +694,7 @@ impl Flow {
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         if let Some(bound) = &self.bound
-            && (Instant::now() >= bound.until || !account.accepts_reference(now_ms()))
+            && !bound.accepts(&account)
         {
             return Step::MissingReference(bound.kind);
         }
@@ -775,7 +801,7 @@ impl Flow {
             }
         }
         if let Some(bound) = &self.bound
-            && (Instant::now() >= bound.until || !account.accepts_reference(now_ms()))
+            && !bound.accepts(&account)
         {
             self.log.end(outcome::ERROR, 1);
             return Step::MissingReference(bound.kind);

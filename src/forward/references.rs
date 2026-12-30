@@ -40,13 +40,25 @@ pub(crate) struct Owner {
 
 impl Owner {
     pub(super) fn new(pick: &Pick, login: u64, socket: Option<ws::Binding>) -> Self {
+        let mut owner = Self::route(&pick.account, &pick.prefix, pick.protocol, login);
+        owner.socket = socket;
+        owner
+    }
+
+    pub(crate) fn route(account: &Arc<Account>, prefix: &Arc<str>, protocol: Protocol, login: u64) -> Self {
         Self {
-            account: Arc::downgrade(&pick.account),
-            prefix: pick.prefix.clone(),
-            protocol: pick.protocol,
-            login: if pick.account.kind == AccountKind::ClientLogin { login } else { 0 },
-            socket,
+            account: Arc::downgrade(account),
+            prefix: prefix.clone(),
+            protocol,
+            login: if account.kind == AccountKind::ClientLogin { login } else { 0 },
+            socket: None,
         }
+    }
+
+    pub(super) fn codex_login(&self) -> bool {
+        self.protocol == Protocol::Responses
+            && self.account.upgrade().is_some_and(|account|
+                matches!(account.kind, AccountKind::Codex | AccountKind::ClientLogin))
     }
 
     pub(crate) fn matches(&self, account: &Arc<Account>, prefix: &str, protocol: Protocol, login: u64) -> bool {
@@ -63,7 +75,16 @@ impl Owner {
 pub(super) struct Bound {
     pub(super) owner: Owner,
     pub(super) kind: Kind,
-    pub(super) until: Instant,
+    pub(super) until: Option<Instant>,
+}
+
+impl Bound {
+    pub(super) fn accepts(&self, account: &Account) -> bool {
+        match self.until {
+            Some(until) => Instant::now() < until && account.accepts_reference(crate::now_ms()),
+            None => !account.is_stopped(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,8 +124,11 @@ impl References {
         let now = Instant::now();
         let mut bound: Option<Bound> = None;
         for (kind, id) in ids {
-            let (owner, until) = index.owned.get(&Key(scope, (*kind, id.clone()))).ok_or(*kind)?;
-            let owner = owner.as_ref().filter(|_| *until > now).ok_or(*kind)?;
+            let Some((owner, until)) = index.owned.get(&Key(scope, (*kind, id.clone()))) else { continue };
+            if *until <= now {
+                continue;
+            }
+            let owner = owner.as_ref().ok_or(*kind)?;
             if let Some(bound) = &mut bound {
                 if !bound.owner.same_route(owner)
                     || matches!((bound.owner.socket, owner.socket), (Some(a), Some(b)) if a != b)
@@ -112,12 +136,12 @@ impl References {
                     return Err(*kind);
                 }
                 bound.owner.socket = bound.owner.socket.or(owner.socket);
-                bound.until = bound.until.min(*until);
+                bound.until = Some(bound.until.map_or(*until, |old| old.min(*until)));
                 if *kind == Kind::Response {
                     bound.kind = *kind;
                 }
             } else {
-                bound = Some(Bound { owner: owner.clone(), kind: *kind, until: *until });
+                bound = Some(Bound { owner: owner.clone(), kind: *kind, until: Some(*until) });
             }
         }
         Ok(bound)

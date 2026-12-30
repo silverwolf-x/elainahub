@@ -501,9 +501,13 @@ impl Account {
         }
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        !self.active.load(Relaxed) || self.stopped.load(Relaxed)
+    }
+
     /// 停用、冷却和令牌，不看上限。
     pub(crate) fn unfit(&self, job: &Job<'_>, now_ms: i64) -> Option<Unfit> {
-        if !self.active.load(Relaxed) || self.stopped.load(Relaxed) {
+        if self.is_stopped() {
             return Some(Unfit::Stopped);
         }
         let (expires, retry) = (self.expires_ms.load(Relaxed), self.retry_ms.load(Relaxed));
@@ -515,7 +519,7 @@ impl Account {
 
     pub(crate) fn accepts_reference(&self, now_ms: i64) -> bool {
         let expires = self.expires_ms.load(Relaxed);
-        self.active.load(Relaxed) && !self.stopped.load(Relaxed) && (expires == 0 || expires > now_ms)
+        !self.is_stopped() && (expires == 0 || expires > now_ms)
     }
 
     pub(crate) fn inflight(&self) -> u32 {
