@@ -66,7 +66,7 @@ pub(super) fn read(headers: &HeaderMap, now_ms: i64) -> (Vec<QuotaWindow>, u32) 
                 0
             }
         };
-        windows.push(QuotaWindow { label, used_permille, reset_at_ms, seen_at_ms: now_ms });
+        windows.push(QuotaWindow { total_usd: None, label, used_permille, reset_at_ms, seen_at_ms: now_ms });
     };
     for (name, used) in headers {
         let window = name.as_str().strip_prefix(CLAUDE).and_then(|rest| rest.strip_suffix("-utilization"));

@@ -432,8 +432,10 @@ pub enum AccountStatus {
 }
 
 /// 上游自报的一个额度窗口。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_usd: Option<f64>,
     /// `5h`、`7d`，或上游给的名字。
     pub label: String,
     pub used_permille: u16,

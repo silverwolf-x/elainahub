@@ -213,6 +213,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
          END",
     )?;
     db.transaction(cost::open)?;
+    db.exec(super::estimate::SCHEMA)?;
     Ok(db)
 }
 
@@ -1158,6 +1159,7 @@ impl Writer {
             checked => checked?,
         };
         drop(paused);
+        shared.reload_quota(&db);
         self.suspect = false;
         self.cache = None;
         self.migrated.clear();
@@ -1270,6 +1272,9 @@ impl Writer {
 
     /// 提交之后才叫它：花费和请求在同一个事务里写，这时已经查得到。
     fn written(&self, db: &Db, records: &[Box<Parsed>], errors: Vec<PluginError>) {
+        for p in records {
+            self.shared.refresh_quota(db, p.account_id, (p.id >> 10) as i64 + i64::from(p.duration_ms));
+        }
         self.shared.report_plugins(errors);
         if self.shared.live.receiver_count() == 0 {
             return;

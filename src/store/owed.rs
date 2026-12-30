@@ -212,6 +212,12 @@ impl Store {
     pub(crate) fn reprice(&self, plugins: Arc<Plugins>, id: u64) -> Result<bool, DbError> {
         let Some(errors) = self.write(move |tx| reprice(tx, &plugins, id as i64))? else { return Ok(false) };
         self.shared.report_plugins(errors);
+        let shared = self.shared.clone();
+        self.write(move |tx| {
+            let account = tx.int("SELECT account_id FROM request WHERE id=?1", &[Value::Int(id as i64)])?;
+            shared.refresh_quota(tx, account as u32, (id >> 10) as i64);
+            Ok(())
+        })?;
         let _ = self.shared.live.send(None);
         Ok(true)
     }
@@ -222,6 +228,7 @@ impl Store {
 pub(super) struct Settled {
     /// 算成了几条。
     pub done: usize,
+    pub accounts: HashSet<u32>,
     /// 要不要接着算下一批。
     pub more: bool,
     pub errors: Vec<PluginError>,
@@ -282,6 +289,7 @@ pub(super) fn settle(db: &Db, plugins: &Arc<Plugins>) -> Result<Settled, DbError
                             paid(tx, request, first, saved)?;
                             all.errors.append(&mut got.errors);
                             all.done += rows.len();
+                            all.accounts.insert(first.cell.account);
                             continue;
                         }
                         if !tx.in_transaction() {
