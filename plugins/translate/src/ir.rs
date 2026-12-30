@@ -19,12 +19,15 @@ pub fn unsupported() -> String {
 pub fn content_parts<'a>(
     content: Option<Node<'a>>,
     mut read: impl FnMut(Node<'a>) -> Option<Part<'a>>,
-) -> Vec<Part<'a>> {
+) -> Result<Vec<Part<'a>>, String> {
     let mut parts = Vec::new();
     match content.map(|n| n.kind) {
         Some(Kind::Text(text)) if !text.is_empty() => parts.push(Part::Text(Block::new(text))),
         Some(Kind::List(items)) => {
             for item in items {
+                if item.str("type") == Some("refusal") && item.get("refusal").and_then(Node::text).is_none() {
+                    return Err("A refusal content block requires a refusal string".to_owned());
+                }
                 let missing = match item.str("type") {
                     Some("file" | "input_file") => Some("file"),
                     Some("input_image" | "output_image" | "image_url") => Some("image"),
@@ -39,7 +42,7 @@ pub fn content_parts<'a>(
         }
         _ => {}
     }
-    parts
+    Ok(parts)
 }
 
 #[derive(Default)]
@@ -124,6 +127,7 @@ pub struct Message<'a> {
 
 pub enum Part<'a> {
     Text(Block<'a>),
+    Refusal(Block<'a>),
     Media(Media<'a>),
     /// 原厂的文件编号等无法跨协议读取的附件，留到知道所在轮次时再处理。
     Missing(&'static str),

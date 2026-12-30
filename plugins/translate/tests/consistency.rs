@@ -642,6 +642,19 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     let mut missing = whole;
     missing["choices"][0]["logprobs"]["content"][0]["bytes"] = Value::Null;
     holds!(turn.whole(&missing).is_err(), "Responses 要求字节，缺值必须报错");
+
+    let chat_history = json!({"messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": null, "refusal": "无法回答"},
+        {"role": "user", "content": "then?"}
+    ]}).to_string();
+    let turn = kit.open((CHAT, RESPONSES), "m", false, &chat_history)?;
+    same!(turn.sent["input"][1]["content"], json!([{"type": "refusal", "refusal": "无法回答"}]));
+    let response_history = json!({"input": turn.sent["input"]}).to_string();
+    let turn = kit.open((RESPONSES, CHAT), "m", false, &response_history)?;
+    same!(turn.sent["messages"][1]["refusal"], json!("无法回答"));
+    same!(turn.sent["messages"][1]["content"], json!(""));
+    holds!(kit.open((CHAT, GEMINI), "m", false, &chat_history).is_err(), "目标必须能表达历史拒答");
     Ok(())
 }
 
@@ -744,6 +757,17 @@ fn losses_are_told(kit: &Kit) -> Check {
     let turn = kit.open((MESSAGES, MESSAGES), "b", false, raw)?;
     same!(turn.raw, raw.replace("\"a\"", "\"b\""));
     same!(turn.losses, Vec::<String>::new());
+    let strict = Kit::new(&json!({"strict": true, "loss_report": false}));
+    let body = json!({"messages": [{"role": "user", "content": "hi"}], "seed": 7});
+    holds!(
+        strict.open((CHAT, RESPONSES), "m", false, &body.to_string()).err().is_some_and(|error| error.contains("seed")),
+        "关闭报告后严格转换仍须拒绝有损请求"
+    );
+    let mut turn = strict.open((CHAT, RESPONSES), "m", false, &ask(CHAT))?;
+    let answer = json!({"status": "completed", "output": [{"type": "message", "content": [
+        {"type": "output_text", "text": "hi", "annotations": [{"type": "file_citation", "file_id": "file_1"}]}
+    ]}]});
+    holds!(turn.whole(&answer).err().is_some_and(|error| error.contains("response.annotations")), "严格转换须拒绝有损回复");
     Ok(())
 }
 

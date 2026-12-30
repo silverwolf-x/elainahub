@@ -148,7 +148,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
     let (role, parts) = match &*kind {
         "message" => {
             let role = item.text("role").unwrap_or_default();
-            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context));
+            let parts = crate::ir::content_parts(item.take("content"), |n| content_part(n, context))?;
             match &*role {
                 "system" => (Role::System, parts),
                 "developer" => (Role::Developer, parts),
@@ -213,7 +213,7 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
                 Some(Node { kind: Kind::Object(_), raw }) => vec![Part::Text(Block::new(raw))],
                 // 每条命令的 stdout、stderr 和退出码。
                 Some(Node { raw, .. }) if kind == "shell_call_output" => vec![Part::Text(Block::new(raw))],
-                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context)),
+                Some(output) => crate::ir::content_parts(Some(output), |n| content_part(n, context))?,
                 None if kind == "apply_patch_call_output" => {
                     vec![Part::Text(Block::new(status.clone().unwrap_or("completed".into())))]
                 }
@@ -293,7 +293,7 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     fields.skip(&["annotations", "logprobs"]);
     let part = match &*kind {
         "input_text" | "output_text" | "text" => Part::Text(Block::new(fields.text("text").filter(|t| !t.is_empty())?)),
-        "refusal" => Part::Text(Block::new(fields.text("refusal")?)),
+        "refusal" => Part::Refusal(Block::new(fields.text("refusal")?)),
         "input_image" | "output_image" if fields.0.iter().any(|(k, _)| k == "image_url") => {
             let source = source_of(fields.text("image_url")?);
             Part::Media(Media { seal: None, image: true, source, name: None, detail: fields.text("detail"), cache: None })
@@ -337,6 +337,10 @@ fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
             o.str("type", kind);
             o.str("text", &block.text);
         }),
+        Part::Refusal(block) => list.object(|o| {
+            o.str("type", "refusal");
+            o.str("refusal", &block.text);
+        }),
         Part::Media(media) => write_media(list, media),
         _ => {}
     }
@@ -345,12 +349,12 @@ fn write_content(list: &mut List<'_>, part: &Part<'_>, kind: &str) {
 fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<'_>) {
     let role = message.role.name();
     let kind = if message.role == Role::Assistant { "output_text" } else { "input_text" };
-    let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Media(_));
+    let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Refusal(_) | Part::Media(_));
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
         match &group[0] {
             Part::Missing(_) => unreachable!("fit_media"),
-            Part::Text(_) | Part::Media(_) => list.object(|o| {
+            Part::Text(_) | Part::Refusal(_) | Part::Media(_) => list.object(|o| {
                 o.str("type", "message");
                 o.str("role", role);
                 o.list("content", |l| group.iter().for_each(|p| write_content(l, p, kind)));

@@ -183,6 +183,7 @@ pub struct Flow {
     code: String,
     stop: Option<Stop>,
     complete_body: bool,
+    refused: bool,
     expect_logprobs: bool,
     scores: Scores,
     begun: bool,
@@ -233,6 +234,7 @@ impl Flow {
             code: String::new(),
             stop: None,
             complete_body: false,
+            refused: false,
             expect_logprobs: logprobs,
             scores: Scores::default(),
             begun: false,
@@ -314,6 +316,9 @@ impl Flow {
             self.text(text);
         } else if !self.queued(|| Waiting::Refusal(text.to_owned())) {
             self.end_thought();
+            if std::mem::replace(&mut self.refused, true) && self.client != protocol::RESPONSES {
+                self.losses.add("response.refusal.blocks");
+            }
             self.writer.refusal(text, &mut self.out);
         }
     }
@@ -589,6 +594,9 @@ impl Flow {
             Stop::End if self.called => Stop::ToolUse,
             stop => stop,
         };
+        if self.refused && stop != Stop::Refusal && matches!(self.client, protocol::MESSAGES | protocol::GEMINI) {
+            self.losses.add("response.refusal.finish_reason");
+        }
         self.finished = true;
         if let Some(tokens) = std::mem::take(&mut self.scores).into_tokens() {
             self.writer.logprobs(tokens);

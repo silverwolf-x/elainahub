@@ -32,6 +32,7 @@ struct Settings {
     cache_marks: bool,
     auto_cache: bool,
     loss_report: bool,
+    strict: bool,
     /// 只有原厂能执行的工具：拒绝整个请求，还是去掉它继续。
     drop_hosted: bool,
     claude_search: bool,
@@ -49,6 +50,7 @@ impl Settings {
             cache_marks: on("cache_marks"),
             auto_cache: on("auto_cache"),
             loss_report: on("loss_report"),
+            strict: all.get("strict").and_then(Node::as_bool) == Some(true),
             drop_hosted: all.str("hosted_tools") == Some("drop"),
             claude_search: all.get("claude_search").and_then(Node::as_bool) == Some(true),
             max_tokens: all.get("max_tokens").and_then(Node::as_u64).unwrap_or(32_000),
@@ -173,6 +175,7 @@ struct Turn {
     reader: Box<dyn Reader>,
     flow: Flow,
     report: bool,
+    strict: bool,
 }
 
 enum Convert {
@@ -203,6 +206,9 @@ impl Turn {
             event::BODY => {
                 flow.whole(collector(self.client, Ids::new(self.seed)));
                 self.reader.body(&json::parse(data)?, flow)?;
+                if self.strict {
+                    refuse_losses(&flow.losses)?;
+                }
             }
             event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("The upstream disconnected")),
             // Chat 和 Gemini 的流没有单独的结束事件，断开前说过为什么停就算说完。
@@ -323,6 +329,12 @@ fn fit_media(
             context.lose(Field::Thinking);
         }
         let kind = match part {
+            Part::Refusal(_) if role != Role::Assistant => {
+                return Err("Only assistant messages can contain a refusal".to_owned());
+            }
+            Part::Refusal(_) if !matches!(target, protocol::CHAT | protocol::RESPONSES) => {
+                return Err("The target protocol cannot represent refusals in conversation history".to_owned());
+            }
             Part::Result(result) => {
                 if fit_media(&mut result.parts, context, target, Role::User, false)? {
                     changed = true;
@@ -472,6 +484,13 @@ fn report(losses: &mut Losses, on: bool, out: &Out) {
     losses.told = losses.list.len();
 }
 
+fn refuse_losses(losses: &Losses) -> Result<(), String> {
+    if losses.list.is_empty() {
+        return Ok(());
+    }
+    Err(elaina_plugin::said!("strict_loss", fields = losses.list.join(", ")).to_string())
+}
+
 impl Plugin for Translate {
     const HOOKS: u32 = hook::CONVERT | hook::RECORD;
     type Convert = Convert;
@@ -569,6 +588,9 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::write(&request, &mut context, &mut text),
             _ => chat::write(&request, &mut context, &mut text),
         }
+        if settings.strict {
+            refuse_losses(&context.losses)?;
+        }
         out.put(elaina_plugin::op::BYTES, u64::from(auto), text.as_str().into(), elaina_plugin::Str::NONE);
         let Context { model, vendor, mut losses, sent, .. } = context;
         if let Some(word) = sent {
@@ -596,7 +618,7 @@ impl Plugin for Translate {
                 _ => writer(client, Ids::new(seed), request.usage_chunk),
             },
         );
-        let turn = Turn { client, seed, reader: reader(upstream), flow, report: settings.loss_report };
+        let turn = Turn { client, seed, reader: reader(upstream), flow, report: settings.loss_report, strict: settings.strict };
         Ok(Convert::Turn(Box::new(turn)))
     }
 

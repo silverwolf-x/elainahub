@@ -89,7 +89,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
         if let Some(message) = message.into_fields() {
-            read_message(message, &mut request, context);
+            read_message(message, &mut request, context)?;
         }
     }
     for tool in body.list("tools") {
@@ -166,10 +166,13 @@ pub fn choice_of(node: Node<'_>) -> Option<Choice<'_>> {
     }
 }
 
-fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) {
+fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
     let role = message.text("role").unwrap_or_default();
     let cache = cache_marks::read(&mut message, "messages[].cache_control");
-    let mut content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context));
+    let mut content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context))?;
+    if let Some(refusal) = message.take("refusal") {
+        content.push(Part::Refusal(Block::new(refusal.into_text().ok_or("Chat message.refusal must be a string or null")?)));
+    }
     if message.take("audio").is_some_and(|n| !matches!(n.kind, Kind::Null)) {
         content.push(Part::Missing("audio"));
     }
@@ -237,12 +240,13 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
         }
     }
     context.losses.rest("messages[].", message);
+    Ok(())
 }
 
 /// 写在整条消息上的断点，等于写在最后一块上。
 fn set_mark<'a>(parts: &mut [Part<'a>], cache: Option<Mark<'a>>) {
     let slot = match parts.last_mut() {
-        Some(Part::Text(block)) => &mut block.cache,
+        Some(Part::Text(block) | Part::Refusal(block)) => &mut block.cache,
         Some(Part::Media(media)) => &mut media.cache,
         Some(Part::Call(call)) => &mut call.cache,
         _ => return,
@@ -256,7 +260,7 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     let cache = cache_marks::read(&mut fields, "messages[].content[].cache_control");
     let part = match &*kind {
         "text" => Part::Text(Block { seal: None, text: fields.text("text").filter(|t| !t.is_empty())?, cache }),
-        "refusal" => Part::Text(Block { seal: None, text: fields.text("refusal")?, cache }),
+        "refusal" => Part::Refusal(Block { seal: None, text: fields.text("refusal")?, cache }),
         "image_url" => {
             let image = fields.take("image_url")?;
             let mut detail = None;
@@ -408,7 +412,15 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
     }
     let texts = message.parts.iter().filter_map(|p| if let Part::Text(b) = p { Some(&b.text) } else { None });
     let text = joined(texts, "");
-    if text.is_empty() && !has_calls && reasoning.is_none() && details.is_none() {
+    let mut refusals = message.parts.iter().filter_map(|p| if let Part::Refusal(b) = p { Some(&b.text) } else { None });
+    let refusal = refusals.next().map(|first| match refusals.next() {
+        Some(second) => {
+            context.losses.add("input[].content[].refusal");
+            joined([first, second].into_iter().chain(refusals), "")
+        }
+        None => Cow::Borrowed(first.as_ref()),
+    });
+    if text.is_empty() && refusal.is_none() && !has_calls && reasoning.is_none() && details.is_none() {
         return;
     }
     if reasoning.is_none() && details.is_none() && pad {
@@ -418,6 +430,9 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
         o.str("role", "assistant");
         // 有的兼容站要求 content 在且不是 null，空串所有实现都收。
         o.str("content", &text);
+        if let Some(refusal) = refusal {
+            o.str("refusal", &refusal);
+        }
         if let Some(reasoning) = reasoning {
             o.str("reasoning_content", &reasoning);
         }

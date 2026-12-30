@@ -52,6 +52,8 @@
 | 采样参数 | 型号不收时去掉并记丢失；Claude 的 temperature 超过 1 截到 1 | 只读过代码 | messages.rs sampling；chat.rs write_sampling |
 | seed 和两个惩罚项 | 带到 Chat、Gemini 上游，其余记丢失 | 已实测（假上游） | #144（假上游只核对了 Gemini） |
 | Logprobs 请求 | 同协议直通。Chat 和 Responses 的非流式转换把开关、`top_logprobs` 和 `include` 对应到目标格式，范围为 0 至 20。跨协议流式和涉及 Messages 或 Gemini 的 logprobs 请求拒绝。 | 源码核对 | [Chat 请求](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/completion_create_params.py)、[Responses 请求](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_create_params.py) |
+| 历史助理拒答 | Chat 的 `refusal` 和 Responses 的拒答块双向保留。目标为 Chat 时合并多个拒答块并记有损。Messages 和 Gemini 无历史拒答字段，转换拒绝。 | 源码核对 | [Chat 助理消息](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_assistant_message_param.py)、[Responses 输入项](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_input_item_param.py) |
+| 严格转换 | 转换插件的 `strict` 默认关闭。开启后，请求写好后及 HTTP 完整回复交给客户端前，发现损失报告里的字段即返回带字段名的错误。 | 源码核对 | translate 的 convert_open 与 Turn::event |
 | Gemini 兼容写法里的思考预算 | 读 extra_body.google.thinking_config | 已实测（假上游） | #144 |
 | 工具编号和结果 | Gemini 按编号取结果，缺编号按同名先后取。转入 Gemini 按调用顺序发结果，不写历史 id。Claude 非法编号两端统一改写，带 64 位哈希 | 已实测（假上游） | #154，559b7eb 只测转入 Gemini 的同名调用逆序结果。27a37e7 另测 Gemini 同轮混用编号与名字，以及 a.b 和 a:b 改写后各自匹配。gemini.rs Calls、pairs.rs、signature.rs plain_id，[Vertex v1 声明](https://github.com/googleapis/googleapis/blob/master/google/cloud/aiplatform/v1/tool.proto) |
 | GLM、豆包的用户标识 | 少于 6 个字符不发，超过 128 换成会话编号或哈希 | 只读过代码 | #154，chat.rs |

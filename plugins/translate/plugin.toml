@@ -51,6 +51,7 @@ no_choices = { zh = "上游响应缺少 choices", en = "The upstream response ha
 bad_json = { zh = "JSON 无效：%{detail}", en = "Not valid JSON: %{detail}" }
 too_deep = { zh = "JSON 嵌套超过 %{max} 层", en = "JSON is nested more than %{max} levels" }
 late_arguments = { zh = "上游在工具调用结束后仍发送参数", en = "The upstream sent arguments after the tool call ended" }
+strict_loss = { zh = "严格转换无法保留字段：%{fields}", en = "Strict conversion cannot preserve these fields: %{fields}" }
 
 [[table]]
 columns = ["time_ms int", "request int", "seq int", "path text", "channel int", "model text"]
@@ -140,6 +141,12 @@ key = "claude_search"
 type = "bool"
 default = false
 label = { zh = "允许跨协议请求使用 Claude 联网搜索（每千次 10 美元，另计 Token）", en = "Allow Claude web search for converted requests ($10 per 1,000 searches plus tokens)" }
+
+[[setting]]
+key = "strict"
+type = "bool"
+default = false
+label = { zh = "跨协议转换丢失已识别字段时，拒绝发送请求或返回完整回复。", en = "Reject cross-protocol requests and complete replies when conversion detects field loss." }
 
 [[setting]]
 key = "hosted_tools"

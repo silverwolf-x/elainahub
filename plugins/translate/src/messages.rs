@@ -354,7 +354,7 @@ pub(crate) fn decoded(data: &str) -> Option<String> {
 
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
-        Part::Missing(_) => unreachable!("fit_media"),
+        Part::Missing(_) | Part::Refusal(_) => unreachable!("fit_media"),
         Part::Text(block) => write_text(list, block),
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
