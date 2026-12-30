@@ -168,10 +168,12 @@ struct Translate {
 
 struct Turn {
     client: u8,
+    upstream: u8,
     seed: u64,
     reader: Box<dyn Reader>,
     flow: Flow,
     report: bool,
+    streamed: usize,
 }
 
 enum Convert {
@@ -187,24 +189,33 @@ impl Turn {
             return Ok(());
         }
         match kind {
-            event::SSE => match data.trim_ascii() {
-                b"" => {}
-                b"[DONE]" => {
-                    self.reader.done(flow);
-                    flow.finish();
+            event::SSE => {
+                self.streamed = self.streamed.saturating_add(data.len()).saturating_add(name.len()).saturating_add(1);
+                if self.streamed > 32 * 1024 * 1024 {
+                    return Err("Protocol conversion exceeds 32 MiB of stream events".into());
                 }
-                data => match json::parse(data) {
-                    Ok(node) => self.reader.event(name, &node, flow)?,
-                    Err(_) => flow.losses.add("event:(not JSON)"),
-                },
-            },
+                match data.trim_ascii() {
+                    b"" => {}
+                    b"[DONE]" if self.upstream == protocol::CHAT => {
+                        self.reader.done(flow);
+                        flow.finish();
+                    }
+                    b"[DONE]" => {}
+                    data => match json::parse(data) {
+                        Ok(node) => self.reader.event(name, &node, flow)?,
+                        Err(_) => flow.losses.add("event:(not JSON)"),
+                    },
+                }
+            }
             event::BODY => {
                 flow.whole(collector(self.client, Ids::new(self.seed)));
                 self.reader.body(&json::parse(data)?, flow)?;
             }
             event::CUT => flow.fail(std::str::from_utf8(data).unwrap_or("The upstream disconnected")),
             // Chat 和 Gemini 的流没有单独的结束事件，断开前说过为什么停就算说完。
-            event::END if flow.stopped() || self.reader.settled() => {
+            event::END if matches!(self.upstream, protocol::CHAT | protocol::GEMINI)
+                && (flow.stopped() || self.reader.settled()) =>
+            {
                 self.reader.done(flow);
                 flow.finish();
             }
@@ -590,7 +601,7 @@ impl Plugin for Translate {
                 _ => writer(client, Ids::new(seed), request.usage_chunk),
             },
         );
-        let turn = Turn { client, seed, reader: reader(upstream), flow, report: settings.loss_report };
+        let turn = Turn { client, upstream, seed, reader: reader(upstream), flow, report: settings.loss_report, streamed: 0 };
         Ok(Convert::Turn(Box::new(turn)))
     }
 

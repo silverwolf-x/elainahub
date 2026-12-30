@@ -1,7 +1,7 @@
 //! OpenAI Responses，Codex 用的协议。
 //! 移植自 pansy `proto/responses.rs`（MIT，提交 2c32011）。自定义工具的输入改成边到边写，
 //! 补了 MCP 工具分组、工具返回的图片、结构化输出和丢失报告。
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use elaina_plugin::protocol;
 
@@ -573,6 +573,16 @@ fn broken<'a>(response: &'a Node<'_>) -> Option<&'a str> {
     Some(response.at(&["error", "message"]).and_then(Node::text).unwrap_or(otherwise))
 }
 
+const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct Arguments {
+    text: String,
+    opened: bool,
+    final_value: bool,
+    closed: bool,
+}
+
 /// 读 Responses 上游的响应。
 #[derive(Default)]
 pub struct Upstream {
@@ -582,10 +592,8 @@ pub struct Upstream {
     listed: bool,
     /// 有的上游只在推理项开头给密文。
     sealed: Option<String>,
-    /// 每个调用已经收到多少字节参数。
-    sent: Vec<(u64, usize)>,
-    /// 开头没给工具名、等结束事件补的输出项。
-    nameless: Vec<u64>,
+    arguments: HashMap<u64, Arguments>,
+    argument_bytes: usize,
     /// 当前推理项里有几段摘要。
     parts: u32,
     /// 正在往外写的推理项。
@@ -601,6 +609,54 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    fn arguments(&mut self, index: u64, text: &str, snapshot: bool, flow: &mut Flow) -> Result<(), String> {
+        let call = self.arguments.entry(index).or_default();
+        let suffix = if snapshot {
+            text.strip_prefix(&call.text[..])
+                .ok_or("The final Responses tool arguments differ from the deltas")?
+        } else {
+            text
+        };
+        if !suffix.is_empty() && (call.closed || call.final_value) {
+            return Err("The Responses tool arguments changed after their final value".into());
+        }
+        self.argument_bytes += suffix.len();
+        if self.argument_bytes > MAX_ARGUMENT_BYTES {
+            return Err("Responses tool arguments exceed 1 MiB per response".into());
+        }
+        if call.opened {
+            flow.args(index, suffix)?;
+        }
+        call.text.push_str(suffix);
+        call.final_value |= snapshot;
+        Ok(())
+    }
+
+    fn open_call(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        let call = self.arguments.entry(index).or_default();
+        if !call.opened && let Some(name) = item.str("name").filter(|name| !name.is_empty()) {
+            flow.call(index, item.str("call_id").unwrap_or_default(), name);
+            flow.args(index, &call.text)?;
+            call.opened = true;
+        }
+        Ok(())
+    }
+
+    fn close_call(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        self.open_call(index, item, flow)?;
+        if let Some(args) = item.str("arguments") {
+            self.arguments(index, args, true, flow)?;
+        }
+        let call = self.arguments.get_mut(&index).ok_or("Missing Responses tool call")?;
+        if !call.opened {
+            return Err("The Responses tool call has no name".into());
+        }
+        if !std::mem::replace(&mut call.closed, true) {
+            flow.call_end(index);
+        }
+        Ok(())
+    }
+
     // 快照仅能给仍在写的正文块补引用。平均时间和空间 O(引用总长)。
     fn annotations(&mut self, key: (u64, u64), part: &Node<'_>, flow: &mut Flow) {
         for annotation in part.list("annotations") {
@@ -640,22 +696,7 @@ impl Upstream {
                 let seal = item.str("encrypted_content").filter(|s| !s.is_empty()).unwrap_or(&opened);
                 self.sealed_off(index, seal, flow);
             }
-            "function_call" => {
-                let args = item.str("arguments").unwrap_or_default();
-                if let Some(at) = self.nameless.iter().position(|held| *held == index) {
-                    self.nameless.remove(at);
-                    let id = item.str("call_id").unwrap_or_default();
-                    flow.call(index, id, item.str("name").unwrap_or_default());
-                    flow.args(index, args)?;
-                } else if !streamed {
-                    flow.args(index, args)?;
-                } else if flow.partial(index) {
-                    // 增量漏了后半截的，用完整值补上。
-                    let sent = self.sent.iter().rfind(|(i, _)| *i == index).map_or(0, |(_, n)| *n);
-                    flow.args(index, args.get(sent..).unwrap_or_default())?;
-                }
-                flow.call_end(index);
-            }
+            "function_call" => self.close_call(index, item, flow)?,
             kind => flow.losses.add(&format!("response.output[].{kind}")),
         }
         Ok(())
@@ -693,12 +734,9 @@ impl Upstream {
         }
     }
 
-    fn open(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) {
+    fn open(&mut self, index: u64, item: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         match item.str("type") {
-            Some("function_call") if item.str("name").is_none() => self.nameless.push(index),
-            Some("function_call") => {
-                flow.call(index, item.str("call_id").unwrap_or_default(), item.str("name").unwrap_or_default());
-            }
+            Some("function_call") => self.open_call(index, item, flow)?,
             Some("web_search_call") => self.searches.item(item, flow),
             Some("reasoning") => {
                 self.parts = 0;
@@ -706,6 +744,7 @@ impl Upstream {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -718,13 +757,8 @@ fn cite(annotation: &Node<'_>, flow: &mut Flow) {
 }
 
 impl Reader for Upstream {
-    // 只发 `[DONE]` 不发结束事件的上游。
-    fn done(&mut self, flow: &mut Flow) {
-        self.searches.flush(flow);
-    }
-
     fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        let index = data.number("output_index");
+        let index = data.get("output_index").and_then(Node::as_u64).unwrap_or(self.added.0);
         let delta = data.str("delta").unwrap_or_default();
         // 走 WebSocket 时有的上游报错不写类型。
         let untyped = if name.is_empty() && data.get("error").is_some() { "error" } else { name };
@@ -738,7 +772,7 @@ impl Reader for Upstream {
                 self.listed = true;
                 self.added = (index, 0);
                 if let Some(item) = data.get("item") {
-                    self.open(index, item, flow);
+                    self.open(index, item, flow)?;
                 }
             }
             "response.content_part.added" => {
@@ -783,27 +817,11 @@ impl Reader for Upstream {
             }
             // 上游没发增量、也可能不发 `output_item.done`：参数只在这里。
             "response.function_call_arguments.done" => {
-                if !self.nameless.contains(&index) {
-                    let sent = self.sent.iter().rfind(|(i, _)| *i == index).map(|(_, n)| *n);
-                    if sent.is_none() || flow.partial(index) {
-                        let args = data.str("arguments").unwrap_or_default();
-                        let rest = args.get(sent.unwrap_or(0)..).unwrap_or_default();
-                        self.seen.insert(index);
-                        self.sent.push((index, args.len()));
-                        flow.args(index, rest)?;
-                    }
-                }
+                let args = data.str("arguments").ok_or("Missing final Responses tool arguments")?;
+                self.arguments(index, args, true, flow)?;
             }
             "response.function_call_arguments.delta" => {
-                // 名字没到的调用还没开，结束事件里有完整参数。
-                if !self.nameless.contains(&index) {
-                    self.seen.insert(index);
-                    match self.sent.iter_mut().rfind(|(i, _)| *i == index) {
-                        Some((_, n)) => *n += delta.len(),
-                        None => self.sent.push((index, delta.len())),
-                    }
-                    flow.args(index, delta)?;
-                }
+                self.arguments(index, delta, false, flow)?;
             }
             "response.output_item.done" => {
                 self.listed = true;
@@ -815,35 +833,42 @@ impl Reader for Upstream {
                 }
             }
             "response.completed" | "response.incomplete" => {
-                if let Some(response) = data.get("response") {
-                    if let Some(usage) = response.get("usage") {
-                        flow.usage.merge(usage_of(usage));
-                    }
-                    if let Some(why) = broken(response) {
-                        flow.code_from(response);
-                        flow.fail(why);
-                        return Ok(());
-                    }
-                    let whole = !self.listed && self.seen.is_empty();
-                    for (index, item) in (0..).zip(response.list("output")) {
-                        if whole {
-                            self.open(index, item, flow);
-                            self.item(index, item, flow)?;
-                        } else {
-                            match item.str("type") {
-                                Some("web_search_call") => self.searches.item(item, flow),
-                                Some("message") => {
-                                    for (at, part) in (0..).zip(item.list("content")) {
-                                        self.annotations((index, at), part, flow);
-                                    }
+                let response = data.get("response").ok_or("Missing final Responses response")?;
+                if let Some(usage) = response.get("usage") {
+                    flow.usage.merge(usage_of(usage));
+                }
+                if let Some(why) = broken(response) {
+                    flow.code_from(response);
+                    flow.fail(why);
+                    return Ok(());
+                }
+                let whole = !self.listed && self.seen.is_empty();
+                for (index, item) in (0..).zip(response.list("output")) {
+                    if whole || item.str("type") == Some("function_call") {
+                        self.item(index, item, flow)?;
+                    } else {
+                        match item.str("type") {
+                            Some("web_search_call") => self.searches.item(item, flow),
+                            Some("message") => {
+                                for (at, part) in (0..).zip(item.list("content")) {
+                                    self.annotations((index, at), part, flow);
                                 }
-                                _ => {}
                             }
+                            _ => {}
                         }
                     }
-                    self.searches.flush(flow);
-                    flow.stop(stop_of(response));
                 }
+                let stop = stop_of(response);
+                for call in self.arguments.values() {
+                    if !call.opened || !call.closed && !call.final_value {
+                        return Err("The Responses stream ended with an unfinished tool call".into());
+                    }
+                    if !call.text.is_empty() && stop == Stop::End && json::parse(call.text.as_bytes()).is_err() {
+                        return Err("The Responses tool arguments are not complete JSON".into());
+                    }
+                }
+                self.searches.flush(flow);
+                flow.stop(stop);
                 flow.finish();
             }
             "response.failed" | "response.cancelled" => {
@@ -892,7 +917,6 @@ impl Reader for Upstream {
         }
         flow.start(data.str("id").unwrap_or_default(), data.str("model").unwrap_or_default());
         for (index, item) in (0..).zip(data.list("output")) {
-            self.open(index, item, flow);
             self.item(index, item, flow)?;
         }
         self.searches.flush(flow);

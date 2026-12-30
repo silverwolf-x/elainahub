@@ -67,6 +67,7 @@
 | 思考和签名 | Claude、GPT 的签名打标记带给客户端。上游交错发多项思考时分开配对 | 已实测（假上游） | #144，responses.rs thought（真实的交错流没见过） |
 | Gemini 签名 | 思考、正文、图片、调用的签名分开。Chat 用 extra_content，Messages 和 Responses 用带来源及调用编号的标记。Chat 目标预设为 gemini 或型号名含 gemini 时回放调用签名，未标厂商不回放 reasoning_details | 部分实测 | #154，flow.rs signed_call、signature.rs bind。假上游核对同名调用、分段正文和无厂商 gemini-3-pro 的 Chat 回放。目标没有承载字段时有损 |
 | 工具调用 | 名字或参数晚到时扣住再发；参数只在结束事件里时也能取到 | 已实测（真实上游） | DeepSeek，251a238（带工具两轮）；名字和参数晚到另经假上游，#144 |
+| Responses 流式工具参数 | 按调用保存已收到的增量，结束快照逐字节核对前缀，只补缺少的尾部。错配、未完成的调用和参数累计超过 1 MiB 时终止转换 | 源码核对 | responses.rs Upstream，沿用 [new-api 的前缀校验](https://github.com/QuantumNous/new-api/blob/06d1b71/relaykit/relayconvert/internal/oai_responses/to_claude_messages_stream_resp.go) 并将错配显式报错。#183 |
 | Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
 | 图片给 Claude 客户端 | 只记丢失 | 没做 | 另有人在做 |
@@ -87,7 +88,8 @@
 | 保活 | 转换中的流 30 秒没字时发一次。Claude 发 ping，Responses 发 keepalive 事件，其余发注释行 | 已实测（假上游） | #148，src/forward/relay.rs Relay::wait |
 | 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。无排队总期限，首字和空闲超时按各自阶段生效。账号排队已提交时不再另计 60 秒 | 部分实测 | #156、#163，forward/proxy.rs hold、relay.rs Relay::wait |
 | 长时间无数据 | 超过渠道的流超时（默认 180 秒）就断开并报错 | 只读过代码 | src/forward/relay.rs |
-| 中途断流 | 用客户端格式的错误事件收尾，不补假的结束。已转发上游错误事件后关机或断开，按原错误记为未完成，不再补第二个错误 | 部分实测 | 压测 911717f 直通和转换各 20 次都收到错误事件。关机和断开时的错误优先级只读过代码，forward/relay.rs failed_inside、interrupt、drop |
+| 中途断流 | Messages 需要 `message_stop`，Responses 需要协议终止事件。未收齐时发客户端格式的错误，继续保留已收到的用量。已转发上游错误的流按原错误记为未完成 | 部分实测 | 压测 911717f 验证原有直通与转换断流。终止事件检查和超过上限的错误路径为源码核对。forward/relay.rs finish、interrupt |
+| SSE 缓冲上限 | 单事件数据最多 8 MiB，超过时结束流。跨协议转换累计处理的事件最多 32 MiB，直通和转换共用 SSE 分帧 | 源码核对 | forward/tap.rs、forward/relay.rs、translate/src/lib.rs |
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |

@@ -23,7 +23,7 @@ use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
 use crate::forward::proxy::generates;
-use crate::forward::tap::{Frames, Tap};
+use crate::forward::tap::{Event, Tap};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -176,9 +176,9 @@ impl Log {
     }
 
     /// 在转换前记首字。内容和错误可能在同一块，提交也可能只是排队或超过暂存上限。
-    fn observe(&mut self, tap: &mut Tap, chunk: &Bytes) -> usize {
+    fn observe(&mut self, tap: &mut Tap, chunk: &Bytes, each: impl FnMut(&Event<'_>)) -> usize {
         let had_content = tap.content();
-        let whole = tap.feed(chunk);
+        let whole = tap.feed_events(chunk, each);
         if !had_content && tap.content() {
             self.first_content();
         }
@@ -319,7 +319,6 @@ pub(crate) enum Pipe {
 }
 
 pub(crate) struct Convert {
-    frames: Frames,
     conversion: Conversion,
     /// 出过错的转换不能再用。
     broken: bool,
@@ -329,7 +328,7 @@ pub(crate) struct Convert {
 
 impl Convert {
     pub(crate) fn new(conversion: Conversion, fallback: Option<Converter>) -> Convert {
-        Convert { frames: Frames::new(usize::MAX), conversion, broken: false, fallback }
+        Convert { conversion, broken: false, fallback }
     }
 
     fn event(&mut self, kind: u8, data: &[u8], out: &mut VecDeque<Bytes>) -> Result<(), Said> {
@@ -339,19 +338,6 @@ impl Convert {
         done
     }
 
-    fn feed(&mut self, chunk: &Bytes, out: &mut VecDeque<Bytes>) -> Result<(), Said> {
-        let mut pieces = Vec::new();
-        let mut done = Ok(());
-        let Convert { frames, conversion, broken, fallback } = self;
-        frames.feed(chunk, |e| {
-            if done.is_ok() {
-                let name = std::str::from_utf8(e.name).unwrap_or_default();
-                done = translate(conversion, broken, fallback, (event::SSE, name, e.data), &mut pieces);
-            }
-        });
-        out.extend(pieces);
-        done.inspect_err(|_| self.broken = true)
-    }
 }
 
 /// 转换一个事件。出错之后能改发原文就改发原文。
@@ -423,6 +409,7 @@ pub(crate) struct Answer {
     tail_bytes: usize,
     /// 有一个事件只交出去了一半。
     torn: bool,
+    bad_frame: bool,
     pub(crate) queued: bool,
     pub(crate) preamble: bool,
     in_comment: bool,
@@ -442,6 +429,7 @@ impl Answer {
             tail: Vec::new(),
             tail_bytes: 0,
             torn: false,
+            bad_frame: false,
             queued: false,
             preamble: true,
             in_comment: false,
@@ -480,10 +468,7 @@ impl Answer {
     }
 
     pub(crate) fn feed(&mut self, chunk: Bytes, log: &mut Log) -> Result<(), Said> {
-        let whole = self.tap.as_mut().map_or(chunk.len(), |tap| log.observe(tap, &chunk));
-        if self.tap.is_none() && !chunk.is_empty() {
-            log.first_content();
-        }
+        let whole = self.inspect(&chunk, log)?;
         // WebSocket 不会自己收尾，终止事件由旁路认。
         if let (Some(Source::Socket(live)), Some(tap)) = (&mut self.source, &self.tap)
             && (tap.ended() || tap.failed().is_some())
@@ -491,13 +476,39 @@ impl Answer {
             // 没说完就停的回答，连接不再用。
             live.over(tap.failed().is_none() && !tap.incomplete());
         }
-        match &mut self.pipe {
-            Pipe::Direct => {
-                self.pass(chunk, whole);
-                Ok(())
-            }
-            Pipe::Convert(convert) => convert.feed(&chunk, &mut self.ready),
+        if matches!(self.pipe, Pipe::Direct) {
+            self.pass(chunk, whole);
         }
+        Ok(())
+    }
+
+    fn inspect(&mut self, chunk: &Bytes, log: &mut Log) -> Result<usize, Said> {
+        let Some(tap) = &mut self.tap else {
+            if !chunk.is_empty() {
+                log.first_content();
+            }
+            return Ok(chunk.len());
+        };
+        let mut pieces = Vec::new();
+        let mut result = Ok(());
+        let pipe = &mut self.pipe;
+        let whole = log.observe(tap, chunk, |frame| {
+            if result.is_ok() && let Pipe::Convert(convert) = pipe {
+                let name = std::str::from_utf8(frame.name)
+                    .map_err(|error| Said::new("error.detail").with("detail", error.to_string()));
+                result = name.and_then(|name| {
+                    translate(&mut convert.conversion, &mut convert.broken, &convert.fallback,
+                        (event::SSE, name, frame.data), &mut pieces)
+                });
+            }
+        });
+        if tap.oversized() {
+            self.bad_frame = true;
+            return Err(Said::new("error.detail").with("detail", "An upstream SSE event exceeds 8 MiB"));
+        }
+        self.ready.extend(pieces);
+        self.bad_frame |= result.is_err();
+        result.map(|()| whole)
     }
 
     /// 交出前 `whole` 个字节，剩下的等收完整个事件。不复制。
@@ -541,15 +552,14 @@ impl Answer {
 
     /// 上游关了流。最后一个事件没有空行收尾，但内容完整，就照样算数。返回有没有这样的事件。
     pub(crate) fn last_event(&mut self, log: &mut Log) -> Result<bool, Said> {
-        let Some(tap) = self.tap.as_mut().filter(|tap| tap.unclosed()) else { return Ok(false) };
+        if !self.tap.as_ref().is_some_and(Tap::unclosed) {
+            return Ok(false);
+        }
         let blank = Bytes::from_static(b"\n\n");
-        log.observe(tap, &blank);
-        match &mut self.pipe {
-            Pipe::Direct => {
-                self.flush();
-                self.torn = true;
-            }
-            Pipe::Convert(convert) => convert.feed(&blank, &mut self.ready)?,
+        self.inspect(&blank, log)?;
+        if matches!(self.pipe, Pipe::Direct) {
+            self.flush();
+            self.torn = true;
         }
         Ok(true)
     }
@@ -832,6 +842,9 @@ impl Relay {
 
     /// 这个协议的流是不是已经说完。
     fn done(&self) -> bool {
+        if self.answer.bad_frame {
+            return false;
+        }
         let Some(tap) = &self.answer.tap else { return false };
         let strict = matches!(self.upstream(), Protocol::Messages | Protocol::Responses);
         tap.ended() || !strict && tap.finished()
@@ -850,7 +863,7 @@ impl Relay {
             return;
         }
         // 只缺 `[DONE]` 的中转很多，说过停下的原因就算说完。两样都没有，客户端分不清是断了还是答完了。
-        if self.answer.tap.as_ref().is_some_and(|tap| !tap.finished()) && self.marked() {
+        if self.answer.tap.is_some() && !self.done() && self.marked() {
             return self.cut(Said::new("attempt.unfinished"));
         }
         self.answer.source = None;
@@ -862,6 +875,9 @@ impl Relay {
 
     /// 上游自己在流里报了错。原文已经给了客户端。
     fn failed_inside(&mut self) -> bool {
+        if self.answer.bad_frame {
+            return false;
+        }
         let Some(error) = self.answer.tap.as_ref().and_then(Tap::failed).cloned() else { return false };
         if matches!(&self.answer.pipe, Pipe::Convert(c) if c.broken && c.fallback.is_none()) {
             return false;

@@ -581,6 +581,26 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(output[1]["content"][0]["text"], deltas("response.output_text.delta"));
     same!(output[2]["arguments"], deltas("response.function_call_arguments.delta"));
     same!(output[2]["arguments"], json!("{\"n\":1}"));
+
+    let added = json!({"type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "function_call", "name": "run", "call_id": "c"}});
+    let delta = json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+        "delta": "{\"字\":"});
+    let done = |arguments: &str| json!({"type": "response.function_call_arguments.done", "output_index": 0,
+        "arguments": arguments});
+    let args = "{\"字\":1}";
+    let completed = json!({"type": "response.completed", "response": {"output": [
+        {"type": "function_call", "name": "run", "call_id": "c", "arguments": args}
+    ]}});
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[added.clone(), delta.clone(), done(args), completed])?;
+    same!(texts(&seen, "content_block_delta", "/delta/partial_json"), args);
+    for wrong in ["", "{\"另\":1}", "{\"𠮷\":1}"] {
+        let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+        turn.sse(&added)?;
+        turn.sse(&delta)?;
+        holds!(turn.sse(&done(wrong)).is_err(), "参数快照应拒绝错配：{wrong}");
+    }
     Ok(())
 }
 
@@ -615,6 +635,14 @@ fn cut_is_an_error(kit: &Kit) -> Check {
             }
         }
     }
+    let mut turn = kit.open((CHAT, MESSAGES), "m", true, &ask(CHAT))?;
+    turn.sse(&json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}))?;
+    let end = turn.event(event::END, "", "")?;
+    holds!(end.contains("error") && !end.contains("[DONE]"), "缺少 message_stop：{end}");
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+    turn.event(event::SSE, "", "[DONE]")?;
+    let end = turn.event(event::END, "", "")?;
+    holds!(end.contains("error") && !end.contains("message_stop"), "缺少 response.completed：{end}");
     Ok(())
 }
 

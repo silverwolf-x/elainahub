@@ -16,6 +16,7 @@ use crate::types::Protocol;
 
 /// 日志里一个事件或正文最多留这么多。更长的留头尾两段。
 const MAX_EVENT: usize = 256 * 1024;
+const MAX_WIRE_EVENT: usize = 8 * 1024 * 1024;
 const LONG_HEAD: usize = 32 * 1024;
 const LONG_TAIL: usize = 64 * 1024;
 const MAX_KEPT: usize = 8;
@@ -98,12 +99,19 @@ impl Frames {
     }
 
     fn extend(&mut self, bytes: &[u8]) {
-        self.data.extend_from_slice(bytes);
-        if self.data.len() > self.limit {
+        if bytes.len() > self.limit.saturating_sub(self.data.len()) {
             if self.cut.is_empty() {
-                self.cut.extend_from_slice(&self.data[..LONG_HEAD.min(self.limit)]);
+                let head = LONG_HEAD.min(self.limit);
+                let have = self.data.len().min(head);
+                self.cut.extend_from_slice(&self.data[..have]);
+                self.cut.extend_from_slice(&bytes[..head - have]);
             }
-            self.data.drain(..self.data.len() - LONG_TAIL.min(self.limit));
+            let tail = LONG_TAIL.min(self.limit);
+            let kept = bytes.len().min(tail);
+            self.data.drain(..self.data.len().saturating_sub(tail - kept));
+            self.data.extend_from_slice(&bytes[bytes.len() - kept..]);
+        } else {
+            self.data.extend_from_slice(bytes);
         }
     }
 
@@ -147,7 +155,7 @@ impl Frames {
                     Line::Other => {}
                     Line::Name(name) => {
                         self.name.clear();
-                        self.name.extend_from_slice(name);
+                        self.name.extend_from_slice(&name[..name.len().min(MAX_LINE)]);
                     }
                     Line::Data(value) if here_only && here.is_none() && !self.has_data => {
                         let start = value.as_ptr() as usize - chunk.as_ptr() as usize;
@@ -188,11 +196,19 @@ impl Frames {
         }
         let known = self.line.len();
         if known < MAX_LINE {
-            self.line.extend_from_slice(rest);
-        }
-        if known > 0 && self.line.len() > 5 && self.line.starts_with(b"data:") {
-            let line = mem::take(&mut self.line);
-            self.half_line(&line);
+            if known > 0 && b"data:".starts_with(&self.line) {
+                let take = rest.len().min(6 - known);
+                self.line.extend_from_slice(&rest[..take]);
+                if self.line.len() > 5 && self.line.starts_with(b"data:") {
+                    let line = mem::take(&mut self.line);
+                    self.half_line(&line);
+                    self.extend(&rest[take..]);
+                    return;
+                }
+                self.line.extend_from_slice(&rest[take..rest.len().min(MAX_LINE - known)]);
+            } else {
+                self.line.extend_from_slice(&rest[..rest.len().min(MAX_LINE - known)]);
+            }
         }
     }
 
@@ -534,12 +550,14 @@ impl Watch {
 pub struct Tap {
     frames: Frames,
     watch: Watch,
+    oversized: bool,
 }
 
 impl Tap {
     pub fn new(protocol: Protocol) -> Tap {
         Tap {
-            frames: Frames::new(MAX_EVENT),
+            frames: Frames::new(MAX_WIRE_EVENT),
+            oversized: false,
             watch: Watch {
                 created: false,
                 protocol,
@@ -561,9 +579,25 @@ impl Tap {
 
     /// 返回值同 [`Frames::feed`]。
     pub fn feed(&mut self, chunk: &Bytes) -> usize {
-        let Tap { frames, watch } = self;
+        self.feed_events(chunk, |_| {})
+    }
+
+    pub(crate) fn feed_events(&mut self, chunk: &Bytes, mut each: impl FnMut(&Event<'_>)) -> usize {
+        let Tap { frames, watch, oversized } = self;
         watch.bytes += chunk.len();
-        frames.feed(chunk, |event| watch.see(event, chunk))
+        let whole = frames.feed(chunk, |event| {
+            watch.see(event, chunk);
+            *oversized |= !event.cut.is_empty() || event.data.len() > MAX_WIRE_EVENT;
+            if !*oversized {
+                each(event);
+            }
+        });
+        *oversized |= !frames.cut.is_empty();
+        whole
+    }
+
+    pub(crate) fn oversized(&self) -> bool {
+        self.oversized
     }
 
     pub fn gate(&self) -> Gate {
