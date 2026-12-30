@@ -563,7 +563,7 @@ fn event_grammar(kit: &Kit) -> Check {
     Ok(())
 }
 
-/// 12. 结尾的快照等于增量累加的结果。
+/// 12. 结尾快照保留增量。完整回复保留正文与拒答的区别。
 fn snapshot_is_complete(kit: &Kit) -> Check {
     let mut turn = kit.open((RESPONSES, CHAT), "m", true, &ask(RESPONSES))?;
     let seen = turn.play(&[
@@ -581,6 +581,38 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(output[1]["content"][0]["text"], deltas("response.output_text.delta"));
     same!(output[2]["arguments"], deltas("response.function_call_arguments.delta"));
     same!(output[2]["arguments"], json!("{\"n\":1}"));
+    let whole = json!({"status": "completed", "error": null, "output": [
+        {"type": "message", "content": [{"type": "output_text", "text": "前言"},
+            {"type": "refusal", "refusal": "无法回答"}]}
+    ]});
+    let mut turn = kit.open((CHAT, RESPONSES), "m", false, &ask(CHAT))?;
+    let answer = turn.whole(&whole)?;
+    same!(answer["choices"][0]["message"]["content"], json!("前言"));
+    same!(answer["choices"][0]["message"]["refusal"], json!("无法回答"));
+    same!(answer["choices"][0]["finish_reason"], json!("stop"));
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", false, &ask(MESSAGES))?;
+    let answer = turn.whole(&whole)?;
+    same!(answer["content"], json!([{"type": "text", "text": "前言"}]));
+    same!(answer["stop_reason"], json!("refusal"));
+    same!(answer["stop_details"], json!({"type": "refusal", "explanation": "无法回答"}));
+    let mut turn = kit.open((RESPONSES, CHAT), "m", false, &ask(RESPONSES))?;
+    let answer = turn.whole(&json!({"choices": [
+        {"message": {"content": null, "refusal": "无法回答"}, "finish_reason": "stop"}
+    ]}))?;
+    same!(answer["status"], json!("completed"));
+    same!(answer["output"][0]["content"], json!([{"type": "refusal", "refusal": "无法回答"}]));
+    let mut turn = kit.open((GEMINI, MESSAGES), "m", false, &ask(GEMINI))?;
+    let answer = turn.whole(&json!({"content": [], "stop_reason": "refusal",
+        "stop_details": {"type": "refusal", "explanation": "无法回答"}}))?;
+    same!(answer["candidates"][0]["content"]["parts"], json!([]));
+    same!(answer["candidates"][0]["finishReason"], json!("SAFETY"));
+    same!(answer["candidates"][0]["finishMessage"], json!("无法回答"));
+    let mut turn = kit.open((CHAT, GEMINI), "m", false, &ask(CHAT))?;
+    let answer = turn.whole(&json!({"candidates": [{"finishReason": "SAFETY", "finishMessage": "无法回答"}]}))?;
+    same!(answer["choices"][0]["finish_reason"], json!("content_filter"));
+    same!(answer["choices"][0]["message"], json!({"role": "assistant", "content": null, "refusal": "无法回答"}));
+    let mut turn = kit.open((CHAT, RESPONSES), "m", false, &ask(CHAT))?;
+    holds!(turn.whole(&json!({"status": "failed", "error": null, "output": []})).is_err(), "失败状态必须报错");
     Ok(())
 }
 

@@ -747,7 +747,7 @@ fn stop_text(stop: Stop) -> &'static str {
 }
 
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
-    let error = data.get("error")?;
+    let error = data.get("error").filter(|error| !matches!(error.kind, Kind::Null))?;
     let nested = || error.at(&["error", "message"]).and_then(Node::text).or_else(|| error.str("msg"));
     let told = error.text().or_else(|| error.str("message")).or_else(nested);
     let told = told.or_else(|| data.at(&["errors", "message"]).and_then(Node::text));
@@ -967,8 +967,18 @@ impl Upstream {
             Some(content) => self.content(&text_of(content.clone()), flow),
             None => {}
         }
-        if let Some(text) = message.str("refusal") {
-            flow.text(text);
+        if let Some(refusal) = message.get("refusal").filter(|part| !matches!(part.kind, Kind::Null)) {
+            match refusal.text() {
+                Some(text) => {
+                    if flow.is_complete_body() {
+                        self.seal_details(flow);
+                        self.flush(flow);
+                    }
+                    flow.refusal(text);
+                }
+                None if flow.is_complete_body() => return Err("Chat message.refusal must be a string or null".to_owned()),
+                None => {}
+            }
         }
         for annotation in message.list("annotations") {
             match Cite::read(annotation) {
@@ -1249,13 +1259,14 @@ pub fn error(message: &str, code: &str, out: &mut String) {
 /// 写给 Chat 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let (mut text, mut reasoning) = (String::new(), String::new());
+    let refusal = answer.refusal();
     let (mut calls, mut images) = (Vec::new(), Vec::new());
     for piece in &answer.pieces {
         match piece {
             Piece::Text(more, _) => text.push_str(more),
             Piece::Image(url) => images.push(url),
             // 来源走引用。
-            Piece::Search(_) => {}
+            Piece::Search(_) | Piece::Refusal(_) => {}
             Piece::Thinking { text: more, .. } => reasoning.push_str(more),
             Piece::Call { id, name, args, form, seal, .. } => calls.push((id, name, args, seal, *form == Form::Custom)),
         }
@@ -1270,10 +1281,13 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 o.put("index", 0);
                 o.object("message", |o| {
                     o.str("role", "assistant");
-                    if text.is_empty() && !calls.is_empty() {
+                    if text.is_empty() && (!calls.is_empty() || refusal.is_some() || answer.stop == Stop::Refusal) {
                         o.raw("content", "null")
                     } else {
                         o.str("content", &text)
+                    }
+                    if let Some(refusal) = &refusal {
+                        o.str("refusal", refusal);
                     }
                     if !reasoning.is_empty() {
                         o.str("reasoning_content", &reasoning);

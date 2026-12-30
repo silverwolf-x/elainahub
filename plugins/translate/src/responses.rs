@@ -618,6 +618,11 @@ impl Upstream {
             "message" => {
                 let emitted = std::mem::take(&mut self.streaming_text) || streamed;
                 for (at, part) in (0..).zip(item.list("content")) {
+                    if flow.is_complete_body() && part.str("type") == Some("refusal") {
+                        self.current_text = None;
+                        flow.refusal(part.str("refusal").ok_or("Responses refusal part has no refusal string")?);
+                        continue;
+                    }
                     if !emitted {
                         self.current_text = Some((index, at));
                         flow.text_boundary();
@@ -909,6 +914,7 @@ impl Reader for Upstream {
 enum Shape {
     WebSearch { failed: bool },
     Message,
+    Refusal,
     Reasoning,
     /// 画出来的图，`text` 是转义过的 base64。
     Image,
@@ -933,7 +939,7 @@ impl Item {
     fn new(shape: Shape, ids: &mut Ids) -> Item {
         let prefix = match shape {
             Shape::WebSearch { .. } => "ws_elaina:",
-            Shape::Message => "msg_",
+            Shape::Message | Shape::Refusal => "msg_",
             Shape::Reasoning => "rs_",
             Shape::Image => "ig_",
             Shape::Call(Form::Function) => "fc_",
@@ -979,7 +985,7 @@ impl Item {
     fn write(&self, o: &mut Object<'_>, done: bool) {
         let kind = match self.shape {
             Shape::WebSearch { .. } => "web_search_call",
-            Shape::Message => "message",
+            Shape::Message | Shape::Refusal => "message",
             Shape::Reasoning => "reasoning",
             Shape::Image => "image_generation_call",
             Shape::Call(form) => form.item(),
@@ -1002,11 +1008,18 @@ impl Item {
                     o.escaped("result", &self.text);
                 }
             }
-            Shape::Message => {
+            Shape::Message | Shape::Refusal => {
                 o.str("role", "assistant");
                 o.list("content", |l| {
                     if done {
-                        l.object(|o| write_part(o, &self.text, &self.cites));
+                        l.object(|o| {
+                            if self.shape == Shape::Refusal {
+                                o.str("type", "refusal");
+                                o.escaped("refusal", &self.text);
+                            } else {
+                                write_part(o, &self.text, &self.cites);
+                            }
+                        });
                     }
                 });
             }
@@ -1235,7 +1248,7 @@ impl Client {
             Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
             }
-            Shape::Reasoning | Shape::Image | Shape::Call(_) | Shape::WebSearch { .. } => {}
+            Shape::Reasoning | Shape::Refusal | Shape::Image | Shape::Call(_) | Shape::WebSearch { .. } => {}
         }
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
@@ -1401,6 +1414,11 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 json::escape(&mut item.text, text);
                 item
             }
+            Piece::Refusal(text) => {
+                let mut item = Item::new(Shape::Refusal, ids);
+                json::escape(&mut item.text, text);
+                item
+            }
             Piece::Image(url) => {
                 let mut item = Item::new(Shape::Image, ids);
                 json::escape(&mut item.text, data_url(url).map_or("", |(_, data)| data));
@@ -1428,7 +1446,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         json::object(&mut output, |o| item.write(o, true));
     }
     // 一个输出项都没有时给一条空消息，客户端按 `output[0]` 取正文（同 AxonHub）。
-    if output.is_empty() {
+    if output.is_empty() && answer.stop != Stop::Refusal {
         let item = Item::new(Shape::Message, ids);
         json::object(&mut output, |o| item.write(o, true));
     }

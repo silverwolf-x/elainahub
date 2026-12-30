@@ -682,6 +682,9 @@ impl Upstream {
             Some("MAX_TOKENS") => flow.stop(Stop::MaxTokens),
             Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY" | "LANGUAGE"
                 | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION") => {
+                if flow.is_complete_body() && let Some(text) = candidate.str("finishMessage") {
+                    flow.refusal(text);
+                }
                 flow.stop(Stop::Refusal);
             }
             // 模型写坏了工具调用，回复里什么也没有。
@@ -746,7 +749,7 @@ impl Client {
         sse(out, "", |o| {
             let cites: &[Cite] = if stop.is_some() { &self.cites } else { &[] };
             let searches = self.searches.iter().filter(|_| stop.is_some());
-            write_candidate(o, stop.map(|(s, _)| s), cites, searches, |l| {
+            write_candidate(o, stop.map(|(s, _)| (s, None)), cites, searches, |l| {
                 if let Some(part) = part {
                     l.object(part);
                 }
@@ -760,15 +763,24 @@ impl Client {
     }
 }
 
-fn write_candidate<'a>(o: &mut Object<'_>, stop: Option<Stop>, cites: &[Cite], searches: impl Iterator<Item = &'a Searched>, parts: impl FnOnce(&mut List<'_>)) {
+fn write_candidate<'a>(
+    o: &mut Object<'_>,
+    stop: Option<(Stop, Option<&str>)>,
+    cites: &[Cite],
+    searches: impl Iterator<Item = &'a Searched>,
+    parts: impl FnOnce(&mut List<'_>),
+) {
     o.list("candidates", |l| {
         l.object(|o| {
             o.object("content", |o| {
                 o.str("role", "model");
                 o.list("parts", parts);
             });
-            if let Some(stop) = stop {
+            if let Some((stop, explanation)) = stop {
                 o.str("finishReason", stop_text(stop));
+                if let Some(explanation) = explanation {
+                    o.str("finishMessage", explanation);
+                }
             }
             let searches: Vec<_> = searches.filter(|s| !s.failed).collect();
             if !cites.is_empty() || !searches.is_empty() {
@@ -896,12 +908,14 @@ pub fn error(message: &str, code: &str, out: &mut String) {
 
 /// 写给 Gemini 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
+    let refusal = answer.refusal();
+    let stop = if refusal.is_some() { Stop::Refusal } else { answer.stop };
     json::object(out, |o| {
         let searches = answer.pieces.iter().filter_map(|p| match p {
             Piece::Search(found) => Some(found),
             _ => None,
         });
-        write_candidate(o, Some(answer.stop), &answer.cites, searches, |l| {
+        write_candidate(o, Some((stop, refusal.as_deref())), &answer.cites, searches, |l| {
             for piece in &answer.pieces {
                 match piece {
                     Piece::Text(text, _) => l.object(|o| o.str("text", text)),
@@ -910,7 +924,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                             l.object(|o| write_image(o, mime, data));
                         }
                     }
-                    Piece::Search(_) => {}
+                    Piece::Search(_) | Piece::Refusal(_) => {}
                     Piece::Thinking { text, .. } if text.is_empty() => {}
                     Piece::Thinking { text, .. } => l.object(|o| write_thought(o, text)),
                     Piece::Call { id, name, args, .. } => l.object(|o| write_call(o, id, name, args)),

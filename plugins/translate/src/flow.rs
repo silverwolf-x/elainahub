@@ -70,6 +70,9 @@ pub struct Searched {
 pub trait Writer: Send {
     fn start(&mut self, id: &str, model: &str, out: &mut String);
     fn text(&mut self, text: &str, out: &mut String);
+    fn refusal(&mut self, text: &str, out: &mut String) {
+        self.text(text, out);
+    }
     fn text_boundary(&mut self, _out: &mut String) {}
     fn thinking(&mut self, text: &str, out: &mut String);
     /// 一张图，data URL 或网址。只有放得下它的客户端协议才会收到，见 `Flow::image`。
@@ -138,6 +141,7 @@ enum Waiting {
     Call { slot: u64, id: String, name: String, args: String, ended: bool, seal: String },
     Boundary,
     Text(String),
+    Refusal(String),
     Image(String),
     Cite(Cite),
     Search(Searched),
@@ -176,6 +180,7 @@ pub struct Flow {
     /// 上游给的错误码，空串是没给。
     code: String,
     stop: Option<Stop>,
+    complete_body: bool,
     begun: bool,
     finished: bool,
     called: bool,
@@ -222,6 +227,7 @@ impl Flow {
             usage: Usage::default(),
             code: String::new(),
             stop: None,
+            complete_body: false,
             begun: false,
             finished: false,
             called: false,
@@ -238,6 +244,11 @@ impl Flow {
     /// 收到不是流的整个正文，改成攒好再一次写出。
     pub fn whole(&mut self, writer: Box<dyn Writer>) {
         self.writer = writer;
+        self.complete_body = true;
+    }
+
+    pub fn is_complete_body(&self) -> bool {
+        self.complete_body
     }
 
     pub fn tier(&mut self, tier: Option<&str>) {
@@ -281,6 +292,15 @@ impl Flow {
         }
         self.end_thought();
         self.writer.text(text, &mut self.out);
+    }
+
+    pub fn refusal(&mut self, text: &str) {
+        if !self.complete_body {
+            self.text(text);
+        } else if !self.queued(|| Waiting::Refusal(text.to_owned())) {
+            self.end_thought();
+            self.writer.refusal(text, &mut self.out);
+        }
     }
 
     /// 画出来的图走客户端协议自己的图片位置。不写进正文：下一轮会当文字发回来按 Token 计费。
@@ -511,6 +531,7 @@ impl Flow {
             match next {
                 Waiting::Boundary => self.text_boundary(),
                 Waiting::Text(text) => self.text(&text),
+                Waiting::Refusal(text) => self.refusal(&text),
                 Waiting::Image(url) => self.image(&url),
                 Waiting::Cite(cite) => self.cite(cite),
                 Waiting::Search(found) => self.searched(found),
@@ -608,6 +629,7 @@ impl Ids {
 /// 一次写完的响应里的一块。
 pub enum Piece {
     Text(String, std::ops::Range<usize>),
+    Refusal(String),
     Image(String),
     Search(Searched),
     Thinking { text: String, seal: Option<String> },
@@ -623,6 +645,20 @@ pub struct Answer {
     pub usage: Usage,
     pub tier: String,
     pub cites: Vec<Cite>,
+}
+
+impl Answer {
+    pub fn refusal(&self) -> Option<String> {
+        let mut parts = self.pieces.iter().filter_map(|piece| match piece {
+            Piece::Refusal(text) => Some(text.as_str()),
+            _ => None,
+        });
+        let mut text = parts.next()?.to_owned();
+        for part in parts {
+            text.push_str(part);
+        }
+        Some(text)
+    }
 }
 
 /// 非流式：先攒着，结束时一次写出。
@@ -662,6 +698,10 @@ impl Writer for Collector {
             _ => self.answer.pieces.push(Piece::Text(text.to_owned(), at..at)),
         }
         self.boundary = false;
+    }
+
+    fn refusal(&mut self, text: &str, _out: &mut String) {
+        self.answer.pieces.push(Piece::Refusal(text.to_owned()));
     }
 
     fn image(&mut self, url: &str, _out: &mut String) {

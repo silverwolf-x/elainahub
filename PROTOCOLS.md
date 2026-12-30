@@ -73,8 +73,9 @@
 | 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。混合路由下带 elaina: 标记的历史才进入清洗，未知厂商保留原生 Claude 搜索密文 | 部分实测 | #154 559b7eb 验证同网址跨块独立标题，#153 7d5cbd4 验证四种客户端单块引用。直通策略变更见 PR。flow.rs、signature.rs |
 | Responses 流式正文去重 | 增量缺编号时沿用 added 的位置，content_part.done 只补引用，output_item.done 不重发已有正文。已有增量或输出项时，末帧只补引用和搜索来源 | 已实测（假上游） | #153，b89f83f，responses.rs Upstream::event。测过标准流、缺编号、仅末帧引用；已有推理项且正文仅在末帧出现时仍返回空正文 |
 | Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 已实测（假上游） | #154，559b7eb 只测停止原因和用量同到后仍收到迟到正文。其余只读代码。lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
-| Responses 客户端收到空回复 | 非流式给一条空消息 | 只读过代码 | #154，responses.rs answer |
+| Responses 客户端收到空回复 | 普通非流式空回复给一条空消息。内容过滤且没有输出时保留空输出列表 | 源码核对 | #154，responses.rs answer |
 | 结束原因 | 停止、超长、用工具、停止序列、拒答分别对应 | 只读过代码 | 各协议的 stop_of、stop_text |
+| 完整回复的拒答 | 同协议保真。Chat 与 Responses 保留独立拒答，普通模型拒答可以正常结束，内容过滤仍保留过滤状态。Messages 用 `stop_reason: refusal` 和 `stop_details.explanation`，Gemini 候选用 `finishReason: SAFETY` 和 `finishMessage`。目标只有单个说明字段时合并拒答块，原厂分类及不同停止原因的归一化有损。坏的 OpenAI 拒答字段报错。 | 源码核对 | [Chat 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_message.py)、[Responses 字段](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_refusal.py)、[Messages 字段](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/refusal_stop_details.py)、[Gemini 字段](https://ai.google.dev/api/generate-content) |
 | 用量 | 输入、输出、缓存读写、思考 Token 互转 | 只读过代码 | 各协议的 usage_of、write_usage |
 | 费用统计 | Chat、Messages、Responses、Gemini 分开保留流式累计用量和停止原因，重复快照不累加。Gemini 两者任一先到都能确认完整用量 | 已实测（假上游） | #148、#158，src/forward/tap.rs Watch::see、src/store/parse.rs Found::merge、plugins/cost/src/lib.rs record。四协议直通均记为输入 1000、输出 50，未测真实扣费 |
 | 尝试计费 | HTTP 非 2xx 或规则判失败时，未出字且无用量才免计。SSE 和 WebSocket 在转换前按内容记首字，排队保活和暂存到上限都不算。出字后中断没报用量仍记未知 | 只读过代码 | sdk/src/lib.rs billed、forward/relay.rs Log::observe、forward/proxy.rs judge。内部生成探测按正文和流内错误判失败，见 store/ledger.rs note、channels/discover.rs ask |

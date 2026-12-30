@@ -861,7 +861,16 @@ impl Reader for Upstream {
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
         }
-        stop_at(data.str("stop_reason").unwrap_or_default(), flow);
+        let stop = data.str("stop_reason").unwrap_or_default();
+        if stop == "refusal" && let Some(details) = data.get("stop_details") {
+            if let Some(text) = details.str("explanation") {
+                flow.refusal(text);
+            }
+            if details.str("category").is_some() {
+                flow.losses.add("response.stop_details.category");
+            }
+        }
+        stop_at(stop, flow);
         flow.finish();
         Ok(())
     }
@@ -1050,11 +1059,15 @@ fn head(o: &mut Object<'_>, id: &str, model: &str) {
 
 /// 写给 Messages 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
+    let refusal = answer.refusal();
     json::object(out, |o| {
         let id = if answer.id.starts_with("msg_") { answer.id.clone() } else { ids.next("msg_") };
         head(o, &id, &answer.model);
         o.list("content", |l| {
             for piece in &answer.pieces {
+                if let Piece::Refusal(_) = piece {
+                    continue;
+                }
                 if let Piece::Search(found) = piece {
                     l.object(|o| {
                         search::use_head(o, found);
@@ -1076,7 +1089,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                         }
                     }
                     // `Flow::image` 不把图交给 Messages，记在丢失报告里。
-                    Piece::Image(_) | Piece::Search(_) => {}
+                    Piece::Image(_) | Piece::Search(_) | Piece::Refusal(_) => {}
                     Piece::Thinking { text, seal } => {
                         o.str("type", "thinking");
                         o.str("thinking", text);
@@ -1091,7 +1104,14 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 });
             }
         });
-        o.str("stop_reason", stop_text(answer.stop));
+        let stop = if refusal.is_some() { Stop::Refusal } else { answer.stop };
+        o.str("stop_reason", stop_text(stop));
+        if let Some(refusal) = &refusal {
+            o.object("stop_details", |o| {
+                o.str("type", "refusal");
+                o.str("explanation", refusal);
+            });
+        }
         o.raw("stop_sequence", "null");
         write_usage(o, &answer.usage);
     });
