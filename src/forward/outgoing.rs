@@ -153,15 +153,21 @@ pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> HeaderMap {
 }
 
 /// 换协议时，只留下和协议无关的头。
-pub(crate) fn translate_headers(headers: &mut HeaderMap, target: Protocol) {
-    let native = |name: &&HeaderName| NATIVE_PREFIXES.iter().any(|p| name.as_str().starts_with(p));
+pub(crate) fn translate_headers(headers: &mut HeaderMap, target: Protocol, claude: bool, codex: bool) {
+    let native = |name: &&HeaderName| {
+        let key = name.as_str();
+        let feature = claude && (matches!(key, "anthropic-beta" | "anthropic-version" | "anthropic-dangerous-direct-browser-access")
+            || key.starts_with("x-stainless-"))
+            || codex && matches!(key, "x-codex-beta-features" | "x-openai-internal-codex-responses-lite");
+        !feature && NATIVE_PREFIXES.iter().any(|p| key.starts_with(p))
+    };
     let names: Vec<HeaderName> = headers.keys().filter(native).cloned().collect();
     for name in names {
         headers.remove(name);
     }
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if target == Protocol::Messages {
-        headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
+        headers.entry("anthropic-version").or_insert(HeaderValue::from_static("2023-06-01"));
     }
 }
 

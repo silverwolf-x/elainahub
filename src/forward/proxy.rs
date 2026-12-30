@@ -441,7 +441,7 @@ pub(crate) async fn forward(
         auto_cache: false,
         no_replay: false,
         drops_thoughts: false,
-        restore_tools: false,
+        restore_tools: None,
         padded_for: None,
         sealed: false,
         cloud_body: None,
@@ -755,7 +755,7 @@ struct Flow {
     /// 本次正文请官方 Claude 丢掉对不上的思考块，要配一个 beta 头。
     drops_thoughts: bool,
     /// 本次尝试给非官方客户端的工具名加了前缀，回给客户端时要还原。
-    restore_tools: bool,
+    restore_tools: Option<adapt::Restore>,
     /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
     padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
@@ -963,7 +963,7 @@ impl Flow {
         self.auto_cache = false;
         self.no_replay = false;
         self.drops_thoughts = false;
-        self.restore_tools = false;
+        self.restore_tools = None;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         if let Some(bound) = &self.bound
@@ -1050,7 +1050,7 @@ impl Flow {
         let route = route.finish().max(1);
         if target != self.protocol {
             entry.losses = privacy::headers(&mut headers);
-            translate_headers(&mut headers, target);
+            translate_headers(&mut headers, target, claude, codex);
         }
         let attempt =
             AttemptState { req, seq, protocol: target, channel: channel.id, account: account.id, model: &model_sent };
@@ -1623,8 +1623,9 @@ impl Flow {
             source = self.log.decode(&mut head, body);
         }
         let mut answer = Box::new(Answer::new(head, source, pipe));
-        if self.restore_tools {
-            answer.restore = Some(adapt::Restore::new(self.protocol));
+        if answer.head.status.is_success() && self.restore_tools.is_some() {
+            answer.head.headers.remove(hyper::header::CONTENT_LENGTH);
+            answer.restore = self.restore_tools.take();
         }
         if !answer.head.status.is_success() {
             self.clock.pause();
@@ -1739,7 +1740,7 @@ impl Flow {
         let encoded = encoded(&answer.head.headers);
         let event_stream = header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream"));
         let compacting = self.rewritten || self.log.compacts() == Some(CompactKind::Remote);
-        if encoded && (event_stream || self.streaming() || !matches!(answer.pipe, Pipe::Direct) || self.log.early()
+        if encoded && (answer.restore.is_some() || event_stream || self.streaming() || !matches!(answer.pipe, Pipe::Direct) || self.log.early()
             || self.rewritten || self.collect || self.api == Some(Api::AlphaSearch) || compacting && answer.publish.is_some()) {
             return Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed"));
         }
@@ -1890,7 +1891,7 @@ impl Flow {
                 if self.api == Some(Api::AlphaSearch) {
                     return Held::Lost(Lost::Undecodable, Said::new("error.alpha_search_reply"));
                 }
-                if needs_whole || !answer.sse && matches!(answer.pipe, Pipe::Convert(_)) {
+                if needs_whole || !answer.sse && (answer.restore.is_some() || matches!(answer.pipe, Pipe::Convert(_))) {
                     return Held::Lost(Lost::Undecodable, Said::new("attempt.whole_reply_large"));
                 }
                 if !answer.sse && let Some(publish) = answer.publish.take() {
@@ -2483,7 +2484,7 @@ impl Flow {
         let secrets = &self.engine.app.secrets;
         let user_id = adapt::claude_user_id(secrets, account.id, session.as_deref(), carried.as_deref());
         let adapted = apart(body.len(), || adapt::claude_body(body, &user_id));
-        self.restore_tools |= adapted.prefixed;
+        self.restore_tools = adapted.restore;
         adapted.body
     }
 

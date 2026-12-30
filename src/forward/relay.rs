@@ -695,6 +695,7 @@ impl Answer {
         }
         let mut pieces = Vec::new();
         let mut result = Ok(());
+        let restore = &self.restore;
         let pipe = &mut self.pipe;
         let publish = &mut self.publish;
         let Some(whole) = log.observe(chunk, |frame| {
@@ -706,9 +707,10 @@ impl Answer {
             if result.is_ok() && let Pipe::Convert(convert) = &mut *pipe {
                 let name = std::str::from_utf8(frame.name)
                     .map_err(|error| Said::new("error.detail").with("detail", error.to_string()));
+                let restored = restore.as_ref().and_then(|names| names.json(frame.data));
                 result = name.and_then(|name| {
                     translate(&mut convert.conversion, &mut convert.broken, &convert.fallback,
-                        (event::SSE, name, frame.data), &mut pieces)
+                        (event::SSE, name, restored.as_deref().unwrap_or(frame.data)), &mut pieces)
                 });
             }
         }) else {
@@ -737,23 +739,41 @@ impl Answer {
         } else {
             self.ready.extend(pieces);
         }
+        if self.restore.is_some() && matches!(self.pipe, Pipe::Direct)
+            && (if whole == 0 { self.tail_bytes + chunk.len() } else { chunk.len() - whole }) > MAX_EVENT
+        {
+            return Err(Said::new("attempt.whole_reply_large"));
+        }
         self.bad_frame |= result.is_err();
         result.map(|()| whole)
     }
 
-    /// 交出前 `whole` 个字节，剩下的等收完整个事件。不复制。
+    /// 交出前 `whole` 个字节，剩下的等收完整个事件。无需改名时不复制。
     fn pass(&mut self, mut chunk: Bytes, whole: usize) {
         if whole > 0 {
-            self.flush();
             self.torn = false;
-            self.ready.push_back(chunk.split_to(whole));
+            let mut complete = chunk.split_to(whole);
+            if let Some(restore) = &self.restore {
+                if self.tail_bytes != 0 {
+                    self.tail.push(complete);
+                    complete = self.tail.concat().into();
+                    self.tail.clear();
+                    self.tail_bytes = 0;
+                }
+                if let Some(new) = restore.events(&complete) {
+                    complete = new.into();
+                }
+            } else {
+                self.flush();
+            }
+            self.ready.push_back(complete);
         }
         if chunk.is_empty() {
             return;
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.interactions.is_none() && (self.torn || self.tail_bytes > MAX_TAIL) {
+        if self.interactions.is_none() && self.restore.is_none() && (self.torn || self.tail_bytes > MAX_TAIL) {
             self.flush();
             self.torn = true;
         }
@@ -807,9 +827,19 @@ impl Answer {
 
     /// 非流式正文收完了，整个交给转换器。
     pub(crate) fn convert_body(&mut self) -> Result<(), Said> {
-        let Pipe::Convert(convert) = &mut self.pipe else { return Ok(()) };
-        let body: Vec<Bytes> = self.ready.drain(..).collect();
-        convert.event(event::BODY, &body.concat(), &mut self.ready)
+        if self.restore.is_none() && matches!(self.pipe, Pipe::Direct) {
+            return Ok(());
+        }
+        let mut body = self.ready.make_contiguous().concat();
+        if let Some(new) = self.restore.take().and_then(|names| names.json(&body)) {
+            body = new;
+        }
+        self.ready.clear();
+        if let Pipe::Convert(convert) = &mut self.pipe {
+            return convert.event(event::BODY, &body, &mut self.ready);
+        }
+        self.ready.push_back(body.into());
+        Ok(())
     }
 
     pub(super) fn publish_body(&mut self) {
@@ -958,21 +988,11 @@ impl Relay {
             }
             if self.emitting || self.answer.source.is_none() {
                 if let Some(chunk) = self.answer.ready.pop_front() {
-                    let chunk = self.restore(chunk);
-                    if chunk.is_empty() {
-                        continue;
-                    }
                     if !self.opened && matches!(self.answer.pipe, Pipe::Convert(_)) {
                         self.opened = chunk.starts_with(b"event: response.created\n");
                     }
                     self.returned_at = Some(Instant::now());
                     return Poll::Ready(Some(Ok(Frame::data(chunk))));
-                }
-                if self.answer.source.is_none()
-                    && let Some(tail) = self.finish_restore()
-                {
-                    self.returned_at = Some(Instant::now());
-                    return Poll::Ready(Some(Ok(Frame::data(tail))));
                 }
                 self.emitting = false;
                 self.gathered = 0;
@@ -1021,27 +1041,6 @@ impl Relay {
         self.spoke = self.spoke.max(self.heard);
         self.emitting = true;
         self.asked = 0;
-    }
-
-    /// 回给客户端前还原工具名前缀。流式立刻过一遍，非流式先攒着。没有要还原的原样返回。
-    fn restore(&mut self, chunk: Bytes) -> Bytes {
-        let sse = self.answer.sse;
-        match &mut self.answer.restore {
-            None => chunk,
-            Some(restore) if sse => restore.feed(&chunk),
-            Some(restore) => {
-                restore.hold(&chunk);
-                Bytes::new()
-            }
-        }
-    }
-
-    /// 末尾还扣着的字节，或者非流式攒齐后还原的整段。
-    fn finish_restore(&mut self) -> Option<Bytes> {
-        let sse = self.answer.sse;
-        let mut restore = self.answer.restore.take()?;
-        let tail = if sse { restore.flush() } else { restore.finish() };
-        (!tail.is_empty()).then_some(tail)
     }
 
     fn take(&mut self, chunk: Bytes) {

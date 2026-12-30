@@ -21,7 +21,7 @@ const SENTENCE: &str = "You are Claude Code, Anthropic's official CLI for Claude
 const STREAM: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":1}}}\n\n\
 event: content_block_start\n\
-data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"proxy_Read\",\"input\":{}}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\" : \"proxy_Read\",\"input\":{\"nested\":{\"name\":\"proxy_Read\"}}}}\n\n\
 event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
 event: message_delta\n\
@@ -121,7 +121,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
 }
 
 /// 建一个 Anthropic 官方登录渠道并导入一个 Claude 登录账号。先用客户端登录占位建渠道，删掉占位账号再导入 OAuth 账号，免得启动浏览器登录流程。
-fn login_channel(api: &Api, gateway: &Gateway, token: &str) -> u64 {
+fn login_channel(api: &Api, gateway: &Gateway, token: &str) -> (u64, u64) {
     let made = api.admin(gateway, "POST", "/api/upstreams", json!({"preset": "anthropic", "login": "client"}));
     let id = made["id"].as_u64().expect("id");
     for account in made["accounts"]["added"].as_array().into_iter().flatten() {
@@ -129,9 +129,11 @@ fn login_channel(api: &Api, gateway: &Gateway, token: &str) -> u64 {
             api.admin(gateway, "DELETE", &format!("/api/accounts/{account}"), json!(null));
         }
     }
-    let account = json!({"type": "claude", "access_token": token, "refresh_token": "oref", "expired": "2099-01-01T00:00:00Z"});
-    api.admin(gateway, "POST", &format!("/api/upstreams/{id}/import"), json!({"content": account.to_string()}));
-    id
+    let account = json!({"type": "claude", "access_token": token, "refresh_token": format!("refresh-{token}"), "expired": "2099-01-01T00:00:00Z"});
+    let imported = api.admin(gateway, "POST", &format!("/api/upstreams/{id}/import"), json!({"content": account.to_string()}));
+    let added = imported["added"].as_array().expect("added");
+    assert_eq!(added.len(), 1);
+    (id, added[0].as_u64().expect("account id"))
 }
 
 fn last(seen: &Arc<Mutex<Vec<Seen>>>) -> Seen {
@@ -151,8 +153,9 @@ fn claude_adaptation() {
     std::fs::create_dir_all(&dir).expect("dir");
     let gateway = Gateway::start(dir, Some("127.0.0.1:0".into())).expect("start");
     api.set(&gateway, "/server/retry_delay_ms", &json!(1));
-    let first = login_channel(&api, &gateway, "claude-access-one");
-    let second = login_channel(&api, &gateway, "claude-access-two");
+    let (first, first_id) = login_channel(&api, &gateway, "claude-access-one");
+    let (second, second_id) = login_channel(&api, &gateway, "claude-access-two");
+    assert_ne!(first_id, second_id);
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
     let url = gateway.url();
     let base = url.split_once("/#t=").expect("url").0.to_owned();
@@ -231,7 +234,8 @@ fn claude_adaptation() {
     assert_eq!(body2["metadata"]["user_id"], body["metadata"]["user_id"]);
 
     // 流式回复也还原工具名。
-    let streaming = json!({"model": "claude-sonnet-5-6", "max_tokens": 16, "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+    let mut streaming = ask.clone();
+    streaming["stream"] = json!(true);
     let (status, reply) = api.send(
         "POST",
         &messages,
@@ -240,8 +244,31 @@ fn claude_adaptation() {
     );
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
     let streamed = String::from_utf8_lossy(&reply).into_owned();
-    assert!(streamed.contains("\"name\":\"Read\""), "{streamed}");
-    assert!(!streamed.contains("proxy_Read"), "{streamed}");
+    assert!(streamed.contains("\"name\" : \"Read\""), "{streamed}");
+    assert!(streamed.contains(r#""nested":{"name":"proxy_Read"}"#), "{streamed}");
+    streaming.as_object_mut().unwrap().remove("tools");
+    let (status, reply) = api.send("POST", &messages, &[("authorization", &auth)], streaming.to_string());
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&reply).contains(r#""name" : "proxy_Read""#));
+
+    let long = "x".repeat(128);
+    let collision = json!({"model":"claude-sonnet-5-6", "max_tokens": 16,
+        "tools":[{"name":"Read"},{"name":"proxy_Read"},{"name":long},{"name":"mcp__cal__add"},{"type":"custom","name":"patch"}],
+        "tool_choice":{"type":"tool","name":"Read"},
+        "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Read","input":{"name":"Read"}}]}]});
+    let (status, reply) = api.send("POST", &messages, &[("authorization", &auth)], collision.to_string());
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap()["content"][0]["name"], "proxy_Read");
+    let sent: Value = serde_json::from_str(&last(&seen).body).unwrap();
+    let names = &sent["tools"];
+    assert_ne!(names[0]["name"], names[1]["name"]);
+    assert_eq!(names[1]["name"], "proxy_Read");
+    assert!(names[2]["name"].as_str().unwrap().len() <= 128);
+    assert_eq!(names[3]["name"], "proxy_mcp__cal__add");
+    assert_eq!(names[4]["name"], "proxy_patch");
+    assert_eq!(sent["tool_choice"]["name"], names[0]["name"]);
+    assert_eq!(sent["messages"][0]["content"][0]["name"], names[0]["name"]);
+    assert_eq!(sent["messages"][0]["content"][0]["input"]["name"], "Read");
 
     // 换一个账号：同样的会话编号，得到的 user_id 不同（按账号隔离）。
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(false));
@@ -352,7 +379,7 @@ async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
     }
 }
 
-fn codex_channel(api: &Api, gateway: &Gateway, token: &str) -> u64 {
+fn codex_channel(api: &Api, gateway: &Gateway, token: &str) -> (u64, u64) {
     let made = api.admin(gateway, "POST", "/api/upstreams", json!({"preset": "codex", "login": "client"}));
     let id = made["id"].as_u64().expect("id");
     for account in made["accounts"]["added"].as_array().into_iter().flatten() {
@@ -360,9 +387,11 @@ fn codex_channel(api: &Api, gateway: &Gateway, token: &str) -> u64 {
             api.admin(gateway, "DELETE", &format!("/api/accounts/{account}"), json!(null));
         }
     }
-    let account = json!({"type": "codex", "access_token": token, "refresh_token": "r", "expired": "2099-01-01T00:00:00Z"});
-    api.admin(gateway, "POST", &format!("/api/upstreams/{id}/import"), json!({"content": account.to_string()}));
-    id
+    let account = json!({"type": "codex", "access_token": token, "refresh_token": format!("refresh-{token}"), "expired": "2099-01-01T00:00:00Z"});
+    let imported = api.admin(gateway, "POST", &format!("/api/upstreams/{id}/import"), json!({"content": account.to_string()}));
+    let added = imported["added"].as_array().expect("added");
+    assert_eq!(added.len(), 1);
+    (id, added[0].as_u64().expect("account id"))
 }
 
 fn header_of<'a>(seen: &'a Seen, name: &str) -> Option<&'a str> {
@@ -382,8 +411,9 @@ fn codex_adaptation() {
     std::fs::create_dir_all(&dir).expect("dir");
     let gateway = Gateway::start(dir, Some("127.0.0.1:0".into())).expect("start");
     api.set(&gateway, "/server/retry_delay_ms", &json!(1));
-    let first = codex_channel(&api, &gateway, "codex-access-one");
-    let second = codex_channel(&api, &gateway, "codex-access-two");
+    let (first, first_id) = codex_channel(&api, &gateway, "codex-access-one");
+    let (second, second_id) = codex_channel(&api, &gateway, "codex-access-two");
+    assert_ne!(first_id, second_id);
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
     let url = gateway.url();
     let base = url.split_once("/#t=").expect("url").0.to_owned();

@@ -1,5 +1,7 @@
 //! 客户端特征适配：只给网关里的官方登录账号、发往对应官方目标的生成请求补官方客户端特征。
 //! 客户端本来就是官方客户端时原样透传；API 密钥账号和第三方渠道不参与。方案和取舍见 docs/plans/191-client-adaptation.md。
+use std::collections::{HashMap, HashSet};
+
 use bytes::Bytes;
 use elaina_plugin::{agent, operation};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
@@ -43,6 +45,7 @@ pub(super) fn claude_applies(
     config.claude_adaptation
         && generates
         && req.operation == operation::GENERATE
+        && req.facts.compact.is_none()
         && req.agent != agent::CLAUDE_CODE
         && account == AccountKind::Claude
         && target == Protocol::Messages
@@ -83,13 +86,17 @@ fn push_beta(parts: &mut Vec<String>, beta: &str) {
 
 /// 官方 Claude 地址要求 `?beta=true`，客户端已经带过就不重复加。
 pub(super) fn claude_beta_path(path: &mut String) {
-    let already = path
-        .split_once('?')
-        .is_some_and(|(_, query)| query.split('&').any(|part| part == "beta=true" || part == "beta="));
-    if already {
+    let Some((base, query)) = path.split_once('?') else {
+        path.push_str("?beta=true");
         return;
+    };
+    let mut fixed = format!("{base}?");
+    for pair in query.split('&').filter(|p| !p.is_empty() && *p != "beta" && !p.starts_with("beta=")) {
+        fixed.push_str(pair);
+        fixed.push('&');
     }
-    path.push_str(if path.contains('?') { "&beta=true" } else { "?beta=true" });
+    fixed.push_str("beta=true");
+    *path = fixed;
 }
 
 /// 按账号生成稳定的 metadata.user_id（新版 JSON 写法）。设备号、账号号由本机密钥和账号编号派生。
@@ -140,14 +147,14 @@ pub(super) fn carried_session(body: &[u8]) -> Option<String> {
 /// 改过的正文，以及有没有给工具名加前缀（要在响应里还原）。
 pub(super) struct ClaudeBody {
     pub body: Option<Bytes>,
-    pub prefixed: bool,
+    pub restore: Option<Restore>,
 }
 
 /// 给发往官方 Claude 的 Messages 正文档补身份句、按账号的 user_id 和工具名前缀。不改写失败就当没改。
 pub(super) fn claude_body(raw: &[u8], user_id: &str) -> ClaudeBody {
     match claude_rewrite(raw, user_id) {
-        Ok(Some((body, prefixed))) => ClaudeBody { body: Some(body.into()), prefixed },
-        _ => ClaudeBody { body: None, prefixed: false },
+        Ok(Some((body, restore))) => ClaudeBody { body: Some(body.into()), restore },
+        _ => ClaudeBody { body: None, restore: None },
     }
 }
 
@@ -160,17 +167,27 @@ struct ClaudeRequest<'a> {
     #[serde(borrow)]
     tools: Option<&'a RawValue>,
     #[serde(borrow)]
+    messages: Option<&'a RawValue>,
+    #[serde(borrow)]
     tool_choice: Option<&'a RawValue>,
 }
 
 type Patch = (usize, usize, Vec<u8>);
 
-fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, bool)>, ()> {
+fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, Option<Restore>)>, ()> {
     let request: ClaudeRequest<'_> = serde_json::from_slice(raw).map_err(|_| ())?;
     let mut patches: Vec<Patch> = Vec::new();
     let mut head: Vec<Vec<u8>> = Vec::new();
     // 已经有 4 个缓存断点时不再加，Claude 最多收 4 个。
-    let omit_cache = memmem::find_iter(raw, b"\"cache_control\"").take(4).count() >= 4;
+    let tools = request.tools.map_or(&[][..], |v| v.get().as_bytes());
+    let messages = request.messages.map_or(&[][..], |v| v.get().as_bytes());
+    let system = request.system.map_or(&[][..], |v| v.get().as_bytes());
+    fn blocks(message: &[u8]) -> impl Iterator<Item = &[u8]> {
+        scan::array_items(scan::member(message, "content").unwrap_or_default())
+    }
+    let omit_cache = scan::array_items(system).chain(scan::array_items(tools))
+        .chain(scan::array_items(messages).flat_map(blocks))
+        .filter(|item| scan::member(item, "cache_control").is_some()).take(4).count() == 4;
     let block = identity_block(omit_cache);
     match request.system {
         Some(system) => {
@@ -191,19 +208,35 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, bool)>, 
             head.push([&b"\"metadata\":{\"user_id\":"[..], &value, b"}"].concat());
         }
     }
-    let mut prefixed = false;
-    let mut renamed: Vec<(String, String)> = Vec::new();
-    if let Some(tools) = request.tools
-        && let Some(new) = prefix_tools(tools.get().as_bytes(), &mut renamed)
-    {
-        patches.push(replace(raw, tools.get().as_bytes(), new));
-        prefixed = true;
+    // 先保留原生名字（含历史里已不再声明的调用），不能把 Read 映到已存在的 proxy_Read。
+    let calls = || scan::array_items(messages).flat_map(blocks).filter(|block| is_call(block));
+    let mut reserved: HashSet<String> = scan::array_items(tools).chain(calls())
+        .filter_map(name_of).collect();
+    let mut forward = HashMap::new();
+    let mut reverse = HashMap::new();
+    let mut suffix = 0usize;
+    for tool in scan::array_items(tools) {
+        if scan::member(tool, "type").is_some_and(|kind| kind != br#""custom""#) {
+            continue;
+        }
+        let Some(name) = name_of(tool) else { continue };
+        if name.starts_with(TOOL_PREFIX) || forward.contains_key(&name) {
+            continue;
+        }
+        let mut alias = format!("{TOOL_PREFIX}{name}");
+        while alias.len() > 128 || !reserved.insert(alias.clone()) {
+            suffix += 1;
+            alias = format!("{TOOL_PREFIX}{suffix}");
+        }
+        reverse.insert(alias.clone(), name.clone());
+        forward.insert(name, alias);
     }
-    if prefixed
-        && let Some(choice) = request.tool_choice
-        && let Some(new) = prefix_choice(choice.get().as_bytes(), &renamed)
-    {
-        patches.push(replace(raw, choice.get().as_bytes(), new));
+    if !forward.is_empty() {
+        for item in scan::array_items(tools).chain(calls()).chain(request.tool_choice.map(|v| v.get().as_bytes())) {
+            if let Some(patch) = rename(raw, item, &forward) {
+                patches.push(patch);
+            }
+        }
     }
     if !head.is_empty() {
         let open = raw.iter().position(|b| !b.is_ascii_whitespace()).ok_or(())?;
@@ -220,6 +253,11 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, bool)>, 
     if patches.is_empty() {
         return Ok(None);
     }
+    let restore = (!reverse.is_empty()).then_some(Restore(reverse));
+    apply(raw, patches).map(|body| Some((body, restore)))
+}
+
+fn apply(raw: &[u8], mut patches: Vec<Patch>) -> Result<Vec<u8>, ()> {
     patches.sort_unstable_by_key(|(start, _, _)| *start);
     let mut body = Vec::with_capacity(raw.len() + 192);
     let mut from = 0;
@@ -232,7 +270,7 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, bool)>, 
         from = end;
     }
     body.extend_from_slice(&raw[from..]);
-    Ok(Some((body, prefixed)))
+    Ok(body)
 }
 
 fn replace(raw: &[u8], value: &[u8], new: Vec<u8>) -> Patch {
@@ -310,173 +348,55 @@ fn metadata_with_user(metadata: &[u8], user_id: &str) -> Result<Option<Vec<u8>>,
     serde_json::to_vec(&serde_json::Value::Object(map)).map(Some).map_err(|_| ())
 }
 
-/// 给客户端自定义工具的 name 加前缀，服务端执行的工具不改。顺便记下改名对应。
-fn prefix_tools(tools: &[u8], renamed: &mut Vec<(String, String)>) -> Option<Vec<u8>> {
-    if tools.first() != Some(&b'[') {
-        return None;
-    }
-    let mut changed = false;
-    let mut out = Vec::with_capacity(tools.len() + 16);
-    out.push(b'[');
-    for (at, item) in scan::items(tools).into_iter().enumerate() {
-        if at != 0 {
-            out.push(b',');
-        }
-        let custom = scan::member(item, "type").is_none_or(|kind| kind == b"\"custom\"");
-        let prefixed = custom.then(|| scan::member(item, "name")).flatten().and_then(|raw| {
-            let name: String = serde_json::from_slice(raw).ok()?;
-            if name.starts_with(TOOL_PREFIX) {
-                return None;
-            }
-            let new = format!("{TOOL_PREFIX}{name}");
-            let encoded = serde_json::to_vec(&new).ok()?;
-            let start = offset(item, raw);
-            let mut full = Vec::with_capacity(item.len() + TOOL_PREFIX.len());
-            full.extend_from_slice(&item[..start]);
-            full.extend_from_slice(&encoded);
-            full.extend_from_slice(&item[start + raw.len()..]);
-            renamed.push((name, new));
-            Some(full)
-        });
-        if let Some(full) = prefixed {
-            changed = true;
-            out.extend_from_slice(&full);
-        } else {
-            out.extend_from_slice(item);
-        }
-    }
-    out.push(b']');
-    changed.then_some(out)
+fn is_call(block: &[u8]) -> bool {
+    scan::member(block, "type") == Some(&br#""tool_use""#[..])
 }
 
-fn prefix_choice(choice: &[u8], renamed: &[(String, String)]) -> Option<Vec<u8>> {
-    if choice.first() != Some(&b'{') {
-        return None;
-    }
-    let raw = scan::member(choice, "name")?;
-    let name: String = serde_json::from_slice(raw).ok()?;
-    let (_, new) = renamed.iter().find(|(old, _)| *old == name)?;
-    let encoded = serde_json::to_vec(new).ok()?;
-    let start = offset(choice, raw);
-    let mut out = Vec::with_capacity(choice.len() + TOOL_PREFIX.len());
-    out.extend_from_slice(&choice[..start]);
-    out.extend_from_slice(&encoded);
-    out.extend_from_slice(&choice[start + raw.len()..]);
-    Some(out)
+fn name_of(item: &[u8]) -> Option<String> {
+    serde_json::from_slice(scan::member(item, "name")?).ok()
 }
 
-/// 响应里还原带前缀的工具名。SSE 逐块扣住可能是模式开头的尾巴；非流式攒齐后一次改。
-pub(super) struct Restore {
-    protocol: Protocol,
-    carry: Vec<u8>,
-    whole: Vec<u8>,
+fn rename(raw: &[u8], item: &[u8], names: &HashMap<String, String>) -> Option<Patch> {
+    let field = scan::member(item, "name")?;
+    let name: String = serde_json::from_slice(field).ok()?;
+    Some(replace(raw, field, serde_json::to_vec(names.get(&name)?).ok()?))
 }
 
-/// 上面改名时写进去的 name 写法。响应里工具名是这个键的值。
-const PATTERN: &[u8] = b"\"name\":\"proxy_";
-const REPLACE: &[u8] = b"\"name\":\"";
+/// 始终在上游 Messages 形态还原，早于 namespace 和自定义工具的识别。
+pub(super) struct Restore(HashMap<String, String>);
 
 impl Restore {
-    pub(super) fn new(protocol: Protocol) -> Restore {
-        Restore { protocol, carry: Vec::new(), whole: Vec::new() }
+    pub(super) fn json(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        let input = raw.trim_ascii_start();
+        let blocks = scan::array_items(scan::member(input, "content").unwrap_or_default())
+            .chain(scan::member(input, "content_block"));
+        let patches: Vec<_> = blocks.filter(|block| is_call(block))
+            .filter_map(|block| rename(raw, block, &self.0)).collect();
+        if patches.is_empty() { None } else { apply(raw, patches).ok() }
     }
 
-    /// 流式：去掉模式里的前缀，剩下的立刻交出，只扣住可能是模式开头的尾巴。
-    pub(super) fn feed(&mut self, chunk: &[u8]) -> Bytes {
-        let mut input = std::mem::take(&mut self.carry);
-        input.extend_from_slice(chunk);
-        let out = strip_pattern(&input, &mut self.carry);
-        out.into()
-    }
-
-    /// 流式结束：把扣住的尾巴交出去。
-    pub(super) fn flush(&mut self) -> Bytes {
-        std::mem::take(&mut self.carry).into()
-    }
-
-    /// 非流式：先攒齐。
-    pub(super) fn hold(&mut self, chunk: &[u8]) {
-        self.whole.extend_from_slice(chunk);
-    }
-
-    /// 非流式收齐后交出整段。Messages 只改 tool_use 块的 name，不碰工具参数；其余协议按同样的模式改。
-    pub(super) fn finish(&mut self) -> Bytes {
-        let input = std::mem::take(&mut self.whole);
-        if self.protocol == Protocol::Messages {
-            return rewrite_messages_body(&input).map_or_else(|| input.into(), Bytes::from);
-        }
-        let mut carry = Vec::new();
-        let mut out = strip_pattern(&input, &mut carry);
-        out.extend_from_slice(&carry);
-        out.into()
-    }
-}
-
-/// 把 `PATTERN` 换成 `REPLACE`，把末尾可能是模式开头的部分留到 `carry`。O(块长)。
-fn strip_pattern(input: &[u8], carry: &mut Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut at = 0;
-    while let Some(found) = memmem::find(&input[at..], PATTERN) {
-        let start = at + found;
-        out.extend_from_slice(&input[at..start]);
-        out.extend_from_slice(REPLACE);
-        at = start + PATTERN.len();
-    }
-    let keep = (1..PATTERN.len())
-        .rev()
-        .find(|&n| input.len() >= n && &input[input.len() - n..] == &PATTERN[..n])
-        .unwrap_or(0);
-    if keep > 0 && input.len() - keep < at {
-        // 尾巴落在最后一次替换里，不可能是单独的模式开头。
-        out.extend_from_slice(&input[at..]);
-        carry.clear();
-        return out;
-    }
-    out.extend_from_slice(&input[at..input.len() - keep]);
-    carry.clear();
-    carry.extend_from_slice(&input[input.len() - keep..]);
-    out
-}
-
-/// Messages 非流式回复：只把 type 是 tool_use 的块的 name 前缀去掉，其余字节不动。
-fn rewrite_messages_body(input: &[u8]) -> Option<Vec<u8>> {
-    let content = scan::member(input, "content")?;
-    if content.first() != Some(&b'[') {
-        return None;
-    }
-    let blocks = scan::items(content);
-    let mut changed = false;
-    let rewritten: Vec<Vec<u8>> = blocks
-        .iter()
-        .map(|block| {
-            if scan::member(block, "type") == Some(&b"\"tool_use\""[..])
-                && let Ok(Some(new)) = scan::rewrite_member(block, "name", |value| {
-                    let name: String = serde_json::from_slice(value).ok()?;
-                    serde_json::to_vec(name.strip_prefix(TOOL_PREFIX)?).ok()
-                })
-            {
-                changed = true;
-                return new;
+    /// 直通 SSE：调用方已按事件边界合并分片。只改 data 里的协议字段，保留事件头和注释。
+    pub(super) fn events(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        let mut patches = Vec::new();
+        let mut lines = Vec::new();
+        for line in raw.split_inclusive(|&b| b == b'\n') {
+            if let Some(data) = super::tap::without_bom(line).strip_prefix(b"data:") {
+                lines.push(data.trim_ascii_end());
+            } else if line.trim_ascii().is_empty() && !lines.is_empty() {
+                let data = lines.join(&b"\n"[..]);
+                if let Some(new) = self.json(&data) {
+                    // JSON 字符串不能跨行，替换不会改变 data 的行数。
+                    for (old, changed) in lines.iter().zip(new.split(|&b| b == b'\n')) {
+                        if *old != changed {
+                            patches.push(replace(raw, old, changed.to_vec()));
+                        }
+                    }
+                }
+                lines.clear();
             }
-            block.to_vec()
-        })
-        .collect();
-    if !changed {
-        return None;
-    }
-    let start = offset(input, content);
-    let mut out = Vec::with_capacity(input.len());
-    out.extend_from_slice(&input[..start]);
-    out.push(b'[');
-    for (at, block) in rewritten.iter().enumerate() {
-        if at != 0 {
-            out.push(b',');
         }
-        out.extend_from_slice(block);
+        if patches.is_empty() { None } else { apply(raw, patches).ok() }
     }
-    out.push(b']');
-    out.extend_from_slice(&input[start + content.len()..]);
-    Some(out)
 }
 
 /// 官方 Codex CLI 的版本、User-Agent 和来源名，对齐 AxonHub openai/codex/constants.go。
@@ -493,6 +413,7 @@ pub(super) fn codex_applies(
     config.codex_adaptation
         && generates
         && req.operation == operation::GENERATE
+        && req.facts.compact.is_none()
         && req.agent != agent::CODEX
         && account == AccountKind::Codex
         && target == Protocol::Responses
@@ -585,11 +506,11 @@ pub(super) fn codex_body(raw: &[u8], originator: &str) -> Option<Bytes> {
         return None;
     }
     let metadata = scan::member(raw, "client_metadata")?;
-    let updated = scan::rewrite_member(metadata, "originator", |value| {
-        let existing: String = serde_json::from_slice(value).ok()?;
-        (existing != originator).then(|| serde_json::to_vec(originator).ok()).flatten()
-    })
-    .ok()??;
+    let existing: String = serde_json::from_slice(scan::member(metadata, "originator")?).ok()?;
+    if existing == originator {
+        return None;
+    }
+    let updated = scan::rewrite_member(metadata, "originator", |_| serde_json::to_vec(originator).ok()).ok()??;
     let start = offset(raw, metadata);
     let mut body = Vec::with_capacity(raw.len() + 4);
     body.extend_from_slice(&raw[..start]);

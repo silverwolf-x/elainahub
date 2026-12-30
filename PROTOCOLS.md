@@ -297,7 +297,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 
 DeepSeek 开启思考时给历史助手消息补 reasoning_content，我们照做：同协议 Chat 直通也给每条助手消息补 `reasoning_content`，明确关掉思考时不补。MiMo 关思考用 thinking disabled。两项都只读过代码。转到 Responses 时把没签名的历史思考写成 `summary` 是我们自己加的，AxonHub 按厂商挑字段名（`reasoning_content`、`reasoning` 或都不带），没有摘要写法。客户端归属头按项目规则保留，未采用 AxonHub 的 Codex 头清理。
 
-#191 的客户端特征适配学了 AxonHub 的 Claude Code 和 Codex 做法：`claude-cli` 的 User-Agent、`x-stainless-*` 等特征头、官方 beta 列表、固定 system 身份句、`proxy_` 工具名前缀、`?beta=true`、新版 `metadata.user_id`，以及 Codex 的 `codex_cli_rs` 身份、`session-id`/`thread-id`/窗口/安装/轮次元数据、`x-codex-beta-features`、`conversation_id` 和 Responses Lite 只在客户端明确打开时保留。条件学 sub2api 的「登录账号 + 非 Claude Code 客户端」。和 AxonHub 不同：只对网关里的官方登录账号、发往对应官方地址的生成请求补，默认关，真实官方客户端透传；标识按账号派生（AxonHub 用固定值或客户端值），会话号可以在客户端声明的会话编号上按账号再派一层，被隐私规则删掉的客户端值不搬运；工具名回程只剥自己加过的，计费行保留原有的。没学的：`X-Claude-Code-Session-Id` 伪造、Codex guardian 头、客户端归属头清理、伪造思考签名、sub2api 的计费行重写（CCH 签名），以及按官方版本自动更新常量的版本发现插件。
+#191 的客户端特征适配学了 AxonHub 的 Claude Code 和 Codex 做法：`claude-cli` 的 User-Agent、`x-stainless-*` 等特征头、官方 beta 列表、固定 system 身份句、`proxy_` 工具名前缀、`?beta=true`、新版 `metadata.user_id`，以及 Codex 的 `codex_cli_rs` 身份、`session-id`/`thread-id`/窗口/安装/轮次元数据、`x-codex-beta-features`、`conversation_id` 和 Responses Lite 只在客户端明确打开时保留。条件学 sub2api 的「登录账号 + 非 Claude Code 客户端」。和 AxonHub 不同：只对网关里的官方登录账号、发往对应官方地址的生成请求补，默认关，真实官方客户端透传；标识按账号派生（AxonHub 用固定值或客户端值），会话号可以在客户端声明的会话编号上按账号再派一层，被隐私规则删掉的客户端值不搬运；按尝试映射声明、指定工具和历史调用，保留原生前缀，冲突及超长名改用 128 字节以内的别名；在 Messages 事件或整包转协议之前精确还原 tool_use.name，改名时整包上限 32 MiB、SSE 未完事件上限 8 MiB，计费行保留原有的。没学的：`X-Claude-Code-Session-Id` 伪造、Codex guardian 头、客户端归属头清理、伪造思考签名、sub2api 的计费行重写（CCH 签名），以及按官方版本自动更新常量的版本发现插件。
 
 学它的：收完整个请求再选路；历史思考签名挂在工具调用上；没有编号的 Codex 启动项名单；推理按项分开；严格工具用 VALIDATED；历史缺思考字段时补占位；官方登录账号的客户端特征（默认关闭）。
 
@@ -329,7 +329,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content，我们照�
 - Claude Code 的自动压缩请求头值没看到。
 - 厂商历史思考的直通补占位、关掉思考跳过和 Responses 摘要只读过代码；五家（DeepSeek、Kimi、GLM、MiMo、MiniMax）的 Responses 形状都没打真实上游。
 - #213 的后台任务补账只读过代码，用例 `tests/interactions.rs` 仓库里没有运行记录，没有真实 Gemini Interactions 上游验证。
-- #191 的客户端特征适配没接真实 Claude、Codex 登录账号验证上游是否接受、缓存命中变化；用例 `tests/client_adaptation.rs` 没在本机跑过；Gemini 非流式回复的字节模式还原可能误改工具参数里的同形 `name` 字段。
+- #191 的客户端特征适配没接真实 Claude、Codex 登录账号验证上游是否接受、缓存命中变化；用例 `tests/client_adaptation.rs` 没在本机跑过。
 - #183 的 Mistral 字段清理、思考块写回和错误形状只读过代码：用例在 `plugins/translate/tests/consistency.rs` 第 22 条，仓库里没有本机运行记录，也没打真实 Mistral 或 FastAPI 上游。
 
 ## 10. 做法出处
