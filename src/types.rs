@@ -605,6 +605,7 @@ pub struct AttemptTiming {
     pub uncertain: bool,
     #[serde(skip)]
     pub hidden: bool,
+    /// 上游压缩过，网关已经解开。
     #[serde(skip)]
     pub decoded: bool,
     pub unknown_event: Option<Box<str>>,

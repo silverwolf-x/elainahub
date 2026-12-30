@@ -13,6 +13,7 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::forward::encoding::encoded;
 use crate::forward::proxy::generates;
 use crate::forward::scan::session_header;
 use crate::forward::session::jobs::ROLLBACK_WHY;
@@ -872,8 +873,8 @@ impl Found {
 
 fn read(t: &Try) -> Found {
     let mut found = Found::default();
-    // 要了 identity 却收到压缩体时读不了，不当成坏 JSON。
-    if (200..300).contains(&t.status) && (t.timing.decoded || !compressed(&t.res_headers)) {
+    // 网关解不了的压缩体读不了，不当成坏 JSON。
+    if (200..300).contains(&t.status) && (t.timing.decoded || !encoded(&t.res_headers)) {
         if let Some(observed) = &t.interaction {
             let captured;
             let report = if let [body] = t.events.as_slice() {
@@ -910,10 +911,6 @@ fn read(t: &Try) -> Found {
         add_usage(&mut found.usage, &rounds.compacted);
     }
     found
-}
-
-fn compressed(headers: &HeaderMap) -> bool {
-    headers.get("content-encoding").is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 fn header(headers: &HeaderMap, names: &[&str]) -> Option<String> {
@@ -1004,7 +1001,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             upstream_request_id: name(header(&t.res_headers, &upstream_id)),
             ttft_ms: t.ttft_ms,
             body_bytes: t.body_bytes,
-            partial: if !timing.decoded && compressed(&t.res_headers) { 2 } else { u8::from(t.partial) },
+            partial: if !timing.decoded && encoded(&t.res_headers) { 2 } else { u8::from(t.partial) },
         },
         timing,
         final_output: found.final_output,

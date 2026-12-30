@@ -23,7 +23,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
-use crate::forward::encoding::Decoded;
+use crate::forward::encoding::{self, Decoded};
 use crate::forward::native::Api;
 use crate::forward::proxy::generates;
 use crate::forward::references::{self, Publish};
@@ -148,6 +148,13 @@ impl Log {
                 request_id: req.id,
                 pending: Default::default(),
             })
+    }
+
+    /// 从这里拿到的正文是明文，`head` 也已经改成明文的样子。
+    pub(crate) fn decode(&mut self, head: &mut Parts, body: Incoming) -> Source {
+        let source = encoding::decode(head, body);
+        self.this().timing.decoded = matches!(source, Source::Decoded(_));
+        source
     }
 
     /// 当前渠道的流中断超时，取自请求开始时的配置快照。
@@ -528,6 +535,17 @@ pub(crate) enum Source {
     Http(Incoming),
     Decoded(Box<Decoded>),
     Socket(Box<ws::Live>),
+}
+
+impl Source {
+    /// 上游 HTTP 连接上的正文，解压的取里面那层。
+    fn into_http(self) -> Option<Incoming> {
+        match self {
+            Source::Http(body) => Some(body),
+            Source::Decoded(body) => body.into_body().into_http(),
+            Source::Socket(_) => None,
+        }
+    }
 }
 
 impl HttpBody for Source {
@@ -1323,7 +1341,7 @@ impl Drop for Relay {
             return;
         }
         if !self.answer.bad_frame && self.log.tap.as_ref().is_some_and(Tap::ended) {
-            if let Some(Source::Http(body)) = self.answer.source.take()
+            if let Some(body) = self.answer.source.take().and_then(Source::into_http)
                 && matches!(self.answer.head.version, hyper::Version::HTTP_10 | hyper::Version::HTTP_11)
                 && let Some(until) = self.linger
                 && !body.is_end_stream()

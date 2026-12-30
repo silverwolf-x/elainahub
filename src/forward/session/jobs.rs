@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use elaina_plugin::{operation, outcome};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Body as _, Incoming};
+use hyper::body::{Body as HttpBody, Incoming};
 use hyper::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use serde::Deserialize;
@@ -11,12 +11,13 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout};
 
 use super::{Ready, Start, prepare, read_failure, send, upstream_error};
+use crate::forward::encoding::encoded;
 use crate::forward::multipart::Multipart;
 use crate::forward::outgoing::HOP_BY_HOP;
 use crate::forward::privacy;
 use crate::forward::proxy::{Call, Engine, reject};
 use crate::forward::references::{BindError, Kind, Reference, valid_session_id};
-use crate::forward::relay::{Answer, Log, Pipe, Relay, Source};
+use crate::forward::relay::{Answer, Log, Pipe, Relay};
 use crate::forward::scan::{Scan, member};
 use crate::forward::tap::Frames;
 use crate::forward::upload::{SendBody, Upload};
@@ -278,7 +279,10 @@ impl Events {
     }
 }
 
-async fn json_bytes(body: Incoming, limit: usize) -> Result<Bytes, (StatusCode, Said)> {
+async fn json_bytes<B>(body: B, limit: usize) -> Result<Bytes, (StatusCode, Said)>
+where
+    B: HttpBody<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>>,
+{
     match timeout(JSON_WAIT, Limited::new(body, limit).collect()).await {
         Ok(Ok(bytes)) => Ok(bytes.to_bytes()),
         Ok(Err(error)) if error.is::<LengthLimitError>() => Err((StatusCode::PAYLOAD_TOO_LARGE,
@@ -495,7 +499,9 @@ pub(crate) async fn forward(
     if sse && video {
         return bad_reply(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response"));
     }
-    if (sse || reservation.is_some()) && head.headers.get(CONTENT_ENCODING).is_some_and(|value| value != "identity") {
+    let empty = body.is_end_stream();
+    let body = log.decode(&mut head, body);
+    if (sse || reservation.is_some()) && encoded(&head.headers) {
         return bad_reply(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response_encoding"));
     }
     if creating && !video {
@@ -530,7 +536,7 @@ pub(crate) async fn forward(
             head.headers.remove(CONTENT_LENGTH);
             return complete(log, head, bytes);
         }
-        if body.is_end_stream() {
+        if empty {
             return complete(log, head, Bytes::new());
         }
     }
@@ -539,7 +545,7 @@ pub(crate) async fn forward(
         log.record().req.stream = true;
         log.this().transport = Transport::Sse;
     }
-    let mut answer = Answer::new(head, Source::Http(body), Pipe::Direct);
+    let mut answer = Answer::new(head, body, Pipe::Direct);
     answer.sse = sse;
     answer.interactions = sse.then(|| Box::new(Events::new()));
     answer.interaction_body = (creating && !video && !sse).then(Default::default);
