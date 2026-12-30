@@ -138,7 +138,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | SSE 缓冲上限 | 单事件数据最多 8 MiB。合成完整回复、收集压缩结果以及跨协议转换各限 32 MiB。超限报错，直通和转换共用 SSE 分帧 | 源码核对 | forward/tap.rs、forward/relay.rs、forward/proxy.rs、translate/src/lib.rs |
 | 上游头的传输记录 | 拟发送头独立记录。有 HTTP 响应才确认 HTTP 请求头已发送。WS 有握手响应才记录握手两端的头。复用只发帧时显示本轮无握手。流内事件和提前回包各自显示 | 只读过代码 | `forward/proxy.rs`、`forward/ws.rs`、`store/query.rs` |
 | Responses 功能响应头 | 同协议回传上游的模型表标识、轮次状态及安全缓冲声明。提前回包时记录随后收到的上游头，客户端响应头已在此前提交 | 只读过代码 | `forward/proxy.rs`、`forward/outgoing.rs` |
-| 账号隔离 | 客户端 Cookie 从不发给上游。Codex 轮次状态只回给签发它的出站身份，来源未知时删除。同一请求内换号时清除轮次状态和客户端工作区头。规则由网关执行 | 静态核对，双账号用例待执行 | #193，`src/server.rs`、`src/forward/proxy.rs`、`src/forward/outgoing.rs`、`src/routing/sticky.rs`、`tests/flow.rs` |
+| 账号隔离 | 客户端 Cookie 从不发给上游。Codex 轮次状态只回给签发它的出站身份，来源未知时删除。同一请求内换号时清除轮次状态和客户端工作区头。规则由网关执行 | 双账号假上游用例见 tests/flow.rs，真实账号未测 | #193，`src/server.rs`、`src/forward/proxy.rs`、`src/forward/outgoing.rs`、`src/routing/sticky.rs`、`tests/flow.rs` |
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
