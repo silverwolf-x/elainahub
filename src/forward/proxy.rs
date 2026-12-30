@@ -11,7 +11,8 @@ use elaina_plugin::{agent, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+    LOCATION, RETRY_AFTER,
 };
 use hyper_util::client::legacy::connect::capture_connection;
 use hyper::http::response::Parts;
@@ -782,6 +783,9 @@ impl Flow {
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
         }
+        if target == Protocol::Responses && self.protocol == Protocol::Responses && path == "/responses" {
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
         let request = upstream_uri(&url, why == REPLAY, &mut headers).map(|uri| {
@@ -1198,7 +1202,7 @@ impl Flow {
         if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
-                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect => Held::Commit,
+                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect && answer.publish.is_none() => Held::Commit,
                 _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed")),
             };
         }
@@ -1302,6 +1306,9 @@ impl Flow {
                 waiting = None;
             }
             total += chunk.len();
+            if total > MAX_WHOLE && !answer.sse && answer.publish.is_some() {
+                return Held::Lost(Lost::Undecodable, Said::new("attempt.reference_reply_large"));
+            }
             if answer.sse {
                 if let Err(message) = answer.feed(chunk, &mut self.log) {
                     return Held::Lost(Lost::Undecodable, message);

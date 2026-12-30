@@ -355,6 +355,7 @@ reference_account = "This account did not issue the requested reference"
 reference_conflict = "The upstream reference conflicts with an existing binding for this key"
 reference_full = "The reference table is full. Retry after older references expire"
 bad_reference_reply = "The upstream returned an invalid reference or too many references"
+reference_reply_large = "The complete Responses reply exceeds 32 MiB and its references could not be recorded"
 invalid_terminal = "The upstream sent an invalid terminal event or an event that disagrees with its status"
 compact_input = "The input of this compaction request is invalid and cannot be rewritten"
 not_compacted = 'Channel "%{channel}" sent a normal reply instead of compacting. Try another channel. The conversation is unchanged'

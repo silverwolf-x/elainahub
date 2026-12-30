@@ -514,7 +514,7 @@ impl Answer {
                     .ok_or_else(|| Said::new("attempt.bad_reference_reply"))
                     .and_then(|body| writer.response(body));
             }
-            if result.is_ok() && let Pipe::Convert(convert) = pipe {
+            if result.is_ok() && let Pipe::Convert(convert) = &mut *pipe {
                 let name = std::str::from_utf8(frame.name)
                     .map_err(|error| Said::new("error.detail").with("detail", error.to_string()));
                 result = name.and_then(|name| {

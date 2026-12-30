@@ -95,7 +95,7 @@
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
 | 上游走 WebSocket | 发送仍按 1 MiB 分片。按 RFC 7692 协商 `permessage-deflate`，整条消息解压并检查 UTF-8 后再交给 SSE。单消息压缩前后各限 8 MiB | 部分实测 | #147 验证原有发送分片。本次接收、解压及超限路径为源码核对。forward/ws.rs |
 | WebSocket 只发新增内容 | Codex 同一连接、参数和历史前缀吻合时只发 `previous_response_id` 和新增 `input`。自动续接的首条消息明确回 `previous_response_not_found` 时可用原完整历史再发一次 | 部分实测 | #150 验证自动续接。新改动为源码核对。forward/proxy.rs socket、forward/ws.rs |
-| Responses 引用 | 原生完整回复登记响应 ID 和文件引用。使用原下游密钥、渠道、账号和地址。引用 WebSocket 回复时还要使用原连接。未知、过期、冲突及容量不足时返回错误 | 源码核对 | R12、R24、H28、R92、C4、C9、T45、T46、GT49。forward/references.rs、forward/scan.rs、routing/route.rs。允许的文件引用来自响应里的 `file_citation` 和 `file_path` |
+| Responses 引用 | 原生回复登记响应 ID 和文件引用。使用原下游密钥、渠道、账号和地址。引用 WebSocket 回复时还要使用原连接。HTTP 请求使用 `Accept-Encoding: identity`，完整 JSON 回复限 32 MiB | 源码核对 | R12、R24、H28、R92、C4、C9、T45、T46、GT49。forward/references.rs、forward/scan.rs、routing/route.rs。允许的文件引用来自响应里的 `file_citation` 和 `file_path` |
 | Gemini 缓存引用 | 识别 `cachedContent` 和 `cached_content`。作用域未知时在本地拒绝 | 源码核对 | G12。当前基线没有创建 Gemini 缓存的入口 |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
