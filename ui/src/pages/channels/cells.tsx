@@ -365,7 +365,9 @@ function quotaWindow(account: Account, window: QuotaWindow, available: boolean, 
   const even = left && length ? Math.max(0, 1 - left / length) * 1000 : null;
   const tone: QuotaTone = available ? windowTone(used, 900) : "muted";
   const ahead = even === null ? 0 : used - even;
-  return { account, label: window.label, used, even, ahead, left, reset: window.reset_at_ms, tone,
+  const total = window.total_usd;
+  const amount = total == null ? "" : `≈$${Math.round(total * used / 1000)} / $${Math.round(total)}`;
+  return { account, amount, total, label: window.label, used, even, ahead, left, reset: window.reset_at_ms, tone,
     fast: available && even !== null && ahead >= 100 && used >= even * 1.25 } as const;
 }
 type QuotaReading = ReturnType<typeof quotaWindow>;
@@ -379,12 +381,13 @@ export function quotaTip(one: QuotaReading) {
   const reset = one.left ? t("channels.resets_at", { when: resetTime(one.reset) })
     : t(one.reset > 0 ? "channels.quota_reset_passed" : "channels.reset_unknown");
   const title = `${T.accountName(one.account)} · ${fullName(one.label)} · ${t("channels.quota_value", { used })} · ${reset}`;
+  const estimate = one.total == null ? "" : t("channels.quota_estimate", { total: Math.round(one.total) });
   const state = one.tone === "muted" ? stateOf(one.account).text : "";
-  if (one.even === null) return [title, state].filter(Boolean).join("\n");
+  if (one.even === null) return [title, estimate, state].filter(Boolean).join("\n");
   const gap = (Math.round(one.used) - Math.round(one.even)) / 10;
   const pace = t("channels.quota_pace", { even: quotaPercent(one.even), used });
   const speed = t(gap > 0 ? "channels.quota_ahead" : gap < 0 ? "channels.quota_behind" : "channels.quota_even", { gap: Math.abs(gap) });
-  return [title, state, `${pace} · ${speed}`].filter(Boolean).join("\n");
+  return [title, estimate, state, `${pace} · ${speed}`].filter(Boolean).join("\n");
 }
 const resetTime = (at: number) => `${T.date(at)} ${T.clock(at).slice(0, 5)}`;
 const quotaPercent = (used: number) => {
@@ -423,7 +426,7 @@ export function Gauge(props: { accounts: Account[]; label: string; named?: boole
   });
   return (
     <If when={readings().length}>
-      <View class={props.named ? "min-h-7.5 justify-center" : "h-7.5 justify-center"} tooltip={tip(hint())} accessibilityLabel={hint()}>
+      <View class={props.named || readings()[0]?.amount ? "min-h-7.5 justify-center" : "h-7.5 justify-center"} tooltip={tip(hint())} accessibilityLabel={hint()}>
         <If when={props.named}><Label size="xs" tone="muted" text={windowName(props.label)} /></If>
         <If when={props.accounts.length === 1} else={
           <View class="flex-row items-center gap-1">
@@ -434,7 +437,10 @@ export function Gauge(props: { accounts: Account[]; label: string; named?: boole
           </View>
         }>
           <Text class={`h-5 text-right text-sm tabular-nums ${TEXT[readings()[0]?.tone ?? "default"]}`}>{quotaPercent(readings()[0]?.used ?? 0)}</Text>
-          <If when={readings()[0]}>{(one) => <Level value={one().used / 1000} tone={one().tone} even={one().even} />}</If>
+          <If when={readings()[0]}>{(one) => <>
+            <Level value={one().used / 1000} tone={one().tone} even={one().even} />
+            <If when={one().amount}><Text class="text-right text-xs tabular-nums text-muted-foreground">{one().amount}</Text></If>
+          </>}</If>
         </If>
       </View>
     </If>
@@ -447,15 +453,18 @@ export function Windows(props: { account: Account; compact?: boolean; resetTime?
     <View class="w-full">
       <Each of={list()} key={(one) => one.label}>
         {(one) => (
-          <View tooltip={tip(quotaTip(one()))} accessibilityLabel={quotaTip(one())} class={props.stacked ? "gap-0.5 py-0.5" : "h-4.5 flex-row items-center gap-1.5"}>
-            <View class={props.stacked ? "flex-row justify-between gap-1.5" : props.compact ? "w-7 shrink-0" : "w-14 shrink-0"}><Label size="xs" tone={one().tone === "muted" ? "faint" : "muted"} text={windowName(one().label)} />
-              <If when={props.stacked}><Label size="xs" tone="muted" text={one().left ? resetTime(one().reset) : "–"} /></If>
+          <View tooltip={tip(quotaTip(one()))} accessibilityLabel={quotaTip(one())}>
+            <View class={props.stacked ? "gap-0.5 py-0.5" : "h-4.5 flex-row items-center gap-1.5"}>
+              <View class={props.stacked ? "flex-row justify-between gap-1.5" : props.compact ? "w-7 shrink-0" : "w-14 shrink-0"}><Label size="xs" tone={one().tone === "muted" ? "faint" : "muted"} text={windowName(one().label)} />
+                <If when={props.stacked}><Label size="xs" tone="muted" text={one().left ? resetTime(one().reset) : "–"} /></If>
+              </View>
+              <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={one().tone} even={one().even} /></View>
+                <Text class={`min-w-9 shrink-0 text-right text-xs font-semibold tabular-nums ${TEXT[one().tone]}`}>{quotaPercent(one().used)}</Text>
+              </View>
+              <If when={!props.stacked && !props.compact}><Text class={`${props.resetTime ? "min-w-21" : "w-6.5"} shrink-0 text-right text-xs tabular-nums text-muted-foreground`}>{one().left ? (props.resetTime ? resetTime(one().reset) : T.brief(one().left)) : "–"}</Text></If>
             </View>
-            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-              <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={one().tone} even={one().even} /></View>
-              <Text class={`min-w-9 shrink-0 text-right text-xs font-semibold tabular-nums ${TEXT[one().tone]}`}>{quotaPercent(one().used)}</Text>
-            </View>
-            <If when={!props.stacked && !props.compact}><Text class={`${props.resetTime ? "min-w-21" : "w-6.5"} shrink-0 text-right text-xs tabular-nums text-muted-foreground`}>{one().left ? (props.resetTime ? resetTime(one().reset) : T.brief(one().left)) : "–"}</Text></If>
+            <If when={one().amount}><Text class="h-4.5 text-right text-xs tabular-nums text-muted-foreground">{one().amount}</Text></If>
           </View>
         )}
       </Each>

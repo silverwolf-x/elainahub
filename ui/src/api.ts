@@ -459,7 +459,7 @@ export type AccountState =
   | { state: "needs_login" | "restricted"; reason: Said; cause?: string };
 /** 读不到时只有 error，数字是空的，不是 0。 */
 export interface Balance { left: number | null; used: number | null; total: number | null; currency: string; low: boolean; unlimited: boolean; checked_ms: number; error: Said | null; rate: number | null; rate_why: Said | null }
-export interface QuotaWindow { label: string; used_permille: number; reset_at_ms: number; seen_at_ms: number }
+export interface QuotaWindow { total_usd?: number; label: string; used_permille: number; reset_at_ms: number; seen_at_ms: number }
 export interface Account {
   id: number; label: string; note: string; kind: AccountKind; key_tail: string; email: string; plan: string;
   enabled: boolean; priority: number; concurrency: number; rpm: number; proxy: string;

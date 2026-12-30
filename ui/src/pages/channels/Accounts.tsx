@@ -156,7 +156,7 @@ export function Accounts(props: { channel: Channel }) {
       <View class="pl-7"><Usage channel={props.channel} account={row()} /></View>
     </View>
   );
-  const countWindows = computed(() => list().reduce((high, one) => Math.max(high, one.windows.length), 0));
+  const countWindows = computed(() => list().reduce((high, one) => Math.max(high, one.windows.length + one.windows.filter((w) => w.total_usd != null).length), 0));
   const tall = () => Math.max(52, 12 + 18 * countWindows());
   const height = () => {
     const visible = Math.min(MANY, Math.max(1, shown().length));
