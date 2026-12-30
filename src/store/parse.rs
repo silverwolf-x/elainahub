@@ -21,12 +21,12 @@ use crate::store::{add_usage, cost};
 pub use crate::store::redact::HeaderList;
 use crate::store::redact::{self, Known, redact, redact_pairs};
 use crate::types::{
-    AttemptFacts, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
+    AttemptFacts, AttemptTiming, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
 };
 
 const MAX_ERROR: usize = 300;
 /// 模型名、档位这类短字段的上限。
-const MAX_NAME: usize = 200;
+pub(crate) const MAX_NAME: usize = 200;
 /// 交给插件的正文上限。
 const MAX_BODY: usize = 1024 * 1024;
 /// 转发侧给的错误正文至多这么长，到了这个长度就当作被截断过。
@@ -44,10 +44,14 @@ pub struct ParsedTry {
     pub protocol: Protocol,
     /// 0 表示没有收到响应头。
     pub status: u16,
+    pub started_ms: Option<i64>,
     pub duration_ms: u32,
     pub rule: u8,
     pub why: &'static str,
+    pub error: Option<String>,
     pub facts: AttemptFacts,
+    pub timing: AttemptTiming,
+    pub final_output: Option<u64>,
     pub usage: Usage,
     pub usage_state: UsageState,
     /// 边答边压的那几轮，已经加在 `usage` 里。
@@ -117,15 +121,15 @@ impl Parsed {
     pub(crate) fn billable_tries(&self) -> impl Iterator<Item = (usize, &ParsedTry)> {
         let last = self.tries.len().saturating_sub(1);
         self.tries.iter().enumerate().filter(move |(at, t)| {
-            let not_sent = t.header_trace.as_ref().is_some_and(|trace| {
+            let sent = !t.header_trace.as_ref().is_some_and(|trace| {
                 matches!(trace.send, crate::types::HeaderSend::NotSent)
             });
             if self.operation == operation::ALPHA_SEARCH {
-                return *at == last && cost::search_billable(t.status, t.rule, self.outcome, !not_sent);
+                return *at == last && cost::search_billable(t.status, t.rule, self.outcome, sent);
             }
             let canceled = self.outcome == outcome::CANCELED && *at == last;
-            operation::token_priced(self.operation) && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(),
-                t.usage_state != UsageState::Missing, canceled && !not_sent)
+            sent && operation::token_priced(self.operation)
+                && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing, canceled)
         })
     }
 }
@@ -433,6 +437,7 @@ struct Found {
     any_usage: bool,
     /// 看到了最终用量，而不是开头或中途的。
     final_usage: bool,
+    final_output: Option<u64>,
     provisional_response_usage: bool,
     gemini_usage: bool,
     unread: u32,
@@ -658,6 +663,7 @@ impl Found {
                     self.provisional_response_usage = true;
                 } else if kind != "message_start" {
                     self.final_usage = true;
+                    self.final_output = u.completion.or(u.output).or(self.final_output);
                 }
             }
             last(&mut self.tier, u.speed.or(u.service_tier));
@@ -674,6 +680,7 @@ impl Found {
         self.cache_read = None;
         self.any_usage = false;
         self.final_usage = false;
+        self.final_output = None;
         self.provisional_response_usage = false;
     }
 
@@ -710,6 +717,9 @@ impl Found {
             return;
         }
         self.gemini_usage = true;
+        if let Some(tokens) = u.candidates_count {
+            self.final_output = Some(tokens.saturating_add(thoughts.unwrap_or(0)));
+        }
         let input = u.prompt_count.unwrap_or(0) + u.tool_count.unwrap_or(0);
         self.merge(
             Usage {
@@ -754,7 +764,7 @@ impl Found {
 fn read(t: &Try) -> Found {
     let mut found = Found::default();
     // 要了 identity 却收到压缩体时读不了，不当成坏 JSON。
-    if (200..300).contains(&t.status) && !compressed(&t.res_headers) {
+    if (200..300).contains(&t.status) && (t.timing.decoded || !compressed(&t.res_headers)) {
         t.events.iter().for_each(|event| found.slice(event));
     }
     // Anthropic 的总数不含压缩那几轮。哪天含了，就不再加。
@@ -806,8 +816,17 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             safety.push(format!("{part}={value}"));
         }
     }
+    let mut timing = t.timing;
+    timing.unknown_event = timing
+        .unknown_event
+        .map(|kind| redact::text(kind.into_string(), &ctx.known, 96).into_boxed_str());
     let joined = |parts: Vec<String>| (!parts.is_empty()).then(|| parts.join("; "));
     let fallbacks = (!found.fallbacks.is_empty()).then(|| Value::from(found.fallbacks).to_string());
+    let error = t.error.map(|reason| {
+        let mut reason = Value::from(reason);
+        hide(&mut reason, &ctx.known);
+        reason.to_string()
+    });
     let upstream_id = ["x-request-id", "request-id", "x-oai-request-id", "x-goog-request-id"];
     let stream_headers = found.headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes()));
     let parsed = ParsedTry {
@@ -819,9 +838,11 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         official: t.official,
         protocol: t.protocol,
         status: t.status,
+        started_ms: Some(t.started_ms),
         duration_ms: t.duration_ms,
         rule: t.rule,
         why: t.why,
+        error,
         facts: AttemptFacts {
             transport: t.transport,
             upstream_ws: t.upstream_ws,
@@ -847,8 +868,10 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             upstream_request_id: name(header(&t.res_headers, &upstream_id)),
             ttft_ms: t.ttft_ms,
             body_bytes: t.body_bytes,
-            partial: if compressed(&t.res_headers) { 2 } else { u8::from(t.partial) },
+            partial: if !timing.decoded && compressed(&t.res_headers) { 2 } else { u8::from(t.partial) },
         },
+        timing,
+        final_output: found.final_output,
         usage: found.usage,
         usage_state,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),

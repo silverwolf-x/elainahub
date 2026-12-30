@@ -125,16 +125,13 @@ enum FoldedCost {
 
 impl FoldedCost {
     fn of(op: u8, result: u8, billable: bool, usage: &Usage) -> Self {
-        if op == operation::ALPHA_SEARCH {
-            return match (billable, result) {
-                (true, outcome::OK) => Self::Search,
-                (true, outcome::CANCELED) => Self::SearchUnknown,
-                _ => Self::Free,
-            };
+        if !billable {
+            return Self::Free;
         }
-        if !operation::token_priced(op) || result == outcome::CANCELED && !billable {
-            Self::Free
-        } else if *usage == Usage::default() {
+        if op == operation::ALPHA_SEARCH {
+            return if result == outcome::OK { Self::Search } else { Self::SearchUnknown };
+        }
+        if *usage == Usage::default() {
             Self::Missing
         } else {
             Self::Estimate
@@ -284,11 +281,14 @@ impl Queue {
                 cost::search_billable(t.status, t.rule, r.outcome, !matches!(t.head_send, HeaderSend::NotSent))
             })
         } else {
-            r.outcome == outcome::CANCELED && operation::token_priced(op)
+            operation::token_priced(op)
                 && r.tries.iter().rev().enumerate().any(|(at, t)| {
+                    if matches!(t.head_send, HeaderSend::NotSent) {
+                        return false;
+                    }
                     let state = if at == 0 { state } else { usage_of(t, outcome::ERROR).1 };
                     elaina_plugin::billed(t.status, t.rule, t.ttft_ms.is_some(), state != UsageState::Missing,
-                        at == 0 && !matches!(t.head_send, HeaderSend::NotSent))
+                        at == 0 && r.outcome == outcome::CANCELED)
                 })
         };
         let key = HourKey {

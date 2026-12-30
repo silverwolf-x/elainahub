@@ -67,9 +67,12 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         model_sent: model.into(),
         official: None,
         status: 200,
+        started_ms: time_ms,
         duration_ms: 5,
         ttft_ms: Some(1),
+        timing: Default::default(),
         rule: 0,
+        error: None,
         why: "tier",
         body_bytes: 2,
         req_headers: HeaderMap::new(),
@@ -733,15 +736,23 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         }
     }
 
-    for (n, send, state, nano, usd) in [
-        (24, HeaderSend::Http, CostState::Unknown, None, Value::Null),
-        (25, HeaderSend::NotSent, CostState::Ok, Some(0), json!(0.0)),
+    for (n, send, status, rule, result, state, nano, usd) in [
+        (24, HeaderSend::Http, 0, 0, outcome::CANCELED, CostState::Unknown, None, Value::Null),
+        (25, HeaderSend::NotSent, 0, 0, outcome::CANCELED, CostState::Ok, Some(0), json!(0.0)),
+        (26, HeaderSend::NotSent, 0, 17, outcome::ERROR, CostState::Ok, Some(0), json!(0.0)),
+        (27, HeaderSend::NotSent, 0, 18, outcome::ERROR, CostState::Ok, Some(0), json!(0.0)),
+        (28, HeaderSend::Unknown, 0, uncertain::FIRST_EVENT, outcome::ERROR, CostState::Unknown, None, Value::Null),
+        (29, HeaderSend::Websocket, 200, uncertain::PREAMBLE, outcome::ERROR, CostState::Unknown, None, Value::Null),
+        (30, HeaderSend::Unknown, 0, uncertain::TIMEOUT, outcome::ERROR, CostState::Unknown, None, Value::Null),
+        (31, HeaderSend::Http, 408, uncertain::REQUEST_TIMEOUT, outcome::ERROR, CostState::Unknown, None, Value::Null),
+        (32, HeaderSend::NotSent, 0, uncertain::FIRST_EVENT, outcome::ERROR, CostState::Ok, Some(0), json!(0.0)),
     ] {
         let mut r = record(n, "by-hand", &[], &plugins);
-        r.outcome = outcome::CANCELED;
-        r.status = 0;
+        r.outcome = result;
+        r.status = if result == outcome::CANCELED { 0 } else { 502 };
         let attempt = &mut r.tries[0];
-        attempt.status = 0;
+        attempt.status = status;
+        attempt.rule = rule;
         attempt.ttft_ms = None;
         attempt.head_send = send;
         let id = r.req.id;

@@ -383,15 +383,22 @@ pub mod uncertain {
     pub const PREAMBLE: u8 = 13;
     pub const COMMITTED: u8 = 15;
     pub const TIMEOUT: u8 = 16;
+    pub const REQUEST_TIMEOUT: u8 = 52;
     pub const UNDECODABLE: u8 = 60;
+}
+
+fn retry_result_unknown(status: u16, rule: u8) -> bool {
+    rule == uncertain::REQUEST_TIMEOUT
+        || (status == 0 || (200..300).contains(&status))
+            && matches!(rule, uncertain::FIRST_EVENT | uncertain::PREAMBLE | uncertain::TIMEOUT)
 }
 
 /// 生成或压缩是否可能已经产生费用。确认未发送的取消不属于 `canceled_after_send`。
 pub fn billed(status: u16, rule: u8, has_content: bool, has_usage: bool, canceled_after_send: bool) -> bool {
     let success = (200..300).contains(&status);
     has_usage || has_content || rule == 0 && (success || status == 0 && canceled_after_send)
-        || (status == 0 || success) && matches!(rule, uncertain::FIRST_EVENT | uncertain::PREAMBLE
-            | uncertain::COMMITTED | uncertain::TIMEOUT | uncertain::UNDECODABLE)
+        || retry_result_unknown(status, rule)
+        || (status == 0 || success) && matches!(rule, uncertain::COMMITTED | uncertain::UNDECODABLE)
 }
 
 /// 搜索按已完成的原生调用计数。
@@ -401,6 +408,7 @@ pub fn search_billed(status: u16, rule: u8, result: u8) -> bool {
 
 pub fn search_uncertain(status: u16, rule: u8, result: u8) -> bool {
     result == outcome::CANCELED && rule == 0 && (status == 0 || (200..300).contains(&status))
+        || retry_result_unknown(status, rule)
 }
 
 /// 写线程解析好的一次尝试。没有的文本是 [`Str::NONE`]，没有的小数是 NaN。

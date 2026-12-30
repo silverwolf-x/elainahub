@@ -22,7 +22,7 @@ use crate::store::cost::{self, Cost};
 use crate::store::parse::{Parsed, ParsedTry, parse};
 use crate::store::redact::{HeaderList, HeaderRules};
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Transport, Usage, UsageState};
+use crate::types::{Finding, Generation, HealthRow, ReqFacts, RequestView, StorageConfig, Transport, Usage, UsageState};
 
 /// 一个事务至多写这么多条。
 const BATCH: usize = 256;
@@ -191,6 +191,22 @@ fn open(path: &Path) -> Result<Db, DbError> {
     // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
     db.exec(
         "CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1;
+         CREATE TABLE IF NOT EXISTS attempt_timing (
+            request_id INTEGER NOT NULL, seq INTEGER NOT NULL, sent_ms INTEGER, first_byte_ms INTEGER,
+            first_content_ms INTEGER, first_text_ms INTEGER, last_output_ms INTEGER, upstream_end_ms INTEGER,
+            cleanup_ms INTEGER, unknown_event TEXT, gen_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL, gen_reason TEXT,
+            PRIMARY KEY (request_id, seq)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS attempt_result (
+            request_id INTEGER NOT NULL, seq INTEGER NOT NULL, started_ms INTEGER NOT NULL, error TEXT,
+            PRIMARY KEY (request_id, seq)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS usage_timing_hourly (
+            hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+            model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
+            window_ms INTEGER NOT NULL, generated_tokens INTEGER NOT NULL,
+            PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS header_trace (key INTEGER PRIMARY KEY, early INTEGER, ws TEXT, send INTEGER);
          CREATE TRIGGER IF NOT EXISTS header_trace_cleanup AFTER DELETE ON headers BEGIN
            DELETE FROM header_trace WHERE key = OLD.key;
@@ -334,7 +350,45 @@ fn reported(t: &ParsedTry) -> (&str, bool) {
 
 /// 首字用了多久。不是流式的，首字和整段回答一起到，不算首字。
 fn first(p: &Parsed) -> Option<u32> {
-    p.tries.last().filter(|_| p.stream).and_then(|t| t.facts.ttft_ms)
+    p.tries.last().filter(|_| p.stream).and_then(|t| t.timing.first_content_ms)
+}
+
+fn generation(p: &Parsed, t: &ParsedTry) -> Generation {
+    let missing = |reason: &str| Generation { gen_reason: Some(reason.to_owned()), ..Generation::default() };
+    if !p.stream {
+        return missing("non_stream");
+    }
+    if p.tries.last().is_some_and(|last| last.seq != t.seq) {
+        return missing("failed");
+    }
+    match p.outcome {
+        outcome::OK => {}
+        outcome::CANCELED => return missing("canceled"),
+        outcome::INCOMPLETE => return missing("incomplete"),
+        _ => return missing("failed"),
+    }
+    if t.usage.reasoning != 0 || t.timing.hidden {
+        return missing("reasoning");
+    }
+    if t.timing.uncertain {
+        return missing("unknown_window");
+    }
+    let Some((first, last)) = t.timing.first_content_ms.zip(t.timing.last_output_ms) else {
+        return missing("unknown_window");
+    };
+    if t.timing.blocks < 2 {
+        return missing("single_chunk");
+    }
+    let Some(gen_ms) = last.checked_sub(first).filter(|ms| *ms >= 100) else {
+        return missing("short_window");
+    };
+    let Some(gen_tokens) = t.final_output.filter(|tokens| *tokens != 0 && *tokens == t.usage.output) else {
+        return missing("usage_unknown");
+    };
+    if t.usage_state != UsageState::Complete || t.compacted.is_some() {
+        return missing("usage_unknown");
+    }
+    Generation { gen_ms, gen_tokens, gen_reason: None }
 }
 
 /// 列表里的一行，不带头。
@@ -357,6 +411,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
         gw_us: p.gw_us,
         ttft_ms: first(p),
+        generation: last.map_or_else(Generation::default, |t| generation(p, t)),
         duration_ms: p.duration_ms,
         usage: p.usage,
         error: said(p.error.clone()),
@@ -387,8 +442,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
 fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let last = p.tries.last();
     let ttft = first(p);
-    // 不是流式的，速度按总用时算。
-    let timed = ttft.or_else(|| last.and_then(|t| t.facts.ttft_ms).map(|_| 0));
+    let generation = last.map_or_else(Generation::default, |t| generation(p, t));
     let key = HourKey {
         hour: request_hour(p.id as i64),
         channel: p.channel_id,
@@ -404,8 +458,8 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
-        gen_ms: timed.map_or(0, |t| p.duration_ms.saturating_sub(t)).into(),
-        gen_tokens: if timed.is_some() { p.usage.output } else { 0 },
+        gen_ms: generation.gen_ms.into(),
+        gen_tokens: generation.gen_tokens,
         ..Hour::default()
     };
     (key, hour)
@@ -457,6 +511,8 @@ struct Inserts<'a> {
     request: Stmt<'a>,
     info: Stmt<'a>,
     attempt: Stmt<'a>,
+    timing: Stmt<'a>,
+    result: Stmt<'a>,
     headers: Stmt<'a>,
     trace: Stmt<'a>,
     pair: Stmt<'a>,
@@ -476,6 +532,8 @@ impl<'a> Inserts<'a> {
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
                  ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43)",
             )?,
+            timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?,
+            result: tx.cached("INSERT INTO attempt_result VALUES (?1,?2,?3,?4)")?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             trace: tx.cached("INSERT INTO header_trace (key, early, ws, send) VALUES (?1,?2,?3,?4)")?,
             pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
@@ -591,6 +649,22 @@ impl<'a> Inserts<'a> {
                 // 位模式不变。0 是不知道。
                 if p.facts.prefix == 0 { Value::Null } else { Value::Int(p.facts.prefix as i64) },
             ])?;
+            let timing = &t.timing;
+            let rate = if Some(t.seq) == p.tries.last().map(|last| last.seq) {
+                view.generation.clone()
+            } else {
+                generation(p, t)
+            };
+            self.timing.run(&[
+                Value::Int(id), Value::Int(t.seq.into()), maybe(timing.sent_ms), maybe(timing.first_byte_ms),
+                maybe(timing.first_content_ms), maybe(timing.first_text_ms), maybe(timing.last_output_ms),
+                maybe(timing.upstream_end_ms), maybe(timing.cleanup_ms),
+                timing.unknown_event.as_deref().map_or(Value::Null, Value::Text),
+                Value::Int(rate.gen_ms.into()), int(rate.gen_tokens), optional(&rate.gen_reason),
+            ])?;
+            if let Some(started) = t.started_ms {
+                self.result.run(&[Value::Int(id), Value::Int(t.seq.into()), Value::Int(started), optional(&t.error)])?;
+            }
         }
         if !keep_headers {
             return Ok(());
@@ -633,12 +707,16 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
         return Ok(());
     }
     let mut upsert = tx.cached(
-        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,0,?19)
          ON CONFLICT DO UPDATE SET n = n + ?8, n_err = n_err + ?9, n_unpriced = n_unpriced + ?10,
          in_uncached = in_uncached + ?11, in_cache_read = in_cache_read + ?12, in_cache_write = in_cache_write + ?13,
          in_cache_write_1h = in_cache_write_1h + ?14, out_tokens = out_tokens + ?15,
          out_reasoning = out_reasoning + ?16, ttft_sum_ms = ttft_sum_ms + ?17, ttft_n = ttft_n + ?18,
-         gen_sum_ms = gen_sum_ms + ?19, gen_tokens = gen_tokens + ?20, cost_nano = cost_nano + ?21",
+         cost_nano = cost_nano + ?19",
+    )?;
+    let mut timing = tx.cached(
+        "INSERT INTO usage_timing_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+         ON CONFLICT DO UPDATE SET window_ms = window_ms + ?8, generated_tokens = generated_tokens + ?9",
     )?;
     for (key, h) in hours {
         let [a, b, c, d, e, f] = tokens(&h.usage);
@@ -661,10 +739,15 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
             f,
             int(h.ttft_sum),
             int(h.ttft_n),
-            int(h.gen_ms),
-            int(h.gen_tokens),
             Value::Int(h.cost),
         ])?;
+        if h.gen_ms != 0 {
+            timing.run(&[
+                Value::Int(key.hour), Value::Int(key.channel.into()), Value::Int(key.account.into()),
+                Value::Text(&key.model), Value::Text(&key.client), Value::Int(key.protocol as i64),
+                Value::Int(key.origin.is_own().into()), int(h.gen_ms), int(h.gen_tokens),
+            ])?;
+        }
     }
     Ok(())
 }
@@ -1151,8 +1234,7 @@ impl Writer {
                     self.shared.details_lost.fetch_add(1, Relaxed);
                     self.shared.note(Said::new("error.db.one").with("detail", e.to_string()));
                     let (key, hour) = hour_of(&p);
-                    let billable = (p.operation == operation::ALPHA_SEARCH || p.outcome == outcome::CANCELED)
-                        && p.billable_tries().next().is_some();
+                    let billable = p.billable_tries().next().is_some();
                     let cost = FoldedCost::of(p.operation, p.outcome, billable, &hour.usage);
                     fold_hour(&mut self.extra.lost, &p.plugins, key, &hour, cost);
                 }

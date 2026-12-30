@@ -123,9 +123,10 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 事件顺序 | 按客户端格式重新发事件，内容块一个接一个，不交错 | 已实测（假上游） | flow.rs Flow；#144 |
-| 保活 | 转换中的流 30 秒没字时发一次。Claude 发 ping，Responses 发 keepalive 事件，其余发注释行 | 已实测（假上游） | #148，src/forward/relay.rs Relay::wait |
-| 上游排队保活 | 可直接提交的流式 SSE 从第一条完整前导注释起等 60 秒，仍在排队就提交并立即保活，随后每 30 秒一次。无排队总期限，首字和空闲超时按各自阶段生效。账号排队已提交时不再另计 60 秒。启用提示词规则的生成请求先裁决，通过后照常处理上游排队 | 部分实测 | #156、#163，forward/proxy.rs hold、relay.rs Relay::wait。提示词裁决顺序只读过代码 |
-| 长时间无数据 | 超过渠道的流超时（默认 180 秒）就断开并报错 | 只读过代码 | src/forward/relay.rs |
+| 保活 | 可提前回应的 SSE 请求用同一个转发任务等响应。从请求到达满 60 秒先发 200 和保活，随后每隔 30 秒发一次。转换流交付内容后仍可保活。Messages 用 ping，Codex 用 keepalive，其他客户端在流开头用 SSE 注释 | 本 PR 只读过代码 | #190，forward/proxy.rs forward、server.rs Body::Waiting、forward/relay.rs ping |
+| 提前回应后的响应 | 上游晚到的响应头用于判定和记录。上游忽略 identity 时，gzip 和 deflate 流边解边发，其他编码按流内错误收尾 | 本 PR 只读过代码 | #190，forward/proxy.rs receive、deliver，forward/encoding.rs |
+| 流超时 | 响应头默认 600 秒。头到达后，内容前无字节默认 300 秒，首个有效内容有自请求到达起 600 秒的绝对期限，重试沿用该期限。内容后渠道段间默认 180 秒。前导达到 64 个事件或 256 KiB 且仍无内容时结束当次尝试 | 本 PR 只读过代码 | #190、#208，forward/proxy.rs first_deadline、hold，forward/tap.rs Tap::gate，forward/relay.rs Relay::wait |
+| 首字和输出速率 | 转换前只对已识别的文字、推理、工具参数和媒体输出计时。逐次记录发送、首字节、首内容、首文字、末输出、终止和清理。成功尝试的最终输出用量除以首末输出间隔。明细和小时汇总只使用合格样本 | 本 PR 只读过代码 | #192，forward/tap.rs Watch::see，forward/relay.rs Log，store/writer.rs generation、usage_timing_hourly |
 | 中途断流 | Messages 需要 `message_stop`，Responses 需要协议终止事件。终止事件必须包含完整的 JSON 对象。首条终止或错误事件截住后续输出。直通流的末帧只有空行缺失时补齐空行。缺少有效终止事件时发客户端格式的错误，保留已收到的用量。已转发上游错误时按原错误记为未完成 | 部分实测 | 压测 911717f 验证原有直通与转换断流。终止事件、补空行和错误优先级为源码核对。forward/tap.rs、forward/relay.rs |
 | SSE 缓冲上限 | 单事件数据最多 8 MiB。合成完整回复、收集压缩结果以及跨协议转换各限 32 MiB。超限报错，直通和转换共用 SSE 分帧 | 源码核对 | forward/tap.rs、forward/relay.rs、forward/proxy.rs、translate/src/lib.rs |
 | 上游头的传输记录 | 拟发送头独立记录。有 HTTP 响应才确认 HTTP 请求头已发送。WS 有握手响应才记录握手两端的头。复用只发帧时显示本轮无握手。流内事件和提前回包各自显示 | 只读过代码 | `forward/proxy.rs`、`forward/ws.rs`、`store/query.rs` |
@@ -144,7 +145,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
-| 结果不明时重放 | HTTP 默认关闭，开启后整个请求最多再发一次，可能重复扣费。建连失败和确认零写入的复用连接故障不消耗重放次数。提交后停止。已发送的 WebSocket 轮次和带绑定引用的请求停在原尝试。旧 WebSocket 连接在发送前失效时，仅有完整请求的轮次重连 | 源码核对 | routing/rules.rs R10–16、forward/upstream.rs Writes、forward/proxy.rs socket、fail，R92、C9、T45 |
+| 同请求重试 | 流式和非流式在交付有效内容前可重试。R10、R11、R17 确认未发出时最多恢复 60 秒。R18 永久跳过该地址，保留手上的空回复。可能已执行的暂态失败按单渠道次数限制，重发可能重复收费。HTTP 和完整 WebSocket 请求遵守同一规则。带绑定引用只试原账号并保留所需连接，遇到 R18 直接结束。跨协议付费联网搜索和原生扩展接口仅在确认未发出时可重试 | 本 PR 只读过代码 | #208，routing/rules.rs R10–18、R32、R50–52，forward/proxy.rs run、hold、fail |
 | 跨协议付费联网搜索 | 转换器实际写入搜索工具时标记请求。发送前的 R14、建连失败和确认零写入仍可换路或重连。可能已发送后保留本次回复或错误，HTTP 状态、空回复、首事件超时及 WebSocket 关闭均不触发重发。此类 WebSocket 请求发送全量。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)，convert_open、forward/proxy.rs、forward/upstream.rs Writes |
 | 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
@@ -155,7 +156,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 上游回 429 | 换成客户端格式原样带回 | 已实测（假上游） | 压测 911717f（直通和转换各 20 次） |
 | 处理中的请求体合计额度不足 | 默认不限，设限时等额度，单个正文超过总额度回 413，等额度时还不知道是否流式，不能保活 | 只读过代码 | #163，forward/upload.rs |
 | 上游没回内容 | 开了空回复重试时换号；被审核拦下的不重发 | 已实测（假上游） | #145 |
-| 请求发出后断开 | 默认将错误交给客户端，客户端仍可能重试。开启 replay_unknown 后网关最多再发一次，可能重复扣费 | 源码核对 | config/read.rs、forward/proxy.rs |
+| 请求发出后断开 | 有效内容仍未交付时按同请求重试处理。交付后记为不完整。每次尝试各存一行，状态、开始时间、耗时、原因和已收到的用量在请求详情查看 | 本 PR 只读过代码 | #208，forward/proxy.rs run、forward/relay.rs end、store/writer.rs、store/query.rs |
 | 上游非 2xx 的报错 | 换成客户端格式，认几种嵌套写法 | 已实测（假上游） | #144，src/routing/rules.rs message |
 
 ## 6. 各家特例
@@ -320,9 +321,9 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
 | 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，纯冷却最多等 60 秒。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
 | 账号限额查询 | 全局最多 4 个。定时任务跳过已排队或正在查询的账号，同一账号等待期间查到的结果直接复用。更换凭据后旧查询不能覆盖新状态和横幅 | 只读过代码 | src/accounts/mod.rs usage_due、limits、checked，src/tasks.rs watch_usage |
-| 账号排队保活 | 流式 HTTP 等账号累计满 60 秒提交 200 和 SSE 头，立即保活，随后每 30 秒一次。保留原排位，交付内容前仍可换账号。带元数据的请求同样计时，排队前发现外层正文无法解析时回 400，提交后失败发流内错误。启用正文规则的生成请求先裁决，等账号时不保活。非流式、上下文压缩、WebSocket、Gemini 未指定 alt=sse 和等待正文额度时也不保活。提前提交后无法补响应头，流内只发送 SSE | 部分实测 | #163，b7c9c54 假上游实测 Messages 在 60.011、90.010 秒收到 ping，非 Codex Responses 在 60.009、90.008 秒收到注释。两者和 Messages 转 Responses 都只有一个开头。上游 500 发流内错误并记失败，排队断开未到上游。元数据、提示词规则、Gemini 和非 SSE 路径只读过代码，forward/proxy.rs forward、queued、receive、hold，server.rs Body::Waiting，forward/relay.rs ping |
+| 账号排队保活 | 提前回应保留原排位和请求任务，客户端断开时随响应体释放。等上游头、等内容及重试期间沿用同一条保活路径。启用正文规则的生成请求等候期间暂不提前回应，带元数据且可提前回应的请求先校验外层正文 | 本 PR 只读过代码 | #190、#208，forward/proxy.rs run、choose，server.rs Body::Waiting |
 | 连上游 | 按代理和访问权限分池，按目标去重预热；HTTP/1 每主机空闲位从 16 增至 64，覆盖 50 并发，跟随 AxonHub 在 90 秒回收。按物理连接识别复用，结束后限量读尾部，减少新建 TCP 和临时端口耗尽 | 部分实测 | #157，lib.rs warm、forward/upstream.rs pooled、pick、reused。5503 次请求的业务 TCP 从 129 条降至 50 条；第 7 节两版日志中上游 10048 从 433 次降至 0 次，未单独验证各措施的贡献。对照 AxonHub llm/httpclient/client.go:76 |
-| 重试和冷却 | 默认试完候选，可设尝试次数。按规则读取 Retry-After 并冷却出错目标，健康候选可立即接手，避免统一等待。结果未知时的重放见第 5 节，上游排队保活见第 4 节 | 只读过代码 | #156、#157，forward/proxy.rs run、hold、routing/rules.rs retry_after。对照 sub2api backend/internal/service/gateway_forward.go:87 的指数退避 |
+| 重试和冷却 | 暂态失败后原候选默认再发 2 次，默认等 1000 毫秒，设为 0 时通常等 1 毫秒。确认未发出时，恢复轮选及超出单渠道次数的原候选重试每轮至少等 1000 毫秒，恢复最多 60 秒。R18 沿用 R10 的地址冷却，当前请求的后续轮次跳过该地址。首内容绝对期限、开始发送次数、取消和关机仍可终止重试 | 本 PR 只读过代码 | #208，forward/proxy.rs run、fail，routing/route.rs Tried、Route::pick。单渠道默认值和固定延迟取自 AxonHub |
 | 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |
 | 日志和费用落盘 | 队列限 4096 条、32 MiB，SQLite 写线程每批最多 256 条，正常写完非满批后等 10 ms。为避免转发等待磁盘，超字节预算先去正文再去头，明细放不下就折入小时汇总。与 sub2api 默认满队列后同步执行不同 | 只读过代码 | #46，store/mod.rs Queue::push、fold、store/writer.rs run、flush、leave。退出时仍未写入的明细和汇总可能丢失，未保存条数不能还原内容。对照 sub2api backend/internal/service/usage_record_worker_pool.go:178 |
 | 请求费用分类与小时读回 | 插件按尝试计价，写线程按请求分类，在同一事务记录金额和小时计数。用请求编号中的时间确定小时，重算沿用实际计价时间。折叠明细时按计价插件快照和计费方式汇总，成功搜索按次数归入小时。补算按请求覆盖。过期明细从可跳转计数中扣除，仍可用欠账输入补齐小时金额和分类。缺少原费用依据的旧欠账保留并报错 | 已静态审阅，待实测 | #188、#194、#204，`src/store/cost.rs`、`src/store/owed.rs`、`src/store/writer.rs`、`src/store/query.rs` |
