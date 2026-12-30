@@ -241,6 +241,7 @@ pub(crate) async fn forward(
     let early_at = deadline(start, Duration::from_secs(config.stream_header_after.into())).filter(|_| sse);
     let progress_by =
         deadline(start, Duration::from_secs(config.stream_progress_timeout.into())).filter(|_| req.stream);
+    let unknown = req.stream || !config.replay_unknown;
     let early = early_at.map(|_| Arc::new(AtomicBool::new(false)));
     log.early.clone_from(&early);
     let flow = Flow {
@@ -262,7 +263,7 @@ pub(crate) async fn forward(
         progress_by,
         retried_unsent: false,
         first: None,
-        unknown: !snapshot.config.replay_unknown,
+        unknown,
         reconnected: false,
         renewed: false,
         version: 0,
@@ -475,7 +476,7 @@ enum Unsendable {
 enum Sent {
     /// 还没发，走 HTTP。
     Http(Request<SendBody>),
-    Answered(Response<Incoming>),
+    Answered { response: Response<Incoming>, handshake_refused: bool },
     Socket(Box<Parts>, Box<ws::Live>),
 }
 
@@ -786,25 +787,28 @@ impl Flow {
                         self.log.end(outcome::ERROR, 1);
                         return Step::NoContinuation;
                     }
-                    Ok(Sent::Http(request)) => self.response(&client, request).await.map(Sent::Answered),
+                    Ok(Sent::Http(request)) => self
+                        .response(&client, request)
+                        .await
+                        .map(|response| Sent::Answered { response, handshake_refused: false }),
                     other => other,
                 };
                 self.clock.resume();
                 sent
             }
         };
-        let (head, source) = match sent {
-            Ok(Sent::Socket(head, live)) => (*head, Source::Socket(live)),
-            Ok(Sent::Answered(response)) => {
+        let (head, source, handshake_refused) = match sent {
+            Ok(Sent::Socket(head, live)) => (*head, Source::Socket(live), false),
+            Ok(Sent::Answered { response, handshake_refused }) => {
                 let (head, body) = response.into_parts();
-                (head, Source::Http(body))
+                (head, Source::Http(body), handshake_refused)
             }
             Ok(Sent::Http(_)) => unreachable!("sent above"),
             Err((lost, message)) => {
                 return self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await;
             }
         };
-        self.receive(head, source, pipe).await
+        self.receive(head, source, pipe, handshake_refused).await
     }
 
     /// 握手失败或能确认未执行时才退回 HTTP。时间和空间 O(请求体 + 首条消息)。
@@ -878,7 +882,7 @@ impl Flow {
                     match handshake {
                         Ok((headers, io)) => (headers, pool.opened(io)),
                         Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status()) => {
-                            return Ok(Sent::Answered(*response));
+                            return Ok(Sent::Answered { response: *response, handshake_refused: true });
                         }
                         Err(unopened) => {
                             self.leave_socket(&pool, account, url, unopened.reason(), unopened.detail());
@@ -1024,7 +1028,7 @@ impl Flow {
         }
     }
 
-    async fn receive(&mut self, mut head: Parts, mut source: Source, pipe: Pipe) -> Step {
+    async fn receive(&mut self, mut head: Parts, mut source: Source, pipe: Pipe, handshake_refused: bool) -> Step {
         let status = head.status.as_u16();
         let this = self.log.this();
         this.status = status;
@@ -1059,7 +1063,8 @@ impl Flow {
             self.log.keep((vec![answer.error.clone()], false));
             let (headers, body) = (answer.head.headers.clone(), answer.error.clone());
             let op = self.log.record().req.operation;
-            let seen = Seen { status, headers: &headers, body: &body, op, ..self.seen() };
+            let lost = handshake_refused.then_some(Lost::HandshakeRefused);
+            let seen = Seen { status, headers: &headers, body: &body, op, lost, ..self.seen() };
             if answer.head.status.is_redirection() {
                 let this = self.log.this();
                 let message = match origin(&this.res_headers) {
@@ -1420,22 +1425,24 @@ impl Flow {
     /// 这次尝试没有成。定下编号、冷却和下一步。
     async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, mut message: Said) -> Step {
         let mut decision = classify(&seen);
+        let streaming = self.streaming();
         let stream_lost = matches!(seen.lost, Some(Lost::FirstEvent | Lost::Preamble | Lost::UnsentTimeout));
-        let undecodable_stream = seen.lost == Some(Lost::Undecodable) && self.streaming();
+        let undecodable_stream = streaming && seen.lost == Some(Lost::Undecodable);
         if stream_lost || undecodable_stream || decision.next == Next::UnknownOnce && self.unknown {
             self.empty = None;
             self.error = None;
         }
-        if seen.lost == Some(Lost::UnsentTimeout) {
-            if self.retried_unsent || self.progress_expired() {
+        let stream_status = streaming && matches!(seen.status, 408 | 500..=504);
+        if seen.lost == Some(Lost::UnsentTimeout) || stream_status && seen.lost == Some(Lost::HandshakeRefused) {
+            decision.next = if self.retried_unsent || self.progress_expired() { Next::Stop } else { Next::Candidate };
+            self.retried_unsent = true;
+        } else if streaming {
+            let this = self.log.this();
+            if stream_status
+                || (200..300).contains(&this.status) && matches!(this.transport, Transport::Sse) && answer.is_some()
+            {
                 decision.next = Next::Stop;
             }
-            self.retried_unsent = true;
-        } else if self.streaming()
-            && (matches!(seen.status, 408 | 500..=504)
-                || (200..300).contains(&self.log.this().status) && answer.as_ref().is_some_and(|a| a.sse))
-        {
-            decision.next = Next::Stop;
         }
         if seen.remote && decision.next == Next::UnknownOnce {
             // 换账号就丢了缓存，所以在原来的账号上重发。

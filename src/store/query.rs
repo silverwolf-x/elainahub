@@ -764,6 +764,7 @@ impl Store {
                 self.write(move |tx| {
                     tx.run("DELETE FROM headers", &[])?;
                     if all {
+                        tx.run("DELETE FROM attempt_timing", &[])?;
                         tx.run("DELETE FROM attempt", &[])?;
                         tx.run("DELETE FROM request_info", &[])?;
                         tx.run("DELETE FROM request", &[])?;

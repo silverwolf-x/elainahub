@@ -674,12 +674,12 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
         return Ok(());
     }
     let mut upsert = tx.cached(
-        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+        "INSERT INTO usage_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,0,?19)
          ON CONFLICT DO UPDATE SET n = n + ?8, n_err = n_err + ?9, n_unpriced = n_unpriced + ?10,
          in_uncached = in_uncached + ?11, in_cache_read = in_cache_read + ?12, in_cache_write = in_cache_write + ?13,
          in_cache_write_1h = in_cache_write_1h + ?14, out_tokens = out_tokens + ?15,
          out_reasoning = out_reasoning + ?16, ttft_sum_ms = ttft_sum_ms + ?17, ttft_n = ttft_n + ?18,
-         cost_nano = cost_nano + ?21",
+         cost_nano = cost_nano + ?19",
     )?;
     let mut timing = tx.cached(
         "INSERT INTO usage_timing_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -706,8 +706,6 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
             f,
             int(h.ttft_sum),
             int(h.ttft_n),
-            Value::Int(0),
-            Value::Int(0),
             Value::Int(h.cost),
         ])?;
         if h.gen_ms != 0 {

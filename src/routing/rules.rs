@@ -36,6 +36,8 @@ pub enum Lost {
     Preamble,
     /// 超时，已确认本次请求没有写出。
     UnsentTimeout,
+    /// WebSocket 握手被拒，尚未发送推理消息。
+    HandshakeRefused,
     /// 其余“已发出但没有可用结果”。
     Timeout,
     /// 2xx，但正文读不懂。
