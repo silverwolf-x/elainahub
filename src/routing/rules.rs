@@ -34,6 +34,8 @@ pub enum Lost {
     FirstEvent,
     /// 只收到前导就断了。
     Preamble,
+    /// 超时，已确认本次请求没有写出。
+    UnsentTimeout,
     /// 其余“已发出但没有可用结果”。
     Timeout,
     /// 2xx，但正文读不懂。
@@ -101,8 +103,9 @@ pub static RULES: &[Rule] = rules! {
     15 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
     10 Endpoint     Endpoint    cool(10, 300, 3), |f| f.lost(Lost::Connect);
     11 None         SameOnce    None, |f| f.lost(Lost::Reused);
-    12 Route        UnknownOnce cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
-    13 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Preamble);
+    17 Endpoint     Endpoint    cool(10, 300, 3), |f| f.lost(Lost::UnsentTimeout);
+    12 Route        Stop        cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
+    13 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Preamble);
     16 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Timeout);
     60 None         Stop        None, |f| f.lost(Lost::Undecodable);
     61 None         Candidate   None, |f| f.lost(Lost::Empty);

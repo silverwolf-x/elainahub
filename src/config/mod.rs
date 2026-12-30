@@ -269,8 +269,12 @@ pub struct Config {
     pub max_tries: u32,
     /// 渠道没写时的流中断超时（秒）。
     pub stream_timeout: u32,
-    /// 渠道没写时的首字超时（秒）。
+    /// 渠道没写时等上游响应头的超时（秒）。
     pub first_timeout: u32,
+    pub stream_header_after: u32,
+    pub stream_keepalive: u32,
+    pub stream_preamble_idle: u32,
+    pub stream_progress_timeout: u32,
     /// 渠道没写时用的账号挑法和粘性。
     pub strategy: Strategy,
     pub sticky: bool,
@@ -308,6 +312,10 @@ impl Default for Config {
             max_tries: 0,
             stream_timeout: 180,
             first_timeout: 600,
+            stream_header_after: 60,
+            stream_keepalive: 30,
+            stream_preamble_idle: 300,
+            stream_progress_timeout: 600,
             strategy: Strategy::default(),
             sticky: true,
             close_to_tray: false,

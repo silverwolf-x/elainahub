@@ -404,6 +404,7 @@ pub enum Gate {
     Commit,
     /// 内容之前就出错了。
     Failed,
+    Overflow,
     /// 没有内容就正常结束了。
     Empty,
 }
@@ -575,7 +576,7 @@ impl Tap {
         } else if w.ended {
             Gate::Empty
         } else if w.events >= HOLD_EVENTS || w.bytes >= HOLD_BYTES {
-            Gate::Commit
+            Gate::Overflow
         } else {
             Gate::Hold
         }

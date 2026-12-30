@@ -1,6 +1,7 @@
 //! 转发。
 
 pub(crate) mod compact;
+mod encoding;
 pub(crate) mod outgoing;
 pub mod proxy;
 pub(crate) mod relay;

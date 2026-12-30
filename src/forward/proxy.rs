@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,11 +18,12 @@ use hyper_util::client::legacy::connect::capture_connection;
 use hyper::http::response::Parts;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use memchr::memmem;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::accounts::client_login::Login;
 use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
+use crate::forward::encoding::Decoded;
 use crate::forward::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
     wire_headers,
@@ -55,9 +57,6 @@ async fn before<T>(end: Option<Instant>, work: impl Future<Output = T>) -> Resul
     }
 }
 
-/// DeepSeek 忙时先回 200，之后只发 `: keep-alive` 排队。首条完整注释后满这么久就提交，
-/// 客户端先拿到回复头和保活。取 60 秒：在此之前上游失败仍由网关换账号，又远小于客户端 300 秒的空闲超时。
-const QUEUE_COMMIT: Duration = Duration::from_secs(60);
 /// 非流式正文收到这么多还没完，就不再等，直接提交。
 const MAX_WHOLE: usize = 32 * 1024 * 1024;
 /// 上游错误正文读这么多就够判定了，剩下的边收边交给客户端。
@@ -81,6 +80,7 @@ impl Engine {
 /// 一次推理请求。已经过鉴权，凭据已经拿走。
 pub(crate) struct Call<'a> {
     pub(crate) id: u64,
+    pub(crate) start: Instant,
     pub(crate) client: &'a crate::Client,
     pub(crate) protocol: Protocol,
     pub(crate) agent: u8,
@@ -133,11 +133,11 @@ pub(crate) async fn forward(
     call: Call<'_>,
     body: Incoming,
 ) -> Response<Body> {
-    let start = Instant::now();
+    let start = call.start;
     let mut clock = Clock { mark: start, spent: Duration::ZERO };
     let app = &engine.app;
     let plugins = &snapshot.plugins;
-    let Call { id, client, protocol, agent, method, path, query, headers, credentials, login } = call;
+    let Call { id, client, protocol, agent, method, path, query, headers, credentials, login, .. } = call;
 
     let in_path = (protocol == Protocol::Gemini)
         .then(|| "/models/".len()..path.rfind(':').unwrap_or(path.len()))
@@ -221,7 +221,7 @@ pub(crate) async fn forward(
         None if subpath || method != Method::POST => snapshot.routes.any(protocol),
         None => return reject(log, StatusCode::BAD_REQUEST, Said::new("error.model_field")),
     };
-    let Some(route) = route else {
+    if route.is_none() {
         let message = if snapshot.routes.is_off(&req.model) {
             Said::new("error.model_off").with("model", req.model.as_str())
         } else if only_off(&snapshot, &req.model) {
@@ -232,19 +232,21 @@ pub(crate) async fn forward(
             Said::new(key).with("model", req.model.as_str()).with("reasons", reasons)
         };
         return reject(log, StatusCode::NOT_FOUND, message);
-    };
-    let generates = generates(&req.path);
-    let mut queue = Queue::default();
-    if req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
-        && !req.headers.contains_key(hyper::header::UPGRADE)
-        && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"))
-    {
-        queue.commit_after = Some(QUEUE_COMMIT);
     }
+    let generates = generates(&req.path);
+    let sse = req.stream && req.facts.compact.is_none() && req.operation != operation::COMPACT
+        && !req.headers.contains_key(hyper::header::UPGRADE)
+        && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"));
+    let config = &snapshot.config;
+    let early_at = deadline(start, Duration::from_secs(config.stream_header_after.into())).filter(|_| sse);
+    let progress_by =
+        deadline(start, Duration::from_secs(config.stream_progress_timeout.into())).filter(|_| req.stream);
+    let early = early_at.map(|_| Arc::new(AtomicBool::new(false)));
+    log.early.clone_from(&early);
     let flow = Flow {
         engine: engine.clone(),
         snapshot: snapshot.clone(),
-        queue,
+        queue: Queue::default(),
         upload,
         protocol,
         method,
@@ -257,6 +259,8 @@ pub(crate) async fn forward(
         tried: Tried::default(),
         sent: 0,
         sent_at: start,
+        progress_by,
+        retried_unsent: false,
         first: None,
         unknown: !snapshot.config.replay_unknown,
         reconnected: false,
@@ -275,7 +279,28 @@ pub(crate) async fn forward(
         error: None,
         lost: None,
     };
-    flow.run(route).await
+    let snapshot = snapshot.clone();
+    let mut task = Box::pin(async move {
+        let mut flow = flow;
+        let route = if flow.found.is_some() {
+            snapshot.routes.find(protocol, &flow.log.record().req.model)
+        } else {
+            snapshot.routes.any(protocol)
+        };
+        flow.run(route.expect("the same request and route snapshot")).await
+    });
+    let (Some(at), Some(early)) = (early_at, early) else { return task.await };
+    tokio::select! {
+        biased;
+        reply = &mut task => reply,
+        _ = sleep_until(at) => {
+            early.store(true, Relaxed);
+            let interval = Duration::from_secs(config.stream_keepalive.into());
+            let mut response = Response::new(Body::waiting(relay::ping(protocol, agent, false), interval, task));
+            *response.headers_mut() = relay::early_headers();
+            response
+        }
+    }
 }
 
 /// 记下正文说明了什么。
@@ -367,7 +392,7 @@ fn refused(
     let say = say.into();
     let message = say.text(&log.language());
     let mut message = log.masked(message);
-    let early = log.early;
+    let early = log.early();
     let record = log.record();
     if let Some(marker) = marker.filter(|_| record.req.protocol == Protocol::Messages) {
         message = format!("capability_rejected: {marker} {message}");
@@ -387,7 +412,7 @@ fn refused(
 /// OpenAI 的写法：客户端认这个 `code`，收到后去掉 `previous_response_id` 重发全部内容。
 fn no_continuation(log: Log) -> Response<Body> {
     let say = Said::new("attempt.no_continuation");
-    if log.early { return reject(log, StatusCode::BAD_REQUEST, say) }
+    if log.early() { return reject(log, StatusCode::BAD_REQUEST, say) }
     let message = say.text(&log.language());
     let mut response = reject(log, StatusCode::BAD_REQUEST, say);
     let error = serde_json::json!({"message": message, "type": "invalid_request_error",
@@ -486,6 +511,8 @@ struct Flow {
     tried: Tried,
     sent: u32,
     sent_at: Instant,
+    progress_by: Option<Instant>,
+    retried_unsent: bool,
     first: Option<u32>,
     /// “结果未知”的那一次重放已经用掉，或者用户关掉了它。
     unknown: bool,
@@ -516,45 +543,24 @@ struct Flow {
 }
 
 impl Flow {
-    /// 到提交点才装箱。原票据和剩余等待时间随 Flow 进入响应体，客户端取消即一起释放。
-    fn queued(mut self) -> Response<Body> {
-        self.log.early = true;
-        self.empty = self.empty.filter(|answer| answer.sse);
-        let record = self.log.record();
-        record.status = 200;
-        let ping = relay::ping(self.protocol, record.req.agent, false);
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-        headers.insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        record.res_headers.clone_from(&headers);
-        let task = async move {
-            let snapshot = self.snapshot.clone();
-            let route = if self.found.is_some() {
-                snapshot.routes.find(self.protocol, &self.log.record().req.model)
-            } else {
-                snapshot.routes.any(self.protocol)
-            };
-            let route = route.expect("same request and immutable route snapshot");
-            self.run(route).await.into_body()
-        };
-        let mut response = Response::new(Body::waiting(ping, task));
-        *response.headers_mut() = headers;
-        response
-    }
-
     async fn run(mut self, route: &Route) -> Response<Body> {
         let mut same: Option<(Pick, &'static str)> = None;
         let mut until = 0;
         while self.snapshot.config.max_tries == 0 || self.sent < self.snapshot.config.max_tries {
+            if self.progress_expired() {
+                return reject(self.log, StatusCode::GATEWAY_TIMEOUT, Said::rule(12));
+            }
             let (pick, why) = match same.take() {
                 Some(again) => again,
                 None => match self.choose(route).await {
-                    None => return self.queued(),
-                    Some(Ok(pick)) => {
+                    Ok(pick) => {
                         let why = pick.why;
                         (pick, why)
                     }
-                    Some(Err(earliest)) => {
+                    Err(earliest) => {
+                        if self.progress_expired() {
+                            return reject(self.log, StatusCode::GATEWAY_TIMEOUT, Said::rule(12));
+                        }
                         if self.engine.stopped.has_changed().unwrap_or(true) {
                             return shutting_down(self.log);
                         }
@@ -563,7 +569,7 @@ impl Flow {
                     }
                 },
             };
-            let step = if self.log.early {
+            let step = if self.log.early.is_some() {
                 let mut stopped = self.engine.stopped.clone();
                 tokio::select! {
                     biased;
@@ -594,20 +600,31 @@ impl Flow {
         self.log.record().req.stream
     }
 
+    fn progress_expired(&self) -> bool {
+        self.progress_by.is_some_and(|at| Instant::now() >= at)
+    }
+
+    fn first_deadline(&self) -> Option<Instant> {
+        deadline(self.sent_at, self.log.first_timeout()).into_iter().chain(self.progress_by).min()
+    }
+
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
-    async fn choose(&mut self, route: &Route) -> Option<Result<Pick, i64>> {
+    async fn choose(&mut self, route: &Route) -> Result<Pick, i64> {
         self.clock.pause();
         let RequestRecord { req, skipped, .. } = self.log.record();
         let mut stop = self.engine.stopped.clone();
         let picking = route.pick(req, &self.tried, &self.snapshot.plugins, skipped, self.left, &mut self.queue);
         let picked = tokio::select! {
             biased;
-            _ = stop.changed() => Some(Err(0)),
-            result = crate::forward::upload::wait(&mut self.left, picking) => result.unwrap_or(Some(Err(0))),
+            _ = stop.changed() => Err(0),
+            result = before(self.progress_by, crate::forward::upload::wait(&mut self.left, picking)) => {
+                match result {
+                    Ok(Some(pick)) => pick,
+                    Ok(None) | Err(_) => Err(0),
+                }
+            },
         };
-        if picked.is_some() {
-            self.queue.finish();
-        }
+        self.queue.finish();
         self.clock.resume();
         picked
     }
@@ -703,16 +720,24 @@ impl Flow {
         }
 
         let app = &self.engine.app;
-        match app.pool.auth(&account).await {
-            Ok(auth) => {
+        match before(self.progress_by, app.pool.auth(&account)).await {
+            Ok(Ok(auth)) => {
                 self.version = auth.version;
                 auth.apply(target, &mut headers);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 // 号池自己记着这个账号为什么取不到凭据，这里只换人。
                 self.lost = Some((StatusCode::BAD_GATEWAY, e.into()));
                 return self.end(outcome::ERROR, 31).err().unwrap_or(Step::Next);
             }
+            Err(_) => {
+                self.log.end(outcome::ERROR, 12);
+                return Step::Reject(StatusCode::GATEWAY_TIMEOUT, Said::rule(12));
+            }
+        }
+        if self.progress_expired() {
+            self.log.end(outcome::ERROR, 12);
+            return Step::Reject(StatusCode::GATEWAY_TIMEOUT, Said::rule(12));
         }
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
@@ -847,7 +872,9 @@ impl Flow {
                     for name in [CONTENT_LENGTH, CONTENT_TYPE, CONTENT_ENCODING, ACCEPT] {
                         hand.headers_mut().remove(name);
                     }
-                    match ws::open(client, hand).await {
+                    let handshake = before(self.first_deadline(), ws::open(client, hand)).await
+                        .map_err(|_| (Lost::UnsentTimeout, Said::rule(12)))?;
+                    match handshake {
                         Ok((headers, io)) => (headers, pool.opened(io)),
                         Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status()) => {
                             return Ok(Sent::Answered(*response));
@@ -867,7 +894,7 @@ impl Flow {
             };
             let delta = message.delta;
             let mut live = ws::Live::new(pool.clone(), key, conn, message).map_err(failed)?;
-            let end = deadline(self.sent_at, self.log.first_timeout());
+            let end = self.first_deadline();
             match before(end, live.send(reused)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
                 Ok(true) => {}
                 // 旧连接已经坏了，什么都没写，换新连接发一次。
@@ -879,7 +906,7 @@ impl Flow {
                 // 写到一半或超时：上游可能已经收到，不换账号重发。
                 Err(e) => {
                     self.unknown = true;
-                    return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", e.to_string())));
+                    return Err((Lost::FirstEvent, Said::new("attempt.stream_broken").with("detail", e.to_string())));
                 }
             }
             let this = self.log.this();
@@ -891,7 +918,7 @@ impl Flow {
                 Err(_) => return Err((Lost::FirstEvent, Said::rule(12))),
                 Ok(Err(e)) => {
                     let detail = self.log.masked(e.to_string());
-                    return Err((Lost::Timeout, Said::new("attempt.stream_broken").with("detail", detail)));
+                    return Err((Lost::Preamble, Said::new("attempt.stream_broken").with("detail", detail)));
                 }
                 // 上游明说没做，同一账号改走 HTTP。原因在落盘时遮凭据。
                 Ok(Ok(Some(why))) => {
@@ -958,11 +985,12 @@ impl Flow {
         mut request: Request<SendBody>,
     ) -> Result<Response<Incoming>, (Lost, Said)> {
         let sent = self.sent_at;
+        let streaming = self.streaming() || self.collect || self.rewritten;
         let capture = capture_connection(&mut request);
-        match before(deadline(sent, self.log.first_timeout()), client.request(request)).await {
+        match before(self.first_deadline(), client.request(request)).await {
             Ok(Ok(response)) => Ok(response),
             Err(_) => {
-                let lost = if self.streaming() { Lost::FirstEvent } else { Lost::Timeout };
+                let lost = if streaming { Lost::FirstEvent } else { Lost::Timeout };
                 Err((lost, Said::new("attempt.no_reply").with("seconds", sent.elapsed().as_secs())))
             }
             Ok(Err(e)) => {
@@ -972,6 +1000,7 @@ impl Flow {
                     match unwritten(&capture) {
                         Some(true) if !self.reconnected => Lost::Reused,
                         Some(_) => Lost::Connect,
+                        None if streaming => Lost::FirstEvent,
                         None => Lost::Timeout,
                     }
                 };
@@ -980,7 +1009,7 @@ impl Flow {
         }
     }
 
-    async fn receive(&mut self, mut head: Parts, source: Source, pipe: Pipe) -> Step {
+    async fn receive(&mut self, mut head: Parts, mut source: Source, pipe: Pipe) -> Step {
         let status = head.status.as_u16();
         let this = self.log.this();
         this.status = status;
@@ -993,6 +1022,18 @@ impl Flow {
         }
         // 客户端会带着网关密钥和对话内容去跳转的地址，所以只留在日志里。
         head.headers.remove(LOCATION);
+        if head.status.is_success()
+            && (self.streaming() || matches!(pipe, Pipe::Convert(_)) || self.rewritten || self.collect)
+            && let Some(coding) = head.headers.get(CONTENT_ENCODING).filter(|v| *v != "identity")
+            && let Source::Http(body) = source
+        {
+            let Some(decoded) = Decoded::new(coding.as_bytes(), body) else {
+                return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::new("attempt.reply_compressed")).await;
+            };
+            source = Source::Decoded(Box::new(decoded));
+            head.headers.remove(CONTENT_ENCODING);
+            head.headers.remove(CONTENT_LENGTH);
+        }
         let mut answer = Box::new(Answer::new(head, source, pipe));
         if !answer.head.status.is_success() {
             self.clock.pause();
@@ -1026,11 +1067,11 @@ impl Flow {
                 }
                 self.refuse(message)
             }
-            Held::Commit | Held::Good | Held::Empty if self.log.early && !answer.sse => {
+            Held::Commit | Held::Good | Held::Empty if self.log.early() && !answer.sse => {
                 self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, Said::rule(60)).await
             }
             Held::Commit => {
-                if !answer.queued && answer.tap.as_ref().and_then(Tap::failed).is_none() {
+                if answer.tap.as_ref().and_then(Tap::failed).is_none() {
                     self.log.succeed(&answer.head.headers);
                 }
                 self.log.this().partial = answer.tap.is_none();
@@ -1066,7 +1107,7 @@ impl Flow {
                     self.lost = Some((StatusCode::BAD_GATEWAY, message));
                     return Step::Stop;
                 }
-                if self.snapshot.config.retry_empty {
+                if self.snapshot.config.retry_empty && !self.streaming() {
                     self.log.this().rule = classify(&Seen { lost: Some(Lost::Empty), ..self.seen() }).rule;
                     self.empty = Some(answer);
                     return Step::Next;
@@ -1106,10 +1147,10 @@ impl Flow {
     /// 扣住响应，直到能判定提交还是换人。
     async fn hold(&mut self, answer: &mut Answer) -> Held {
         let header = |name: HeaderName| answer.head.headers.get(name).map(HeaderValue::as_bytes);
-        if header(CONTENT_ENCODING).is_some_and(|v| v != b"identity") {
+        if header(CONTENT_ENCODING).is_some_and(|v| !v.eq_ignore_ascii_case(b"identity")) {
             // 压缩过的读不懂，用量也就记不到。
             return match answer.pipe {
-                Pipe::Direct if !self.log.early && !self.rewritten && !self.collect => Held::Commit,
+                Pipe::Direct if !self.log.early() && !self.rewritten && !self.collect => Held::Commit,
                 _ => Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed")),
             };
         }
@@ -1122,31 +1163,32 @@ impl Flow {
             self.collect = true;
         }
         let mut heard = None;
+        let mut last_byte = Instant::now();
         let mut total = 0;
-        let mut waiting = None;
-        let may_queue = !self.collect && !self.rewritten && self.log.compacts().is_none() && self.streaming();
+        let streaming = self.streaming();
+        let preamble_idle = Duration::from_secs(self.snapshot.config.stream_preamble_idle.into());
         loop {
             let sse = answer.sse;
-            let commit = waiting.map(|since: Instant| since + QUEUE_COMMIT);
-            let patience = match heard {
-                None => deadline(self.sent_at, self.log.first_timeout()),
-                Some(last) => deadline(last, self.log.stream_timeout()),
+            let has_content = answer.tap.as_ref().is_some_and(Tap::content);
+            let preamble = streaming && !has_content;
+            let end = if preamble {
+                deadline(last_byte, preamble_idle).into_iter().chain(self.progress_by).min()
+            } else {
+                match heard {
+                    None => deadline(self.sent_at, self.log.first_timeout()),
+                    Some(last) => deadline(last, self.log.stream_timeout()),
+                }
             };
             let Some(source) = &mut answer.source else { return self.judge(answer) };
-            let end = patience.into_iter().chain(commit).min();
-            if commit.is_some_and(|at| Instant::now() >= at) {
-                answer.queued = true;
-                return Held::Commit;
+            if preamble && end.is_some_and(|at| Instant::now() >= at) {
+                return Held::Lost(Lost::FirstEvent, Said::rule(12));
             }
             let frame = match before(end, source.frame()).await {
                 Ok(frame) => frame,
-                Err(_) if end == commit => {
-                    answer.queued = true;
-                    return Held::Commit;
-                }
-                Err(_) if sse && heard.is_none() => {
+                Err(_) if preamble || sse && heard.is_none() => {
                     return Held::Lost(Lost::FirstEvent, Said::rule(12));
                 }
+                Err(_) if sse || streaming => return Held::Lost(Lost::Preamble, Said::new("attempt.reply_stalled")),
                 Err(_) => return Held::Lost(Lost::Timeout, Said::new("attempt.reply_stalled")),
             };
             let mut chunk = match frame {
@@ -1155,7 +1197,7 @@ impl Flow {
                     Err(_) => continue,
                 },
                 Some(Err(e)) => {
-                    let lost = if sse && heard.is_some() { Lost::Preamble } else { Lost::Timeout };
+                    let lost = if sse || streaming { Lost::Preamble } else { Lost::Timeout };
                     // 关闭帧的原因是上游给的，可能带凭据。
                     let detail = self.log.masked(e.to_string());
                     return Held::Lost(lost, Said::new("attempt.stream_broken").with("detail", detail));
@@ -1174,7 +1216,7 @@ impl Flow {
                     if tap.is_some_and(Tap::finished) {
                         return Held::Empty;
                     }
-                    let lost = if heard.is_some() { Lost::Preamble } else { Lost::Timeout };
+                    let lost = Lost::Preamble;
                     // 回显可能带凭据。
                     let detail = self.log.masked(String::from_utf8_lossy(&answer.heard()).into_owned());
                     let said = Said::new("attempt.reply_closed").with("status", self.log.this().status);
@@ -1186,6 +1228,9 @@ impl Flow {
                 }
             };
             if chunk.is_empty() {
+                if matches!(answer.source, Some(Source::Decoded(_))) {
+                    last_byte = Instant::now();
+                }
                 continue;
             }
             if heard.is_none() && !sse && (self.rewritten || self.collect || self.streaming()) {
@@ -1200,16 +1245,13 @@ impl Flow {
                     return Held::Commit;
                 }
             }
-            heard = Some(Instant::now());
-            if may_queue && answer.sse && answer.preamble {
-                let comment = answer.strip_comments(&mut chunk);
+            last_byte = Instant::now();
+            heard = Some(last_byte);
+            if streaming && answer.sse && answer.preamble {
+                answer.strip_comments(&mut chunk);
                 if chunk.is_empty() {
-                    if !self.log.early && comment && waiting.is_none() {
-                        waiting = heard;
-                    }
                     continue;
                 }
-                waiting = None;
             }
             total += chunk.len();
             if answer.sse {
@@ -1240,6 +1282,10 @@ impl Flow {
         {
             return Some(Held::Refused(message));
         }
+        let gate = tap.gate();
+        if gate == Gate::Overflow {
+            return Some(Held::Lost(Lost::Preamble, Said::new("attempt.stream_preamble_limit")));
+        }
         if self.log.compacts() == Some(CompactKind::Remote) {
             // 收完才知道压没压成，中途不提交。
             return match tap.failed() {
@@ -1257,8 +1303,9 @@ impl Flow {
                 None => tap.ended().then_some(Held::Good),
             };
         }
-        match tap.gate() {
+        match gate {
             Gate::Hold => None,
+            Gate::Overflow => unreachable!("handled before collection"),
             Gate::Commit => Some(Held::Commit),
             Gate::Empty => Some(Held::Empty),
             Gate::Failed => Some(Held::Failed(tap.failed().cloned().unwrap_or_default())),
@@ -1358,9 +1405,18 @@ impl Flow {
     /// 这次尝试没有成。定下编号、冷却和下一步。
     async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, mut message: Said) -> Step {
         let mut decision = classify(&seen);
-        if decision.next == Next::UnknownOnce && self.unknown {
+        let stream_lost = matches!(seen.lost, Some(Lost::FirstEvent | Lost::Preamble | Lost::UnsentTimeout));
+        if stream_lost || decision.next == Next::UnknownOnce && self.unknown {
             self.empty = None;
             self.error = None;
+        }
+        if seen.lost == Some(Lost::UnsentTimeout) {
+            if self.retried_unsent || self.progress_expired() {
+                decision.next = Next::Stop;
+            }
+            self.retried_unsent = true;
+        } else if self.streaming() && self.log.this().status / 100 == 2 && answer.as_ref().is_some_and(|a| a.sse) {
+            decision.next = Next::Stop;
         }
         if seen.remote && decision.next == Next::UnknownOnce {
             // 换账号就丢了缓存，所以在原来的账号上重发。
@@ -1414,7 +1470,7 @@ impl Flow {
             None => {
                 let status = match seen.lost {
                     Some(Lost::Convert) => StatusCode::BAD_REQUEST,
-                    Some(Lost::FirstEvent | Lost::Timeout) => StatusCode::GATEWAY_TIMEOUT,
+                    Some(Lost::FirstEvent | Lost::Timeout | Lost::UnsentTimeout) => StatusCode::GATEWAY_TIMEOUT,
                     _ => StatusCode::BAD_GATEWAY,
                 };
                 self.lost = Some((status, message));
@@ -1637,7 +1693,7 @@ impl Flow {
     /// 把一个响应交给客户端。之后不再换上游。
     fn deliver(mut self, mut answer: Answer, outcome: u8) -> Response<Body> {
         let failed = outcome == outcome::ERROR;
-        if self.log.early && failed {
+        if self.log.early() && failed {
             let status = answer.head.status;
             let reason = told(&answer.error, Said::new("attempt.status").with("status", status.as_u16()));
             self.log.record().error_body = answer.error;
@@ -1695,7 +1751,7 @@ impl Flow {
             headers.remove(CONTENT_LENGTH);
         }
         self.clock.pause();
-        let early = self.log.early;
+        let early = self.log.early();
         let record = self.log.record();
         if !early {
             record.res_headers.clone_from(headers);
@@ -1710,10 +1766,8 @@ impl Flow {
             record.error_body = answer.error.clone();
         }
         let (status, headers) = (answer.head.status, std::mem::take(&mut answer.head.headers));
-        if answer.queued {
-            answer.head.headers.clone_from(&headers);
-        }
-        let mut relay = Relay::new(self.log, answer);
+        let keepalive = Duration::from_secs(self.snapshot.config.stream_keepalive.into());
+        let mut relay = Relay::new(self.log, answer, keepalive);
         if early {
             relay.stop_on(self.engine.stopped.clone());
         }

@@ -535,6 +535,7 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         server.known(&[
             "listen", "allowed_hosts", "proxy", "replay_unknown", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
             "strategy", "sticky", "max_tries", "stream_timeout", "first_timeout",
+            "stream_header_after", "stream_keepalive", "stream_preamble_idle", "stream_progress_timeout",
             "max_body_mb", "max_total_body_mb", "wait_timeout",
         ]);
         let listen = server.text("listen")?;
@@ -553,6 +554,10 @@ pub(super) fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Con
         config.max_tries = server.number("max_tries", config.max_tries, 0..=u32::MAX)?;
         config.stream_timeout = server.number("stream_timeout", config.stream_timeout, 0..=u32::MAX)?;
         config.first_timeout = server.number("first_timeout", config.first_timeout, 0..=u32::MAX)?;
+        config.stream_header_after = server.number("stream_header_after", config.stream_header_after, 0..=u32::MAX)?;
+        config.stream_keepalive = server.number("stream_keepalive", config.stream_keepalive, 0..=u32::MAX)?;
+        config.stream_preamble_idle = server.number("stream_preamble_idle", config.stream_preamble_idle, 0..=u32::MAX)?;
+        config.stream_progress_timeout = server.number("stream_progress_timeout", config.stream_progress_timeout, 0..=u32::MAX)?;
         config.strategy = server.choice("strategy", STRATEGIES)?.unwrap_or_default();
         config.sticky = server.flag("sticky")?.unwrap_or(true);
     }

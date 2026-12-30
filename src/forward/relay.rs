@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use elaina_plugin::{agent, event, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::HeaderMap;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper::header::CONTENT_LENGTH;
+use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use hyper::http::response::Parts;
 use serde_json::json;
 use tokio::runtime::Handle;
@@ -22,6 +23,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
+use crate::forward::encoding::Decoded;
 use crate::forward::proxy::generates;
 use crate::forward::tap::{Frames, Tap};
 use crate::forward::upload::Upload;
@@ -42,8 +44,6 @@ const LINGER: Duration = Duration::from_secs(2);
 const DRAIN_BYTES: usize = 64 * 1024;
 /// 全进程最多续读一池 HTTP/1 连接，满时直接关闭，不排队。
 static DRAINS: Semaphore = Semaphore::const_new(64);
-/// 转换流里客户端这么久没收到东西，就补一个保活。
-pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
 /// 一次写最多合并这么多。hyper 的写缓冲最多排 16 段。
 const BATCH: usize = 16;
 const BATCH_BYTES: usize = 64 * 1024;
@@ -75,8 +75,7 @@ pub(crate) struct Log {
     live: Option<Live>,
     /// 已经有字节交给客户端。
     committed: bool,
-    /// 已发送网关排队响应头，但上游内容仍未交付，允许换候选。
-    pub(crate) early: bool,
+    pub(crate) early: Option<Arc<AtomicBool>>,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -88,7 +87,11 @@ impl Log {
     pub(crate) fn new(app: Arc<App>, record: RequestRecord, start: Instant) -> Log {
         let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
-        Log { app, record, flight, upload: None, start, live: None, committed: false, early: false, guesses: 0 }
+        Log { app, record, flight, upload: None, start, live: None, committed: false, early: None, guesses: 0 }
+    }
+
+    pub(crate) fn early(&self) -> bool {
+        self.early.as_ref().is_some_and(|early| early.load(Relaxed))
     }
 
     pub(crate) fn record(&mut self) -> &mut RequestRecord {
@@ -287,6 +290,10 @@ impl Drop for Log {
         self.app.flights.end(self.flight.id);
         let Some(mut record) = self.record.take() else { return };
         record.duration_ms = millis(self.start);
+        if self.early() {
+            record.status = 200;
+            record.res_headers = early_headers();
+        }
         let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。
         if let Ok(runtime) = Handle::try_current() {
@@ -389,6 +396,7 @@ fn translate(
 /// 回答从哪里读。
 pub(crate) enum Source {
     Http(Incoming),
+    Decoded(Box<Decoded>),
     Socket(Box<ws::Live>),
 }
 
@@ -399,6 +407,7 @@ impl HttpBody for Source {
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         match self.get_mut() {
             Source::Http(body) => Pin::new(body).poll_frame(cx).map_err(io::Error::other),
+            Source::Decoded(body) => body.poll_frame(cx),
             Source::Socket(live) => Pin::new(&mut **live).poll_frame(cx),
         }
     }
@@ -423,7 +432,6 @@ pub(crate) struct Answer {
     tail_bytes: usize,
     /// 有一个事件只交出去了一半。
     torn: bool,
-    pub(crate) queued: bool,
     pub(crate) preamble: bool,
     in_comment: bool,
 }
@@ -442,16 +450,13 @@ impl Answer {
             tail: Vec::new(),
             tail_bytes: 0,
             torn: false,
-            queued: false,
             preamble: true,
             in_comment: false,
         }
     }
 
     /// 只吃流开头的注释和空行。首个字段即使只到了一个字节也原样留给 SSE 解析器。
-    /// 返回是否收齐了注释行。时间 O(前导字节)，额外空间 O(1)。
-    pub(crate) fn strip_comments(&mut self, chunk: &mut Bytes) -> bool {
-        let mut complete = false;
+    pub(crate) fn strip_comments(&mut self, chunk: &mut Bytes) {
         let mut at = 0;
         while at < chunk.len() {
             if !self.in_comment {
@@ -469,14 +474,12 @@ impl Answer {
             }
             let Some(end) = memchr::memchr(b'\n', &chunk[at..]) else {
                 *chunk = Bytes::new();
-                return complete;
+                return;
             };
             at += end + 1;
             self.in_comment = false;
-            complete = true;
         }
         *chunk = chunk.slice(at..);
-        complete
     }
 
     pub(crate) fn feed(&mut self, chunk: Bytes, log: &mut Log) -> Result<(), Said> {
@@ -512,7 +515,7 @@ impl Answer {
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.torn || self.tail_bytes > MAX_TAIL && !self.queued {
+        if self.torn || self.tail_bytes > MAX_TAIL {
             self.flush();
             self.torn = true;
         }
@@ -603,6 +606,13 @@ pub(crate) fn cut_event(protocol: Protocol, message: &str) -> Bytes {
     text.into()
 }
 
+pub(crate) fn early_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers
+}
+
 pub(crate) fn ping(protocol: Protocol, client: u8, opened: bool) -> Bytes {
     Bytes::from_static(match protocol {
         Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
@@ -627,6 +637,7 @@ pub(crate) struct Relay {
     linger: Option<Instant>,
     /// 上游这么久没有新字节，就当流断了。
     idle: Duration,
+    keepalive: Duration,
     timer: Option<Pin<Box<Sleep>>>,
     broken: Option<io::Error>,
     /// 客户端已经拿到过正文，Responses 的流里也就有了 `response.created`。
@@ -635,7 +646,7 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
-    pub(crate) fn new(mut log: Log, answer: Answer) -> Relay {
+    pub(crate) fn new(mut log: Log, answer: Answer, keepalive: Duration) -> Relay {
         let now = Instant::now();
         log.committed = true;
         let idle = log.stream_timeout();
@@ -649,16 +660,13 @@ impl Relay {
             spoke: now,
             linger: None,
             idle,
+            keepalive,
             timer: None,
             broken: None,
             opened: false,
             shutdown: None,
         };
         relay.watch();
-        if relay.answer.queued {
-            // 客户端干等到现在，马上给它第一个字节。
-            relay.ping();
-        }
         relay
     }
 
@@ -678,11 +686,6 @@ impl Relay {
         loop {
             if self.answer.source.is_some() && self.linger.is_some_and(|until| Instant::now() >= until) {
                 self.finish();
-            }
-            if self.answer.source.is_some() && self.answer.queued && Instant::now() >= self.spoke + KEEPALIVE {
-                self.spoke = Instant::now();
-                self.ping();
-                self.emit();
             }
             if self.emitting || self.answer.source.is_none() {
                 if let Some(chunk) = self.answer.ready.pop_front() {
@@ -732,26 +735,16 @@ impl Relay {
     }
 
     fn emit(&mut self) {
-        // 保活也走这里，那时最近的动静是网关自己，不能往回拨。排队时直通的注释不算数：Codex 只认事件，
-        // 网关要按自己的节奏发。
-        if !self.answer.queued {
-            self.spoke = self.spoke.max(self.heard);
-        }
+        self.spoke = self.spoke.max(self.heard);
         self.emitting = true;
         self.asked = 0;
     }
 
-    fn take(&mut self, mut chunk: Bytes) {
+    fn take(&mut self, chunk: Bytes) {
         self.heard = Instant::now();
         self.gathered += chunk.len();
         self.log.flight.received(chunk.len());
         self.asked = 0;
-        if self.answer.queued && self.answer.preamble {
-            self.answer.strip_comments(&mut chunk);
-            if chunk.is_empty() {
-                return;
-            }
-        }
         if let Err(reason) = self.answer.feed(chunk, &mut self.log) {
             return self.cut(reason);
         }
@@ -765,13 +758,6 @@ impl Relay {
             self.opened |= tap.created();
         }
         let over = tap.ended() || tap.failed().is_some();
-        if self.answer.queued && (tap.content() || over) {
-            self.answer.queued = false;
-            self.timer = None;
-            if tap.content() && tap.failed().is_none() {
-                self.log.succeed(&self.answer.head.headers);
-            }
-        }
         // 已经提交，插件报错也挽回不了这个请求。错误记在插件自己的账上。
         if let Some(headers) = tap.take_headers() {
             if let Err(reason) = self.log.upstream_headers(&headers, true) {
@@ -787,10 +773,9 @@ impl Relay {
     /// 上游没有新字节。返回 Ready 表示状态变了，再看一遍。
     fn wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
-            // 直通流平时不补保活，排队时例外。
-            let keeping = matches!(self.answer.pipe, Pipe::Convert(_)) || self.answer.queued;
+            let keeping = self.answer.sse && !self.keepalive.is_zero() && matches!(self.answer.pipe, Pipe::Convert(_));
             let silent = self.linger.or_else(|| (!self.idle.is_zero()).then(|| self.heard + self.idle));
-            let ping = keeping.then(|| self.spoke + KEEPALIVE);
+            let ping = keeping.then(|| self.spoke + self.keepalive);
             let Some(next) = silent.into_iter().chain(ping).min() else { return Poll::Pending };
             let timer = self.timer.get_or_insert_with(|| Box::pin(sleep_until(next)));
             if timer.as_mut().poll(cx).is_pending() {
