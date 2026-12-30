@@ -2,7 +2,7 @@ import { effect, signal, untracked, View } from "nsh";
 import { t } from "nsh/i18n";
 import { call, type Plugin, type PluginAction, type PluginList, type PluginTable, type Said, say, why, type Words } from "../../api";
 import * as T from "../../text";
-import { Button, Card, CopyButton, Label, Section } from "../../ui";
+import { Button, Card, CopyButton, Icon, Label, Section } from "../../ui";
 import { facts, register, word } from "./data";
 
 /** 清单里一个视图查回来的结果。at 是它在清单里的第几个。 */
@@ -106,7 +106,7 @@ export function ViewList(props: { list: ViewGot[]; card?: boolean }) {
  * 启用着的插件在某个位置的视图。没有内容的不显示，整个不占地方。
  * subject 是请求的编号；stamp 变了就重查。
  */
-export function PluginViews(props: { slot: "request" | "overview"; subject?: number; stamp?: unknown; card?: boolean }) {
+export function usePluginViews(props: { slot: "request" | "overview"; subject?: number; stamp?: unknown }) {
   const list = signal<ViewGot[]>([]);
   let turn = 0;
   const load = async (slot: string, subject: number | undefined) => {
@@ -119,8 +119,10 @@ export function PluginViews(props: { slot: "request" | "overview"; subject?: num
       const shownViews = got.filter((one) => one.error || one.table?.rows.length);
       // 请求上的按钮跟着这个插件的第一块内容走；没内容就不给按钮。
       if (subject !== undefined && slot === "request") {
+        const firstByPlugin = new Map<string, ViewGot>();
+        for (const one of shownViews) if (one.table && !firstByPlugin.has(one.id)) firstByPlugin.set(one.id, one);
         for (const plugin of plugins) {
-          const first = shownViews.find((one) => one.id === plugin.id && one.table);
+          const first = firstByPlugin.get(plugin.id);
           const actions = (plugin.manifest.action ?? []).filter((a) => a.slot === "request");
           if (first && actions.length) first.press = { subject, actions };
         }
@@ -137,8 +139,30 @@ export function PluginViews(props: { slot: "request" | "overview"; subject?: num
     untracked(() => {
       if (subject !== shown) list.set([]); // 换了请求，上一个的内容不能留着
       shown = subject;
-      void load(slot, subject);
+      if (slot === "request" && subject === undefined) turn++;
+      else void load(slot, subject);
     });
   });
+  return list;
+}
+
+export function PluginViews(props: { slot: "request" | "overview"; subject?: number; stamp?: unknown; card?: boolean }) {
+  const list = usePluginViews(props);
   return <ViewList list={list()} card={props.card} />;
+}
+
+export function RequestPluginRows(props: { list: ViewGot[] }) {
+  return <Each of={props.list} key={(one) => one.key}>{(one) => (
+    <View class="min-w-0 flex-row items-start gap-2">
+      <Icon name="plugins" size="sm" tone="muted" />
+      <Label size="xs" strong wrap text={word(one().id, `view_${one().at}`, one().words)} />
+      <View class="min-w-0 flex-1 gap-1">
+        <If when={one().error}><Label wrap size="xs" tone="red" text={one().error} /></If>
+        <Each of={one().table?.rows.slice(0, 20) ?? []} key={(_, at) => at}>{(row) => (
+          <Label size="xs" wrap text={one().table?.columns.map((column, at) => cell(one().id, column, row()[at])).filter(Boolean).join(" · ") ?? ""} />
+        )}</Each>
+      </View>
+      <Each of={one().press?.actions ?? []} key={(a) => a.id}>{(a) => <Press one={one()} action={a()} />}</Each>
+    </View>
+  )}</Each>;
 }
