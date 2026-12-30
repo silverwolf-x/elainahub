@@ -452,8 +452,10 @@ export function Gauge(props: { accounts: Account[]; label: string; named?: boole
   );
 }
 
-export function Windows(props: { account: Account; compact?: boolean; resetTime?: boolean; stacked?: boolean }) {
+/** narrow：一行放不下金额的窄格子，有数时金额另占一行，待估只写在悬停里。compact 是不写重置时间的窄格子。 */
+export function Windows(props: { account: Account; compact?: boolean; narrow?: boolean; resetTime?: boolean; stacked?: boolean }) {
   const list = computed(() => accountQuota(props.account));
+  const narrow = () => props.compact || props.narrow;
   return (
     <View class="w-full">
       <Each of={list()} key={(one) => one.label}>
@@ -466,10 +468,11 @@ export function Windows(props: { account: Account; compact?: boolean; resetTime?
               <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                 <View class="min-w-0 flex-1"><Level value={one().used / 1000} tone={one().tone} even={one().even} /></View>
                 <Text class={`min-w-9 shrink-0 text-right text-xs font-semibold tabular-nums ${TEXT[one().tone]}`}>{quotaPercent(one().used)}</Text>
+                <If when={!narrow() && one().amount}><Text class="min-w-13 shrink-0 text-right text-xs tabular-nums text-muted-foreground">{one().amount}</Text></If>
               </View>
               <If when={!props.stacked && !props.compact}><Text class={`${props.resetTime ? "min-w-21" : "w-6.5"} shrink-0 text-right text-xs tabular-nums text-muted-foreground`}>{one().left ? (props.resetTime ? resetTime(one().reset) : T.brief(one().left)) : "–"}</Text></If>
             </View>
-            <If when={one().amount}><Text class="h-4.5 text-right text-xs tabular-nums text-muted-foreground">{one().amount}</Text></If>
+            <If when={narrow() && one().source !== "pending" && one().amount}><Text class="h-4.5 text-right text-xs tabular-nums text-muted-foreground">{one().amount}</Text></If>
           </View>
         )}
       </Each>

@@ -92,4 +92,4 @@ try {
 | `quota_source: "estimate"`、`total_usd: 164` | 约 $164，悬停提示同时在别处使用会低估 |
 | `quota_source: "lower"`、`total_usd: 82` | ≥ $82 |
 | `quota_source: "borrowed"`、`total_usd: 164` | 约 $164，悬停说明参考同套餐账号 |
-| `quota_source: "pending"`，无金额 | 待估 |
+| `quota_source: "pending"`，无金额 | 待估，窄格子里只写在悬停中 |

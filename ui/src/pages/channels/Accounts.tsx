@@ -80,7 +80,7 @@ const Usage = (props: { channel: Channel; account: Account }) => (
       </If>
       <If when={props.account.balance?.rate != null && props.account.balance!.rate !== 1}><View class="h-5 justify-center"><Mini icon="ratio" text={`×${props.account.balance!.rate}`} tip={t("channels.multiplier")} /></View></If>
     </View>
-  }><Windows account={props.account} /></If>
+  }><Windows account={props.account} narrow /></If>
 );
 /** 现在最该做的那件事，然后是更多。 */
 function Actions(props: { channel: Channel; account: Account }) {
@@ -156,7 +156,7 @@ export function Accounts(props: { channel: Channel }) {
       <View class="pl-7"><Usage channel={props.channel} account={row()} /></View>
     </View>
   );
-  const countWindows = computed(() => list().reduce((high, one) => Math.max(high, one.windows.length + one.windows.filter((w) => w.quota_source != null).length), 0));
+  const countWindows = computed(() => list().reduce((high, one) => Math.max(high, one.windows.length + one.windows.filter((w) => w.total_usd != null).length), 0));
   const tall = () => Math.max(52, 12 + 18 * countWindows());
   const height = () => {
     const visible = Math.min(MANY, Math.max(1, shown().length));
