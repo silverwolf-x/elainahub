@@ -220,6 +220,7 @@ async fn prepare(
         ws_head: None,
         res_headers: HeaderMap::new(),
         events: Vec::new(),
+        interaction: None,
         partial: false,
         turnstate_removed: false,
         losses,

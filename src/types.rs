@@ -641,6 +641,7 @@ pub struct Try {
     pub res_headers: HeaderMap,
     /// 元数据与结束事件的切片，至多 8 条、256 KiB。
     pub events: Vec<Bytes>,
+    pub interaction: Option<Box<crate::store::parse::InteractionUsage>>,
     pub partial: bool,
     pub turnstate_removed: bool,
     pub losses: Vec<Box<str>>,

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use elaina_plugin::{agent, event, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::HeaderMap;
@@ -29,7 +29,7 @@ use crate::forward::proxy::generates;
 use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::session::jobs::{Events, Terminal};
-use crate::forward::tap::{Event, Tap, type_of};
+use crate::forward::tap::{Event, MAX_EVENT, Tap, type_of};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -428,7 +428,7 @@ impl Drop for Submission {
     fn drop(&mut self) {
         let Some(mut record) = self.record.take() else { return };
         // 切片会拖住整个读缓冲，排队之前换成自己的内存。
-        for kept in record.tries.iter_mut().flat_map(|t| &mut t.events) {
+        for kept in record.tries.iter_mut().filter(|t| t.interaction.is_none()).flat_map(|t| &mut t.events) {
             *kept = Bytes::copy_from_slice(kept);
         }
         self.app.store.submit(*record);
@@ -542,6 +542,7 @@ pub(crate) struct Answer {
     pub(crate) source: Option<Source>,
     pub(crate) pipe: Pipe,
     pub(super) interactions: Option<Box<Events>>,
+    pub(super) interaction_body: Option<BytesMut>,
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
@@ -565,6 +566,7 @@ impl Answer {
             source: Some(source),
             pipe,
             interactions: None,
+            interaction_body: None,
             sse: false,
             error: Bytes::new(),
             error_cut: false,
@@ -640,6 +642,14 @@ impl Answer {
                 return Err(Said::new("error.session_response_limit"));
             }
             return Ok(whole);
+        }
+        if let Some(body) = &mut self.interaction_body {
+            if chunk.len() <= MAX_EVENT - body.len() {
+                body.extend_from_slice(chunk);
+            } else {
+                self.interaction_body = None;
+                log.this().partial = true;
+            }
         }
         let mut pieces = Vec::new();
         let mut result = Ok(());
@@ -1214,6 +1224,7 @@ impl Relay {
         }
         let upstream_end = self.log.this().timing.upstream_end_ms;
         self.log.complete(upstream_end);
+        self.keep_interaction_body(outcome != outcome::OK);
         let losses = self.answer.take_losses();
         if !losses.is_empty() {
             self.log.this().losses.extend(losses);
@@ -1229,6 +1240,12 @@ impl Relay {
             let record = self.log.record();
             record.outcome = outcome;
             record.error = error;
+        }
+    }
+
+    fn keep_interaction_body(&mut self, partial: bool) {
+        if let Some(body) = self.answer.interaction_body.take().filter(|body| !body.is_empty()) {
+            self.log.keep((vec![body.freeze()], partial));
         }
     }
 
@@ -1284,6 +1301,14 @@ fn drain(mut body: Incoming, until: Instant) {
 
 impl Drop for Relay {
     fn drop(&mut self) {
+        if self.answer.interaction_body.is_some()
+            && let Some(Source::Http(body)) = &self.answer.source
+            && body.is_end_stream()
+        {
+            self.log.upstream_end();
+            self.finish();
+        }
+        self.keep_interaction_body(true);
         if self.answer.source.is_none() || self.failed_inside() {
             return;
         }
