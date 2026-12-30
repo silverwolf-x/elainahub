@@ -6,7 +6,7 @@ import { FAILURES, toRequests } from "../../shell/routes";
 import * as T from "../../text";
 import { KIND } from "../../text";
 import { Button, Confirm, CopyButton, Drawer, Label, type MenuOption, Pill, Section, StateMark, TextField, toast } from "../../ui";
-import { Left, PrintLine, ratioText, sharingSite, stateOf, Windows } from "./cells";
+import { AccountGuard, Left, PrintLine, ratioText, sharingSite, stateOf, Windows } from "./cells";
 import { Form } from "./Form";
 import { loginTo } from "./Login";
 import { ACCOUNT, accountTarget } from "./settings";
@@ -115,6 +115,7 @@ export function AccountDrawer(props: { channel: Channel }) {
               <If when={one().kind === "client_login"}><Label tone="muted" wrap text={t("channels.client_note")} /></If>
             </Section>
             <If when={one().kind !== "client_login"}><PrintLine print={prints().get(one().id)} run={keyOf(props.channel.id, one().id)} hidden={props.channel.hidden.filter((check) => check.account === one().id)} /></If>
+            <AccountGuard account={one().id} detail />
           </>
         )}</If>
       </Drawer>

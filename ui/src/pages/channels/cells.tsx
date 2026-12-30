@@ -5,7 +5,7 @@ import { Jump } from "../../shell/Jump";
 import { type Account, type Balance, type Channel, type Endpoint, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
 import { brandTitle, Dots, type Face, Icon, type IconName, isBrand, Label, Mini, modelBrands, PROTOCOLS, tip, type Tone } from "../../ui";
-import { channels, groupOf, groupsIn, type Print, prints, refusedKey, sites } from "./state";
+import { channels, groupOf, groupsIn, guardStatuses, type Print, prints, refusedKey, sites } from "./state";
 import { GROW, TEXT } from "../../ui/tokens";
 import { runOf, testing, VERDICT } from "./test";
 
@@ -166,6 +166,40 @@ export function PrintIcon(props: { print: Print | undefined; run: string; bad?: 
     </If>
   );
 }
+const SIGNAL = {
+  model: "channels.guard_model",
+  top_p: "channels.guard_top_p",
+  safety: "channels.guard_safety",
+} as const;
+
+export function AccountGuard(props: { account: number; detail?: boolean }) {
+  const one = () => guardStatuses().get(props.account);
+  const visible = () => one()?.state === "suspect" || one()?.state === "degraded";
+  const status = () => t(one()?.state === "degraded" ? "channels.guard_degraded" : "channels.guard_suspect");
+  const tone = () => one()?.state === "degraded" ? "red" : "yellow";
+  const timestamp = (at: number | null | undefined) => at ? [T.date(at), T.clock(at)].join(" ") : "";
+  const signal = () => {
+    const key = one()?.signals;
+    const time = timestamp(one()?.signal_time);
+    return t("channels.guard_signal", { signal: key && SIGNAL[key] ? t(SIGNAL[key]) : t("channels.guard_no_signal") }) + (time ? " · " + time : "");
+  };
+  const checked = () => t("channels.guard_checked", { time: timestamp(one()?.checked) || t("channels.never_checked") });
+  const hint = () => [status(), signal(), t("channels.guard_caution")].join("\n");
+  return (
+    <If when={visible()}>
+      <If when={props.detail} else={<Mini icon="warn" tone={tone()} tip={hint()} />}>
+        <View class="min-h-6 min-w-0 flex-row items-start gap-2">
+          <Mini icon="warn" tone={tone()} text={t("channels.guard")} tip={hint()} />
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Label size="xs" tone={tone()} wrap text={[status(), signal(), checked()].join(" · ")} />
+            <Label size="xs" tone="muted" wrap text={t("channels.guard_caution")} />
+          </View>
+        </View>
+      </If>
+    </If>
+  );
+}
+
 /** 最近一次测试写成一行：结论、模型、像谁，后面是隐藏提示词和多久前。 */
 export function PrintLine(props: { print: Print | undefined; run: string; hidden: HiddenCheck[] }) {
   const hidden = () => props.hidden.reduce<HiddenCheck | undefined>((last, one) => (last && last.checked_at_ms >= one.checked_at_ms ? last : one), undefined);

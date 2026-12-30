@@ -6,7 +6,7 @@ import * as T from "../../text";
 import { Button, Card, Checkbox, type Column, ColumnPicker, createLayout, DataTable, Empty, FloatBar, IconButton, Label, Mini, MoreMenu, pageWidth, Pill, SearchField, Select, Switch, toast } from "../../ui";
 import { accountMenu, canRefresh, noLimits, opened, recoverable, retry, signAgain, signedIn } from "./Account";
 import { AccountsDrawer } from "./Batch";
-import { kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
+import { AccountGuard, kindOf, Left, PrintIcon, Recent, sharingSite, State, Today, Windows } from "./cells";
 import { busy, load, prints, removeAccounts, run, save, today } from "./state";
 import { counted } from "./submit";
 import { keyOf, test, testAll, testing } from "./test";
@@ -43,7 +43,7 @@ function Name(props: { account: Account; channel: Channel }) {
   const under = () => props.account.note || (props.account.email === name() ? "" : props.account.email);
   return (
     <View class={`w-full min-w-0 ${props.account.enabled ? "" : "opacity-50"}`}>
-      <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><PrintIcon print={prints().get(props.account.id)} run={keyOf(props.channel.id, props.account.id)} /></View>
+      <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><PrintIcon print={prints().get(props.account.id)} run={keyOf(props.channel.id, props.account.id)} /><AccountGuard account={props.account.id} /></View>
       <If when={under()}>{(text) => <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={text()} tip={text()} /></View>}</If>
     </View>
   );
