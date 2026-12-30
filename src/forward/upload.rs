@@ -266,7 +266,7 @@ fn splice(chunks: Vec<Bytes>, range: &Range<usize>, name: &Bytes) -> VecDeque<By
 pub struct SendBody {
     queue: VecDeque<Bytes>,
     remaining: u64,
-    file: Option<Spool>,
+    file: Option<Box<Spool>>,
 }
 
 struct Spool {
@@ -291,7 +291,7 @@ impl SendBody {
         Self {
             queue: VecDeque::new(),
             remaining: length,
-            file: Some(Spool { file, buffer: Vec::new(), _slot: slot }),
+            file: Some(Box::new(Spool { file, buffer: Vec::new(), _slot: slot })),
         }
     }
 }

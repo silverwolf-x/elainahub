@@ -400,7 +400,7 @@ pub(crate) async fn forward(
             return complete(log, head, Bytes::new());
         }
     }
-    let mut events = sse.then(Events::new);
+    let mut events = sse.then(|| Box::new(Events::new()));
     let mut buffered = VecDeque::new();
     if let Some(place) = reservation {
         let events = events.as_mut().expect("streaming interaction");

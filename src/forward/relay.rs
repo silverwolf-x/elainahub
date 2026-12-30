@@ -414,7 +414,7 @@ pub(crate) struct Answer {
     pub(crate) pipe: Pipe,
     /// 只有读得懂的 SSE 流才有。
     pub(crate) tap: Option<Tap>,
-    pub(crate) interactions: Option<crate::forward::native::jobs::Events>,
+    pub(crate) interactions: Option<Box<crate::forward::native::jobs::Events>>,
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,

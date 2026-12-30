@@ -37,6 +37,13 @@ pub(crate) struct Owner {
     pub(crate) model: Arc<str>,
 }
 
+impl Owner {
+    fn same_scope(&self, other: &Self) -> bool {
+        self.account.ptr_eq(&other.account) && self.channel == other.channel && self.version == other.version
+            && self.prefix == other.prefix && self.authorization == other.authorization && self.model == other.model
+    }
+}
+
 pub(crate) struct Binding {
     pub(crate) owner: Owner,
     key: Key,
@@ -102,7 +109,7 @@ impl Reservation<'_> {
         let mut state = self.index.lock();
         if let Some(existing) = state.by_id.get(&key) {
             if existing.expires > Instant::now() {
-                return false;
+                return existing.owner.same_scope(&owner);
             }
             let until = existing.expires;
             state.by_expiry.remove(&(until, key.clone()));
