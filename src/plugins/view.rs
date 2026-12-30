@@ -253,7 +253,6 @@ fn tries<'a>(
             upstream_request_id: text(f.upstream_request_id.as_deref()),
             // 解析结果里只有整个请求的错误文字，它说的是最后一次。
             error: text(Some(record.error.as_str()).filter(|e| at == last && !e.is_empty())),
-            turnstate_removed: u8::from(t.turnstate_removed),
             response_headers: recorded(&t.res_headers),
             losses: text(losses.get(at).map(String::as_str).filter(|l| !l.is_empty())),
         })

@@ -35,7 +35,14 @@ pub(crate) struct Login {
 impl Login {
     /// 认得出是不是同一个登录，还原不了。0 表示没有带。
     pub(crate) fn fingerprint(&self, secrets: &Secrets) -> u64 {
-        self.authorization.as_ref().map_or(0, |value| secrets.fingerprint(value.as_bytes()))
+        let Some(authorization) = self.authorization.as_ref().map(HeaderValue::as_bytes) else { return 0 };
+        let Some(account) = self.account.as_ref().map(HeaderValue::as_bytes) else { return secrets.fingerprint(authorization) };
+        let mut login = Vec::with_capacity(authorization.len() + 1 + account.len());
+        login.extend_from_slice(authorization);
+        // HTTP 头值不能包含空字节。
+        login.push(0);
+        login.extend_from_slice(account);
+        secrets.fingerprint(&login)
     }
 
     /// 这份登录能不能发给说 `protocol` 的官方主机。看得出是另一家的就不能。
@@ -107,7 +114,7 @@ async fn fetch(
 ) -> Result<Catalogue, Said> {
     let prefix = oauth::official(AccountKind::ClientLogin, Protocol::Responses).ok_or_else(|| Said::new("login.address"))?;
     let uri = format!("{prefix}/models?{query}").parse::<Uri>().map_err(|_| Said::new("login.address"))?;
-    let (mut headers, _) = outgoing_headers(headers, false);
+    let mut headers = outgoing_headers(headers, true);
     // 目录要接上网关的模型再给客户端，不能只拿到一个 304。
     headers.remove(IF_NONE_MATCH);
     login.apply(&mut headers);

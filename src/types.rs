@@ -643,7 +643,6 @@ pub struct Try {
     pub events: Vec<Bytes>,
     pub interaction: Option<Box<crate::store::parse::InteractionUsage>>,
     pub partial: bool,
-    pub turnstate_removed: bool,
     pub losses: Vec<Box<str>>,
     /// 这次走的是上游 WebSocket。
     pub upstream_ws: bool,

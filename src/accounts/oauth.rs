@@ -399,8 +399,24 @@ pub(crate) async fn refresh(
         Err(Unanswered::Lost(why)) => return Err(RefreshError::Lost(why)),
     };
     if (200..300).contains(&reply.status) {
-        let body = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-        return tokens(kind, &body, Some(old)).ok_or_else(|| RefreshError::Lost(Said::new("login.token_unreadable")));
+        let unreadable = || RefreshError::Lost(Said::new("login.token_unreadable"));
+        let body = serde_json::from_slice(&reply.body).map_err(|_| unreadable())?;
+        let new = tokens(kind, &body, Some(old)).ok_or_else(unreadable)?;
+        if !old.subject.is_empty() && old.subject != new.subject {
+            return Err(RefreshError::Lost(Said::new("login.refresh_identity_changed")));
+        }
+        if kind == AccountKind::Codex {
+            let old = claims(&old.access);
+            let fresh = claims(&new.access);
+            let changed = ["/https:~1~1api.openai.com~1auth/chatgpt_user_id", "/sub"].iter().any(|field| {
+                old.pointer(field).and_then(Value::as_str).zip(fresh.pointer(field).and_then(Value::as_str))
+                    .is_some_and(|(old, fresh)| !old.is_empty() && !fresh.is_empty() && old != fresh)
+            });
+            if changed {
+                return Err(RefreshError::Lost(Said::new("login.refresh_identity_changed")));
+            }
+        }
+        return Ok(new);
     }
     let code = error_code(&reply.body);
     let why = describe(reply.status, &code);

@@ -31,6 +31,7 @@
 
 设置保存后对新请求生效，无需重启。数字可选常用值或自定义整数。
 
+- **账号隔离**。网关在重试换号或同一会话跨请求换号时清除客户端 Cookie 和旧账号的 Codex 轮次状态。轮次状态只回传给签发账号，来源未知时清除。
 - **转发 → 账号选择**。等空位的时间默认不限（0 秒），账号名额和正文额度共用。
 - **转发 → 失败与超时**。最大尝试次数默认不限（0 次），包含首次。等上游响应默认 600 秒，内容后流式空闲默认 180 秒。渠道可跟随全局或指定秒数，设 0 关闭对应限制。结果不明时默认报错，非流式请求可开启一次重发。
 - **转发 → SSE 保活和流式时限**。从收到请求起，默认 60 秒先发送 SSE 响应头，每隔 30 秒保活。等首字时，上游连续 300 秒无字节或请求达到 600 秒绝对时限即结束。各项可单独调节，设 0 关闭对应计时。
@@ -51,7 +52,6 @@
 | 核心：事实<br/>`src/store/parse.rs` | 记录每次尝试的模型、推理强度等事实 | 响应头、流内的头、正文三处都读，改一处藏不住 | [codex `sse/responses.rs:207-226`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/codex-api/src/sse/responses.rs#L207-L226)，移植<br/>[codex-retry-gateway `gateway.mjs:445-474`](https://github.com/nonononull/codex-retry-gateway/blob/ef7fc5a0f9da125b91431cd99bcf6fd9387a53b2/gateway.mjs#L445-L474)，重写 | head、event、done | 读几个字段 | 转发和用量 | 开 | 已做 |
 | 核心：往返头<br/>`src/store/redact.rs`、`src/store/writer.rs` | 记录往返四个方向的头 | 稳定部分只存一次，四个方向只多 863 字节 | [GoModel `requestlog/entry_capture.go:54-72`](https://github.com/ENTERPILOT/GoModel/blob/51e11f61467fef933a47bf82334d39f0db1697ae/internal/requestlog/entry_capture.go#L54-L72)，移植<br/>[axonhub `orchestrator/request_execution.go:66-86`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/orchestrator/request_execution.go#L66-L86)，移植 | inbound、head、event、attempt_end、done | 每个头分档一次，敏感头算一次 HMAC | 用量和事实 | 开 | 已做 |
 | `model-check`<br/>`plugins/model-check` | 发现服务器换了模型 | 官方客户端用的就是这个办法，不花额外请求 | [codex `session/mod.rs:5619-5657`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/core/src/session/mod.rs#L5619-L5657)，移植<br/>[chatgpt-route-inspector `core/assessment.ts:24-28`](https://github.com/Liu-Bot24/chatgpt-route-inspector/blob/e674207f35838d564b8c6a7742f5c3367cbbc643/src/core/assessment.ts#L24-L28)，重写 | 检测器 | 无，后台运行 | 全部转发 | 开 | 已做 |
-| `turnstate`<br/>`plugins/turnstate` | 换密钥时清掉上一家的会话状态 | 这个值属于签发它的账号，带错会串号 | [codex `src/client.rs:926-930`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/core/src/client.rs#L926-L930)，移植<br/>[codex `src/client.rs:2236-2240`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/core/src/client.rs#L2236-L2240)，移植 | head、event、outbound | 一次 HMAC 加一次查表 | 选路。关掉会违反官方约定，所以默认开 | 开 | 已做 |
 | `ft-fingerprint`<br/>无（报告导入已删；主动检测见 `plugins/model-fingerprint`） | 导入指纹检测报告（已删，理由见 docs/plans/66） | 靠模型选数的习惯认模型，不信它自报的名字 | [lm-detector `src/lib.rs:164-182`](https://github.com/Ikaleio/lm-detector/blob/8256f190c9cccb72e16ad0d2827e057644f657df/sdk/rust/src/lib.rs#L164-L182)，思路<br/>[lm-detector `src/lib.rs:236-243`](https://github.com/Ikaleio/lm-detector/blob/8256f190c9cccb72e16ad0d2827e057644f657df/sdk/rust/src/lib.rs#L236-L243)，思路 | 结论接口 | 无 | 全部。探测由外部程序发起 | 关 | 未做 |
 
 ### 记账

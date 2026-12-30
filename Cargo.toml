@@ -36,7 +36,6 @@ default = [
     "prompt-rules",
     "scene",
     "translate",
-    "turnstate",
 ]
 agent-claude-code = ["dep:agent-claude-code"]
 agent-codex = ["dep:agent-codex"]
@@ -50,7 +49,6 @@ prompt-rules = ["dep:prompt-rules"]
 sample = ["dep:sample"]
 scene = ["dep:scene"]
 translate = ["dep:translate"]
-turnstate = ["dep:turnstate"]
 
 [dependencies]
 agent-claude-code = { path = "plugins/agent-claude-code", optional = true }
@@ -85,7 +83,6 @@ tokio = { version = "1", default-features = false, features = ["fs", "io-util", 
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
-turnstate = { path = "plugins/turnstate", optional = true }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

@@ -148,11 +148,11 @@ macro_rules! said {
 }
 
 /// 接口版本。边界上的结构或编号有任何改动就加一；主程序只加载版本和函数表大小都相同的插件。
-pub const ABI: u32 = 6;
+pub const ABI: u32 = 7;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-6\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-7\0";
 const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
@@ -446,8 +446,6 @@ pub struct TryView<'a> {
     pub upstream_request_id: Str<'a>,
     /// 已脱敏。
     pub error: Str<'a>,
-    /// 1 表示发送前删掉了别的账号的会话状态。
-    pub turnstate_removed: u8,
     pub response_headers: Headers<'a>,
     /// 转换时丢掉的字段路径，JSON 数组。
     pub losses: Str<'a>,

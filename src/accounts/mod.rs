@@ -353,6 +353,7 @@ use queue::Queues;
 
 pub struct Account {
     pub id: u32,
+    pub(crate) generation: u64,
     pub channel: u32,
     pub kind: AccountKind,
     /// 官方 Anthropic 渠道上的 API 密钥：它查的是限额，不是余额。
@@ -405,8 +406,10 @@ impl Account {
             _ => 0,
         };
         let headers = HeaderSet::new(version, config, &channel.preset, secret.as_ref()).map(Arc::new);
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Account {
             id: config.id,
+            generation: NEXT_GENERATION.fetch_add(1, Relaxed),
             channel: channel.id,
             kind: config.kind,
             official: AtomicBool::new(official_key(channel, config)),
@@ -1408,6 +1411,10 @@ impl Pool {
 
     /// 从响应头里读额度窗口。失败的响应也读。
     pub fn observe(&self, a: &Account, headers: &HeaderMap) {
+        // 客户端登录的额度属于当前工作区，不能写入共用账号。
+        if a.kind == AccountKind::ClientLogin {
+            return;
+        }
         let now_ms = now_ms();
         let (windows, bad) = quota::read(headers, now_ms);
         a.windows(windows, bad, now_ms);

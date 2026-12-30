@@ -87,7 +87,6 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         events: events.iter().map(|e| Bytes::from_static(e.as_bytes())).collect(),
         interaction: None,
         partial: false,
-        turnstate_removed: false,
         losses: Vec::new(),
         upstream_ws: false,
         ws_conn: 0,

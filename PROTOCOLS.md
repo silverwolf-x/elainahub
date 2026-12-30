@@ -137,13 +137,14 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 中途断流 | Messages 需要 `message_stop`，Responses 需要协议终止事件。终止事件必须包含完整的 JSON 对象。首条终止或错误事件截住后续输出。直通流的末帧只有空行缺失时补齐空行。缺少有效终止事件时发客户端格式的错误，保留已收到的用量。已转发上游错误时按原错误记为未完成 | 部分实测 | 压测 911717f 验证原有直通与转换断流。终止事件、补空行和错误优先级为源码核对。forward/tap.rs、forward/relay.rs |
 | SSE 缓冲上限 | 单事件数据最多 8 MiB。合成完整回复、收集压缩结果以及跨协议转换各限 32 MiB。超限报错，直通和转换共用 SSE 分帧 | 源码核对 | forward/tap.rs、forward/relay.rs、forward/proxy.rs、translate/src/lib.rs |
 | 上游头的传输记录 | 拟发送头独立记录。有 HTTP 响应才确认 HTTP 请求头已发送。WS 有握手响应才记录握手两端的头。复用只发帧时显示本轮无握手。流内事件和提前回包各自显示 | 只读过代码 | `forward/proxy.rs`、`forward/ws.rs`、`store/query.rs` |
-| Responses 功能响应头 | 同协议回传上游的模型表标识、轮次状态及安全缓冲声明。换号时清除旧轮次状态。提前回包时记录随后收到的上游头，客户端响应头已在此前提交 | 只读过代码 | `forward/proxy.rs`、`forward/outgoing.rs`、`plugins/turnstate` |
+| Responses 功能响应头 | 同协议回传上游的模型表标识、轮次状态及安全缓冲声明。提前回包时记录随后收到的上游头，客户端响应头已在此前提交 | 只读过代码 | `forward/proxy.rs`、`forward/outgoing.rs` |
+| 账号隔离 | 重试换号或同一会话跨请求换号时过滤客户端 Cookie 和旧账号的 Codex 轮次状态。轮次状态只回传给签发账号，来源未知时删除。过滤由网关执行，关闭插件后仍然生效 | 本 PR 只读过代码 | #193，`forward/proxy.rs`、`forward/outgoing.rs`、`routing/sticky.rs`。双账号用例见 `tests/flow.rs`，待执行 |
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
 | 上游走 WebSocket | 发送仍按 1 MiB 分片。按 RFC 7692 协商 `permessage-deflate`，整条消息解压并检查 UTF-8 后再交给 SSE。单消息压缩前后各限 8 MiB | 部分实测 | #147 验证原有发送分片。本次接收、解压及超限路径为源码核对。forward/ws.rs |
-| WebSocket 只发新增内容 | Codex 同一连接、参数和历史前缀吻合时只发 `previous_response_id` 和新增 `input`。自动续接的首条消息明确回 `previous_response_not_found` 时可用原完整历史再发一次 | 部分实测 | #150 验证自动续接。新改动为源码核对。forward/proxy.rs socket、forward/ws.rs |
-| Responses 引用 | 仅原生 `/responses` 的已完成回复登记响应 ID 和文件引用。流式以 `response.completed` 为完成证据，非流式要求 `status: completed`。`incomplete` 不登记。登记失败写日志，回复照常交付。绑定使用原下游密钥、渠道、账号、地址及适用的 WebSocket 连接。引用冲突在本地拒绝。混合引用沿用已知绑定。全未知或过期时，仅有一个符合请求条件的原生协议账号才交给上游判断。冷却账号仍计入，转发后不换号重试。Codex 续接仍须原 WebSocket 连接 | 源码核对 | R12、R24、H28、R92、C4、C9、T45、T46、GT49。文件引用来自 `file_citation` 和 `file_path`。HTTP 用 `Accept-Encoding: identity`，直通回复整体压缩或完整 JSON 超过 32 MiB 时跳过登记。[OpenAI Responses 状态](https://developers.openai.com/api/reference/resources/responses/methods/create) |
+| WebSocket 只发新增内容 | Codex 按账号、凭据、会话和线程区分连接。同一连接的参数和历史前缀吻合时只发 `previous_response_id` 和新增 `input`。自动续接的首条消息明确回 `previous_response_not_found` 时可用原完整历史再发一次 | 部分实测 | #150 验证自动续接。#193 按线程区分连接只做源码核对。forward/proxy.rs socket、forward/ws.rs |
+| Responses 引用 | 仅原生 `/responses` 的已完成回复登记响应 ID 和文件引用。流式以 `response.completed` 为完成证据，非流式要求 `status: completed`。`incomplete` 不登记。登记失败写日志，回复照常交付。绑定使用原下游密钥、渠道、账号、地址、出站身份及适用的 WebSocket 连接。引用冲突或已登记的出站身份变化时，在本地拒绝。混合引用沿用已知绑定。全未知或过期时，仅有一个符合请求条件的原生协议账号才交给上游判断。冷却账号仍计入，转发后不换号重试。Codex 续接仍须原 WebSocket 连接 | 源码核对 | R12、R24、H28、R92、C4、C9、T45、T46、GT49。#193，`forward/proxy.rs`、`forward/references.rs`。文件引用来自 `file_citation` 和 `file_path`。HTTP 用 `Accept-Encoding: identity`，直通回复整体压缩或完整 JSON 超过 32 MiB 时跳过登记。[OpenAI Responses 状态](https://developers.openai.com/api/reference/resources/responses/methods/create) |
 | Gemini 缓存引用 | 识别 `cachedContent` 和 `cached_content`。没有有效绑定时，仅有一个符合请求条件的原生 Gemini 账号才原样交给它判断。冷却账号仍计入。无法确定归属时回 400 | 源码核对 | G12。当前基线没有创建 Gemini 缓存的入口 |
 | Realtime 双向连接 | 校验上游握手后升级下游，共用 WebSocket 分帧器。转发至多 8 MiB 的 JSON 文本消息及控制帧，发送前处理客户端元数据，交付上游错误前遮罩原文。首个 `session.created` 的编号先登记，连接结束即移除，连接最长 60 分钟。客户端未发关闭帧即断开时只记取消。上游异常断开和协议错误记为不完整并写警告 | 源码核对 | [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket)，forward/session.rs、forward/ws.rs |
 | Gemini Interactions 续接 | 创建回复及 SSE 的 `interaction.created` 在交付编号前登记。首包和后续块共用事件边界，事件和等待编号的暂存各限 1 MiB。允许 `interaction.completed` 省略状态，`requires_continuation` 结束当前 HTTP 请求并交付续写所需字段。显式取消、失败和不完整结果照常转发。未到终态的断流发原生错误，并保留此前已读到的累计用量 | 源码核对 | [Gemini Interactions API](https://aistudio.google.com/api-reference/interactions-api)、[Long Decode](https://aistudio.google.com/docs/long-decode)，forward/session/jobs.rs、forward/relay.rs |
@@ -165,6 +166,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | DeepSeek 要求回传思考 | 补空块重试一次 | 已实测（假上游） | #148，src/routing/rules.rs |
 | 限流和额度用完 | 换账号或换渠道，并让出问题的账号冷却 | 只读过代码 | src/routing/rules.rs |
 | 上游拒绝凭据 | 请求、查额度和渠道检测共用 R31。401 或 400、403 正文明示密钥失效（含 Gemini 的 `API_KEY_INVALID`）才记给被测账号。客户端自带的凭据由 R02 原样返回错误，不影响共享账号。首次冷却 5 分钟，连续 3 次停用。API 密钥提示已失效，Codex 和 Claude 登录提示重新登录，Claude 长期令牌提示重新生成。全部候选冷却也不越过 R31，503 提示“账号凭据已失效”并给出剩余秒数。成功、立即重试或更换凭据可恢复 | 只读过代码 | #172，routing/rules.rs、accounts/mod.rs、channels/discover.rs、routing/route.rs |
+| 登录刷新身份 | 刷新结果明确指向另一个已知工作区，或 Codex 的已知上游用户标识变化时，拒绝安装新凭据并记录刷新错误 | 源码核对 | #193，`accounts/oauth.rs`、`accounts/refresh.rs` |
 | 上游回 429 | 换成客户端格式原样带回 | 已实测（假上游） | 压测 911717f（直通和转换各 20 次） |
 | 处理中的请求体合计额度不足 | 默认不限，设限时等额度，单个正文超过总额度回 413，等额度时还不知道是否流式，不能保活 | 只读过代码 | #163，forward/upload.rs |
 | 上游没回内容 | 开了空回复重试时换号；被审核拦下的不重发 | 已实测（假上游） | #145 |
@@ -332,6 +334,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 线程和插件 | 用 Tokio 可用并行度，允许 TOKIO_WORKER_THREADS 指定；超过 256 KiB 的同步正文处理用 block_in_place，让其他任务继续运行。与 new-api 分任务读写流不同，不给每条流再建处理队列。插件钩子不统一加锁，SDK 要求 Plugin 可跨线程共享，每份转换状态只由独占引用修改 | 只读过代码 | #162，lib.rs Gateway::start、forward/proxy.rs apart、plugins/instance.rs call、plugins/mod.rs Conversion::event、sdk/src/lib.rs Plugin。未用测试版定线程数，手写 ABI 的 DLL 须遵守同一契约。对照 new-api relay/helper/stream_scanner.go:298 |
 | 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
 | 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，纯冷却最多等 60 秒。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
+| 登录直通额度 | 上游账号标识参与登录指纹，账号冷却按登录区分。客户端登录的额度窗口只供当前响应处理，网关不写入共享账号的额度 | 源码核对 | #193，`accounts/client_login.rs`、`accounts/mod.rs`、`forward/relay.rs` |
 | 账号限额查询 | 全局最多 4 个。定时任务跳过已排队或正在查询的账号，同一账号等待期间查到的结果直接复用。更换凭据后旧查询不能覆盖新状态和横幅 | 只读过代码 | src/accounts/mod.rs usage_due、limits、checked，src/tasks.rs watch_usage |
 | 账号排队保活 | 提前回应保留原排位和请求任务，客户端断开时随响应体释放。等上游头、等内容及重试期间沿用同一条保活路径。生成请求的正文规则按所选渠道、协议与模型执行，改写后的正文可能被本地校验拒绝。绑定引用也可能在排队或鉴权时失效。这两类请求保留最终 HTTP 错误状态，等候期间不提前提交响应头。带元数据且可提前回应的请求先校验外层正文 | 源码核对 | #190、#208，forward/proxy.rs forward、run、choose、attempt、edit_body、missing_reference，server.rs Body::Waiting |
 | 连上游 | 按代理和访问权限分池，按目标去重预热；HTTP/1 每主机空闲位从 16 增至 64，覆盖 50 并发，跟随 AxonHub 在 90 秒回收。按物理连接识别复用，结束后限量读尾部，减少新建 TCP 和临时端口耗尽 | 部分实测 | #157，lib.rs warm、forward/upstream.rs pooled、pick、reused。5503 次请求的业务 TCP 从 129 条降至 50 条；第 7 节两版日志中上游 10048 从 433 次降至 0 次，未单独验证各措施的贡献。对照 AxonHub llm/httpclient/client.go:76 |

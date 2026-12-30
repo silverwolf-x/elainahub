@@ -93,8 +93,7 @@ pub(crate) fn upstream_uri(url: &str, fresh: bool, headers: &mut HeaderMap) -> R
 }
 
 /// 从客户端的头得到发给上游的头，还没有凭据。`moved` 表示这个请求已经换过账号。
-/// 返回值第二项表示删掉了别的账号的会话状态。
-pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, bool) {
+pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> HeaderMap {
     let listed: Vec<&str> = client
         .get_all(CONNECTION)
         .iter()
@@ -103,20 +102,18 @@ pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, b
         .map(str::trim)
         .collect();
     let mut out = HeaderMap::with_capacity(client.len() + 3);
-    let mut removed = false;
     for (name, value) in client {
         let n = name.as_str();
         if HOP_BY_HOP.contains(&n) || NOT_FORWARDED.contains(&n) || listed.iter().any(|l| l.eq_ignore_ascii_case(n)) {
             continue;
         }
-        if moved && n == TURN_STATE {
-            removed = true;
+        if moved && matches!(n, TURN_STATE | "cookie") {
             continue;
         }
         out.append(name.clone(), value.clone());
     }
     out.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    (out, removed)
+    out
 }
 
 /// 换协议时，只留下和协议无关的头。

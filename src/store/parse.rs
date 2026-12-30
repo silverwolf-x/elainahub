@@ -65,7 +65,6 @@ pub struct ParsedTry {
     /// 流内事件带来的头。
     pub stream_headers: HeaderList,
     pub header_trace: Option<crate::types::HeaderTrace>,
-    pub turnstate_removed: bool,
     pub losses: Vec<Box<str>>,
 }
 
@@ -1021,7 +1020,6 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             ws_request: t.ws_head.as_ref().map_or_else(Vec::new, |(sent, _)| redact(sent, &ctx.known)),
             ws_response: t.ws_head.as_ref().map_or_else(Vec::new, |(_, got)| redact(got, &ctx.known)),
         }),
-        turnstate_removed: t.turnstate_removed,
         losses: t.losses,
     };
     // 本来就截断过的事件读不全，不算上游的错。
