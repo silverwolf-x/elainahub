@@ -173,9 +173,11 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         *response.body_mut() = Full::new(Bytes::from_static(OVERLOADED.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else {
-                        // 回显客户端的凭据。只有发给 good 的流式请求带了，别的没有可回显的。
-                        let from_client = path.starts_with("/good/") && body.windows(13).any(|w| w == br#""stream":true"#);
-                        for name in SECRET_NAMES.into_iter().filter(|_| from_client) {
+                        // 回显客户端的凭据。搜索请求的客户端没带过，凭据头和隐私头照样要遮。
+                        // 名单最后三个不是凭据，值也认不出来，只有客户端带过才遮，所以搜索请求不回显它们。
+                        let streamed = path.starts_with("/good/") && body.windows(13).any(|w| w == br#""stream":true"#);
+                        let named = if path == "/good/v1/messages" { SECRET_NAMES.len() } else { SECRET_NAMES.len() - 3 };
+                        for name in SECRET_NAMES.into_iter().take(named).filter(|_| streamed) {
                             response.headers_mut().append(name, CANARY.parse().expect("header"));
                         }
                         // 名字看不出是密钥，网关也没见过，值的样子是密钥。转义过的也算。
