@@ -1,24 +1,32 @@
+use std::collections::{BTreeMap, HashMap};
+
 use bytes::Bytes;
-use hyper::HeaderMap;
-use serde::Deserialize;
+use hyper::header::{HeaderMap, HeaderValue};
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
-use super::scan::{Scan, omit_member};
+use super::scan::{Scan, rewrite_member};
 use crate::accounts::oauth;
 use crate::said::Said;
 use crate::types::{AccountKind, Protocol};
 
 const TURN_METADATA: &str = "x-codex-turn-metadata";
-const INSTALLATION: &str = "x-codex-installation-id";
+pub(super) const PRIVATE_HEADERS: &[&str] = &[
+    "session-id",
+    "session_id",
+    "thread-id",
+    "thread_id",
+    "x-codex-installation-id",
+    "x-codex-parent-thread-id",
+    "x-codex-window-id",
+];
 const CLIENT_METADATA: &str = "client_metadata";
 const BILLING: &str = "x-anthropic-billing-header:";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Privacy {
-    strip_codex: bool,
+pub(super) struct MessagesPrivacy {
     strip_billing: bool,
     strip_user: bool,
-    source: Protocol,
 }
 
 #[derive(Default)]
@@ -27,38 +35,21 @@ pub(super) struct BodyCache(Option<Projection>);
 type Adapted = Option<(Bytes, Vec<&'static str>)>;
 
 struct Projection {
-    policy: Privacy,
+    policy: MessagesPrivacy,
     input: Bytes,
     output: Adapted,
 }
 
-impl Privacy {
-    pub(super) fn new(source: Protocol, target: Protocol, prefix: &str, account: AccountKind, moved: bool) -> Self {
-        let official = |kind| oauth::official(kind, target).is_some_and(|url| &*url == prefix);
-        let strip_codex = moved || !official(AccountKind::Codex)
-            || !matches!(account, AccountKind::Codex | AccountKind::ClientLogin);
-        let claude = official(AccountKind::Claude);
+impl MessagesPrivacy {
+    pub(super) fn new(target: Protocol, prefix: &str, account: AccountKind) -> Self {
+        let claude = oauth::official(AccountKind::Claude, target).is_some_and(|url| &*url == prefix);
         let strip_billing = !claude || !matches!(account, AccountKind::Claude | AccountKind::ClientLogin);
-        Self { source, strip_codex, strip_billing, strip_user: !claude }
-    }
-
-    pub(super) fn headers(self, headers: &mut HeaderMap) -> Vec<Box<str>> {
-        if !self.strip_codex {
-            return Vec::new();
-        }
-        [TURN_METADATA, INSTALLATION].into_iter()
-            .filter(|name| headers.remove(*name).is_some())
-            .map(Into::into)
-            .collect()
+        Self { strip_billing, strip_user: !claude }
     }
 
     pub(super) fn needs_body(self, scan: &Scan, edited: bool) -> bool {
-        match self.source {
-            Protocol::Responses => self.strip_codex && (edited || scan.codex_metadata()),
-            Protocol::Messages => self.strip_billing && (edited || scan.billing_candidate())
-                || self.strip_user && (edited || scan.messages_user()),
-            _ => false,
-        }
+        self.strip_billing && (edited || scan.billing_candidate())
+            || self.strip_user && (edited || scan.messages_user())
     }
 
     pub(super) fn body(self, input: Bytes, cache: &mut BodyCache) -> Result<Adapted, Said> {
@@ -67,23 +58,121 @@ impl Privacy {
         {
             return Ok(saved.output.clone());
         }
-        let output = self.project(&input)?;
+        let output = project_messages(&input, self.strip_billing, self.strip_user)?;
         cache.0 = Some(Projection { policy: self, input, output: output.clone() });
         Ok(output)
     }
+}
 
-    fn project(self, raw: &[u8]) -> Result<Adapted, Said> {
-        match self.source {
-            Protocol::Responses if might_have(raw, CLIENT_METADATA) => {
-                let value: &RawValue = serde_json::from_slice(raw).map_err(|_| bad(CLIENT_METADATA))?;
-                omit_member(value.get().as_bytes(), CLIENT_METADATA)
-                    .map_err(|_| bad(CLIENT_METADATA))
-                    .map(|edit| edit.map(|bytes| (bytes.into(), vec![CLIENT_METADATA])))
+pub(crate) fn headers(headers: &mut HeaderMap) -> Vec<Box<str>> {
+    let mut losses: Vec<Box<str>> = PRIVATE_HEADERS.iter().copied()
+        .filter(|name| headers.remove(*name).is_some())
+        .map(Into::into)
+        .collect();
+    if let Some(original) = headers.get(TURN_METADATA) {
+        let projected = if headers.get_all(TURN_METADATA).iter().nth(1).is_some() {
+            Err(())
+        } else {
+            turn_metadata(original.as_bytes())
+        };
+        match projected {
+            Ok(Some(value)) if original.as_bytes() == value.as_bytes() => {}
+            Ok(Some(value)) => {
+                headers.insert(TURN_METADATA, HeaderValue::from_static(value));
+                losses.push(TURN_METADATA.into());
             }
-            Protocol::Messages => project_messages(raw, self.strip_billing, self.strip_user),
-            _ => Ok(None),
+            Ok(None) => {
+                headers.remove(TURN_METADATA);
+                losses.push(TURN_METADATA.into());
+            }
+            Err(()) => {
+                headers.remove(TURN_METADATA);
+                losses.push("x-codex-turn-metadata.invalid".into());
+                log::debug!("丢弃无效的 {TURN_METADATA}");
+            }
         }
     }
+    losses
+}
+
+#[derive(Deserialize)]
+struct TurnMetadata {
+    #[serde(default, deserialize_with = "metadata_text")]
+    request_kind: Option<String>,
+}
+
+fn turn_metadata(raw: &[u8]) -> Result<Option<&'static str>, ()> {
+    if raw.trim_ascii_start().first() != Some(&b'{') {
+        return Err(());
+    }
+    let fields: TurnMetadata = serde_json::from_slice(raw).map_err(|_| ())?;
+    Ok(match fields.request_kind.as_deref() {
+        Some("turn") => Some(r#"{"request_kind":"turn"}"#),
+        Some("prewarm") => Some(r#"{"request_kind":"prewarm"}"#),
+        Some("compaction") => Some(r#"{"request_kind":"compaction"}"#),
+        Some("memory") => Some(r#"{"request_kind":"memory"}"#),
+        _ => None,
+    })
+}
+
+#[derive(Deserialize)]
+struct ClientMetadata {
+    #[serde(default, deserialize_with = "metadata_text")]
+    originator: Option<String>,
+    #[serde(default, rename = "x-openai-subagent", deserialize_with = "metadata_text")]
+    subagent: Option<String>,
+    #[serde(default, rename = "x-codex-turn-metadata", deserialize_with = "metadata_text")]
+    turn: Option<String>,
+    #[serde(flatten)]
+    _discarded: HashMap<String, String>,
+}
+
+fn metadata_text<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+fn client_metadata(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    if raw.first() != Some(&b'{') {
+        return Err(());
+    }
+    let fields: ClientMetadata = serde_json::from_slice(raw).map_err(|_| ())?;
+    let turn = match fields.turn.as_deref() {
+        Some(turn) => turn_metadata(turn.as_bytes())?,
+        None => None,
+    };
+    let kept: BTreeMap<_, _> = [
+        ("originator", fields.originator.as_deref()),
+        ("x-openai-subagent", fields.subagent.as_deref()),
+        (TURN_METADATA, turn),
+    ].into_iter().filter_map(|(name, value)| value.map(|value| (name, value))).collect();
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_vec(&kept).map(Some).map_err(|_| ())
+}
+
+pub(super) fn may_have_client_metadata(raw: &[u8]) -> bool {
+    raw.trim_ascii_start().first() == Some(&b'{')
+        && (memchr::memmem::find(raw, CLIENT_METADATA.as_bytes()).is_some()
+            || memchr::memmem::find(raw, b"\\u").is_some())
+}
+
+pub(super) fn project_body(raw: &[u8]) -> Result<Option<(Bytes, &'static str)>, Said> {
+    let value: &RawValue = serde_json::from_slice(raw).map_err(|_| bad(CLIENT_METADATA))?;
+    let mut loss = "client_metadata.invalid";
+    let edit = rewrite_member(value.get().as_bytes(), CLIENT_METADATA, |metadata| {
+        match client_metadata(metadata) {
+            Ok(projected) => {
+                loss = CLIENT_METADATA;
+                projected
+            }
+            Err(()) => None,
+        }
+    }).map_err(|_| bad(CLIENT_METADATA))?;
+    if edit.is_some() && loss != CLIENT_METADATA {
+        log::debug!("丢弃无效的 {CLIENT_METADATA}");
+    }
+    Ok(edit.map(|body| (body.into(), loss)))
 }
 
 fn bad(field: &str) -> Said {
@@ -96,11 +185,6 @@ pub(super) fn might_have_billing(raw: &[u8]) -> bool {
         || memchr::memchr2_iter(b'x', b'X', raw).any(|at| {
             raw.get(at..at + BILLING.len()).is_some_and(|name| name.eq_ignore_ascii_case(BILLING.as_bytes()))
         })
-}
-
-fn might_have(raw: &[u8], field: &str) -> bool {
-    memchr::memmem::find(raw, field.as_bytes()).is_some()
-        || memchr::memmem::find(raw, b"\\u").is_some()
 }
 
 #[derive(Deserialize)]
@@ -170,7 +254,7 @@ fn without_private_user(metadata: &RawValue) -> Result<Option<Vec<u8>>, Said> {
     if !private {
         return Ok(None);
     }
-    omit_member(metadata.get().as_bytes(), "user_id").map_err(|_| invalid())
+    rewrite_member(metadata.get().as_bytes(), "user_id", |_| None).map_err(|_| invalid())
 }
 
 #[derive(Deserialize)]

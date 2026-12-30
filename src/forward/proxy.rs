@@ -26,7 +26,7 @@ use crate::forward::outgoing::{
     HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
     wire_headers,
 };
-use crate::forward::privacy::{BodyCache, Privacy};
+use crate::forward::privacy::{self, BodyCache, MessagesPrivacy};
 use crate::forward::relay::{self, Answer, Convert, Log, Pipe, Relay, Source};
 use crate::forward::scan::{self, Scan};
 use crate::forward::tap::{self, Gate, Reply, Tap};
@@ -179,6 +179,7 @@ pub(crate) async fn forward(
     clock.resume();
     let upload = Arc::new(upload);
     log.upload = Some(upload.clone());
+    log.private_body = upload.scan.codex_metadata();
     if let Err(unread) = received {
         return cut_short(log, unread);
     }
@@ -454,6 +455,7 @@ enum Step {
 enum Unsendable {
     NoThinkingChange,
     Convert(Said),
+    PrivateMetadata(Said),
     /// 插件出错又不能跳过。
     Refused(Said),
 }
@@ -656,10 +658,9 @@ impl Flow {
         let seq = record.tries.len() as u32 + 1;
         let req = &record.req;
         let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
-        let privacy = Privacy::new(self.protocol, target, &pick.prefix, account.kind, first != account.id);
         let (mut headers, turnstate_removed) = outgoing_headers(&req.headers, first != account.id);
         let losses = if target != self.protocol {
-            let removed = privacy.headers(&mut headers);
+            let removed = privacy::headers(&mut headers);
             translate_headers(&mut headers, target);
             removed
         } else {
@@ -730,7 +731,10 @@ impl Flow {
         } else {
             None
         };
-        let edited = if self.method == Method::POST && privacy.needs_body(&self.upload.scan, edited.is_some()) {
+        let privacy = MessagesPrivacy::new(target, &prefix, account.kind);
+        let edited = if self.method == Method::POST && self.protocol == Protocol::Messages
+            && privacy.needs_body(&self.upload.scan, edited.is_some())
+        {
             let input = edited.clone().unwrap_or_else(|| self.latest());
             match apart(input.len(), || privacy.body(input, &mut self.private)) {
                 Ok(Some((body, fields))) => {
@@ -759,6 +763,10 @@ impl Flow {
             Err(Unsendable::Convert(message)) => {
                 return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
             }
+            Err(Unsendable::PrivateMetadata(message)) => {
+                self.log.end(outcome::ERROR, 1);
+                return Step::Reject(StatusCode::BAD_REQUEST, message);
+            }
             Err(Unsendable::Refused(message)) => return self.refuse(message),
         };
         if target == self.protocol && !self.query.is_empty() {
@@ -781,7 +789,7 @@ impl Flow {
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
         }
-        let removed = privacy.headers(&mut headers);
+        let removed = privacy::headers(&mut headers);
         self.log.this().losses.extend(removed);
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
@@ -891,11 +899,11 @@ impl Flow {
                 "openai-project",
                 "openai-beta",
                 "user-agent",
-                "session_id",
             ];
             for name in names {
                 parts.headers.get(name).hash(&mut hasher);
             }
+            req.headers.get("session_id").hash(&mut hasher);
             (account, hasher.finish())
         });
         // 101 的头属于整条连接，复用时是旧的，不带。
@@ -1606,7 +1614,7 @@ impl Flow {
         target: Protocol,
         model: &str,
         forced: Option<&Forced>,
-        adapted: Option<Bytes>,
+        mut adapted: Option<Bytes>,
     ) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
@@ -1629,12 +1637,14 @@ impl Flow {
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
             if !same || memmem::find(&whole, b"elaina:").is_some() {
+                let projected = self.project_client_metadata(&whole)?;
+                let body = projected.as_ref().unwrap_or(&whole);
                 let stream = self.log.record().req.stream;
                 let req = &self.log.record().req;
                 let quirks = quirks(channel, !self.uncached, forced.is_some());
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
-                    Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };
+                    Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body, about };
                 match converter.open(&opening) {
                     Ok((mut body, mut conversion)) => {
                         self.auto_cache = conversion.auto_cache && !same && target == Protocol::Messages;
@@ -1657,19 +1667,23 @@ impl Flow {
                         self.log.record().efforts.push((seq, effort));
                         let path = if same { path } else { native_path(target, model, stream) };
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
-                        return Ok((path, body.into(), Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
+                        let body = self.send_body(Some(body), None)?;
+                        return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
                     Err(why) if !same => return Err(Unsendable::Convert(why.into())),
                     Err(why) if converter.must_not_skip() => {
                         return Err(Unsendable::Refused(Said::new("attempt.plugin_failed").with("why", why)));
                     }
                     // 协议相同，不清洗也能发。
-                    Err(why) => converter.complain(&why),
+                    Err(why) => {
+                        converter.complain(&why);
+                        adapted = projected.or(adapted);
+                    }
                 }
             }
         }
         if self.protocol == Protocol::Gemini {
-            let body = adapted.map_or_else(|| self.upload.body(None), SendBody::from);
+            let body = self.send_body(adapted, None)?;
             return Ok((path, body, Pipe::Direct));
         }
         let edited = if self.rewritten {
@@ -1692,15 +1706,48 @@ impl Flow {
         } else {
             adapted.or_else(|| self.retry_body())
         };
-        let name = renamed.as_ref().map(|_| escaped(model));
-        let body = match &edited {
-            Some(body) => {
-                let range = name.as_ref().and_then(|_| model_range(body));
-                SendBody::new(vec![body.clone()], body.len() as u64, range.as_ref().zip(name))
-            }
-            None => self.upload.body(renamed.as_ref().map(|(_, range)| range).zip(name)),
-        };
+        let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
+        let body = self.send_body(edited, rename)?;
         Ok((path, body, Pipe::Direct))
+    }
+
+    fn project_client_metadata(&mut self, raw: &[u8]) -> Result<Option<Bytes>, Unsendable> {
+        if !privacy::may_have_client_metadata(raw) {
+            return Ok(None);
+        }
+        match privacy::project_body(raw) {
+            Ok(Some((body, loss))) => {
+                self.log.private_body = true;
+                self.log.this().losses.push(loss.into());
+                Ok(Some(body))
+            }
+            Ok(None) => Ok(None),
+            Err(message) => {
+                self.log.private_body = true;
+                Err(Unsendable::PrivateMetadata(message))
+            }
+        }
+    }
+
+    fn send_body(
+        &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>,
+    ) -> Result<SendBody, Unsendable> {
+        let projected = if let Some(body) = &edited {
+            self.project_client_metadata(body)?
+        } else if self.upload.scan.codex_metadata() {
+            let body = self.upload.whole();
+            self.project_client_metadata(&body)?
+        } else {
+            None
+        };
+        let Some(body) = projected.or(edited) else { return Ok(self.upload.body(rename)) };
+        let length = body.len() as u64;
+        if let Some((_, name)) = rename
+            && let Some(range) = model_range(&body)
+        {
+            return Ok(SendBody::new(vec![body], length, Some((&range, name))));
+        }
+        Ok(body.into())
     }
 
     /// 候选用完，或者不该再试。

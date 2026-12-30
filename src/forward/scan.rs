@@ -644,30 +644,33 @@ pub fn effort(body: &[u8]) -> Option<Box<str>> {
 
 /// 客户端在头里带来的会话编号，不管是什么客户端。只读，不改头。O(头的个数 + 元数据长度)，不分配。
 pub fn session_header(headers: &HeaderMap) -> Option<&[u8]> {
-    const FIRST: [&str; 4] = ["ah-trace-id", "x-claude-code-session-id", "session-id", "session_id"];
-    const OPENCODE: [&str; 2] = ["x-opencode-session", "x-session-affinity"];
-    let get = |name: &&str| headers.get(*name).map(|v| v.as_bytes().trim_ascii()).filter(|v| !v.is_empty());
     let codex = || {
         let id = member(headers.get("x-codex-turn-metadata")?.as_bytes(), "session_id")?;
         id.strip_prefix(b"\"")?.strip_suffix(b"\"").filter(|id| !id.is_empty())
     };
-    FIRST.iter().find_map(get).or_else(codex).or_else(|| OPENCODE.iter().find_map(get))
+    SESSION_HEADERS.iter().find_map(|name| session_value(headers, name))
+        .or_else(codex)
+        .or_else(|| SESSION_FALLBACKS.iter().find_map(|name| session_value(headers, name)))
+}
+
+const SESSION_HEADERS: [&str; 4] = ["ah-trace-id", "x-claude-code-session-id", "session-id", "session_id"];
+const SESSION_FALLBACKS: [&str; 2] = ["x-opencode-session", "x-session-affinity"];
+
+fn session_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a [u8]> {
+    headers.get(name).map(|v| v.as_bytes().trim_ascii()).filter(|v| !v.is_empty())
 }
 
 pub(super) fn cache_session(req: &RequestState) -> Option<Cow<'_, [u8]>> {
-    if req.class != class::SUBAGENT {
-        return session_header(&req.headers).map(Cow::Borrowed);
-    }
     let headers = &req.headers;
-    let codex_thread = || {
-        headers.get("x-openai-subagent")?;
-        let metadata = headers.get("x-codex-turn-metadata")?.as_bytes();
-        member(metadata, "thread_id")?.strip_prefix(b"\"")?.strip_suffix(b"\"")
-    };
-    let child = headers.get("x-claude-code-agent-id").map(|value| value.as_bytes().trim_ascii())
-        .or_else(codex_thread)?;
+    if req.class != class::SUBAGENT {
+        return SESSION_HEADERS.iter().chain(&SESSION_FALLBACKS)
+            .filter(|name| !super::privacy::PRIVATE_HEADERS.contains(name))
+            .find_map(|name| session_value(headers, name))
+            .map(Cow::Borrowed);
+    }
+    let child = session_value(headers, "x-claude-code-agent-id")?;
     let prefix = b"subagent:";
-    (!child.is_empty() && child.len() <= 64 - prefix.len()
+    (child.len() <= 64 - prefix.len()
         && child.iter().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(byte)))
         .then(|| Cow::Owned([prefix.as_slice(), child].concat()))
 }
@@ -715,14 +718,17 @@ pub fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
     }
 }
 
-/// 在已经验证过的 JSON 对象里删除指定成员，包括重复或转义的键。
-pub(super) fn omit_member(raw: &[u8], key: &str) -> Result<Option<Vec<u8>>, ()> {
+/// 在已验证的 JSON 对象里改写或删除指定成员。出现重复键时删除所有匹配项。
+pub(super) fn rewrite_member(
+    raw: &[u8], key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, ()> {
     let open = skip_ws(raw, 0);
     if raw.get(open) != Some(&b'{') {
         return Err(());
     }
     let mut at = skip_ws(raw, open + 1);
-    let mut removed = false;
+    let mut found = None;
+    let mut duplicate = false;
     let mut kept = Vec::new();
     while raw.get(at) != Some(&b'}') {
         if raw.get(at) != Some(&b'"') {
@@ -739,11 +745,14 @@ pub(super) fn omit_member(raw: &[u8], key: &str) -> Result<Option<Vec<u8>>, ()> 
         if raw.get(colon) != Some(&b':') {
             return Err(());
         }
-        let stop = value_end(raw, skip_ws(raw, colon + 1)).ok_or(())?;
+        let start = skip_ws(raw, colon + 1);
+        let stop = value_end(raw, start).ok_or(())?;
+        let (prefix, value) = (&raw[at..start], raw[start..stop].trim_ascii_end());
         if matches {
-            removed = true;
+            duplicate |= found.is_some();
+            found.get_or_insert((kept.len(), prefix, value));
         } else {
-            kept.push(raw[at..stop].trim_ascii_end());
+            kept.push((prefix, value));
         }
         at = skip_ws(raw, stop);
         match raw.get(at) {
@@ -752,18 +761,25 @@ pub(super) fn omit_member(raw: &[u8], key: &str) -> Result<Option<Vec<u8>>, ()> 
             _ => return Err(()),
         }
     }
-    Ok(removed.then(|| {
-        let mut body = Vec::with_capacity(raw.len());
-        body.extend_from_slice(&raw[..=open]);
-        for (index, member) in kept.into_iter().enumerate() {
-            if index != 0 {
-                body.push(b',');
-            }
-            body.extend_from_slice(member);
+    let Some((index, prefix, value)) = found else { return Ok(None) };
+    let replacement = if duplicate { None } else { project(value) };
+    if let Some(replacement) = replacement.as_deref() {
+        if replacement == value {
+            return Ok(None);
         }
-        body.extend_from_slice(&raw[at..]);
-        body
-    }))
+        kept.insert(index, (prefix, replacement));
+    }
+    let mut body = Vec::with_capacity(raw.len());
+    body.extend_from_slice(&raw[..=open]);
+    for (index, (prefix, value)) in kept.into_iter().enumerate() {
+        if index != 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(prefix);
+        body.extend_from_slice(value);
+    }
+    body.extend_from_slice(&raw[at..]);
+    Ok(Some(body))
 }
 
 /// 去掉 Responses 请求里带加密内容的推理条目，其余字节不动。没有可去的返回 `None`。
