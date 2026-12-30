@@ -4,7 +4,7 @@ import { FAILURES } from "../../shell/routes";
 import { Jump } from "../../shell/Jump";
 import { type Account, type Balance, type Channel, type Endpoint, type HiddenCheck, type Protocol, type QuotaWindow, say, type Site } from "../../api";
 import * as T from "../../text";
-import { brandTitle, Dots, type Face, Icon, type IconName, isBrand, Label, Mini, modelBrands, PROTOCOLS, tip, type Tone } from "../../ui";
+import { brandTitle, Dots, type Face, Icon, type IconName, isBrand, Label, Mini, modelBrands, Pill, PROTOCOLS, tip, type Tone } from "../../ui";
 import { channels, groupOf, groupsIn, guardStatuses, type Print, prints, refusedKey, sites } from "./state";
 import { GROW, TEXT } from "../../ui/tokens";
 import { runOf, testing, VERDICT } from "./test";
@@ -104,19 +104,23 @@ export function groupLook(channel: Channel, on = channel.enabled): Look {
   return one ? stateOf(one) : { get text() { return t(channel.accounts.length ? "channels.all_off" : "channels.no_account"); }, tone: "yellow", icon: "warn", note: "" };
 }
 /** 渠道名下面的小标记：先是坏的，再是要留意的。没有问题就是空的。 */
-export interface Mark { key: string; icon: IconName; tone: Tone; text: string; tip: string; bad?: boolean }
+type Mark = { key: string; text: string; tip: string } & (
+  { icon: IconName; tone: Tone; bad?: boolean } | { icon?: undefined; tone: "yellow"; bad?: false }
+);
+const guardStatus = (state: "degraded" | "suspect") => t(state === "degraded" ? "channels.guard_degraded" : "channels.guard_suspect");
 export function guardMark(accounts: Account[]): Mark | undefined {
   const degraded: string[] = [], suspect: string[] = [];
   const statuses = guardStatuses();
   for (const one of accounts) {
     const state = statuses.get(one.id)?.state;
-    if (state === "degraded") degraded.push(T.accountName(one));
-    if (state === "suspect") suspect.push(T.accountName(one));
+    if (state === "degraded") degraded.push(`${T.accountName(one)} · ${guardStatus(state)}`);
+    if (state === "suspect") suspect.push(`${T.accountName(one)} · ${guardStatus(state)}`);
   }
-  const names = degraded.length ? degraded : suspect;
-  if (!names.length) return;
-  const text = t(degraded.length ? "channels.guard_degraded_count" : "channels.guard_suspect_count", { n: names.length });
-  return { key: "guard", icon: "warn", tone: degraded.length ? "red" : "yellow", text, tip: [text, ...names].join("\n") };
+  const count = degraded.length + suspect.length;
+  if (!count) return;
+  const label = t("channels.guard_badge");
+  const text = accounts.length > 1 ? `${count} ${label}` : label;
+  return { key: "guard", tone: "yellow", text, tip: degraded.concat(suspect).join("\n") };
 }
 export function marksOf(channel: Channel): Mark[] {
   const out: Mark[] = [];
@@ -154,7 +158,7 @@ export function troubled(list: Channel[]) {
   return list.flatMap((channel) => {
     const site = sharingSite(channel.id);
     const mark = channel.enabled && marksOf(channel).find((one) => one.bad && !(one.key === "low" && site !== undefined && told.has(site)));
-    if (!mark) return [];
+    if (!mark || !mark.bad) return [];
     if (mark.key === "low" && site !== undefined) told.add(site);
     return [{ id: channel.id, channel, mark }];
   });
@@ -187,10 +191,10 @@ const SIGNAL = {
   safety: "channels.guard_safety",
 } as const;
 
-export function AccountGuard(props: { account: number; detail?: boolean }) {
-  const one = () => guardStatuses().get(props.account);
+export function AccountGuard(props: { account: Account; detail?: boolean }) {
+  const one = () => guardStatuses().get(props.account.id);
   const visible = () => one()?.state === "suspect" || one()?.state === "degraded";
-  const status = () => t(one()?.state === "degraded" ? "channels.guard_degraded" : "channels.guard_suspect");
+  const status = () => guardStatus(one()?.state === "degraded" ? "degraded" : "suspect");
   const tone = () => one()?.state === "degraded" ? "red" : "yellow";
   const timestamp = (at: number | null | undefined) => at ? [T.date(at), T.clock(at)].join(" ") : "";
   const signal = () => {
@@ -199,12 +203,12 @@ export function AccountGuard(props: { account: number; detail?: boolean }) {
     return t("channels.guard_signal", { signal: key && SIGNAL[key] ? t(SIGNAL[key]) : t("channels.guard_no_signal") }) + (time ? " · " + time : "");
   };
   const checked = () => t("channels.guard_checked", { time: timestamp(one()?.checked) || t("channels.never_checked") });
-  const hint = () => [status(), signal(), t("channels.guard_caution")].join("\n");
+  const hint = () => `${T.accountName(props.account)} · ${status()}`;
   return (
     <If when={visible()}>
-      <If when={props.detail} else={<Mini icon="warn" tone={tone()} tip={hint()} />}>
+      <If when={props.detail} else={<Pill text={t("channels.guard_badge")} tone="yellow" tip={hint()} />}>
         <View class="min-h-6 min-w-0 flex-row items-start gap-2">
-          <Mini icon="warn" tone={tone()} text={t("channels.guard")} tip={hint()} />
+          <Pill text={t("channels.guard_badge")} tone="yellow" tip={hint()} />
           <View class="min-w-0 flex-1 gap-0.5">
             <Label size="xs" tone={tone()} wrap text={[status(), signal(), checked()].join(" · ")} />
             <Label size="xs" tone="muted" wrap text={t("channels.guard_caution")} />

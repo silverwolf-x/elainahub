@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Bill, type Detail as Full, Failure, getRequest, inputOf, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, type PillSpec, protocolPill, SearchField, Section, Segments, Select, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
+import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, modelBrand, Pill, protocolPill, SearchField, Section, Segments, Select, StateMark, Stats, Tap, type Tone, transportPill } from "../../ui";
 import { PluginViews } from "../plugins/Views";
 import { converted, errorText, RESULT, short, speedNote, speedOf, Status, TaskQuery, tierOf, transportOf, used, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, reload, rows, sum } from "./state";
@@ -123,7 +123,7 @@ function comparisons(full: Full, attempt?: Try) {
     status: attempt?.status ?? 0,
     result: attempt && attempt.seq !== full.tries.at(-1)?.seq ? "error" : full.result,
   });
-  const rows: { name: string; values: ComparedValues; sameReturned?: boolean; tier?: PillSpec }[] = [
+  const rows: { name: string; values: ComparedValues; sameReturned?: boolean; tier?: ReturnType<typeof tierOf> }[] = [
     { name: t("common.model"), values: [full.model || null, sent?.model_sent || null, attempt?.model_last || null], sameReturned: sent?.model_matches_sent },
     { name: t("requests.effort"), values: [effort(full.effort), effort(sent?.effort_sent), effort(attempt?.effort_reported)] },
     ...(tierValues.some(Boolean) ? [{ name: t("requests.tier"), values: tierValues, tier }] : []),
@@ -167,10 +167,9 @@ function Comparison(props: { full: Full; attempt?: Try }) {
           )}</Each>
         </View>
         <Each of={rows()} key={(row) => row.name}>{(row) => (
-          <View class={`gap-1 border-t border-line px-2 py-1.5 ${narrow() ? "" : "flex-row items-start gap-2"} ${row().tier?.icon === "warn" ? "bg-notice-soft" : row().changed ? "bg-success-soft" : ""}`}>
+          <View class={`gap-1 border-t border-line px-2 py-1.5 ${narrow() ? "" : "flex-row items-start gap-2"} ${row().changed ? "bg-success-soft" : ""}`}>
             <View class={narrow() ? "flex-row flex-wrap items-center gap-2" : COMPARE_NAME}>
               <Label text={row().name} size="xs" tone={row().changed ? "default" : "muted"} wrap strong />
-              <If when={row().tier}>{(tier) => <Pill {...tier()} />}</If>
             </View>
             <View class={narrow() ? "min-w-0 flex-row items-start gap-2" : "min-w-0 flex-1 flex-row items-start gap-2"}>
               <Each of={COMPARE_COLUMNS} key={(key) => key}>{(key) => {
@@ -323,11 +322,8 @@ export function Detail() {
                 <If when={one().seq !== selectedAttempt()?.seq}>
                   <View class="flex-row flex-wrap items-center gap-1">
                     <Each of={comparisons(full(), one()).filter(({ changed, tier }) => changed || tier)} key={(row) => row.name}>{(row) => (
-                      <If when={row().changed} else={<Pill {...row().tier!} />}>
-                        <Pill {...row().tier} text={t("common.pair", {
-                          name: row().tier?.icon === "warn" ? row().tier!.text : row().name,
-                          value: row().transitions.join(" · "),
-                        })} />
+                      <If when={row().changed && row().tier?.text !== "fast"} else={<Pill {...row().tier!} />}>
+                        <Pill {...row().tier} text={t("common.pair", { name: row().name, value: row().transitions.join(" · ") })} />
                       </If>
                     )}</Each>
                   </View>

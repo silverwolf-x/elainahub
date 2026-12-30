@@ -224,7 +224,11 @@ function Notes(props: { channel: Channel }) {
   const url = () => host(props.channel.base_url) || t("channels.official_url");
   return (
     <View class="h-4 min-w-0 flex-row items-center gap-2 overflow-hidden">
-      <Each of={marksOf(props.channel)} key={(one) => one.key}>{(one, at) => <Mini icon={one().icon} tone={one().tone} text={at() && size() !== "wide" && one().key !== "guard" ? "" : one().text} tip={one().tip} shrink />}</Each>
+      <Each of={marksOf(props.channel)} key={(one) => one.key}>{(one, at) => (
+        <If when={one().icon} else={<Pill text={one().text} tone="yellow" tip={one().tip} />}>
+          {(icon) => <Mini icon={icon()} tone={one().tone} text={at() && size() !== "wide" ? "" : one().text} tip={one().tip} shrink />}
+        </If>
+      )}</Each>
       <View class="min-w-0 shrink-1000 flex-row"><Label size="xs" tone="muted" text={url()} tip={url()} /></View>
     </View>
   );
@@ -333,7 +337,7 @@ const pickBox = (channel: () => Channel) => <Checkbox label={t("common.select_na
 const spentOn = (id: number, account?: number) => { const usage = () => (account ? today().account.get(String(account)) : usageOf(id)); return <Today usd={usage()?.cost_usd} n={usage()?.requests} query={account ? { account: String(account) } : { channel: String(id) }} />; };
 /** 分组的状态和倍率，写在账号列。站点关了它也不会用。 */
 function GuardMark(props: { accounts: Account[] }) {
-  return <If when={guardMark(props.accounts)}>{(mark) => <Mini icon={mark().icon} tone={mark().tone} text={mark().text} tip={mark().tip} shrink />}</If>;
+  return <If when={guardMark(props.accounts)}>{(mark) => <Pill text={mark().text} tone="yellow" tip={mark().tip} />}</If>;
 }
 
 function GroupState(props: { channel: Channel }) {
@@ -563,7 +567,7 @@ function AccountRow(props: { id: number }) {
         <Jump label={see()} query={{ account: String(props.id) }} class="max-w-full"><Label wrap text={displayName()} tip={see()} /></Jump>
         <If when={!stacked() && one().plan}><Pill text={one().plan} /></If>
       </View>
-      <PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} /><AccountGuard account={props.id} />
+      <PrintIcon print={prints().get(props.id)} run={keyOf(found().channel.id, props.id)} /><AccountGuard account={one()} />
     </View>
   );
   return (

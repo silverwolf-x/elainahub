@@ -43,7 +43,7 @@ function Name(props: { account: Account; channel: Channel }) {
   const under = () => props.account.note || (props.account.email === name() ? "" : props.account.email);
   return (
     <View class={`w-full min-w-0 ${props.account.enabled ? "" : "opacity-50"}`}>
-      <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><PrintIcon print={prints().get(props.account.id)} run={keyOf(props.channel.id, props.account.id)} /><AccountGuard account={props.account.id} /></View>
+      <View class="h-5 min-w-0 flex-row items-center gap-1.5"><Label strong text={name()} tip={name()} /><PrintIcon print={prints().get(props.account.id)} run={keyOf(props.channel.id, props.account.id)} /><AccountGuard account={props.account} /></View>
       <If when={under()}>{(text) => <View class="h-5 flex-row items-center"><Label size="xs" tone="muted" text={text()} tip={text()} /></View>}</If>
     </View>
   );
