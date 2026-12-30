@@ -33,8 +33,8 @@ fn confirmed_unsent(row: &Stmt<'_>, at: i32) -> bool {
 }
 
 pub(super) fn search_billable(status: u16, rule: u8, result: u8, may_have_sent: bool) -> bool {
-    elaina_plugin::search_billed(status, rule, result)
-        || may_have_sent && elaina_plugin::search_uncertain(status, rule, result)
+    may_have_sent && (elaina_plugin::search_billed(status, rule, result)
+        || elaina_plugin::search_uncertain(status, rule, result))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
@@ -247,11 +247,12 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
                     let status = attempts.int(1) as u16;
                     let rule = attempts.int(2) as u8;
                     let has_usage = attempts.int(4) != state_code(UsageState::Missing);
-                    let sent_cancel = canceled && !confirmed_unsent(&attempts, 5);
+                    let sent = !confirmed_unsent(&attempts, 5);
+                    let sent_cancel = canceled && sent;
                     billed = if search {
-                        search_billable(status, rule, *result, sent_cancel)
+                        search_billable(status, rule, *result, sent)
                     } else {
-                        elaina_plugin::billed(status, rule, !attempts.is_null(3), has_usage, sent_cancel)
+                        sent && elaina_plugin::billed(status, rule, !attempts.is_null(3), has_usage, sent_cancel)
                     };
                     if billed {
                         if sent_cancel && (search || status == 0 && rule == 0 && !has_usage) {
@@ -450,7 +451,8 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
            a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
            EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
            a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
-           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state, i.seq, h.send, a.why <> ?2
+           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state, i.seq, h.send,
+           a.request_id > (SELECT value FROM meta WHERE key = 'cost_history_end'), a.why <> ?2
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
          LEFT JOIN request_cost rc ON rc.request_id = a.request_id
@@ -476,14 +478,19 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
             let result = r.int(17) as u8;
             let last = r.int(18) != 0;
             let has_usage = r.int(16) != state_code(UsageState::Missing);
-            // 分类落盘后，计价输入的存在性不受请求头留存期限影响。
-            let sent = if r.is_null(19) { !confirmed_unsent(r, 21) } else { !r.is_null(20) };
-            let sent_cancel = result == outcome::CANCELED && last && sent;
+            let sent = !confirmed_unsent(r, 21);
+            // 老记录的取消仍可从已落盘的计价输入确认。
+            let sent_cancel = result == outcome::CANCELED && last && (r.is_null(19) || !r.is_null(20));
             let search = op == operation::ALPHA_SEARCH;
-            let billed = if search {
-                last && search_billable(status, rule, result, sent)
+            let billed = if !sent || r.int(23) == 0 {
+                false
+            } else if !r.is_null(19) && r.int(22) != 0 {
+                // 新记录的计价输入覆盖所有尝试，且不随请求头一起过期。
+                !r.is_null(20)
+            } else if search {
+                last && search_billable(status, rule, result, sent && (result != outcome::CANCELED || sent_cancel))
             } else {
-                r.int(22) != 0 && operation::token_priced(op)
+                operation::token_priced(op)
                     && elaina_plugin::billed(status, rule, !r.is_null(15), has_usage, sent_cancel)
             };
             if r.int(12) != 0 {
@@ -495,7 +502,8 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
                 one["usd"] = 0.0.into();
                 one["note"] = json!([Said::new("bill.free")]);
             } else if r.is_null(19) || r.int(19) != CostState::Off as i64 {
-                let state = if sent_cancel && (search || status == 0 && rule == 0 && !has_usage) {
+                let unknown = if search { elaina_plugin::search_uncertain(status, rule, result) } else { !has_usage };
+                let state = if unknown {
                     CostState::Unknown
                 } else {
                     CostState::Unclassified

@@ -8,7 +8,7 @@ use hyper::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use serde::Deserialize;
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use super::{Ready, Start, prepare, read_failure, send, upstream_error};
 use crate::forward::multipart::Multipart;
@@ -517,6 +517,9 @@ pub(crate) async fn forward(
                     Said::new("attempt.stream_broken").with("detail", log.masked(error.to_string()))
                 })?;
                 let Ok(data) = frame.into_data() else { continue };
+                if !data.is_empty() {
+                    log.first_byte(Instant::now());
+                }
                 bytes += data.len();
                 let result = answer.feed(data, &mut log);
                 let events = answer.interactions.as_ref().expect("streaming interaction");
@@ -530,6 +533,7 @@ pub(crate) async fn forward(
                     return Err(Said::new("error.session_response"));
                 }
             }
+            log.upstream_end();
             answer.last_event(&mut log)?;
             let events = answer.interactions.as_ref().expect("streaming interaction");
             if events.created.is_some() || matches!(events.terminal, Some(Terminal::Failed(_))) {
@@ -569,7 +573,8 @@ pub(crate) async fn forward(
     }
     let status = answer.head.status;
     let headers = std::mem::take(&mut answer.head.headers);
-    let mut relay = Relay::new(log, answer);
+    let keepalive = Duration::from_secs(snapshot.config.stream_keepalive.into());
+    let mut relay = Relay::new(log, answer, keepalive);
     relay.stop_on(engine.stopped.clone());
     let mut response = Response::new(Body::Proxied(Box::new(relay)));
     *response.status_mut() = status;
@@ -631,14 +636,18 @@ async fn cancel(
     log.begin(pick, Try {
         seq: previous.seq + 1,
         status: 0,
+        started_ms: now_ms(),
+        duration_ms: 0,
         rule: 0,
+        error: None,
         ttft_ms: None,
+        timing: Default::default(),
         body_bytes: 0,
         head_send: HeaderSend::NotSent,
         res_headers: Default::default(),
         why: ROLLBACK_WHY,
         ..previous
-    }, now_ms());
+    });
     let response = send(log, client, request, stop, Duration::from_secs(15), false)
         .await.map_err(|(_, why)| why)?;
     let status = response.status();

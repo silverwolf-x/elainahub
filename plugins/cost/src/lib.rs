@@ -183,10 +183,8 @@ impl Cost {
         let (seq, channel, count, uncertain) = if view.detail_lost > 0 {
             (0, view.channel, view.detail_lost, view.outcome == outcome::CANCELED)
         } else if let Some(last) = view.tries.items().last() {
-            let uncertain = elaina_plugin::search_uncertain(last.status, last.rule, view.outcome);
-            if !uncertain && !elaina_plugin::search_billed(last.status, last.rule, view.outcome) {
-                return Ok(());
-            }
+            // 写入时只传可能收费的尝试，补算时只还原已选中的尝试。
+            let uncertain = !elaina_plugin::search_billed(last.status, last.rule, view.outcome);
             (last.seq, last.channel, 1, uncertain)
         } else {
             return Ok(());

@@ -73,11 +73,22 @@ pub type HttpClient = Client<Connect, SendBody>;
 
 /// 连接失败的原因。
 #[derive(Debug)]
-pub struct DialError(Said);
+enum DialError {
+    Rejected(Said),
+    Unavailable(Said),
+}
+
+impl DialError {
+    fn said(&self) -> &Said {
+        match self {
+            Self::Rejected(said) | Self::Unavailable(said) => said,
+        }
+    }
+}
 
 impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0.text(said::DEFAULT))
+        f.write_str(&self.said().text(said::DEFAULT))
     }
 }
 
@@ -172,16 +183,33 @@ fn reach(ip: IpAddr) -> Reach {
     }
 }
 
-fn about(key: &'static str, host: &str) -> DialError {
-    DialError(Said::new(key).with("host", host))
+fn rejected(key: &'static str, host: &str) -> DialError {
+    DialError::Rejected(Said::new(key).with("host", host))
+}
+
+fn unresolved(host: &str) -> DialError {
+    DialError::Unavailable(Said::new("upstream.unresolved").with("host", host))
+}
+
+pub(crate) fn permanent_connect_error(error: &(dyn Error + 'static)) -> bool {
+    if let Some(error) = error.downcast_ref::<DialError>() {
+        return matches!(error, DialError::Rejected(_));
+    }
+    if let Some(error) = error.downcast_ref::<rustls::Error>() {
+        return matches!(error, rustls::Error::InvalidCertificate(_));
+    }
+    if let Some(error) = error.downcast_ref::<io::Error>() {
+        return error.get_ref().is_some_and(|inner| permanent_connect_error(inner));
+    }
+    error.source().is_some_and(permanent_connect_error)
 }
 
 fn metadata(host: &str) -> DialError {
-    about("upstream.metadata", host)
+    rejected("upstream.metadata", host)
 }
 
 fn private(host: &str) -> DialError {
-    about("upstream.private", host)
+    rejected("upstream.private", host)
 }
 
 fn private_ip(ip: IpAddr) -> bool {
@@ -218,7 +246,7 @@ fn check_ip(host: &str, ip: IpAddr, allow_private: bool) -> Result<(), DialError
 fn check_host(uri: &Uri, allow: Allow) -> Result<(), DialError> {
     let host = uri.host().unwrap_or_default();
     if matches!(allow, Allow::Official) && !oauth::is_official(uri) {
-        return Err(about("upstream.official_only", host));
+        return Err(rejected("upstream.official_only", host));
     }
     let allow_private = allow.private();
     let bare = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
@@ -233,7 +261,7 @@ fn check_host(uri: &Uri, allow: Allow) -> Result<(), DialError> {
     }
     // 顶级域名不会以数字开头。`127.1`、`0x7f000001` 这类写法能绕过上面的检查。
     if bare.rsplit('.').next().is_none_or(|last| last.is_empty() || last.as_bytes()[0].is_ascii_digit()) {
-        return Err(about("upstream.host_invalid", host));
+        return Err(rejected("upstream.host_invalid", host));
     }
     Ok(())
 }
@@ -258,7 +286,7 @@ impl Service<Name> for Checked {
         Box::pin(async move {
             let host = name.as_str();
             let found = tokio::net::lookup_host((host, 0)).await;
-            let found: Vec<SocketAddr> = found.map_err(|_| about("upstream.unresolved", host))?.collect();
+            let found: Vec<SocketAddr> = found.map_err(|_| unresolved(host))?.collect();
             for address in &found {
                 check_ip(host, address.ip(), allow_private)?;
             }
@@ -340,7 +368,7 @@ where
                     Err(why) => failed = Some(why),
                 }
             }
-            Err(failed.map_or_else(|| about("upstream.unresolved", &host).into(), BoxError::from))
+            Err(failed.map_or_else(|| unresolved(&host).into(), BoxError::from))
         })
     }
 }
@@ -503,7 +531,7 @@ impl Service<Uri> for Connect {
                 Ok(connected) => connected.map(|io| Stream(io, Arc::default())),
                 Err(_) => {
                     let say = Said::new("upstream.connect_timeout").with("seconds", CONNECT_TIMEOUT.as_secs());
-                    Err(DialError(say).into())
+                    Err(DialError::Unavailable(say).into())
                 }
             }
         })
@@ -775,8 +803,8 @@ fn hyper_reason(error: &hyper::Error) -> Option<Said> {
 }
 
 fn reason(error: &(dyn Error + 'static)) -> Option<Said> {
-    if let Some(DialError(say)) = error.downcast_ref::<DialError>() {
-        return Some(say.clone());
+    if let Some(error) = error.downcast_ref::<DialError>() {
+        return Some(error.said().clone());
     }
     if let Some(down) = error.downcast_ref::<ProxyDown>() {
         return Some(down.say());

@@ -315,11 +315,20 @@ pub(super) struct Publish {
     pub(super) scope: Scope,
     pub(super) owner: Owner,
     pub(super) request_id: u64,
+    pub(super) pending: BTreeSet<Reference>,
 }
 
 impl Publish {
-    pub(super) fn response(&self, raw: &[u8], completed_event: bool) {
-        if let Err(reason) = self.record_response(raw, completed_event) {
+    pub(super) fn response(&mut self, raw: &[u8], completed_event: bool) {
+        match Self::response_ids(raw, completed_event) {
+            Ok(ids) => self.pending = ids,
+            Err(reason) => self.warn(reason),
+        }
+    }
+
+    pub(super) fn commit(mut self) {
+        let ids = std::mem::take(&mut self.pending);
+        if !ids.is_empty() && let Err(reason) = self.index.record(self.scope, ids, &self.owner) {
             self.warn(reason);
         }
     }
@@ -328,7 +337,7 @@ impl Publish {
         log::warn!("请求 {} 的引用登记有缺失：{}", self.request_id, reason.text(crate::said::DEFAULT));
     }
 
-    fn record_response(&self, raw: &[u8], completed_event: bool) -> Result<(), Said> {
+    fn response_ids(raw: &[u8], completed_event: bool) -> Result<BTreeSet<Reference>, Said> {
         let response: serde_json::Value = serde_json::from_slice(raw)
             .map_err(|_| Said::new("attempt.bad_reference_reply"))?;
         if !response.is_object() {
@@ -337,7 +346,7 @@ impl Publish {
         let status = &response["status"];
         let completed = status.as_str() == Some("completed") || status.is_null() && completed_event;
         if !completed || !response["error"].is_null() {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let mut ids = BTreeSet::new();
         if let Some(id) = response["id"].as_str() {
@@ -354,7 +363,7 @@ impl Publish {
                 }
             }
         }
-        self.index.record(self.scope, ids, &self.owner)
+        Ok(ids)
     }
 
     fn add(ids: &mut BTreeSet<Reference>, kind: Kind, id: &str) -> Result<(), Said> {

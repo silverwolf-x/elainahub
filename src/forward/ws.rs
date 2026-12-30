@@ -1022,13 +1022,37 @@ impl Live {
     }
 
     /// 只有结束请求的分片尚未发送时，才允许退回 HTTP。
-    pub(crate) async fn first(&mut self) -> io::Result<Option<String>> {
+    pub(crate) async fn first(
+        &mut self,
+        whole: bool,
+        idle: Duration,
+        mut first_byte: impl FnMut(Instant),
+    ) -> io::Result<Option<String>> {
         let Some(turn) = &mut self.turn else { return Ok(None) };
         if let Some((_, why)) = &turn.decoder.close && !turn.rest.is_empty() && turn.heard.is_empty() {
             return Ok(Some(why.clone()));
         }
-        self.early = turn.frame().await.transpose()?.and_then(|frame| frame.data_ref().cloned());
-        Ok(None)
+        let mut early = BytesMut::new();
+        let got = loop {
+            let got = if idle.is_zero() {
+                turn.frame().await
+            } else {
+                tokio::time::timeout(idle, turn.frame()).await.map_err(|_| io::ErrorKind::TimedOut)?
+            };
+            let Some(Ok(frame)) = got else { break got };
+            let start = early.len().saturating_sub(1);
+            if let Some(data) = frame.data_ref() {
+                if early.is_empty() && !data.is_empty() {
+                    first_byte(Instant::now());
+                }
+                early.extend_from_slice(data);
+            }
+            if !whole || !turn.decoder.open || memchr::memmem::find(&early[start..], b"\n\n").is_some() {
+                self.early = Some(early.freeze());
+                return Ok(None);
+            }
+        };
+        got.transpose().map(|_| None)
     }
 
     pub(crate) fn id(&self) -> u64 {

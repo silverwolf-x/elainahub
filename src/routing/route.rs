@@ -25,19 +25,37 @@ use crate::types::{AccountKind, Availability, Next, Protocol, RequestState, Stra
 use crate::{accounts::oauth, channels::discover, now_ms, routing::rules};
 
 #[derive(Default)]
-pub(crate) struct Tried(Vec<u64>);
+pub(crate) struct Tried {
+    excluded: Vec<u64>,
+    unsent: Vec<u64>,
+}
 
 impl Tried {
     fn contains(&self, slot: u32) -> bool {
-        self.0.get(slot as usize / 64).is_some_and(|word| word & (1 << (slot % 64)) != 0)
+        let index = slot as usize / 64;
+        let word = self.excluded.get(index).copied().unwrap_or_default()
+            | self.unsent.get(index).copied().unwrap_or_default();
+        word & (1 << (slot % 64)) != 0
     }
 
-    pub fn insert(&mut self, slot: u32) {
+    fn is_empty(&self) -> bool {
+        self.excluded.is_empty() && self.unsent.is_empty()
+    }
+
+    pub fn insert(&mut self, slot: u32, unsent: bool) {
+        let bits = if unsent { &mut self.unsent } else { &mut self.excluded };
         let index = slot as usize / 64;
-        if index >= self.0.len() {
-            self.0.resize(index + 1, 0);
+        if index >= bits.len() {
+            bits.resize(index + 1, 0);
         }
-        self.0[index] |= 1 << (slot % 64);
+        bits[index] |= 1 << (slot % 64);
+    }
+
+    /// 新一轮只重新纳入确认未发送的候选，保留其余排除决定。
+    pub fn restart(&mut self) -> bool {
+        let restart = !self.unsent.is_empty();
+        self.unsent.clear();
+        restart
     }
 }
 /// 跳过的原因里唯一能靠启用插件解决的。
@@ -94,11 +112,9 @@ pub struct Pick {
     pub guard: InFlight,
 }
 
-/// 仅在等名额时消耗提交倒计时。跨 HTTP 提交保留票据，不重新排队。
 #[derive(Default)]
 pub(crate) struct Queue {
     ticket: Option<Ticket>,
-    pub commit_after: Option<Duration>,
     recovery: Option<Instant>,
 }
 
@@ -367,8 +383,8 @@ impl Route {
         skipped: &mut Vec<(u32, Said)>,
         left: Option<Duration>,
         queue: &mut Queue,
-    ) -> Option<Result<Pick, i64>> {
-        let Queue { ticket, commit_after, recovery } = queue;
+    ) -> Result<Pick, i64> {
+        let Queue { ticket, recovery } = queue;
         let end = left.map(|d| Instant::now() + d);
         let native_api = native_api(req);
         loop {
@@ -380,8 +396,8 @@ impl Route {
             let mut scratch = SCRATCH.take();
             let result = self.choose(&ask, skipped, &mut scratch, |seen| plugins.pick(req, seen));
             SCRATCH.set(scratch);
-            let Err(until) = result else { return Some(result) };
-            if until == 0 { return Some(Err(0)) }
+            let Err(until) = result else { return result };
+            if until == 0 { return Err(0) }
             let mut wanted = HashMap::new();
             let mut minute = None;
             let mut cool = None;
@@ -417,10 +433,8 @@ impl Route {
                 let cutoff = *recovery.get_or_insert_with(|| now + RECOVERY);
                 now + *d <= cutoff && end.is_none_or(|at| now + *d <= at)
             });
-            if !queued && soon.is_none() { return Some(Err(cool.unwrap_or(until))) }
-            let start = Instant::now();
-            let commit = commit_after.filter(|d| queued && end.is_none_or(|at| start + *d < at));
-            let timer = minute.map(delay).into_iter().chain(soon).chain(commit).min();
+            if !queued && soon.is_none() { return Err(cool.unwrap_or(until)) }
+            let timer = minute.map(delay).into_iter().chain(soon).min();
             match timer {
                 Some(d) => tokio::select! {
                     () = t.wake.notified() => {}
@@ -428,19 +442,12 @@ impl Route {
                 },
                 None => t.wake.notified().await,
             }
-            if let Some(left) = commit {
-                let remaining = left.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    *commit_after = None;
-                    return None;
-                }
-                *commit_after = Some(remaining);
-            }
         }
     }
 
     /// 按判定表的下一步，把同一个地址（`Next::Route` 时还要同一个模型）的候选都算作试过。
-    pub(crate) fn exclude(&self, slot: u32, next: Next, tried: &mut Tried) {
+    pub(crate) fn exclude(&self, slot: u32, next: Next, tried: &mut Tried, unsent: bool) {
+        tried.insert(slot, unsent);
         let whole = match next {
             Next::Endpoint => true,
             Next::Route => false,
@@ -452,7 +459,7 @@ impl Route {
         for other in self.lanes.iter().filter(|other| whole || other.rename == lane.rename) {
             for (at, seat) in other.seats.iter().enumerate() {
                 if Arc::ptr_eq(&seat.gate, gate) {
-                    tried.insert(other.slot(at));
+                    tried.insert(other.slot(at), unsent);
                 }
             }
         }
@@ -562,8 +569,8 @@ impl Route {
         scratch: &mut Scratch,
         advise: impl Fn(&[Candidate]) -> Advice,
     ) -> Result<Pick, i64> {
-        let first = ask.tried.0.is_empty() && skipped.is_empty();
-        let bound = ask.tried.0.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
+        let first = ask.tried.is_empty() && skipped.is_empty();
+        let bound = ask.tried.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
         // 记下原因和找会话上次的账号共用这一遍。
         let mut kept: Option<(&Lane, usize)> = None;
         if first || bound.is_some() {

@@ -12,7 +12,7 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::forward::native::Api;
-use crate::forward::scan::{filled, items, member};
+use crate::forward::scan::{array_items, filled, member};
 use crate::types::Protocol;
 
 /// 日志里一个事件或正文最多留这么多。更长的留头尾两段。
@@ -21,7 +21,7 @@ const MAX_WIRE_EVENT: usize = 8 * 1024 * 1024;
 const LONG_HEAD: usize = 32 * 1024;
 const LONG_TAIL: usize = 64 * 1024;
 const MAX_KEPT: usize = 8;
-/// 前导最多扣这么多，到了就提交。
+/// 只有前导时可暂存的上限。
 const HOLD_EVENTS: usize = 64;
 const HOLD_BYTES: usize = 256 * 1024;
 /// 除 data 外的行只认 `event:`，用不着更长。
@@ -241,31 +241,57 @@ enum Keep {
     Usage,
 }
 
-/// 一个事件说明了什么。
+#[derive(Clone, Copy, Default)]
+struct Output {
+    text: bool,
+    reasoning: bool,
+    tool: bool,
+    media: bool,
+}
+
+impl Output {
+    fn any(self) -> bool {
+        self.text || self.reasoning || self.tool || self.media
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.text |= other.text;
+        self.reasoning |= other.reasoning;
+        self.tool |= other.tool;
+        self.media |= other.media;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Progress {
+    pub(crate) blocks: u8,
+    pub(crate) text: bool,
+    pub(crate) uncertain: bool,
+    pub(crate) hidden: bool,
+}
+
 struct Look {
-    /// 有内容，或者是不认识的事件。
-    content: bool,
-    /// 上游说了为什么停下。
+    output: Output,
     finished: bool,
-    /// 这个协议的流到此为止。
     ended: bool,
     failed: bool,
+    blocked: bool,
+    unknown: bool,
     keep: Keep,
 }
 
-const QUIET: Look = Look { content: false, finished: false, ended: false, failed: false, keep: Keep::No };
-
-fn content_if(content: bool) -> Look {
-    Look { content, ..QUIET }
-}
+const QUIET: Look = Look {
+    output: Output { text: false, reasoning: false, tool: false, media: false },
+    finished: false,
+    ended: false,
+    failed: false,
+    blocked: false,
+    unknown: false,
+    keep: Keep::No,
+};
 
 fn any_filled(data: &[u8], keys: &[&[u8]]) -> bool {
     keys.iter().any(|key| filled(data, key) == Some(true))
-}
-
-/// 这些字段都是空串的增量不算内容。
-fn silent(data: &[u8], keys: &[&[u8]]) -> bool {
-    keys.iter().any(|key| filled(data, key) == Some(false)) && !any_filled(data, keys)
 }
 
 fn has(data: &[u8], text: &str) -> bool {
@@ -296,23 +322,6 @@ fn invalid_object(data: &[u8]) -> bool {
     !data.trim_ascii_start().starts_with(b"{") || serde_json::from_slice::<IgnoredAny>(data).is_err()
 }
 
-const MESSAGES_TEXT: [&[u8]; 6] =
-    [b"\"text\"", b"\"thinking\"", b"\"partial_json\"", b"\"signature\"", b"\"data\"", b"\"name\""];
-const RESPONSES_TEXT: [&[u8]; 5] = [b"\"text\"", b"\"refusal\"", b"\"arguments\"", b"\"input\"", b"\"call_id\""];
-const CHAT_TEXT: [&[u8]; 9] = [
-    b"\"content\"",
-    b"\"reasoning_content\"",
-    b"\"reasoning\"",
-    b"\"tool_calls\"",
-    b"\"refusal\"",
-    b"\"function_call\"",
-    b"\"reasoning_details\"",
-    b"\"audio\"",
-    b"\"images\"",
-];
-const GEMINI_TEXT: [&[u8]; 5] =
-    [b"\"text\"", b"\"functionCall\"", b"\"inlineData\"", b"\"executableCode\"", b"\"codeExecutionResult\""];
-
 /// 停止原因是内容审核。这种回复没有文字也是上游的最终答复，换账号重发只会再扣一次。O(数据)。
 fn moderated(protocol: Protocol, data: &[u8]) -> bool {
     let marks: &[&str] = match protocol {
@@ -323,61 +332,112 @@ fn moderated(protocol: Protocol, data: &[u8]) -> bool {
     marks.iter().any(|mark| has(data, mark))
 }
 
-/// `hold` 表示还没见过内容。见过之后不再细看增量。
-fn messages(kind: &[u8], data: &[u8], hold: bool) -> Look {
+fn messages(kind: &[u8], data: &[u8]) -> Look {
     match kind {
-        b"content_block_delta" => content_if(!hold || !silent(data, &MESSAGES_TEXT[..3])),
-        b"message_start" => Look { keep: Keep::Yes, ..QUIET },
-        b"ping" | b"content_block_stop" => QUIET,
-        b"content_block_start" => {
-            let text = has(data, "\"text\"") || has(data, "\"thinking\"");
+        b"content_block_delta" | b"content_block_start" => {
+            let key = if kind == b"content_block_delta" { "delta" } else { "content_block" };
+            let block = member(data, key).unwrap_or_default();
+            let output = match text_of(block, "type") {
+                b"text" | b"text_delta" => Output { text: any_filled(block, &[b"\"text\""]), ..Output::default() },
+                b"thinking" | b"thinking_delta" | b"redacted_thinking" => {
+                    Output { reasoning: any_filled(block, &[b"\"thinking\"", b"\"data\""]), ..Output::default() }
+                }
+                b"tool_use" | b"server_tool_use" | b"input_json_delta" => {
+                    Output { tool: any_filled(block, &[b"\"input\"", b"\"partial_json\""]), ..Output::default() }
+                }
+                _ => Output::default(),
+            };
             let keep = if has(data, "\"fallback\"") { Keep::Yes } else { Keep::No };
-            Look { content: !text || any_filled(data, &MESSAGES_TEXT), keep, ..QUIET }
+            Look { output, keep, ..QUIET }
         }
+        b"message_start" => Look { keep: Keep::Yes, ..QUIET },
+        b"ping" | b"keepalive" | b"content_block_stop" => QUIET,
         b"message_delta" => Look {
-            content: hold && moderated(Protocol::Messages, data),
+            blocked: moderated(Protocol::Messages, data),
             finished: filled(data, b"\"stop_reason\"") == Some(true),
             keep: Keep::Yes,
             ..QUIET
         },
         b"message_stop" => Look { finished: true, ended: true, ..QUIET },
         b"error" => Look { failed: true, ..QUIET },
-        _ => content_if(true),
+        _ => Look { unknown: true, ..QUIET },
     }
 }
 
-/// `long` 表示 `data` 只是事件的结尾。长到要切的事件不会是空的。
-fn responses(kind: &[u8], data: &[u8], hold: bool, long: bool) -> Look {
-    let done = Look { finished: true, ended: true, keep: Keep::Yes, ..QUIET };
-    match kind {
-        b"response.created" | b"response.metadata" | b"response.headers" | b"codex.response.metadata" => {
-            Look { keep: Keep::Yes, ..QUIET }
+fn response_item(item: &[u8]) -> Output {
+    match text_of(item, "type") {
+        b"message" | b"output_text" | b"refusal" => {
+            Output { text: any_filled(item, &[b"\"text\"", b"\"refusal\""]), ..Output::default() }
         }
-        b"response.in_progress" | b"response.queued" | b"codex.rate_limits" | b"keepalive" => QUIET,
-        b"response.completed" => Look { content: hold && (long || output_filled(data)), ..done },
-        b"response.incomplete" => Look { content: hold && moderated(Protocol::Responses, data), ..done },
-        b"response.failed" | b"response.cancelled" | b"response.canceled" => {
-            Look { failed: true, keep: Keep::Yes, ..QUIET }
+        b"reasoning" | b"reasoning_text" | b"summary_text" => {
+            Output { reasoning: any_filled(item, &[b"\"text\"", b"\"encrypted_content\""]), ..Output::default() }
         }
-        b"error" => Look { failed: true, ..QUIET },
-        // 走 WebSocket 时有的上游报错不写类型。
-        b"" if is_error(data) => Look { failed: true, ..QUIET },
-        _ if !hold || long => content_if(true),
-        b"response.output_item.added" | b"response.output_item.done" => {
-            let item = member(data, "item").unwrap_or(data);
-            let quiet = matches!(text_of(item, "type"), b"message" | b"reasoning");
-            content_if(!quiet || any_filled(item, &RESPONSES_TEXT[..2]))
+        b"function_call" | b"custom_tool_call" => {
+            Output { tool: any_filled(item, &[b"\"arguments\"", b"\"input\""]), ..Output::default() }
         }
-        b"response.content_part.added"
-        | b"response.content_part.done"
-        | b"response.reasoning_summary_part.added"
-        | b"response.reasoning_summary_part.done"
-        | b"response.output_text.done"
-        | b"response.refusal.done"
-        | b"response.reasoning_text.done"
-        | b"response.reasoning_summary_text.done" => content_if(any_filled(data, &RESPONSES_TEXT[..2])),
-        _ => content_if(!silent(data, &[b"\"delta\""])),
+        b"image_generation_call" | b"compaction" | b"compaction_summary" | b"context_compaction" => {
+            Output { media: any_filled(item, &[b"\"result\"", b"\"encrypted_content\""]), ..Output::default() }
+        }
+        _ => Output::default(),
     }
+}
+
+fn responses(kind: &[u8], data: &[u8], hold: bool) -> Look {
+    let done = Look { finished: true, ended: true, keep: Keep::Yes, ..QUIET };
+    let delta = || filled(data, b"\"delta\"") == Some(true);
+    let output = match kind {
+        b"response.created" | b"response.metadata" | b"response.headers" | b"codex.response.metadata" => {
+            return Look { keep: Keep::Yes, ..QUIET };
+        }
+        b"response.in_progress" | b"response.queued" | b"codex.rate_limits" | b"keepalive" | b"ping" => return QUIET,
+        b"response.completed" | b"response.incomplete" => {
+            let response = member(data, "response").unwrap_or(data);
+            let mut output = Output::default();
+            if hold {
+                for item in array_items(member(response, "output").unwrap_or_default()) {
+                    output.merge(response_item(item));
+                }
+            }
+            return Look { output, blocked: moderated(Protocol::Responses, response), ..done };
+        }
+        b"response.failed" | b"response.cancelled" | b"response.canceled" => {
+            return Look { failed: true, keep: Keep::Yes, ..QUIET };
+        }
+        b"error" => return Look { failed: true, ..QUIET },
+        b"" if is_error(data) => return Look { failed: true, ..QUIET },
+        b"response.output_text.delta" | b"response.refusal.delta" => Output { text: delta(), ..Output::default() },
+        b"response.reasoning_summary_text.delta" | b"response.reasoning_text.delta" => {
+            Output { reasoning: delta(), ..Output::default() }
+        }
+        b"response.function_call_arguments.delta" | b"response.custom_tool_call_input.delta" => {
+            Output { tool: delta(), ..Output::default() }
+        }
+        b"response.output_audio.delta" | b"response.audio.delta" | b"response.image_generation_call.partial_image" => {
+            Output { media: any_filled(data, &[b"\"delta\"", b"\"partial_image_b64\""]), ..Output::default() }
+        }
+        b"response.output_item.added" | b"response.output_item.done" => {
+            if !hold { return QUIET; }
+            response_item(member(data, "item").unwrap_or_default())
+        }
+        b"response.content_part.added" | b"response.content_part.done"
+        | b"response.reasoning_summary_part.added" | b"response.reasoning_summary_part.done" => {
+            if !hold { return QUIET; }
+            response_item(member(data, "part").unwrap_or_default())
+        }
+        b"response.output_text.done" | b"response.refusal.done"
+        | b"response.reasoning_text.done" | b"response.reasoning_summary_text.done"
+        | b"response.function_call_arguments.done" | b"response.custom_tool_call_input.done" => {
+            if !hold { return QUIET; }
+            Output {
+                text: any_filled(data, &[b"\"text\"", b"\"refusal\""]) && !kind.starts_with(b"response.reasoning"),
+                reasoning: kind.starts_with(b"response.reasoning") && any_filled(data, &[b"\"text\""]),
+                tool: any_filled(data, &[b"\"arguments\"", b"\"input\""]),
+                ..Output::default()
+            }
+        }
+        _ => return Look { unknown: true, ..QUIET },
+    };
+    Look { output, ..QUIET }
 }
 
 /// 有没有压缩条目。正文文字里的引号前有反斜杠，不会认错。
@@ -391,33 +451,38 @@ pub fn compacted_body(body: &[u8]) -> bool {
     member(response, "output").is_some_and(compacted)
 }
 
-/// 有的中转只在最后一个事件里给出全部内容。
-fn output_filled(data: &[u8]) -> bool {
-    let response = member(data, "response").unwrap_or(data);
-    member(response, "output").is_some_and(|output| {
-        any_filled(output, &RESPONSES_TEXT)
-            || has(output, "\"web_search_call\"")
-                && items(output).into_iter().any(|item| text_of(item, "type") == b"web_search_call")
-    })
-}
-
-fn chat(data: &[u8], hold: bool, first: bool, completion: bool) -> Look {
+fn chat(data: &[u8], first: bool, completion: bool) -> Look {
     if data == b"[DONE]" {
         return Look { finished: true, ended: true, ..QUIET };
     }
-    if data.starts_with(b"{\"error\"") {
+    if is_error(data) {
         return Look { failed: true, ..QUIET };
     }
-    let choices = has(data, "\"choices\"");
-    if !choices && is_error(data) {
-        return Look { failed: true, ..QUIET };
+    let Some(choices) = member(data, "choices") else {
+        return if member(data, "usage").is_some() {
+            Look { keep: Keep::Usage, ..QUIET }
+        } else {
+            Look { unknown: true, ..QUIET }
+        };
+    };
+    let mut output = Output::default();
+    let mut finished = false;
+    for choice in array_items(choices) {
+        finished |= filled(choice, b"\"finish_reason\"") == Some(true);
+        if completion {
+            output.text |= any_filled(choice, &[b"\"text\""]);
+            continue;
+        }
+        let delta = member(choice, "delta").or_else(|| member(choice, "message")).unwrap_or_default();
+        output.merge(Output {
+            text: any_filled(delta, &[b"\"content\"", b"\"refusal\""]) || any_filled(choice, &[b"\"text\""]),
+            reasoning: any_filled(delta, &[b"\"reasoning_content\"", b"\"reasoning\"", b"\"reasoning_details\""]),
+            tool: any_filled(delta, &[b"\"arguments\""]),
+            media: any_filled(delta, &[b"\"audio\"", b"\"images\""]),
+        });
     }
-    let finished = filled(data, b"\"finish_reason\"") == Some(true);
-    let keep = if (first && choices) || finished { Keep::Yes } else { Keep::Usage };
-    let blocked = finished && moderated(Protocol::Chat, data);
-    const COMPLETION_TEXT: [&[u8]; 1] = [b"\"text\""];
-    let fields: &[&[u8]] = if completion { &COMPLETION_TEXT } else { &CHAT_TEXT };
-    Look { content: !choices || hold && (blocked || any_filled(data, fields)), finished, keep, ..QUIET }
+    let keep = if first || finished { Keep::Yes } else { Keep::Usage };
+    Look { output, finished, blocked: finished && moderated(Protocol::Chat, data), keep, ..QUIET }
 }
 
 fn media(api: Api, kind: &[u8], data: &[u8]) -> Look {
@@ -430,21 +495,35 @@ fn media(api: Api, kind: &[u8], data: &[u8]) -> Look {
     if kind == b"error" || is_error(data) {
         return Look { failed: true, ..QUIET };
     }
-    if kind == end || data == b"[DONE]" {
-        return Look { content: kind == end, finished: true, ended: true, keep: Keep::Usage, ..QUIET };
-    }
-    let content = kind == change || api == Api::Transcription && kind == b"transcript.text.segment";
-    Look { content, keep: Keep::Usage, ..QUIET }
+    let ended = kind == end || data == b"[DONE]";
+    let transcription = api == Api::Transcription;
+    let content = kind == change || kind == end || transcription && kind == b"transcript.text.segment";
+    let output = Output { text: transcription && content, media: !transcription && content, ..Output::default() };
+    Look { output, finished: ended, ended, keep: Keep::Usage, ..QUIET }
 }
 
-fn gemini(data: &[u8], hold: bool, first: bool) -> Look {
-    if data.starts_with(b"{\"error\"") || !has(data, "\"candidates\"") && is_error(data) {
+fn gemini(data: &[u8], first: bool) -> Look {
+    if is_error(data) {
         return Look { failed: true, ..QUIET };
+    }
+    let mut output = Output::default();
+    let candidates = member(data, "candidates").unwrap_or_default();
+    for candidate in array_items(candidates) {
+        let parts = member(candidate, "content").and_then(|content| member(content, "parts")).unwrap_or_default();
+        for part in array_items(parts) {
+            let text = any_filled(part, &[b"\"text\""]);
+            let thought = member(part, "thought") == Some(b"true");
+            output.merge(Output {
+                text: text && !thought,
+                reasoning: text && thought,
+                tool: any_filled(part, &[b"\"functionCall\"", b"\"executableCode\"", b"\"codeExecutionResult\""]),
+                media: any_filled(part, &[b"\"inlineData\""]),
+            });
+        }
     }
     let finished = any_filled(data, &[b"\"finishReason\"", b"\"blockReason\""]);
     let keep = if first || finished { Keep::Yes } else { Keep::Usage };
-    let blocked = finished && moderated(Protocol::Gemini, data);
-    Look { content: hold && (blocked || any_filled(data, &GEMINI_TEXT)), finished, keep, ..QUIET }
+    Look { output, finished, blocked: finished && moderated(Protocol::Gemini, data), keep, ..QUIET }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -454,6 +533,7 @@ pub enum Gate {
     Commit,
     /// 内容之前就出错了。
     Failed,
+    Overflow,
     /// 没有内容就正常结束了。
     Empty,
 }
@@ -465,6 +545,9 @@ struct Watch {
     events: usize,
     bytes: usize,
     content: bool,
+    blocked: bool,
+    progress: Progress,
+    unknown: Option<Box<str>>,
     finished: bool,
     ended: bool,
     failed: Option<Bytes>,
@@ -489,15 +572,13 @@ impl Watch {
         let (hold, first) = (!self.content, self.kept.is_empty());
         // 太长的事件，类型写在切下来的开头里。
         let front = if event.cut.is_empty() { event.data } else { event.cut };
+        let kind = type_of(event.name, front);
         let look = match self.protocol {
             Protocol::Messages => {
-                let kind = type_of(event.name, front);
-                self.invalid_terminal |= kind == b"message_stop"
-                    && event.cut.is_empty() && invalid_object(event.data);
-                messages(kind, event.data, hold)
+                self.invalid_terminal |= kind == b"message_stop" && event.cut.is_empty() && invalid_object(event.data);
+                messages(kind, event.data)
             }
             Protocol::Responses => {
-                let kind = type_of(event.name, front);
                 self.created |= kind == b"response.created";
                 if kind.ends_with(b".metadata") || kind == b"response.headers" {
                     self.headers = stream_headers(event.data);
@@ -518,23 +599,39 @@ impl Watch {
                     b"response.completed" => compacted_body(event.data),
                     _ => false,
                 };
-                responses(kind, event.data, hold, !event.cut.is_empty())
+                responses(kind, event.data, hold)
             }
+            Protocol::Chat if matches!(kind, b"ping" | b"keepalive") => QUIET,
             Protocol::Chat => match self.api {
                 Some(Api::AiSdk) if event.name == b"error"
                     || member(event.data, "error").is_some_and(|error| error != b"null") => {
                     Look { failed: true, ..QUIET }
                 }
-                Some(Api::AiSdk) => chat(event.data.trim_ascii(), hold, first, false),
+                Some(Api::AiSdk) => chat(event.data.trim_ascii(), first, false),
                 Some(api @ (Api::ImageEdit | Api::Transcription | Api::Speech)) => {
-                    media(api, type_of(event.name, front), event.data)
+                    media(api, kind, event.data)
                 }
-                _ => chat(event.data, hold, first, self.api == Some(Api::Completion)),
+                _ => chat(event.data, first, self.api == Some(Api::Completion)),
             },
-            Protocol::Gemini => gemini(event.data, hold, first),
+            Protocol::Gemini => gemini(event.data, first),
         };
         let look = if self.invalid_terminal { Look { failed: true, keep: Keep::Yes, ..QUIET } } else { look };
-        self.content |= look.content;
+        self.blocked |= look.blocked;
+        self.progress.hidden |= match self.protocol {
+            Protocol::Messages => has(event.data, "\"redacted_thinking\""),
+            Protocol::Responses => look.output.reasoning && has(event.data, "\"encrypted_content\""),
+            _ => false,
+        };
+        if !self.ended && look.output.any() {
+            self.content = true;
+            self.progress.blocks = (self.progress.blocks + 1).min(2);
+            self.progress.text |= look.output.text;
+        }
+        self.progress.uncertain |= look.unknown || !event.cut.is_empty();
+        if look.unknown && self.unknown.is_none() {
+            let kind = if kind.is_empty() { b"(missing)".as_slice() } else { kind };
+            self.unknown = Some(String::from_utf8_lossy(&kind[..kind.len().min(96)]).into_owned().into_boxed_str());
+        }
         self.finished |= look.finished;
         self.ended |= look.ended;
         let bytes = || match &event.at {
@@ -603,9 +700,83 @@ impl Watch {
     }
 }
 
+#[derive(Default)]
+struct JsonArray {
+    started: bool,
+    closed: bool,
+    broken: bool,
+    depth: usize,
+    quoted: bool,
+    escape: bool,
+    cut: bool,
+    item: Vec<u8>,
+}
+
+impl JsonArray {
+    fn feed(&mut self, chunk: &[u8], mut each: impl FnMut(&Event<'_>)) {
+        for &byte in chunk {
+            if self.broken || self.closed {
+                return;
+            }
+            if !self.started {
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
+                self.started = byte == b'[';
+                self.broken = !self.started;
+                continue;
+            }
+            if self.depth == 0 {
+                match byte {
+                    b']' => self.closed = true,
+                    b',' | b' ' | b'\t' | b'\r' | b'\n' => {}
+                    b'{' => {
+                        self.depth = 1;
+                        self.item.push(byte);
+                    }
+                    _ => self.broken = true,
+                }
+                continue;
+            }
+            if self.item.len() < MAX_EVENT {
+                self.item.push(byte);
+            } else {
+                self.cut = true;
+            }
+            if self.quoted {
+                if self.escape {
+                    self.escape = false;
+                } else if byte == b'\\' {
+                    self.escape = true;
+                } else if byte == b'"' {
+                    self.quoted = false;
+                }
+            } else {
+                match byte {
+                    b'"' => self.quoted = true,
+                    b'[' | b'{' => self.depth += 1,
+                    b']' | b'}' => self.depth -= 1,
+                    _ => {}
+                }
+            }
+            if self.depth == 0 {
+                let (data, cut) = if self.cut { (&[][..], self.item.as_slice()) } else { (self.item.as_slice(), &[][..]) };
+                each(&Event { name: b"", data, cut, at: None });
+                self.item.clear();
+                self.cut = false;
+            }
+        }
+    }
+}
+
+enum Framing {
+    Sse(Frames),
+    JsonArray(JsonArray),
+}
+
 /// 一次尝试的旁路。
 pub struct Tap {
-    frames: Frames,
+    frames: Framing,
     watch: Watch,
     oversized: bool,
 }
@@ -617,7 +788,7 @@ impl Tap {
 
     pub(crate) fn for_api(protocol: Protocol, api: Option<Api>) -> Tap {
         Tap {
-            frames: Frames::new(MAX_WIRE_EVENT),
+            frames: Framing::Sse(Frames::new(MAX_WIRE_EVENT)),
             oversized: false,
             watch: Watch {
                 created: false,
@@ -626,6 +797,9 @@ impl Tap {
                 events: 0,
                 bytes: 0,
                 content: false,
+                blocked: false,
+                progress: Progress::default(),
+                unknown: None,
                 finished: false,
                 ended: false,
                 failed: None,
@@ -640,6 +814,12 @@ impl Tap {
         }
     }
 
+    pub(crate) fn gemini_array() -> Tap {
+        let mut tap = Tap::new(Protocol::Gemini);
+        tap.frames = Framing::JsonArray(JsonArray::default());
+        tap
+    }
+
     /// 返回值同 [`Frames::feed`]。
     pub fn feed(&mut self, chunk: &Bytes) -> usize {
         self.feed_events(chunk, |_| {})
@@ -647,23 +827,34 @@ impl Tap {
 
     pub(crate) fn feed_events(&mut self, chunk: &Bytes, mut each: impl FnMut(&Event<'_>)) -> usize {
         let Tap { frames, watch, oversized } = self;
-        watch.bytes += chunk.len();
-        if *oversized || watch.ended || watch.failed.is_some() {
-            return 0;
+        watch.bytes = watch.bytes.saturating_add(chunk.len());
+        watch.progress = Progress::default();
+        match frames {
+            Framing::Sse(frames) => {
+                if *oversized || watch.ended || watch.failed.is_some() {
+                    return 0;
+                }
+                let whole = frames.feed(chunk, |event| {
+                    if !event.cut.is_empty() || event.data.len() > MAX_WIRE_EVENT {
+                        *oversized = true;
+                        return false;
+                    }
+                    watch.see(event, chunk);
+                    if !watch.invalid_terminal {
+                        each(event);
+                    }
+                    !watch.ended && watch.failed.is_none()
+                });
+                *oversized |= !frames.cut.is_empty();
+                whole
+            }
+            Framing::JsonArray(frames) => {
+                frames.feed(chunk, |event| watch.see(event, chunk));
+                watch.ended |= frames.closed;
+                watch.progress.uncertain |= frames.broken;
+                chunk.len()
+            }
         }
-        let whole = frames.feed(chunk, |event| {
-            if !event.cut.is_empty() || event.data.len() > MAX_WIRE_EVENT {
-                *oversized = true;
-                return false;
-            }
-            watch.see(event, chunk);
-            if !watch.invalid_terminal {
-                each(event);
-            }
-            !watch.ended && watch.failed.is_none()
-        });
-        *oversized |= !frames.cut.is_empty();
-        whole
     }
 
     pub(crate) fn oversized(&self) -> bool {
@@ -676,14 +867,14 @@ impl Tap {
 
     pub fn gate(&self) -> Gate {
         let w = &self.watch;
-        if w.content {
+        if w.content || w.blocked {
             Gate::Commit
         } else if w.failed.is_some() {
             Gate::Failed
         } else if w.ended {
             Gate::Empty
         } else if w.events >= HOLD_EVENTS || w.bytes >= HOLD_BYTES {
-            Gate::Commit
+            Gate::Overflow
         } else {
             Gate::Hold
         }
@@ -693,13 +884,24 @@ impl Tap {
         self.watch.content
     }
 
+    pub(crate) fn progress(&self) -> Progress {
+        self.watch.progress
+    }
+
+    pub(crate) fn unknown(&self) -> Option<&str> {
+        self.watch.unknown.as_deref()
+    }
+
     pub fn created(&self) -> bool {
         self.watch.created
     }
 
     /// 上游说了停下的原因，或者发了结束事件。
     pub fn finished(&self) -> bool {
-        self.watch.finished
+        match self.frames {
+            Framing::Sse(_) => self.watch.finished,
+            Framing::JsonArray(_) => self.watch.ended,
+        }
     }
 
     /// 结束事件已到，后面不会再有东西。
@@ -721,7 +923,7 @@ impl Tap {
     }
 
     pub fn unclosed(&self) -> bool {
-        self.frames.unclosed()
+        matches!(&self.frames, Framing::Sse(frames) if frames.unclosed())
     }
 
     /// 刚在流里收到的一组头。
@@ -800,6 +1002,23 @@ pub enum Reply {
     Unreadable,
 }
 
+const CHAT_TEXT: [&[u8]; 9] = [
+    b"\"content\"",
+    b"\"reasoning_content\"",
+    b"\"reasoning\"",
+    b"\"tool_calls\"",
+    b"\"refusal\"",
+    b"\"function_call\"",
+    b"\"reasoning_details\"",
+    b"\"audio\"",
+    b"\"images\"",
+];
+const MESSAGES_TEXT: [&[u8]; 6] =
+    [b"\"text\"", b"\"thinking\"", b"\"partial_json\"", b"\"signature\"", b"\"data\"", b"\"name\""];
+const RESPONSES_TEXT: [&[u8]; 5] = [b"\"text\"", b"\"refusal\"", b"\"arguments\"", b"\"input\"", b"\"call_id\""];
+const GEMINI_TEXT: [&[u8]; 5] =
+    [b"\"text\"", b"\"functionCall\"", b"\"inlineData\"", b"\"executableCode\"", b"\"codeExecutionResult\""];
+
 /// 看一段完整的非流式回复。有内容时只搜几个字段；没有内容才解析 JSON。
 pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
     if protocol == Protocol::Responses
@@ -814,7 +1033,14 @@ pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
             any_filled(body, &MESSAGES_TEXT)
                 || member(body, "content").is_some_and(|blocks| filled(blocks, b"\"content\"") == Some(true))
         }
-        Protocol::Responses => output_filled(body),
+        Protocol::Responses => {
+            let response = member(body, "response").unwrap_or(body);
+            member(response, "output").is_some_and(|output| {
+                any_filled(output, &RESPONSES_TEXT)
+                    || has(output, "\"web_search_call\"")
+                        && array_items(output).any(|item| text_of(item, "type") == b"web_search_call")
+            })
+        }
         Protocol::Gemini => any_filled(body, &GEMINI_TEXT),
     };
     if (good || moderated(protocol, body)) && matches!(body.trim_ascii_start().first(), Some(b'{' | b'[')) {

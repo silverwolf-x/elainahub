@@ -30,7 +30,7 @@ use crate::admin::webui::Site;
 use crate::config::Role;
 use crate::forward::native::Api;
 use crate::forward::proxy::{Call, Engine};
-use crate::forward::relay::{KEEPALIVE, Relay};
+use crate::forward::relay::Relay;
 use crate::forward::session;
 use crate::said::Said;
 use crate::store::next_id;
@@ -41,10 +41,12 @@ use crate::{accounts::client_login, admin, forward::proxy, store::redact};
 const ANTHROPIC_BETA: &str = "anthropic-beta";
 const HOST_REFUSED: &str = "error.host_refused";
 
-/// 只有排队提前提交的流持有未完成的转发。丢弃正文会一起取消它。
+/// 提前提交的响应体持有原转发任务。丢弃正文会一起取消它。
 pub(crate) struct Waiting {
-    task: Pin<Box<dyn Future<Output = Body> + Send>>,
+    task: Pin<Box<dyn Future<Output = Response<Body>> + Send>>,
     ping: Bytes,
+    started: bool,
+    interval: Duration,
     next: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -56,8 +58,12 @@ pub(crate) enum Body {
 }
 
 impl Body {
-    pub(crate) fn waiting(ping: Bytes, task: impl Future<Output = Body> + Send + 'static) -> Self {
-        Self::Waiting(Box::new(Waiting { task: Box::pin(task), ping, next: None }))
+    pub(crate) fn waiting(
+        ping: Bytes,
+        interval: Duration,
+        task: Pin<Box<dyn Future<Output = Response<Body>> + Send>>,
+    ) -> Self {
+        Self::Waiting(Box::new(Waiting { task, ping, started: false, interval, next: None }))
     }
 
     pub(crate) fn empty() -> Body {
@@ -73,18 +79,22 @@ impl HttpBody for Body {
         let body = self.get_mut();
         match body {
             Body::Waiting(wait) => {
-                if let Some(next) = &mut wait.next {
-                    if let Poll::Ready(ready) = wait.task.as_mut().poll(cx) {
-                        *body = ready;
-                        return Pin::new(body).poll_frame(cx);
+                if !wait.started {
+                    wait.started = true;
+                    if !wait.interval.is_zero() {
+                        wait.next = Some(Box::pin(tokio::time::sleep(wait.interval)));
                     }
-                    if next.as_mut().poll(cx).is_pending() {
-                        return Poll::Pending;
-                    }
-                    next.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE);
-                } else {
-                    wait.next = Some(Box::pin(tokio::time::sleep(KEEPALIVE)));
+                    return Poll::Ready(Some(Ok(Frame::data(wait.ping.clone()))));
                 }
+                if let Poll::Ready(ready) = wait.task.as_mut().poll(cx) {
+                    *body = ready.into_body();
+                    return Pin::new(body).poll_frame(cx);
+                }
+                let Some(next) = &mut wait.next else { return Poll::Pending };
+                if next.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                next.as_mut().reset(tokio::time::Instant::now() + wait.interval);
                 Poll::Ready(Some(Ok(Frame::data(wait.ping.clone()))))
             }
             Body::Full(full) => Pin::new(full).poll_frame(cx).map(|f| f.map(|r| r.map_err(|never| match never {}))),
@@ -361,6 +371,7 @@ pub(crate) fn plugin_reply(plugin: crate::plugins::Reply) -> Response<Body> {
 }
 
 async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, alive: mpsc::Sender<()>) -> Response<Body> {
+    let start = tokio::time::Instant::now();
     let live = matches!(request.uri().path(), "/v1/realtime" | "/realtime")
         .then(|| hyper::upgrade::on(&mut request));
     let (parts, body) = request.into_parts();
@@ -396,6 +407,7 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
     let query = uri.query().unwrap_or_default().split('&').filter(|p| !p.starts_with("key="));
     let call = Call {
         id,
+        start,
         client,
         protocol,
         agent,

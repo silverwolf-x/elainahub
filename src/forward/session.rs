@@ -25,7 +25,7 @@ use crate::forward::proxy::{Call, Engine, read_error, reject};
 use crate::forward::references::{BindError, Bound, Kind, Owner, REALTIME_TTL, Session};
 use crate::forward::relay::{Answer, Log, Pipe, Source};
 use crate::forward::upload::{SendBody, UploadReadError, wait};
-use crate::forward::upstream::{HttpClient, explain, unwritten};
+use crate::forward::upstream::{HttpClient, explain, permanent_connect_error, unwritten};
 use crate::forward::ws;
 use crate::routing::route::{Queue, Tried};
 use crate::routing::rules::Lost;
@@ -90,7 +90,7 @@ async fn prepare(
             now_ms(),
             plugins.clone(),
         ),
-        Instant::now(),
+        call.start,
     );
     log.record().credentials = call.credentials;
     log.named();
@@ -136,7 +136,7 @@ async fn prepare(
     if bound.and_then(|bound| bound.until).is_some_and(|until| until <= Instant::now()) {
         return Err(reject(log, StatusCode::GONE, Said::new("error.session_reference")));
     }
-    let Some(Some(Ok(pick))) = pick else {
+    let Some(Ok(pick)) = pick else {
         let reason = if let Some(field) = reference {
             Said::new("attempt.reference_unavailable").with("field", field)
         } else {
@@ -207,9 +207,12 @@ async fn prepare(
         official: snapshot.routes.index.official(&sent).cloned(),
         model_sent: sent,
         status: 0,
+        started_ms: now_ms(),
         duration_ms: 0,
         ttft_ms: None,
+        timing: Default::default(),
         rule: 0,
+        error: None,
         why: pick.why,
         body_bytes,
         req_headers: HeaderMap::new(),
@@ -225,7 +228,7 @@ async fn prepare(
         ws_fallback: 0,
         ws_error: None,
     };
-    log.begin(pick, entry, now_ms());
+    log.begin(pick, entry);
     let mut request = Request::new(Bytes::new().into());
     *request.method_mut() = call.method;
     *request.uri_mut() = uri;
@@ -268,6 +271,7 @@ async fn send(
         biased;
         _ = stop.changed() => return Err((StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down"))),
         response = async {
+            log.sent();
             log.this().head_send = HeaderSend::Unknown;
             if budget.is_zero() { Ok(client.request(request).await) } else { timeout(budget, client.request(request)).await }
         } => response,
@@ -286,17 +290,28 @@ async fn send(
             return Ok(response);
         }
         Ok(Err(error)) => {
-            let lost = if error.is_connect() || unwritten(&capture) == Some(true) {
+            let not_written = unwritten(&capture);
+            if error.is_connect() || not_written.is_some() {
                 log.this().head_send = HeaderSend::NotSent;
-                Lost::Connect
+            }
+            let lost = if error.is_connect() {
+                if permanent_connect_error(&error) { Lost::BadEndpoint } else { Lost::Connect }
             } else {
-                Lost::Timeout
+                match not_written {
+                    Some(true) => Lost::Reused,
+                    Some(false) => Lost::Connect,
+                    None => Lost::Timeout,
+                }
             };
             if let Some(reason) = UploadReadError::reason(&error) {
                 (StatusCode::INSUFFICIENT_STORAGE, reason, Lost::Local)
             } else {
                 (StatusCode::BAD_GATEWAY, Said::new("attempt.connect_failed").with("why", explain(&error)), lost)
             }
+        }
+        Err(_) if capture.connection_metadata().is_none() => {
+            log.this().head_send = HeaderSend::NotSent;
+            (StatusCode::GATEWAY_TIMEOUT, Said::rule(17), Lost::UnsentTimeout)
         }
         Err(_) => (StatusCode::GATEWAY_TIMEOUT, Said::new("attempt.no_reply").with("seconds", budget.as_secs()), Lost::Timeout),
     };
@@ -315,15 +330,13 @@ async fn read_failure(log: &mut Log, response: Response<Incoming>) -> (Answer, O
     }
     head.headers.remove(LOCATION);
     let mut answer = Answer::new(head, Source::Http(body), Pipe::Direct);
-    let mut unread = None;
-    if headers.get(CONTENT_ENCODING).is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity")) {
-        unread = Some(Said::new("error.session_response_encoding"));
+    let unread = if headers.get(CONTENT_ENCODING).is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity")) {
+        Some(Said::new("error.session_response_encoding"))
     } else {
-        read_error(&mut answer).await;
-        if answer.error_cut {
-            unread = Some(Said::new("attempt.stream_broken").with("detail", "incomplete upstream error body"));
-        }
-    }
+        read_error(&mut answer, log, None).await.or_else(|| answer.error_cut.then(|| {
+            Said::new("attempt.stream_broken").with("detail", "incomplete upstream error body")
+        }))
+    };
     let decision = log.classify(answer.head.status.as_u16(), &headers, &answer.error, None);
     log.punish(&decision);
     if !answer.error.is_empty() && !answer.error_cut {

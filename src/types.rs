@@ -144,6 +144,8 @@ pub struct RequestView {
     pub gw_us: u32,
     /// 首字用了多久。没等到内容、或不是流式的为空。
     pub ttft_ms: Option<u32>,
+    #[serde(flatten)]
+    pub generation: Generation,
     pub duration_ms: u32,
     pub usage: Usage,
     /// 一句 `Said`，没有错误时是空串。
@@ -516,16 +518,14 @@ pub enum Next {
     Candidate,
     Route,
     Endpoint,
-    /// 同一候选换一条新连接，全程至多一次。
-    SameOnce,
     /// 剥掉加密推理后同一候选重试，全程至多一次。
     StripOnce,
     /// 刷新登录后同一账号重试，全程至多一次。
     RefreshOnce,
     /// 同一账号改用新写法压缩，全程至多一次。
     CompactOnce,
-    /// 可能已送达。允许换候选重放一次。
-    UnknownOnce,
+    /// 暂态失败。先试原候选，额度用完后按失败范围换候选。
+    Retry,
 }
 
 /// 判定表的一行结果。
@@ -563,6 +563,34 @@ pub enum Transport {
     Sse,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Generation {
+    pub gen_ms: u32,
+    pub gen_tokens: u64,
+    pub gen_reason: Option<String>,
+}
+
+/// 相对请求到达的原始毫秒。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AttemptTiming {
+    pub sent_ms: Option<u32>,
+    pub first_byte_ms: Option<u32>,
+    pub first_content_ms: Option<u32>,
+    pub first_text_ms: Option<u32>,
+    pub last_output_ms: Option<u32>,
+    pub upstream_end_ms: Option<u32>,
+    pub cleanup_ms: Option<u32>,
+    #[serde(skip)]
+    pub blocks: u8,
+    #[serde(skip)]
+    pub uncertain: bool,
+    #[serde(skip)]
+    pub hidden: bool,
+    #[serde(skip)]
+    pub decoded: bool,
+    pub unknown_event: Option<Box<str>>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
@@ -597,9 +625,12 @@ pub struct Try {
     pub official: Option<Arc<str>>,
     /// 0 表示没有收到响应头。
     pub status: u16,
+    pub started_ms: i64,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
+    pub timing: AttemptTiming,
     pub rule: u8,
+    pub error: Option<Said>,
     /// 为什么选它，是语言文件里 `attempt.` 开头的键。
     pub why: &'static str,
     pub body_bytes: u64,
@@ -902,11 +933,15 @@ pub struct TryView {
     /// 归到的官方名。没有归类和旧记录是 `None`。
     pub official: Option<String>,
     pub status: u16,
+    pub started_ms: Option<i64>,
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
+    pub timing: Option<AttemptTiming>,
+    pub gen_reason: Option<String>,
     /// 一句 `Said`，没有命中规则时是 0。
     pub rule: Value,
     pub why: Value,
+    pub error: Option<Value>,
     pub usage: Usage,
     pub usage_state: UsageState,
     pub channel_id: u32,
@@ -1020,6 +1055,8 @@ pub struct RequestTotals {
     pub ttft_sum_ms: u64,
     pub ttft_n: u64,
     pub duration_sum_ms: u64,
+    pub gen_ms: u64,
+    pub gen_tokens: u64,
     /// 最早和最晚一条的开始时间。
     pub first_ms: Option<i64>,
     pub last_ms: Option<i64>,
@@ -1051,7 +1088,7 @@ pub struct RequestDetail {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageBy {
-    /// `key` 是请求完成的那一分钟的起点。只看最近一小时，从请求表现算，不给速度。
+    /// `key` 是请求完成的那一分钟的起点。只看最近一小时，从请求表现算。
     Minute,
     Hour,
     /// `key` 是网关这台机器当天零点的毫秒数。

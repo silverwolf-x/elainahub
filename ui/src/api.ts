@@ -168,6 +168,8 @@ export interface Row {
   session: string | null;
   result: Result; status: number; attempts: number; aborted: boolean; error: Said | "";
   gw_us: number; ttft_ms: number | null; duration_ms: number;
+  gen_ms: number; gen_tokens: number;
+  gen_reason: "non_stream" | "failed" | "canceled" | "incomplete" | "reasoning" | "unknown_window" | "single_chunk" | "short_window" | "usage_unknown" | null;
   usage: Usage;
   /** 进行中的行才有：已收字节。 */
   flying?: boolean; bytes?: number;
@@ -188,12 +190,20 @@ export type CostCounts = Partial<Record<CostState, number>>;
 export interface Totals {
   count: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
   ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; first_ms: number | null; last_ms: number | null;
+  gen_ms: number; gen_tokens: number;
   account_changes: number; compactions: number; compaction_cost_usd: number | null;
 }
 type Pairs = [name: string, value: string][];
+interface AttemptTiming {
+  sent_ms: number | null; first_byte_ms: number | null; first_content_ms: number | null;
+  first_text_ms: number | null; last_output_ms: number | null; upstream_end_ms: number | null;
+  cleanup_ms: number | null; unknown_event: string | null;
+}
 export interface Try {
   seq: number; channel: string; account: string; channel_id: number; account_id: number; model_sent: string;
-  status: number; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
+  status: number; started_ms: number | null; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
+  rule: Said | 0; error: Said | null; usage: Usage; usage_state: "complete" | "partial" | "missing";
+  timing: AttemptTiming | null; gen_reason: string | null;
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
   effort_sent: string | null;
   effort_reported: string | null;
@@ -552,7 +562,8 @@ export interface PluginList { items: Plugin[]; paused: Said | null; events: Plug
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
-  sticky_minutes: number; quota_percent: number; retry_empty: boolean; replay_unknown: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; stream_timeout: number; first_timeout: number;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
+  stream_header_after: number; stream_keepalive: number; stream_preamble_idle: number; stream_progress_timeout: number;
   storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
   headers: { enabled: boolean; keep_days: number };
 }

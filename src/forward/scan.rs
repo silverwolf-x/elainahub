@@ -55,23 +55,22 @@ fn value_end(b: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-/// 数组里每一项的原文。不是数组就是空的。
-pub(crate) fn items(array: &[u8]) -> Vec<&[u8]> {
-    let mut found = Vec::new();
-    if array.first() != Some(&b'[') {
-        return found;
-    }
-    let mut i = skip_ws(array, 1);
-    while array.get(i).is_some_and(|b| *b != b']') {
-        let Some(end) = value_end(array, i) else { break };
-        found.push(array[i..end].trim_ascii_end());
-        i = skip_ws(array, end);
-        if array.get(i) != Some(&b',') {
-            break;
+pub(crate) fn array_items(array: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = (array.first() == Some(&b'[')).then(|| skip_ws(array, 1));
+    std::iter::from_fn(move || {
+        let i = at.take()?;
+        if *array.get(i)? == b']' {
+            return None;
         }
-        i = skip_ws(array, i + 1);
-    }
-    found
+        let end = value_end(array, i)?;
+        let next = skip_ws(array, end);
+        at = (array.get(next) == Some(&b',')).then(|| skip_ws(array, next + 1));
+        Some(array[i..end].trim_ascii_end())
+    })
+}
+
+pub(crate) fn items(array: &[u8]) -> Vec<&[u8]> {
+    array_items(array).collect()
 }
 
 /// 文字类字段最多看这么多字节。算会话和前缀都只用开头。

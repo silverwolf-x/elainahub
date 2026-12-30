@@ -307,10 +307,11 @@ fn failover_stream_usage_and_restart() {
     assert_eq!(received, Bytes::from_static(SSE.as_bytes()));
     {
         let seen = seen.lock().expect("lock");
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[1].path, "/good/v1/messages");
-        assert_eq!(seen[1].body, sent.replace("my-alias", "real-model"));
-        assert!(seen[1].headers.contains("sk-upstream-good"));
+        let paths: Vec<_> = seen.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["/bad/v1/messages", "/bad/v1/messages", "/bad/v1/messages", "/good/v1/messages"]);
+        let good = &seen[3];
+        assert_eq!(good.body, sent.replace("my-alias", "real-model"));
+        assert!(good.headers.contains("sk-upstream-good"));
         assert!(!seen.iter().any(|s| s.headers.contains(&key)));
         // 会话状态只能给签发它的账号，换了渠道就不能带过去。
         // 客户端自己的登录谁都拿不到，除非渠道用的就是它。
@@ -319,8 +320,8 @@ fn failover_stream_usage_and_restart() {
         }
         // 编译进了 turnstate，来历不明的状态第一次就不带。
         assert_eq!(seen[0].headers.contains("x-codex-turn-state"), cfg!(not(feature = "turnstate")));
-        assert!(!seen[1].headers.contains("x-codex-turn-state"));
-        assert!(seen[1].headers.contains("context-1m"));
+        assert!(!good.headers.contains("x-codex-turn-state"));
+        assert!(good.headers.contains("context-1m"));
     }
 
     let check = |items: Vec<Value>| {
@@ -328,7 +329,7 @@ fn failover_stream_usage_and_restart() {
         let r = &items[0];
         assert_eq!(r["model"], "my-alias");
         assert_eq!(r["status"], 200);
-        assert_eq!(r["attempts"], 2);
+        assert_eq!(r["attempts"], 4);
         assert_eq!(r["aborted"], false);
         assert_eq!(r["model_mismatch"], false);
         assert_eq!(r["usage"]["input"], 11);
@@ -338,7 +339,21 @@ fn failover_stream_usage_and_restart() {
     };
     let items = api.records(&gateway);
     let path = format!("/api/requests/{}", items[0]["id"]);
-    let shown = api.admin(&gateway, "GET", &path, json!(null)).to_string();
+    let detail = api.admin(&gateway, "GET", &path, json!(null));
+    let tries = detail["tries"].as_array().expect("tries");
+    assert_eq!(tries.len(), 4);
+    for (index, attempt) in tries.iter().enumerate() {
+        assert_eq!(attempt["seq"], index + 1);
+        assert!(attempt["started_ms"].is_number());
+        assert_eq!(attempt["status"], 200);
+    }
+    for attempt in &tries[..3] {
+        assert_eq!(attempt["channel_id"], first["id"]);
+        assert!(attempt["error"].to_string().contains("busy"));
+        assert_eq!(attempt["usage"]["input"], 1);
+    }
+    assert_eq!(tries[3]["channel_id"], second["id"]);
+    let shown = detail.to_string();
     for real in ["plain-note", "content-length", "\"host\"", "authorization"] {
         assert!(shown.contains(real), "{real}");
     }
@@ -547,7 +562,6 @@ fn failover_stream_usage_and_restart() {
         api.set(&gateway, &format!("/upstream/{bad}/web_search"), &json!({
             "messages": {"prefix": format!("{mock}/bad/search/v1"), "models": {"search-origin": true}}
         }));
-        api.set(&gateway, "/server/replay_unknown", &json!(true));
         let talk = [headers[0], ("session_id", "search-error")];
         let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
         assert_eq!(status, 529, "{}", String::from_utf8_lossy(&body));
