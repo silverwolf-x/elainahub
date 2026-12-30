@@ -1002,6 +1002,23 @@ pub enum Reply {
     Unreadable,
 }
 
+const CHAT_TEXT: [&[u8]; 9] = [
+    b"\"content\"",
+    b"\"reasoning_content\"",
+    b"\"reasoning\"",
+    b"\"tool_calls\"",
+    b"\"refusal\"",
+    b"\"function_call\"",
+    b"\"reasoning_details\"",
+    b"\"audio\"",
+    b"\"images\"",
+];
+const MESSAGES_TEXT: [&[u8]; 6] =
+    [b"\"text\"", b"\"thinking\"", b"\"partial_json\"", b"\"signature\"", b"\"data\"", b"\"name\""];
+const RESPONSES_TEXT: [&[u8]; 5] = [b"\"text\"", b"\"refusal\"", b"\"arguments\"", b"\"input\"", b"\"call_id\""];
+const GEMINI_TEXT: [&[u8]; 5] =
+    [b"\"text\"", b"\"functionCall\"", b"\"inlineData\"", b"\"executableCode\"", b"\"codeExecutionResult\""];
+
 /// 看一段完整的非流式回复。有内容时只搜几个字段；没有内容才解析 JSON。
 pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
     if protocol == Protocol::Responses
@@ -1016,7 +1033,14 @@ pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
             any_filled(body, &MESSAGES_TEXT)
                 || member(body, "content").is_some_and(|blocks| filled(blocks, b"\"content\"") == Some(true))
         }
-        Protocol::Responses => output_filled(body),
+        Protocol::Responses => {
+            let response = member(body, "response").unwrap_or(body);
+            member(response, "output").is_some_and(|output| {
+                any_filled(output, &RESPONSES_TEXT)
+                    || has(output, "\"web_search_call\"")
+                        && array_items(output).any(|item| text_of(item, "type") == b"web_search_call")
+            })
+        }
         Protocol::Gemini => any_filled(body, &GEMINI_TEXT),
     };
     if (good || moderated(protocol, body)) && matches!(body.trim_ascii_start().first(), Some(b'{' | b'[')) {
