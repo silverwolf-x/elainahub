@@ -587,6 +587,7 @@ impl Account {
     }
 
     fn view(&self, gates: &[Arc<Gate>], now_ms: i64) -> AccountView {
+        use elaina_plugin::operation;
         let config = self.config();
         let trouble = self.trouble();
         let job = Job { model: "", op: ANY_OP, login: 0 };
@@ -607,8 +608,9 @@ impl Account {
                 (false, op) => {
                     let what = Said::new(match op {
                         op if op & FAST != 0 => "login.limit_fast",
-                        elaina_plugin::operation::COUNT_TOKENS => "login.limit_count",
-                        elaina_plugin::operation::COMPACT => "login.limit_compact",
+                        operation::COUNT_TOKENS => "login.limit_count",
+                        operation::COMPACT => "login.limit_compact",
+                        operation::ALPHA_SEARCH => "login.limit_search",
                         _ => "login.limit_model",
                     });
                     limit(what.with("model", &*model), block);
@@ -618,13 +620,13 @@ impl Account {
         for gate in gates {
             let prefix = &gate.prefix;
             for (model, op, block) in gate.cooling.active(now_ms) {
-                let fast = op != ANY_OP && op & FAST != 0;
-                let what = Said::new(if model.is_empty() {
-                    "login.limit_address"
-                } else if fast {
-                    "login.limit_fast_route"
-                } else {
-                    "login.limit_route"
+                let what = Said::new(match op {
+                    _ if model.is_empty() => "login.limit_address",
+                    op if op & FAST != 0 => "login.limit_fast_route",
+                    operation::COUNT_TOKENS => "login.limit_count_route",
+                    operation::COMPACT => "login.limit_compact_route",
+                    operation::ALPHA_SEARCH => "login.limit_search_route",
+                    _ => "login.limit_route",
                 });
                 limit(what.with("address", &**prefix).with("model", &*model), block);
             }
@@ -1398,8 +1400,8 @@ impl Pool {
             Scope::None => return,
             Scope::Endpoint => (&gate.cooling, Key { login: 0, model: "", op: ANY_OP }, Owner::Gate(gate)),
             Scope::Route => {
-                // 529 和过载（R50）在快速请求上只说明快速档没容量。
-                let op = if d.rule == 50 && job.op != ANY_OP && job.op & FAST != 0 { job.op } else { ANY_OP };
+                // 对话、搜索、数 token、压缩各走各的接口，一个坏了不停别的。529 和过载（R50）在快速请求上只说明快速档没容量。
+                let op = if d.rule == 50 { job.op } else { job.op & !FAST };
                 (&gate.cooling, Key { login: 0, model: job.model, op }, Owner::Gate(gate))
             }
             Scope::Account | Scope::AccountModel => (&a.cooling, a.key(job, d.scope), Owner::Account(a)),
