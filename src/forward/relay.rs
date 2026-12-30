@@ -23,6 +23,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
+use crate::forward::adapt::Restore;
 use crate::forward::encoding::{self, Decoded};
 use crate::forward::native::Api;
 use crate::forward::proxy::generates;
@@ -594,6 +595,8 @@ pub(crate) struct Answer {
     pub(super) publish: Option<Publish>,
     pub(crate) preamble: bool,
     in_comment: bool,
+    /// 回给客户端前要还原工具名前缀时这里有状态。
+    pub(crate) restore: Option<Restore>,
 }
 
 impl Answer {
@@ -615,6 +618,7 @@ impl Answer {
             publish: None,
             preamble: true,
             in_comment: false,
+            restore: None,
         }
     }
 
@@ -954,11 +958,21 @@ impl Relay {
             }
             if self.emitting || self.answer.source.is_none() {
                 if let Some(chunk) = self.answer.ready.pop_front() {
+                    let chunk = self.restore(chunk);
+                    if chunk.is_empty() {
+                        continue;
+                    }
                     if !self.opened && matches!(self.answer.pipe, Pipe::Convert(_)) {
                         self.opened = chunk.starts_with(b"event: response.created\n");
                     }
                     self.returned_at = Some(Instant::now());
                     return Poll::Ready(Some(Ok(Frame::data(chunk))));
+                }
+                if self.answer.source.is_none()
+                    && let Some(tail) = self.finish_restore()
+                {
+                    self.returned_at = Some(Instant::now());
+                    return Poll::Ready(Some(Ok(Frame::data(tail))));
                 }
                 self.emitting = false;
                 self.gathered = 0;
@@ -1007,6 +1021,27 @@ impl Relay {
         self.spoke = self.spoke.max(self.heard);
         self.emitting = true;
         self.asked = 0;
+    }
+
+    /// 回给客户端前还原工具名前缀。流式立刻过一遍，非流式先攒着。没有要还原的原样返回。
+    fn restore(&mut self, chunk: Bytes) -> Bytes {
+        let sse = self.answer.sse;
+        match &mut self.answer.restore {
+            None => chunk,
+            Some(restore) if sse => restore.feed(&chunk),
+            Some(restore) => {
+                restore.hold(&chunk);
+                Bytes::new()
+            }
+        }
+    }
+
+    /// 末尾还扣着的字节，或者非流式攒齐后还原的整段。
+    fn finish_restore(&mut self) -> Option<Bytes> {
+        let sse = self.answer.sse;
+        let mut restore = self.answer.restore.take()?;
+        let tail = if sse { restore.flush() } else { restore.finish() };
+        (!tail.is_empty()).then_some(tail)
     }
 
     fn take(&mut self, chunk: Bytes) {

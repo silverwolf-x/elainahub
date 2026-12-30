@@ -362,6 +362,15 @@ impl Secrets {
         let tag = hmac::sign(&self.fingerprint, value);
         tag.as_ref().iter().take(8).fold(0, |all, b| all << 8 | u64::from(*b))
     }
+
+    /// 由本机密钥派生一个稳定的 32 字节值。同一个库、同样输入结果不变，换库就不同。
+    /// 用于给适配后的请求生成按账号独立的标识，不取自被隐私规则删掉的客户端字段。
+    pub(crate) fn derive(&self, value: &[u8]) -> [u8; 32] {
+        let tag = hmac::sign(&self.fingerprint, value);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(tag.as_ref());
+        out
+    }
 }
 
 fn mask_fields(known: &Known, field: &str, value: &mut Value) {

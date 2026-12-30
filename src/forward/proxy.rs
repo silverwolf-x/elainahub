@@ -25,6 +25,7 @@ use crate::accounts::client_login::Login;
 use crate::channels::cloud::{Cloud, NativeRequest};
 use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
+use crate::forward::adapt;
 use crate::forward::encoding::encoded;
 use crate::forward::multipart::Multipart;
 use crate::forward::native::{Api, SearchReply};
@@ -440,6 +441,7 @@ pub(crate) async fn forward(
         auto_cache: false,
         no_replay: false,
         drops_thoughts: false,
+        restore_tools: false,
         padded_for: None,
         sealed: false,
         cloud_body: None,
@@ -752,6 +754,8 @@ struct Flow {
     no_replay: bool,
     /// 本次正文请官方 Claude 丢掉对不上的思考块，要配一个 beta 头。
     drops_thoughts: bool,
+    /// 本次尝试给非官方客户端的工具名加了前缀，回给客户端时要还原。
+    restore_tools: bool,
     /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
     padded_for: Option<u32>,
     /// 剥过以后，正文里还有压缩密文。
@@ -959,6 +963,7 @@ impl Flow {
         self.auto_cache = false;
         self.no_replay = false;
         self.drops_thoughts = false;
+        self.restore_tools = false;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         if let Some(bound) = &self.bound
@@ -990,6 +995,7 @@ impl Flow {
         let seq = record.tries.len() as u32 + 1;
         let req = &record.req;
         let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
+        let claude = adapt::claude_applies(&self.snapshot.config, req, account.kind, target, &pick.prefix, self.generates);
         let mut entry = Try {
             seq,
             channel_id: channel.id,
@@ -1111,7 +1117,7 @@ impl Flow {
             edited
         };
         let prepared = apart(self.upload.size() as usize, || {
-            self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited)
+            self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited, claude)
         });
         let (mut path, body, pipe) = match prepared {
             Ok(prepared) => prepared,
@@ -1142,6 +1148,9 @@ impl Flow {
             } else {
                 path.push_str(&self.query);
             }
+        }
+        if claude {
+            adapt::claude_beta_path(&mut path);
         }
 
         let app = &self.engine.app;
@@ -1222,6 +1231,9 @@ impl Flow {
         }
         let removed = privacy::headers(&mut headers);
         self.log.this().losses.extend(removed);
+        if claude {
+            adapt::claude_headers(&mut headers);
+        }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
         let request = upstream_uri(&url, why == REPLAY, &mut headers).map(|uri| {
@@ -1607,6 +1619,9 @@ impl Flow {
             source = self.log.decode(&mut head, body);
         }
         let mut answer = Box::new(Answer::new(head, source, pipe));
+        if self.restore_tools {
+            answer.restore = Some(adapt::Restore::new(self.protocol));
+        }
         if !answer.head.status.is_success() {
             self.clock.pause();
             let body_error = read_error(&mut answer, &mut self.log, self.progress_by).await;
@@ -2232,6 +2247,7 @@ impl Flow {
         model: &str,
         forced: Option<&Forced>,
         mut adapted: Option<Bytes>,
+        claude: bool,
     ) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
@@ -2248,6 +2264,14 @@ impl Flow {
             };
             let (body, conversion) = converter.open(&opening)
                 .map_err(|why| Unsendable::Reject(StatusCode::BAD_REQUEST, why))?;
+            let body = if claude {
+                match self.adapt_claude(&body) {
+                    Some(adapted) => adapted,
+                    None => body,
+                }
+            } else {
+                body
+            };
             let effort = scan::effort(&body);
             let seq = self.log.this().seq;
             self.log.record().efforts.push((seq, effort));
@@ -2347,6 +2371,14 @@ impl Flow {
                         self.log.record().efforts.push((seq, effort));
                         let path = if same { path } else { native_path(target, model, stream) };
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
+                        let body = if claude {
+                            match self.adapt_claude(&body) {
+                                Some(adapted) => adapted,
+                                None => body,
+                            }
+                        } else {
+                            body
+                        };
                         let body = self.send_body(Some(body), None)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
@@ -2386,9 +2418,38 @@ impl Flow {
         } else {
             adapted.or_else(|| self.retry_body())
         };
+        let edited = if claude {
+            match edited {
+                Some(body) => Some(match self.adapt_claude(&body) {
+                    Some(adapted) => adapted,
+                    None => body,
+                }),
+                None => {
+                    let body = self.latest();
+                    self.adapt_claude(&body)
+                }
+            }
+        } else {
+            edited
+        };
         let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
         let body = self.send_body(edited, rename)?;
         Ok((path, body, Pipe::Direct))
+    }
+
+    /// 给 Claude Code 适配改正文：system 身份句、按账号的 metadata.user_id、非官方客户端的工具名前缀。O(正文)。
+    fn adapt_claude(&mut self, body: &[u8]) -> Option<Bytes> {
+        let carried = adapt::carried_session(body);
+        let session = {
+            let record = self.log.record();
+            scan::cache_session(&record.req).map(|session| session.into_owned())
+        };
+        let account = self.log.account()?;
+        let secrets = &self.engine.app.secrets;
+        let user_id = adapt::claude_user_id(secrets, account.id, session.as_deref(), carried.as_deref());
+        let adapted = apart(body.len(), || adapt::claude_body(body, &user_id));
+        self.restore_tools |= adapted.prefixed;
+        adapted.body
     }
 
     fn project_client_metadata(&mut self, raw: &[u8]) -> Result<Option<Bytes>, Unsendable> {

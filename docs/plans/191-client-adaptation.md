@@ -1,0 +1,46 @@
+# #191 客户端特征适配
+
+状态：按用户决定实现「仅对网关里的官方登录账号、发往对应官方目标的生成请求补官方客户端特征」。#191 的第一条评论是 Claude Code 的对照，第三条评论是 Codex 的参考。真实官方客户端保持原样透传，API 密钥账号和第三方渠道不做伪装。
+
+## 开关
+
+配置项放在 `[server]`，默认关，可通过 `config.toml` 或管理接口 `PATCH /api/config { "set": { "server/claude_adaptation": true } }` 打开：
+
+- `claude_adaptation`：Claude 登录账号发往官方 Claude 的生成请求。
+- `codex_adaptation`：Codex 登录账号发往官方 Codex 的生成请求（下一个提交补充）。
+
+没有做成插件：响应里还原工具名需要改回给客户端的流，补 `?beta=true` 需要改地址，插件的 body/outbound 钩子都碰不到这两处；核心转发里的出站隐私过滤也是同样位置。没有新增界面控件，设置页暂时看不到这两个开关，只有配置文件和接口能改。
+
+## 生效条件
+
+同时满足才适配：
+
+- 开关打开，且是生成接口（`/messages`、`/responses`）的生成请求，不是数 Token、压缩或其它接口。
+- 账号是网关保存的登录账号（Claude 账号读 `AccountKind::Claude`，Codex 账号读 `AccountKind::Codex`）。客户端自带的登录（`ClientLogin`）和 API 密钥账号不改。
+- 目标地址是对应官方地址（与 `oauth::official` 相同）。第三方中转、站点导入渠道不改。
+- 客户端不是官方客户端：Claude Code 按 `user-agent: claude-cli/...` 识别，Codex 按 `originator`/`user-agent` 以 `codex` 开头识别（`src/server.rs` 的 `agent_of`，agent 插件可以改判）。官方客户端原样透传。
+
+## Claude Code（`src/forward/adapt.rs`）
+
+常量与做法主要学 AxonHub `llm/transformer/anthropic/claudecode`，条件参考 #191 对照表：sub2api 只对「登录账号 + 非 Claude Code 客户端」做，我们相同。
+
+- 请求头：`User-Agent` 换成 `claude-cli/2.1.287 (external, cli)`；`Anthropic-Version`、`Anthropic-Dangerous-Direct-Browser-Access`、`X-App`、`X-Stainless-*` 缺才补，客户端有的以客户端为准；`Anthropic-Beta` 把官方列表和客户端已有的 beta 合并去重，不覆盖。
+- 正文 `system`：最前面加固定块 `You are Claude Code, Anthropic's official CLI for Claude.` 并标 `cache_control: ephemeral`。第一块已经是这句就不重复加。正文里已有 4 个 `cache_control` 时不带缓存标记，免得超过 Claude 的上限。
+- `metadata.user_id`：按账号生成新版 JSON 写法（`device_id` 64 位十六进制、`account_uuid`、`session_id`）。设备号和账号号由本机密钥加账号编号派生，重启不变、换账号就变；会话号优先沿用客户端 `metadata.user_id` 里的会话编号，其次用会话头，同样按账号隔离。客户端原来的值不再发送。
+- 工具名：非服务端执行的 `tools[].name` 加 `proxy_` 前缀，`tool_choice.name` 跟着改。回给客户端时去掉：SSE 逐块替换 `"name":"proxy_`（扣住最多 13 字节的尾巴），非流式 Messages 只改 `type` 是 `tool_use` 的块，不动工具参数；其它协议的回复按同样的模式替换（工具参数是 JSON 字符串，不会命中）。
+- 地址：补 `?beta=true`，已有的不重复。
+- 计费标记：现有出站隐私规则本来就对官方 Claude 登录账号保留计费行，这里不改。
+
+## 和出站隐私的关系
+
+AGENTS.md 的出站隐私仍然先执行：客户端的 `x-codex-turn-metadata`、`client_metadata`、独立的会话/线程/安装/窗口头照删，畸形整块舍弃。适配在隐私过滤之后补网关自己的值，且绝不把删掉的客户端值抄到别的字段：
+
+- Claude 的 `metadata.user_id` 是网关按账号派生的新值；会话号可以沿用客户端声明的会话编号，但它是换过一层（按账号和本机密钥）的新编号。
+- Codex 的会话、线程、窗口、安装、轮次标识同样是网关按账号派生的值，不读取被隐私规则删除的客户端字段。
+
+## 取舍与未验证
+
+- 没做 AxonHub 的 `X-Claude-Code-Session-Id` 伪造和 sub2api 的计费行重写（CCH 签名）：我们保留客户端自己的计费行，不做新的伪装。版本号写死在常量里，后续跟官方版本要手动改（#191 提到的持续跟版本不在这一版）。
+- 工具名只改工具声明和 `tool_choice`，历史里已有的 `tool_use.name` 不改，和 AxonHub 一致。
+- 流式响应按字节模式还原，只在适配过工具名时启用；请求不加适配就零额外开销。
+- 未验证：没有在真实 Claude 账号上验证上游是否因此接受请求，没测缓存命中变化；本机不编 Rust，代码只做过静态检查，测试见 `tests/client_adaptation.rs`。

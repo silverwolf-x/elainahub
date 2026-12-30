@@ -461,7 +461,7 @@
 | M64 | 已有 | 非 200 上游错误换成客户端协议格式 | TransformError（outbound.go:429-463） | — | proxy.rs:1466-1476 换格式并带 Retry-After | 一样 | 无 | 不做 |
 | M65 | 已有 | 整段回复聚合（上游只给流） | 按块拼 text/thinking/signature/citations/input；message_delta 用量覆盖（aggregator.go:17-262） | aggregator_test.go | flow.rs:399-465 同一套读取端加 Collector | 一样 | citations 见 M6 | 不做 |
 | M66 | 定3 | anthropic-beta：老版搜索加 web-search-2025-03-05；多个值合并 | （outbound.go:23,258-271；claudecode/utils.go） | 新版不需要 | 同协议头原样透传；转换时不发服务端工具 | 做法不同 | 随第 4 条一起看 | 待定 |
-| M67 | 不做 | Claude Code 渠道：假 User-Agent 和 X-Stainless 头、假系统提示词、假 user_id、工具名加 proxy_ 前缀、?beta=true | claudecode/outbound.go:21-48,97-206；constants.go；utils.go | 冒充官方客户端 | 核心按“不加自己的头”处理；本次只记录事实 | — | — | 不做 |
+| M67 | 已做 | Claude Code 渠道：假 User-Agent 和 X-Stainless 头、假系统提示词、假 user_id、工具名加 proxy_ 前缀、?beta=true | claudecode/outbound.go:21-48,97-206；constants.go；utils.go | 冒充官方客户端 | 只对官方 Claude 登录账号的生成请求做，真实 Claude Code 客户端透传、API 密钥和第三方不参与，默认关 | 做到客户端特征适配，见 docs/plans/191-client-adaptation.md（src/forward/adapt.rs） | 未接真实账号验证 | 已做（feat/axonhub-client-adaptation，默认关闭） |
 
 **测试（30 条）**
 
@@ -494,7 +494,7 @@
 | MT25 | 错1 | DeepSeek 上游、客户端给原生预算 | 只发 output_config.effort，不发 thinking（thinking_test.go:320-335） |  | 按模型名选 adaptive 或预算，没有 DeepSeek 分支 | 缺 |  | 待定，和 M48 一起 |
 | MT26 | 已有 | 流没有 message_stop；或 message_stop 之后才报错 | 前者用量算不可用，后者用量保留（aggregator_test.go:153-215） |  | 有 stop_reason 就算说完，照记用量 | 做法不同（只影响账本） | - | 不做 |
 | MT27 | 不做 | Ollama/OpenCode 的 Messages 渠道 | 用 Bearer；没有密钥就不发认证头（outbound_test.go:1847-1920；config_test.go:82-112） |  | 两个认证头都给，渠道要有密钥 | 做法不同 | 缺证据：空密钥渠道能不能建 | 不做 |
-| MT28 | 不做 | Claude Code 渠道 | 非 CLI 客户端的工具名加 proxy_，回程不看有没有加过一律剥；user_id 认旧串和 JSON 两种；客户端的头盖过默认值；计费头按是否官方渠道决定删留（claudecode/*_test.go；outbound.go:227-357） |  | — | 只记录 |  | 不做（冒充客户端） |
+| MT28 | 已做 | Claude Code 渠道 | 非 CLI 客户端的工具名加 proxy_，回程不看有没有加过一律剥；user_id 认旧串和 JSON 两种；客户端的头盖过默认值；计费头按是否官方渠道决定删留（claudecode/*_test.go；outbound.go:227-357） |  | 只对官方 Claude 登录账号的生成请求做，非官方客户端才加前缀，回程只剥加过的 | 做法不同：按客户端协议在响应里还原，计费头保留官方登录渠道原有的 | 未接真实账号验证 | 已做（feat/axonhub-client-adaptation，默认关闭） |
 | MT29 | 不做 | Bedrock 事件流里的 exception/error 帧 | 报错并带原文（llm/bedrock/stream_test.go） |  | 没有 Bedrock 渠道 | 缺 |  | 不做（随 M53） |
 | MT30 | 已有 | tool_use 的参数只放在 content_block_start、没有增量 | 它的流式路径也忽略（outbound_stream.go:186-189）（aggregator_test.go:263 起） |  | call_end 补 {} | 一样 |  | 不做 |
 

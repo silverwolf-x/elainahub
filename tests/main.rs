@@ -8,6 +8,7 @@ fn tmp() -> std::path::PathBuf {
 }
 
 mod accounts;
+mod client_adaptation;
 mod config;
 mod cost;
 mod flow;
