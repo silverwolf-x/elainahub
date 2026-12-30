@@ -15,6 +15,111 @@ use crate::token_details::TokenDetails;
 use crate::{Context, cache_marks, carry, custom_tools, logprobs, messages, models, signature};
 use elaina_plugin::{about, protocol};
 
+fn bailian_can_disable(context: &Context<'_>) -> bool {
+    context.about.thinks != about::ALWAYS_THINKING
+        && context.quirks.list("enable_thinking_models").iter().any(|model| model.text() == Some(context.model))
+}
+
+fn write_mistral_thought(list: &mut List<'_>, text: &str) {
+    list.object(|o| {
+        o.str("type", "thinking");
+        o.put("closed", true);
+        o.list("thinking", |l| l.object(|o| {
+            o.str("type", "text");
+            o.str("text", text);
+        }));
+    });
+}
+
+fn mistral_assistant(item: &Node<'_>) -> Option<String> {
+    let Kind::Object(fields) = &item.kind else { return None };
+    if item.str("role") != Some("assistant") {
+        return None;
+    }
+    let legacy = ["reasoning_content", "reasoning"];
+    if legacy.iter().all(|key| item.get(key).is_none()) {
+        return None;
+    }
+    let content = item.get("content");
+    let content_kind = content.map(|node| &node.kind);
+    let native = matches!(content_kind, Some(Kind::List(parts)) if parts.iter().any(|p| p.str("type") == Some("thinking")));
+    let reasoning = if native {
+        // SDK 原生块可能带签名、引用或工具引用。整段回放，交给官方接口校验。
+        None
+    } else {
+        if !matches!(content_kind, None | Some(Kind::Null | Kind::Text(_) | Kind::List(_)))
+            || item.get(DETAILS).is_some_and(|details| !matches!(details.kind, Kind::Null))
+            || legacy.iter().filter_map(|key| item.get(key))
+                .any(|field| !matches!(field.kind, Kind::Null | Kind::Text(_)))
+        {
+            return None;
+        }
+        legacy.iter().filter_map(|key| item.str(key)).find(|text| !text.is_empty())
+    };
+    let mut out = String::with_capacity(item.raw.len());
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            if !legacy.contains(&key.as_ref()) && (reasoning.is_none() || key != "content") {
+                o.raw(key, value.raw);
+            }
+        }
+        if let Some(reasoning) = reasoning {
+            o.list("content", |l| {
+                write_mistral_thought(l, reasoning);
+                match content_kind {
+                    Some(Kind::List(parts)) => parts.iter().for_each(|part| l.item().push_str(part.raw)),
+                    Some(Kind::Text(text)) if !text.is_empty() => l.object(|o| {
+                        o.str("type", "text");
+                        o.str("text", text);
+                    }),
+                    _ => {}
+                }
+            });
+        }
+    });
+    Some(out)
+}
+
+pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<String> {
+    let Kind::Object(fields) = &body.kind else { return None };
+    let off = context.vendor == "bailian"
+        && body.str("reasoning_effort").is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
+        && bailian_can_disable(context);
+    let messages = body.list("messages");
+    let changed: Vec<_> = if context.vendor == "mistral" && context.settings.reasoning_carry {
+        messages.iter().map(mistral_assistant).collect()
+    } else {
+        Vec::new()
+    };
+    let history = changed.iter().any(Option::is_some);
+    let rename = body.get("model").and_then(Node::text).is_some_and(|model| model != context.model);
+    if !off && !history && !rename {
+        return None;
+    }
+    if off {
+        context.send("none");
+    }
+    let mut out = String::with_capacity(body.raw.len());
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            match key.as_ref() {
+                "reasoning_effort" | "enable_thinking" if off => {}
+                "model" if rename => o.str("model", context.model),
+                "messages" if history => o.list("messages", |l| {
+                    for (item, changed) in messages.iter().zip(&changed) {
+                        l.item().push_str(changed.as_deref().unwrap_or(item.raw));
+                    }
+                }),
+                _ => o.raw(key, value.raw),
+            }
+        }
+        if off {
+            o.put("enable_thinking", false);
+        }
+    });
+    Some(out)
+}
+
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     body.skip(&["model", "stream"]);
@@ -609,7 +714,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.put("top_logprobs", top);
         }
         if let Some(seed) = request.seed {
-            o.raw("seed", seed);
+            let key = if context.vendor == "mistral" { "random_seed" } else { "seed" };
+            o.raw(key, seed);
         }
         // 推理型号不收惩罚项。
         for (key, value, field) in [
@@ -631,7 +737,14 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             || kimi
             || name.contains("glm-5.3")
             || name.contains("glm-5.4");
-        if let Some(can_disable) = models::minimax_can_disable(name) && effort == Some(Effort::None) {
+        if context.vendor == "bailian" && effort == Some(Effort::None) {
+            if bailian_can_disable(context) {
+                o.put("enable_thinking", false);
+                context.send("none");
+            } else {
+                context.lose(Field::Reasoning);
+            }
+        } else if let Some(can_disable) = models::minimax_can_disable(name) && effort == Some(Effort::None) {
             if can_disable && !forced {
                 o.object("thinking", |o| o.str("type", "disabled"));
             } else {
@@ -680,8 +793,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.str("prompt_cache_key", &cache_key(key));
         }
         if let Some(user) = &request.user {
-            // GLM 和豆包只收 6 到 128 个字符。超长的换成会话编号或哈希，不截断：截掉的正是区分会话的那一段。
-            if name.contains("glm") || name.contains("doubao") {
+            if context.vendor == "mistral" {
+                context.lose(Field::User);
+            } else if name.contains("glm") || name.contains("doubao") {
+                // GLM 和豆包只收 6 到 128 个字符。哈希保留对超长 ID 的区分。
                 match user.len() {
                     ..6 => context.lose(Field::User),
                     6..=128 => o.str("user", user),
@@ -972,7 +1087,7 @@ impl Upstream {
 
     fn call(&mut self, call: &Node<'_>, index: u64, flow: &mut Flow) -> Result<(), String> {
         self.wrote = true;
-        let id = call.str("id").unwrap_or_default();
+        let id = call.str("id").filter(|id| flow.vendor != "mistral" || *id != "null").unwrap_or_default();
         let known = self.calls.get(&index).filter(|(known, _)| id.is_empty() || known == id);
         let name = call.at(&["function", "name"]).and_then(Node::text).unwrap_or_default();
         let slot = match known {
@@ -1012,14 +1127,39 @@ impl Upstream {
     }
 
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        self.reasoning(message, flow);
+        let mistral = flow.vendor == "mistral";
+        let blocks = message.list("content");
+        if !mistral || !blocks.iter().any(|block| block.str("type") == Some("thinking")) {
+            self.reasoning(message, flow);
+        }
         // 正文或调用一来，推理就说完了。
-        if message.str("content").is_some_and(|s| !s.is_empty()) || !message.list("content").is_empty() || !message.list("tool_calls").is_empty()
-        {
+        if message.str("content").is_some() || !blocks.is_empty() || !message.list("tool_calls").is_empty() {
             self.seal_details(flow);
         }
         match message.get("content") {
             Some(Node { kind: Kind::Text(text), .. }) => self.content(text, flow),
+            Some(Node { kind: Kind::List(parts), .. }) if mistral => {
+                for part in parts {
+                    match part.str("type") {
+                        Some("thinking") => {
+                            let Some(Node { kind: Kind::List(chunks), .. }) = part.get("thinking") else {
+                                flow.losses.add("response.content[].thinking");
+                                continue;
+                            };
+                            for chunk in chunks {
+                                let text = chunk.get("text").and_then(Node::text);
+                                match (chunk.str("type"), text) {
+                                    (Some("text"), Some(text)) => flow.thinking(text),
+                                    _ => flow.losses.add("response.content[].thinking"),
+                                }
+                            }
+                        }
+                        Some("text") => self.content(part.str("text").unwrap_or_default(), flow),
+                        _ => flow.losses.add("response.content[]"),
+                    }
+                }
+            }
+            Some(_) if mistral => flow.losses.add("response.content"),
             Some(content) => self.content(&text_of(content.clone()), flow),
             None => {}
         }

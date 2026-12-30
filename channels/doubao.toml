@@ -1,0 +1,9 @@
+# https://www.volcengine.com/docs/82379/1494384
+id = "doubao"
+name = { zh = "火山方舟（豆包）", en = "Volcano Engine ModelArk" }
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+hosts = ["ark.cn-beijing.volces.com"]
+auth_header = "bearer"
+
+[endpoints]
+chat = "https://ark.cn-beijing.volces.com/api/v3"

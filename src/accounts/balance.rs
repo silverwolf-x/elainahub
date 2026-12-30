@@ -176,7 +176,7 @@ async fn rate(client: &HttpClient, base: &str, key: &str, host: &str, source: &s
 }
 
 fn official(host: &str) -> bool {
-    matches!(host, "api.openai.com" | "api.anthropic.com")
+    matches!(host, "api.openai.com" | "api.anthropic.com") || crate::channels::cloud::Cloud::of_host(host).is_some()
 }
 
 fn low(found: &Balance) -> bool {

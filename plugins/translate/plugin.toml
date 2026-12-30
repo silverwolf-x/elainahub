@@ -13,6 +13,7 @@ converts = [
     "responses>chat", "responses>messages", "responses>gemini",
     "messages>chat", "messages>responses", "messages>gemini",
     "gemini>chat", "gemini>responses", "gemini>messages",
+    "chat>chat", # 只改写需要适配的厂商 Chat 请求。
     # 同协议：只去掉我们写进历史的签名标记。
     "messages>messages", "responses>responses", "gemini>gemini",
 ]
