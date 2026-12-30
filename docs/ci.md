@@ -6,18 +6,37 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 
 | 触发 | 任务 | 做什么 |
 |---|---|---|
-| 发往 dev 或 main 的 PR，不是草稿（转正式，或正式后再推送） | `build` | 只改了文档就失败。按组件输入分流，上传一份 `build`，保留 7 天 |
-| 草稿 PR | 无 | `build` 显示“跳过” |
+| 发往 dev 或 main 的 PR 转正式（`land.mjs` 发起） | `build` | 只改了文档就失败。按组件输入分流，上传一份 `build`，保留 7 天 |
+| 推功能分支或 dev、开 PR、往 PR 推送、转草稿 | 无 | 不建运行 |
 | 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，缓存名变了才存，不传产物 |
 | 手动，任何分支运行 `gh workflow run ci.yml --ref 分支名` | `build` | 编 Rust 和界面，上传一份 `build`。只有 dev 和 main 存缓存 |
 | 手动，带 `-f test_build=true` | `build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（留 7 天）。不存缓存，不发布 |
 | 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
-- 平时推送不编译（合进 `dev` 也不编）。GitHub 把跳过的必需检查当成通过，草稿本身合不了；`gh pr ready` 之后等新的 `build` 显示成功再合，它出现之前页面上还是上一次的“跳过”。转正式后还要改，先 `gh pr ready --undo`。
-- main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。PR 的最后一个提交不要写 `[skip ci]`。
+- 推送不代表写完，所以不触发编译。写完了跑 `node .github/scripts/land.mjs --build <PR 号>`，脚本把 PR 转草稿再转正式，触发一次。发往 dev 和 main 的 PR 一样。同一个 PR 又触发时，取消还没编完的旧运行。
+- main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。发往 main 的 PR 触发以后又有新提交，要再触发一次。
 - PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。界面用官方 `native-shell/setup-nsh` 安装 NSH，再打包网页和托盘面板，打包时设 `CARGO=none`。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
+
+## 编译和合进 dev
+
+```sh
+node .github/scripts/land.mjs --build <PR 号>
+node .github/scripts/land.mjs <PR 号>@<审过的提交>… [--dry-run]
+```
+
+`--build` 编 PR 的最新提交：已经编成功就直接报运行地址，正在编就等，没编过才触发一次。失败时打印运行地址并退出 1，最多等 35 分钟。编的是这个提交和当时 dev 合起来的结果。和目标分支有冲突，或者最后一个提交带 `[skip ci]`，GitHub 都不会编，脚本直接报出来。
+
+第二种按给的顺序一个接一个合。PR 要发往 `dev`，最新提交就是审过的那个。没有成功的编译，就先走上面同一段。
+
+| 编译之后 dev 的变化 | 脚本怎么做 |
+|---|---|
+| 没动，或动了但没冲突、两边改的文件不重叠 | 直接合，不再编 |
+| 两边改了同一个文件，但没冲突 | 把 dev 合进分支并推送，再编一次，成功才合 |
+| 有冲突 | 列出文件，跳过 |
+
+合完读回提交，核对标题和正文，打印 dev 的新提交号。没合好的打印原因，接着合下一个，最后退出 1。推过合并提交后中断的，重跑时用脚本打印的新提交号。`--dry-run` 只检查和预览，不编译、不推送、不合并。
 
 ## 配套产物
 
@@ -42,8 +61,10 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 ## 本机测试
 
 ```sh
-node .github/scripts/test-local.mjs PR号或运行号 [--keep]
+node .github/scripts/test-local.mjs <PR 号或运行号> [测试名…] [--keep]
 ```
+
+测试名是函数名，整个匹配，可以给几个；源码里没有就报错退出。不给就跑全部。
 
 脚本在 `tmp/` 下创建以运行号开头的目录，下载并校验完整的 `build`。缺件、摘要错配或清单和运行对不上时退出。校验通过后逐个运行测试程序，并和清单中实际检出提交的 `#[test]` 对名字。有失败或漏跑时退出 1。测试程序的 `LOCALAPPDATA` 和 `TEMP` 指向临时目录。
 
@@ -72,7 +93,7 @@ node .github/scripts/test-local.mjs PR号或运行号 [--keep]
 ## 发新版
 
 1. 版本号放进发版前最后一个功能 PR，不单独开 PR。全量测试用这个 PR 的产物做。
-2. 开 dev 到 main 的 PR。等 `build` 组包成功。dev 和测过的代码一样就不重测。
+2. 开 dev 到 main 的 PR，跑 `land.mjs --build <PR 号>`，等 `build` 组包成功。dev 和测过的代码一样就不重测。
 3. 用普通 merge 合并，合并提交就是新版本的提交：`gh pr merge 号 --merge --subject "release: v版本号"`。标签打在这个提交上，等 `release` 建出草稿。
 4. 下载草稿里的便携包，解到项目的 `tmp/` 里在本机测，测完删掉。
 5. 通过后公开草稿：`gh release edit 标签名 --draft=false`。
