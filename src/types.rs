@@ -1,4 +1,5 @@
 //! 模块之间共享的类型。序列化形状就是管理 API 的契约。
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -46,6 +47,21 @@ pub struct Endpoint {
     pub manual: bool,
 }
 
+/// 一个端点前缀对模型原生联网搜索的明确声明。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebSearchModels {
+    pub prefix: String,
+    pub models: BTreeMap<String, bool>,
+}
+
+/// 交给转换器的候选能力。没有结论时不传这一项。
+#[derive(Serialize)]
+pub(crate) struct WebSearchSupport {
+    pub supported: bool,
+    pub source: &'static str,
+    pub max_uses: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Discovery {
     pub base_url: String,
@@ -53,6 +69,8 @@ pub struct Discovery {
     pub vendor: String,
     pub endpoints: Vec<Endpoint>,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages_web_search: Option<WebSearchModels>,
     /// 检测时查到的余额，或没查到的原因。
     pub quota: Vec<Said>,
     pub latency_ms: Option<u32>,

@@ -603,9 +603,7 @@ pub mod op {
     pub const REMOVE_HEADER: u32 = 7;
     /// outbound：把名为 a 的头设成 b。凭据头和逐跳头会被拒绝并计数。
     pub const SET_HEADER: u32 = 8;
-    /// convert 或 body：a 是要发给下一方的字节。默认 n=0，旧版和当前的 Out::bytes 都传 0。
-    /// 仅 convert_open 给请求自动添加顶层 cache_control 时传 n=1，允许网关去掉它重试。
-    /// 透传客户端标记、块级断点和返回响应字节时都传 0。
+    /// convert 或 body：a 是要发给下一方的字节。convert_open 的 n 是 [super::convert_flags]，正文钩子和响应字节传 0。
     pub const BYTES: u32 = 9;
     /// convert：a 是丢掉的字段路径。
     pub const LOSS: u32 = 10;
@@ -631,6 +629,14 @@ pub mod op {
     pub const RULE_HIT: u32 = 21;
     /// body：a 是拒绝本次请求的规则名。
     pub const DENY_BODY: u32 = 22;
+}
+
+/// convert_open 的请求字节标志。
+pub mod convert_flags {
+    /// 插件自动添加了顶层 cache_control，可以去掉后重试。
+    pub const AUTO_CACHE: u64 = 1;
+    /// 请求可能触发单独计费的操作。只有确认未发送时可以再发。
+    pub const NO_REPLAY: u64 = 2;
 }
 
 #[repr(C)]

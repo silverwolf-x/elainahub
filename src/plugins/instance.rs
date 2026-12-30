@@ -103,7 +103,7 @@ pub enum Op {
     Avoid(u64, Box<str>),
     RemoveHeader(HeaderName),
     SetHeader(HeaderName, HeaderValue),
-    Bytes(Bytes, bool),
+    Bytes(Bytes, u64),
     Loss(Box<str>),
     RuleHit(Box<str>),
     DenyBody(Box<str>),
@@ -190,7 +190,7 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
             let value = value.map_err(|_| super::coded(Said::new("error.plugin.header_value").with("name", name.as_str())))?;
             Op::SetHeader(name, value)
         }
-        op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default()), n == 1),
+        op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default()), n),
         op::LOSS => Op::Loss(text(a, "path")?.into()),
         op::RULE_HIT => Op::RuleHit(text(a, "rule")?.into()),
         op::DENY_BODY => Op::DenyBody(text(a, "rule")?.into()),
