@@ -292,7 +292,8 @@ const RELOADED = "elainahub-reloaded-build";
 const page = (globalThis as { top?: {
   document?: { querySelector(selector: string): { content: string } | null };
   sessionStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
-  location: { reload(): void };
+  history: { state: unknown; replaceState(state: unknown, unused: string, url: string): void };
+  location: { href: string; reload(): void; replace(url: string): void };
 } }).top;
 let loadedDigest: string | undefined;
 let seenDigest: string | null = null;
@@ -314,18 +315,40 @@ function sawBuild(now?: string, digest?: string | null) {
   if (digest) seenDigest = digest;
   if (!page) return;
   const target = changedUi || (changedVersion ? now : "");
+  const loaded = loadedDigest === digest ? loadedDigest : "";
   try {
-    const stored = page.sessionStorage;
-    const last = stored?.getItem(RELOADED);
-    if (loadedDigest && loadedDigest === digest && last === loadedDigest) stored?.removeItem(RELOADED);
-    if (target && last === target) return;
-    if (target && reloaded !== target) stored?.setItem(RELOADED, target);
+    const url = new URL(page.location.href);
+    const attempted = url.searchParams.get(RELOADED);
+    if (target && (attempted === target || reloaded === target)) return;
+    if (!target && attempted && (attempted === loaded || attempted === now)) {
+      url.searchParams.delete(RELOADED);
+      page.history.replaceState(page.history.state, "", url.href);
+    }
+
+    let saved = false;
+    try {
+      const stored = page.sessionStorage;
+      const last = stored?.getItem(RELOADED);
+      if (loaded && last === loaded) stored?.removeItem(RELOADED);
+      if (target && last === target) return;
+      if (target && stored) {
+        stored.setItem(RELOADED, target);
+        saved = true;
+      }
+    } catch (error) {
+      console.warn("reload storage", error instanceof Error ? error.name : "unavailable");
+    }
+    if (!target) return;
+    reloaded = target;
+    if (saved) {
+      page.location.reload();
+    } else {
+      url.searchParams.set(RELOADED, target);
+      page.location.replace(url.href);
+    }
   } catch (error) {
-    console.warn("reload marker", error);
+    console.warn("reload page", error instanceof Error ? error.name : "unavailable");
   }
-  if (!target || reloaded === target) return;
-  reloaded = target;
-  page.location.reload();
 }
 /** 跟着网关的界面语言走，别处改的也跟上。返回停止函数。 */
 export function followHello() {

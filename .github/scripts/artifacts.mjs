@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, cpSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { readUiEntry } from "./ui-entry.mjs";
 
 const schema = 1;
 const bundleName = "manifest.json";
@@ -11,8 +12,7 @@ const components = ["rust", "ui"];
 const packageFiles = ["LICENSE", "README.md", "THIRD_PARTY_NOTICES.md"];
 const sharedFiles = [bundleName, "portable.txt", ...packageFiles];
 const required = ["elainahub.exe", "sample.dll", "tests.json", "Cargo.lock", "portable.txt",
-  ...packageFiles, "ui/index.html", "ui/index.html.br", "ui/index.html.gz",
-  "ui/digest.txt", "ui/nsh-version.txt", "ui/nsh-components.txt", "tray/elainahub-tray.exe"];
+  ...packageFiles, "ui/digest.txt", "ui/nsh-version.txt", "ui/nsh-components.txt", "tray/elainahub-tray.exe"];
 const hex = /^[a-f0-9]{64}$/;
 const commit = /^[a-f0-9]{40}$/;
 const workflow = ".github/workflows/ci.yml";
@@ -51,7 +51,7 @@ const rustInput = (path) => /^(?:src|sdk|plugins|tests|channels|\.cargo)\//.test
     "build.rs", "rust-toolchain", "rust-toolchain.toml"].includes(path);
 const uiInput = (path) => path.startsWith("ui/") && isCode(path) ||
   [workflow, ".github/scripts/ui.sh", ".github/scripts/first-screen.mjs", ".github/scripts/i18n.mjs",
-    ".github/scripts/artifacts.mjs"].includes(path);
+    ".github/scripts/artifacts.mjs", ".github/scripts/ui-entry.mjs"].includes(path);
 const uiMethods = (path) => path === "ui/src/api.ts" || path === "ui/src/pages/settings/api.ts";
 
 function command(exe, ...args) {
@@ -176,6 +176,11 @@ function validateContents(dir, manifest) {
   const { files } = manifest;
   for (const file of required) {
     if (!Object.hasOwn(files, file)) throw new Error(`build 缺少 ${file}`);
+  }
+  const entry = readUiEntry(readFileSync(join(dir, "ui/index.html"), "utf8"));
+  for (const path of entry.files) {
+    const file = "ui/" + path;
+    if (!Object.hasOwn(files, file)) throw new Error(`build 缺少 ui/index.html 所需的 ${file}`);
   }
   const tests = json(join(dir, "tests.json"));
   if (!Array.isArray(tests) || !tests.length) throw new Error("build 没有测试程序");
