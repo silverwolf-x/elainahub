@@ -14,6 +14,111 @@ use crate::names::Name;
 use crate::{Context, cache_marks, carry, custom_tools, messages, models, signature};
 use elaina_plugin::{about, protocol};
 
+fn bailian_can_disable(context: &Context<'_>) -> bool {
+    context.about.thinks != about::ALWAYS_THINKING
+        && context.quirks.list("enable_thinking_models").iter().any(|model| model.text() == Some(context.model))
+}
+
+fn write_mistral_thought(list: &mut List<'_>, text: &str) {
+    list.object(|o| {
+        o.str("type", "thinking");
+        o.put("closed", true);
+        o.list("thinking", |l| l.object(|o| {
+            o.str("type", "text");
+            o.str("text", text);
+        }));
+    });
+}
+
+fn mistral_assistant(item: &Node<'_>) -> Option<String> {
+    let Kind::Object(fields) = &item.kind else { return None };
+    if item.str("role") != Some("assistant") {
+        return None;
+    }
+    let legacy = ["reasoning_content", "reasoning"];
+    if legacy.iter().all(|key| item.get(key).is_none()) {
+        return None;
+    }
+    let content = item.get("content");
+    let content_kind = content.map(|node| &node.kind);
+    let native = matches!(content_kind, Some(Kind::List(parts)) if parts.iter().any(|p| p.str("type") == Some("thinking")));
+    let reasoning = if native {
+        // SDK 原生块可能带签名、引用或工具引用。整段回放，交给官方接口校验。
+        None
+    } else {
+        if !matches!(content_kind, None | Some(Kind::Null | Kind::Text(_) | Kind::List(_)))
+            || item.get(DETAILS).is_some_and(|details| !matches!(details.kind, Kind::Null))
+            || legacy.iter().filter_map(|key| item.get(key))
+                .any(|field| !matches!(field.kind, Kind::Null | Kind::Text(_)))
+        {
+            return None;
+        }
+        legacy.iter().filter_map(|key| item.str(key)).find(|text| !text.is_empty())
+    };
+    let mut out = String::with_capacity(item.raw.len());
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            if !legacy.contains(&key.as_ref()) && (reasoning.is_none() || key != "content") {
+                o.raw(key, value.raw);
+            }
+        }
+        if let Some(reasoning) = reasoning {
+            o.list("content", |l| {
+                write_mistral_thought(l, reasoning);
+                match content_kind {
+                    Some(Kind::List(parts)) => parts.iter().for_each(|part| l.item().push_str(part.raw)),
+                    Some(Kind::Text(text)) if !text.is_empty() => l.object(|o| {
+                        o.str("type", "text");
+                        o.str("text", text);
+                    }),
+                    _ => {}
+                }
+            });
+        }
+    });
+    Some(out)
+}
+
+pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<String> {
+    let Kind::Object(fields) = &body.kind else { return None };
+    let off = context.vendor == "bailian"
+        && body.str("reasoning_effort").is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
+        && bailian_can_disable(context);
+    let messages = body.list("messages");
+    let changed: Vec<_> = if context.vendor == "mistral" && context.settings.reasoning_carry {
+        messages.iter().map(mistral_assistant).collect()
+    } else {
+        Vec::new()
+    };
+    let history = changed.iter().any(Option::is_some);
+    let rename = body.get("model").and_then(Node::text).is_some_and(|model| model != context.model);
+    if !off && !history && !rename {
+        return None;
+    }
+    if off {
+        context.send("none");
+    }
+    let mut out = String::with_capacity(body.raw.len());
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            match key.as_ref() {
+                "reasoning_effort" | "enable_thinking" if off => {}
+                "model" if rename => o.str("model", context.model),
+                "messages" if history => o.list("messages", |l| {
+                    for (item, changed) in messages.iter().zip(&changed) {
+                        l.item().push_str(changed.as_deref().unwrap_or(item.raw));
+                    }
+                }),
+                _ => o.raw(key, value.raw),
+            }
+        }
+        if off {
+            o.put("enable_thinking", false);
+        }
+    });
+    Some(out)
+}
+
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     body.skip(&["model", "stream"]);
@@ -597,9 +702,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         // MiniMax 只回传历史推理；关思考没查到它的官方写法，不写。
         let unknown = name.contains("minimax");
         if context.vendor == "bailian" && effort == Some(Effort::None) {
-            let can_disable = !forced
-                && context.quirks.list("enable_thinking_models").iter().any(|model| model.text() == Some(context.model));
-            if can_disable {
+            if bailian_can_disable(context) {
                 o.put("enable_thinking", false);
                 context.send("none");
             } else {

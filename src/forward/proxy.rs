@@ -23,7 +23,7 @@ use crate::accounts::client_login::Login;
 use crate::channels::discover::{self, Forced};
 use crate::config::{Channel, Config};
 use crate::forward::outgoing::{
-    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, quirks, translate_headers, upstream_uri,
+    HOP_BY_HOP, TURN_STATE, escaped, native_path, outgoing_headers, provider_id, quirks, translate_headers, upstream_uri,
     wire_headers,
 };
 use crate::forward::relay::{self, Answer, Convert, Log, Pipe, Relay, Source};
@@ -1505,14 +1505,16 @@ impl Flow {
         if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
             return Err(Unsendable::Convert(Said::new("attempt.no_converter")));
         }
-        // 同协议只有带着我们自己的签名标记时才需要清洗。标记来自转换，没有候选会转换就不找，正文原样发。
         let same = target == self.protocol;
+        let chat_adapter = same && target == Protocol::Chat && converter.as_ref().is_some_and(|c| c.id() == "translate");
+        let chat_request = chat_adapter && op == operation::GENERATE && matches!(provider_id(channel), "bailian" | "mistral");
+        // 其他同协议转换只在需清理本地签名标记时调用。
         if let Some(converter) = converter
             && self.generates
-            && (!same || self.snapshot.routes.mixed(self.protocol))
+            && (!same || chat_request || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = self.latest();
-            if !same || memmem::find(&whole, b"elaina:").is_some() {
+            if !same || chat_request || memmem::find(&whole, b"elaina:").is_some() {
                 let stream = self.log.record().req.stream;
                 let req = &self.log.record().req;
                 let quirks = quirks(channel, !self.uncached, forced.is_some());
@@ -1521,6 +1523,13 @@ impl Flow {
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body: &whole, about };
                 match converter.open(&opening) {
                     Ok((mut body, mut conversion)) => {
+                        if chat_request {
+                            if let Some(effort) = conversion.effort.take() {
+                                let seq = self.log.this().seq;
+                                self.log.record().efforts.push((seq, Some(effort)));
+                            }
+                            return Ok((path, body.into(), Pipe::Direct));
+                        }
                         self.auto_cache = conversion.auto_cache && !same && target == Protocol::Messages;
                         if !same && target == Protocol::Messages
                             && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
@@ -1543,7 +1552,7 @@ impl Flow {
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
                         return Ok((path, body.into(), Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
-                    Err(why) if !same => return Err(Unsendable::Convert(why.into())),
+                    Err(why) if !same || chat_request => return Err(Unsendable::Convert(why.into())),
                     Err(why) if converter.must_not_skip() => {
                         return Err(Unsendable::Refused(Said::new("attempt.plugin_failed").with("why", why)));
                     }
