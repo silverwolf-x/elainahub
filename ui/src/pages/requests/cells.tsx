@@ -29,20 +29,31 @@ export const compactLine = (row: Row) => t("requests.compacted_here", { size: co
 /** 说得清结果的状态码。回到一半才断的是 200，写结果。 */
 const codeOf = (row: Row) => (row.result === "ok" || (row.result === "error" && row.status >= 400) ? row.status : 0);
 /** 现在怎么样：图标加状态码，没有状态码的写结果。点了只看一样的。 */
-export function Status(props: { row: Row }) {
+export function Status(props: { row: Row; compact?: boolean }) {
   const code = () => codeOf(props.row);
   const look = () => ({ ...RESULT[props.row.result], text: code() ? String(code()) : RESULT[props.row.result].text, ...(code() >= 400 ? { tone: T.level.status(code()) as Tone } : {}) });
   const kind = () => (code() ? "status" : "result");
   const value = () => (code() ? String(code()) : props.row.result);
   const ended = () => props.row.awaiting_record;
-  const liveText = () => t(ended() ? "requests.awaiting_record" : props.row.stream && props.row.ttft_ms != null ? "requests.outputting" : "requests.running");
+  const outputting = () => props.row.stream && props.row.ttft_ms != null;
+  const liveText = (compact = false) => t(ended() ? (compact ? "requests.awaiting_record_short" : "requests.awaiting_record") : outputting() ? (compact ? "requests.outputting_short" : "requests.outputting") : "requests.running");
+  const liveTip = () => [
+    liveText(),
+    t(props.row.stream ? "ui.stream" : "ui.sync"),
+    props.row.attempts > 0 && t("requests.attempt_n", { n: props.row.attempts }),
+  ].filter(Boolean).join(" · ");
   return (
-    <If when={!props.row.flying} else={<Mini shrink icon={ended() ? "duration" : "spin"} tone={ended() ? "muted" : "blue"} text={liveText()} tip={`${liveText()} · ${t(props.row.stream ? "ui.stream" : "ui.sync")}`} />}>
+    <If when={!props.row.flying} else={<Mini shrink icon={ended() ? "duration" : "spin"} tone={ended() ? "muted" : "blue"} text={liveText(props.compact)} tip={liveTip()} />}>
       <View class="shrink-0"><Tap label={only(kind(), value(), look().text)} onPress={() => { opened.set(null); toggle(kind(), value()); }}><Icon name={look().icon} size="sm" tone={look().tone} /><Label size="xs" tone={look().tone} text={look().text} /></Tap></View>
     </If>
   );
 }
-const Tries = (props: { row: Row }) => <If when={props.row.attempts > (props.row.flying ? 0 : 1)}><View class="shrink-0"><Tap label={t("requests.tried", { n: props.row.attempts })} onPress={() => open(props.row.id, "tries")}><Label size="xs" tone={props.row.flying ? "muted" : "yellow"} text={props.row.flying ? t("requests.attempt_n", { n: props.row.attempts }) : t("requests.retried", { n: props.row.attempts - 1 })} /></Tap></View></If>;
+function Tries(props: { row: Row; compact?: boolean }) {
+  const attempts = () => props.row.attempts;
+  const text = () => !props.row.flying ? t("requests.retried", { n: attempts() - 1 })
+    : props.compact ? `#${attempts()}` : t("requests.attempt_n", { n: attempts() });
+  return <If when={attempts() > (props.row.flying ? 0 : 1)}><View class="shrink-0"><Tap label={t("requests.tried", { n: attempts() })} onPress={() => open(props.row.id, "tries")}><Label size="xs" tone={props.row.flying ? "muted" : "yellow"} text={text()} /></Tap></View></If>;
+}
 /** 缓存读了、写了多少：只有图标上色。 */
 export function Cached(props: { kind: "read" | "write"; text: string; note?: string }) {
   const name = () => [t(props.kind === "read" ? "common.cache_read" : "common.cache_write"), props.note].filter(Boolean).join("\n");
@@ -99,7 +110,7 @@ const direct = (row: Row) => wire(row.protocol, row.upstream_ws && !converted(ro
 export const columns: Column<Row>[] = [
   { key: "time", get title() { return t("requests.time"); }, get width() { return T.wide(100, 104); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
-      <View class="flex-row items-center gap-1.5"><Status row={row()} /><Tries row={row()} /></View>
+      <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
   { key: "session", get title() { return t("requests.session"); }, width: 52, get hidden() { return windowSize().width < 1232; }, hint: (row) => (row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id")),
     press: (row) => (row.session ? toggle("session", row.session) : open(row.id)),
