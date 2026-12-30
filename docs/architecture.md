@@ -68,7 +68,7 @@ tests/          公开接口测试
 | 编进主程序 | 根 `Cargo.toml` 的 `default` 特性列表 |
 | 外部 DLL | 同一份源码编成 DLL，由 `src/plugins/dll.rs` 加载；同名时用 `use = "dll"` 选外部的。DLL 要用户点启用 |
 
-内置和外部走同一张 C 函数表（`sdk/src/lib.rs` 的 `VTable`）。现有 13 个插件，`notify` 和 `sample` 默认不编进主程序。
+内置和外部走同一张 C 函数表（`sdk/src/lib.rs` 的 `VTable`）。现有 13 个插件，`notify` 和 `sample` 默认不编进主程序。插件通过 `Host` 用主程序的能力：日志、查库、渠道列表，以及存取模型画的图的 `keep_image`、`load_image`。主机和插件的接口版本是 `sdk/src/lib.rs` 的 `ABI`，现在是 8（#152 加了图片两个函数，从 7 升到 8），主程序只加载版本和函数表大小都相同的插件，外部 DLL 要按新 SDK 重编。
 
 ### 6.2 钩子
 
@@ -123,7 +123,7 @@ tests/          公开接口测试
 5. 失败按 10.5 判定，决定换谁或停止。
 6. 出现内容就提交，`relay.rs` 逐块转发，记录入队。
 
-支持的入口：`/v1/chat/completions`、`/v1/embeddings`、`/v1/images/generations`、`/v1/responses`（含子路径）、`/v1/messages`（含子路径）、`/v1/models`、`/v1beta/models/{模型}:…`。`/v1` 前缀可省。
+支持的入口：`/v1/chat/completions`、`/v1/embeddings`、`/v1/images/generations`、`/v1/responses`（含子路径）、`/v1/messages`（含子路径）、`/v1/models`、`/v1beta/models/{模型}:…`。`/v1` 前缀可省。另有 `GET /images/<名字>` 取模型画出来的图，查 `Host`、不要密钥（名字是内容的哈希，猜不到），只认 64 位十六进制加 png、jpg、webp、gif，见 17 节。
 
 ### 9.1 请求体
 
@@ -398,6 +398,7 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 ## 17. 存储
 
 `telemetry.db` 用系统的 SQLite。主要的表：`request`（筛选、排序和合计要用的列）、`request_info`（显示时才读的）、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `src/store/writer.rs`。版本记在 `PRAGMA user_version`，版本不同或损坏的库改名后另建，不迁移。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
+数据目录下除数据库外还有 `images/`：模型画出来的图，文件名是内容的 SHA-256 加扩展名，Gemini 的思考签名存在同名 `.sig`。保留 7 天、总量最多 500 MB，随每小时一次的清理先删过期的，再从最旧的删到上限以内；这一步只记一笔错误，不影响其他清理。“存储”页能看到占用，也能清掉。
 
 ## 18. 价格与费用
 

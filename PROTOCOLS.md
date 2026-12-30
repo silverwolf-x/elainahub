@@ -10,6 +10,7 @@
 - #154 未使用真实账号。GPT、Claude、Gemini 官方上游没有逐项验证。
 - #154 的 559b7eb、27a37e7 在本机运行 PR 便携版，用脚本接一次性假上游。普通转换请求的 X-Title 已核对，Codex 登录后端只比对代码。
 - #233 的厂商历史思考、#213 的后台 Interactions 补账和 #191 的客户端特征适配只读过代码：新增用例在 `plugins/translate/tests/consistency.rs`、`tests/interactions.rs`、`tests/client_adaptation.rs`，仓库里没有本机运行记录（#191 的 plans 注明用例没在本机跑过），也没有打真实上游。
+- #152 的模型画图给客户端只读过代码：存图、取图、下一轮换回图都没有本机运行记录，也没有打真实上游。
 
 ## 1. 支持表
 
@@ -31,6 +32,7 @@
 - [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket) 使用标准升级和 API 密钥。[AxonHub](https://github.com/looplj/axonhub/blob/a3a36e4/internal/server/routes.go) 和 [new-api](https://github.com/QuantumNous/new-api/blob/06d1b71/router/relay-router.go) 都给实时接口独立入口。
 - [Gemini Interactions](https://ai.google.dev/api/interactions) 的资源与事件按官方字段处理，对照 [AxonHub](https://github.com/looplj/axonhub/blob/a3a36e4/internal/server/routes.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。
 - 视频沿用 [OpenAI 视频接口](https://developers.openai.com/api/docs/guides/video-generation) 的资源路径。任务生命周期对照 [new-api](https://github.com/QuantumNous/new-api/blob/06d1b71/router/video-router.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。OpenAI 自有 Videos API 于 2026-09-24 停服，当前用途是接兼容上游。[OpenAI 停服记录](https://developers.openai.com/api/docs/deprecations#2026-03-24-sora-2-video-generation-models-and-videos-api)
+- 模型画的图存在数据目录的 `images/` 下，回复里给客户端链接 `GET /images/<名字>`。只认 64 位十六进制加 png、jpg、webp、gif，查 Host，不要密钥（名字是哈希，猜不到），返回文件并带 `nosniff`。适用哪些客户端见第 3 节。生成图片的接口本身仍不转换。
 
 ### 单次请求接口
 
@@ -100,6 +102,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 缓存断点 | Claude 最多 4 个，含顶层。先清除身份改变、附件替换处的断点，再按上限裁剪。末条消息降级或改写时不加顶层断点 | 只读过代码 | #151、#154，lib.rs fit_input、cache_marks.rs trim |
 | 自动缓存 | 非 Messages 转 Claude，cache_marks 和 auto_cache 默认开。带工具或已有回复、历史和顶层未标且断点不足 4 个时补顶层 ephemeral。明确报 400 拒绝自动字段时，同账号去掉重试一次，共用正文修复次数。带着付费搜索工具时也重试，这时上游还没开始回答 | 只读过代码 | #151，cache_marks.rs wants_auto、routing/rules.rs R48、forward/proxy.rs |
 | 联网搜索的转换 | 跨协议仅转换本轮声明并允许的搜索。禁用工具、点名普通函数或从允许列表排除搜索时省略搜索。Responses 可以和普通函数并列声明。点名搜索，或要求必须用工具而只有搜索可用，算必须搜索，其余算可选。许可 `claude_search`（Messages）和 `paid_search`（Responses、Gemini）默认关闭。能力先看本渠道同前缀的配置和模型列表声明，没有就看价表，两处都没有时可选的不搜，必须的照发。缺许可、不支持或限制保留不了时，可选的搜索去掉并记丢失 `tools[].web_search`，在系统提示词里告诉模型不能搜，请求照发；必须搜索的按 R14 换候选，耗尽后返回原因。严格转换开着时，去掉搜索按丢字段拒绝。Messages 的 `max_uses` 照发，Responses 的 `max_tool_calls` 只在官方 API Key 上保留。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[渠道配置](docs/architecture.md#12-协议转换)、[Messages 模型搜索能力](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/server_tools_capability.py) |
+| 历史里的图片链接 | Messages 客户端发回的正文块整块正是网关写的链接时，换回图再发给上游。上游是 Gemini 时把存下的签名挂成 `thoughtSignature`。Responses 和 Chat 的模型消息放不了图，链接文字留下，图补进下一条用户消息。图已被清掉时整个请求报 `image_gone` 并写明原因 | 只读过代码 | #152、#183，`plugins/translate/src/images.rs` restore、`src/images.rs` load |
 
 ## 3. 回复怎么转
 
@@ -113,7 +116,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | Claude Code 的 Read 工具 | 去掉 GPT 填的空 pages | 已实测（假上游） | #144，flow.rs without_empty_pages |
 | 图片 | Chat 客户端放在 images，Responses 放 image_generation_call，Gemini 放 inlineData | 已实测（假上游） | #144，flow.rs Flow::image |
 | 完整回复的图片 | Responses 的 PNG、JPEG、WebP 结果转成有类型的内嵌图。Gemini 的内嵌图可转 Chat 和 Responses，Gemini 的 HTTP(S) 图片网址可转 Chat。目标放不下图片、原厂图片任务失败或缺少结果时返回错误。 | 源码核对 | [Responses 图片项](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_item.py)、[Gemini Part](https://ai.google.dev/api/caching#Part) |
-| 图片给 Claude 客户端 | 转换 HTTP 完整回复时拒绝图片。流式仍记丢失。 | 源码核对 | [Messages 输出块](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/content_block.py)、[Claude 收图草稿 #152](https://github.com/silverwolf-x/elainahub/pull/152) |
+| 图片给 Claude、Codex 客户端 | Messages 客户端和带 codex User-Agent 的 Responses 客户端收到的是链接：图存进数据目录 `images/`，文件名是内容的 SHA-256 加扩展名，Gemini 的思考签名存在同名 `.sig`，保留 7 天、最多 500 MB，随每小时清理删最旧的，“存储”页可清。本机请求（Host 是回环地址）在链接前多给一行绝对路径。链接怎么换回图见第 2 节。Chat 客户端和以前一样，图放在 `message.images` 里直接发 | 只读过代码 | [Messages 输出块](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/content_block.py)、[Claude 收图草稿 #152](https://github.com/silverwolf-x/elainahub/pull/152)、#183，`src/images.rs`、`plugins/translate/src/flow.rs` Links |
 | 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。混合路由下带 elaina: 标记的历史才进入清洗，未知厂商保留原生 Claude 搜索密文 | 部分实测 | #154 559b7eb 验证同网址跨块独立标题，#153 7d5cbd4 验证四种客户端单块引用。直通策略变更见 PR。flow.rs、signature.rs |
 | Messages 联网搜索结果转 Responses | 流式和完整回复按工具调用编号配对。同一调用只交付一次，网址按收到顺序去重。工具错误转 `failed`，只有调用却没有结果转 `incomplete`。原厂错误码写进转换丢失记录，来源写进 `web_search_call.action.sources`。已经返回的搜索换成带状态和来源的历史文字。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[Messages 工具错误与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)、[Responses 搜索结果](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_web_search.py) |
 | 联网搜索结果转 Gemini | 只有已完成的搜索项为 `groundingMetadata` 提供查询和搜索来源。 | 源码核对 | gemini.rs、search.rs |
@@ -340,6 +343,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content，我们照�
 | `forward`：客户端特征适配（Claude Code）<br/>`src/forward/adapt.rs` | [AxonHub `anthropic/claudecode/outbound.go:21-48`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/anthropic/claudecode/outbound.go#L21-L48)、[`97-206`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/anthropic/claudecode/outbound.go#L97-L206)，重写<br/>[AxonHub `anthropic/claudecode/constants.go`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/anthropic/claudecode/constants.go)，重写<br/>条件（登录账号且客户端不是 Claude Code）对照 sub2api，见 #191 |
 | `forward`：客户端特征适配（Codex）<br/>`src/forward/adapt.rs` | [AxonHub `openai/codex/outbound.go:306-396`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/openai/codex/outbound.go#L306-L396)，重写<br/>[AxonHub `openai/codex/headers.go:122-139`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/openai/codex/headers.go#L122-L139)，重写 |
 | `translate`：历史思考直通补齐<br/>`plugins/translate/src/chat.rs` | [AxonHub `deepseek/outbound.go:126-131`](https://github.com/looplj/axonhub/blob/f444826/llm/transformer/deepseek/outbound.go#L126-L131)，重写（每条助手消息补空 `reasoning_content`） |
+| `translate`：模型画的图给客户端<br/>`plugins/translate/src/flow.rs` Links、`plugins/translate/src/images.rs` | 参考 claude-code-router 存本机文件、回路径和链接的做法，见 [收图计划](docs/plans/114-claude-images.md)。[AxonHub](https://github.com/looplj/axonhub) 在 Messages 出口直接发 `image` 块、sub2api 和 new-api 把 data URL 写进正文，两者都不采用 |
 
 ## 11. 并发
 
@@ -352,6 +356,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content，我们照�
 |---|---|---|---|
 | 接收连接 | 与 sub2api 交给 HTTP 服务监听不同，Windows 传 -4096，其他系统传 4096，给突发握手留队列。客户端中止就接下一个，其他接受错误提示后等 50 ms，避免空转。拒收正文后最多同时续读 64 条，每条限 2 秒、64 MiB，让客户端读到错误 | 部分实测 | #116、#162，lib.rs bind、server.rs serve、forward/upload.rs drain。未注入句柄不足。对照 sub2api backend/internal/server/http.go:121 |
 | 线程和插件 | 用 Tokio 可用并行度，允许 TOKIO_WORKER_THREADS 指定；超过 256 KiB 的同步正文处理用 block_in_place，让其他任务继续运行。与 new-api 分任务读写流不同，不给每条流再建处理队列。插件钩子不统一加锁，SDK 要求 Plugin 可跨线程共享，每份转换状态只由独占引用修改 | 只读过代码 | #162，lib.rs Gateway::start、forward/proxy.rs apart、plugins/instance.rs call、plugins/mod.rs Conversion::event、sdk/src/lib.rs Plugin。未用测试版定线程数，手写 ABI 的 DLL 须遵守同一契约。对照 new-api relay/helper/stream_scanner.go:298 |
+| 插件存取图片 | 转换插件经 `Host::keep_image`、`Host::load_image` 读写数据目录的 `images/`，读写盘用 `block_in_place` 让出工作线程，别的请求照走；单线程运行时退化为同步执行。存图先写临时文件再改名，读图不会看到半张 | 只读过代码 | #152、#183，`src/images.rs` keep、load、off_worker、put，`src/plugins/instance.rs` keep_image、load_image，`sdk/src/help.rs` image_call、keep、load |
 | 正文内存 | 单次和合计默认不限。设限后超出单次或合计容量回 413，暂时不足则等额度。拼接、转换的临时副本不计入 | 部分实测 | #163，forward/upload.rs |
 | 账号和渠道名额 | 并发和 RPM 按账号 FIFO，取消主动摘除。等位默认不限，限流冷却最多等 60 秒，地址故障和令牌刷新失败最多等 5 分钟。客户端断开取消等待和转发 | 部分实测 | #163，accounts、routing/route.rs Route::pick |
 | 登录直通额度 | 上游账号标识参与登录指纹，账号冷却按登录区分。客户端登录的额度窗口只供当前响应处理，网关不写入共享账号的额度 | 源码核对 | #193，`accounts/client_login.rs`、`accounts/mod.rs`、`forward/relay.rs` |

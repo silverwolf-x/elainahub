@@ -27,6 +27,8 @@
 
 见 [PROTOCOLS.md](../PROTOCOLS.md)：做到哪一步、测到什么程度、抄了谁的源码。
 
+- **模型画的图给 Claude、Codex 客户端**（链接 + 网关存图）。图存进数据目录 `images/`，文件名是内容的 SHA-256，Gemini 的签名存在同名 `.sig`；Messages 和带 codex User-Agent 的 Responses 客户端收到 `GET /images/<名字>` 的链接，下一轮再换回图。见 [PROTOCOLS.md](../PROTOCOLS.md) 第 2、3 节，计划见 docs/plans/114-claude-images.md
+
 ### 选路
 
 设置保存后对新请求生效，无需重启。数字可选常用值或自定义整数。
