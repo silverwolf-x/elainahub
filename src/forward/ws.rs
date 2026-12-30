@@ -16,6 +16,7 @@ use aws_lc_rs::rand;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use flate2::{Decompress, FlushDecompress, Status};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE};
@@ -43,10 +44,11 @@ const MAX_IDLE: usize = 256;
 /// 握手退回 HTTP 后这么久不再试。
 const COOLDOWN: Duration = Duration::from_secs(30);
 const READ: usize = 16 * 1024;
+const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// 一条连接最多记这么多上一轮的输出，超过就不记，下一轮发全量。最多 `MAX_IDLE` 条连接。
 const KEPT_OUTPUT: usize = 1024 * 1024;
 /// completed 还可能带回 instructions、tools 和整份 output，只临时解析，不计入留存。
-const RECORD_MESSAGE: u64 = 4 * 1024 * 1024;
+const RECORD_MESSAGE: usize = 4 * 1024 * 1024;
 const IDLE_RECORD_BYTES: usize = 32 * KEPT_OUTPUT;
 
 const CONTINUATION: u8 = 0;
@@ -63,12 +65,77 @@ fn handshake(headers: &mut HeaderMap) -> io::Result<String> {
     headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert(HeaderName::from_static("sec-websocket-version"), HeaderValue::from_static("13"));
+    headers.insert(HeaderName::from_static("sec-websocket-extensions"), HeaderValue::from_static(
+        "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
+    ));
     let value = HeaderValue::from_str(&key).map_err(io::Error::other)?;
     headers.insert(HeaderName::from_static("sec-websocket-key"), value);
     headers
         .entry(HeaderName::from_static("openai-beta"))
         .or_insert(HeaderValue::from_static("responses_websockets=2026-02-06"));
     Ok(key)
+}
+
+struct Inflate {
+    decoder: Decompress,
+    reset: bool,
+}
+
+impl Inflate {
+    fn negotiated(headers: &HeaderMap) -> io::Result<Option<Self>> {
+        let extensions = headers.get_all("sec-websocket-extensions");
+        let mut extensions = extensions.iter();
+        let Some(header) = extensions.next() else { return Ok(None) };
+        let invalid = || io::Error::other("websocket: unsupported extension response");
+        let mut words = header.to_str().map_err(|_| invalid())?.split(';').map(str::trim);
+        if extensions.next().is_some() || words.next() != Some("permessage-deflate") {
+            return Err(invalid());
+        }
+        let (mut server, mut client, mut window) = (false, false, false);
+        for word in words {
+            match word {
+                "server_no_context_takeover" if !server => server = true,
+                "client_no_context_takeover" if !client => client = true,
+                _ if !window && word.strip_prefix("server_max_window_bits=")
+                    .and_then(|bits| bits.parse::<u8>().ok()).is_some_and(|bits| (8..=15).contains(&bits)) => window = true,
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(Some(Self { decoder: Decompress::new(false), reset: server }))
+    }
+
+    fn message(&mut self, compressed: &mut Vec<u8>) -> io::Result<Vec<u8>> {
+        if self.reset {
+            self.decoder.reset(false);
+        }
+        compressed.extend_from_slice(&[0, 0, 255, 255]);
+        let mut input = compressed.as_slice();
+        let mut output = Vec::new();
+        let mut buffer = [0; READ];
+        loop {
+            let before = (self.decoder.total_in(), self.decoder.total_out());
+            let status = self.decoder.decompress(input, &mut buffer, FlushDecompress::Sync).map_err(io::Error::other)?;
+            let read = (self.decoder.total_in() - before.0) as usize;
+            let written = (self.decoder.total_out() - before.1) as usize;
+            if output.len() + written > MAX_MESSAGE {
+                return Err(io::Error::other("websocket: decompressed message exceeds 8 MiB"));
+            }
+            output.extend_from_slice(&buffer[..written]);
+            input = &input[read..];
+            if status == Status::StreamEnd {
+                if self.reset && input == &[0, 0, 0, 255, 255] {
+                    return Ok(output);
+                }
+                return Err(io::Error::other("websocket: unexpected end of deflate stream"));
+            }
+            if input.is_empty() && written < buffer.len() {
+                return Ok(output);
+            }
+            if read == 0 && written == 0 {
+                return Err(io::Error::other("websocket: unfinished deflate message"));
+            }
+        }
+    }
 }
 
 /// 101 回应里的 `sec-websocket-accept` 对不对。
@@ -98,7 +165,7 @@ pub(crate) async fn open(
     client: &HttpClient,
     mut request: Request<SendBody>,
     trace: &mut Option<(HeaderMap, HeaderMap)>,
-) -> Result<(HeaderMap, TokioIo<Upgraded>), Unopened> {
+) -> Result<(HeaderMap, Socket), Unopened> {
     *request.method_mut() = Method::GET;
     let key = handshake(request.headers_mut()).map_err(Unopened::Upgrade)?;
     let sent = request.headers().clone();
@@ -111,8 +178,9 @@ pub(crate) async fn open(
         if !accepted(response.headers(), &key) {
             return Err(Unopened::Upgrade(io::Error::other("websocket: bad accept")));
         }
+        let inflate = Inflate::negotiated(response.headers()).map_err(Unopened::Upgrade)?;
         let io = hyper::upgrade::on(&mut response).await.map_err(|e| Unopened::Upgrade(io::Error::other(e)))?;
-        Ok::<_, Unopened>((std::mem::take(response.headers_mut()), TokioIo::new(io)))
+        Ok::<_, Unopened>((std::mem::take(response.headers_mut()), Socket { io: TokioIo::new(io), inflate }))
     };
     timeout(HANDSHAKE, upgrade).await.unwrap_or(Err(Unopened::Timeout))
 }
@@ -286,8 +354,6 @@ fn compact(text: &str) -> Option<Vec<u8>> {
 /// 上游这一轮说过的、下一轮核对要用的东西。
 #[derive(Default)]
 struct Record {
-    /// 正在收的这一条消息。
-    message: Vec<u8>,
     /// added 可缺省，但它声明过的最后一项必须有 done。
     last_added: Option<usize>,
     output: Vec<Box<RawValue>>,
@@ -298,24 +364,23 @@ struct Record {
 
 impl Record {
     /// 只接受从零连续递增的完成项。异常只影响下一轮续接。
-    fn end(&mut self) -> bool {
+    fn end(&mut self, message: &[u8]) -> bool {
         if self.done.is_some() {
             return false;
         }
         let text = |value: Option<&[u8]>| value.and_then(|v| serde_json::from_slice::<String>(v).ok());
-        match text(member(&self.message, "type")).as_deref() {
+        match text(member(message, "type")).as_deref() {
             Some(kind @ ("response.output_item.added" | "response.output_item.done")) => {
-                let index = member(&self.message, "output_index").and_then(|v| serde_json::from_slice::<usize>(v).ok());
+                let index = member(message, "output_index").and_then(|v| serde_json::from_slice::<usize>(v).ok());
                 let Some(index) = index else { return false };
                 if kind == "response.output_item.added" {
                     if index < self.output.len() || self.last_added.is_some_and(|last| index <= last) {
                         return false;
                     }
                     self.last_added = Some(index);
-                    self.message.clear();
                     return true;
                 }
-                let Some(item) = member(&self.message, "item").filter(|v| v.starts_with(b"{")) else { return false };
+                let Some(item) = member(message, "item").filter(|v| v.starts_with(b"{")) else { return false };
                 if index != self.output.len() {
                     return false;
                 }
@@ -327,7 +392,7 @@ impl Record {
                 self.output.push(item);
             }
             Some("response.completed") => {
-                let response = member(&self.message, "response").unwrap_or_default();
+                let response = member(message, "response").unwrap_or_default();
                 if text(member(response, "status")).as_deref() != Some("completed")
                     || self.output.is_empty()
                     || self.last_added.is_some_and(|last| last >= self.output.len())
@@ -353,7 +418,6 @@ impl Record {
             None => return false,
             _ => {}
         }
-        self.message.clear();
         true
     }
 }
@@ -394,7 +458,9 @@ struct Decoder {
     control: Vec<u8>,
     /// 正在收一条文本消息，可能分了片。
     open: bool,
-    length: u64,
+    message: Vec<u8>,
+    compressed: bool,
+    inflate: Option<Inflate>,
     /// 对端的关闭帧：码和原因。
     close: Option<(u16, String)>,
     record: Option<Record>,
@@ -417,16 +483,7 @@ impl Decoder {
             if self.header[0] & 0x0f >= CLOSE {
                 self.control.extend_from_slice(now);
             } else {
-                let mut from = 0;
-                for at in memchr::memchr_iter(b'\n', now) {
-                    events.put_slice(&now[from..=at]);
-                    events.put_slice(b"data: ");
-                    from = at + 1;
-                }
-                events.put_slice(&now[from..]);
-                if let Some(record) = &mut self.record {
-                    record.message.extend_from_slice(now);
-                }
+                self.message.extend_from_slice(now);
             }
             self.payload = Some(left - take as u64);
             if left == take as u64 {
@@ -450,7 +507,10 @@ impl Decoder {
         if self.have < need {
             return Ok(());
         }
-        if self.header[0] & 0x70 != 0 || self.header[1] & 0x80 != 0 {
+        let compressed = self.header[0] & 0x40 != 0;
+        if self.header[0] & 0x30 != 0 || self.header[1] & 0x80 != 0
+            || compressed && (self.inflate.is_none() || self.header[0] & 0x0f != TEXT)
+        {
             return Err(io::Error::other("websocket: bad frame header"));
         }
         let length = match need {
@@ -461,18 +521,14 @@ impl Decoder {
         match opcode {
             TEXT if !self.open => {
                 self.open = true;
-                self.length = 0;
-                events.put_slice(b"data: ");
+                self.compressed = compressed;
             }
             CONTINUATION if self.open => {}
             CLOSE | PING | PONG if fin && length <= 125 => self.control.clear(),
             _ => return Err(io::Error::other("websocket: unexpected frame")),
         }
-        if opcode < CLOSE {
-            self.length = self.length.saturating_add(length);
-            if self.length > RECORD_MESSAGE {
-                self.record = None;
-            }
+        if opcode < CLOSE && length > MAX_MESSAGE.saturating_sub(self.message.len()) as u64 {
+            return Err(io::Error::other("websocket: message exceeds 8 MiB"));
         }
         self.payload = Some(length);
         if length == 0 {
@@ -487,21 +543,36 @@ impl Decoder {
         match self.header[0] & 0x0f {
             PING => frame(replies, PONG, &self.control)?,
             CLOSE => {
+                if self.control.len() == 1 {
+                    return Err(io::Error::other("websocket: incomplete close code"));
+                }
                 // 没带码记成 1005。
                 let (code, why) = match self.control.split_first_chunk() {
                     Some((code, why)) => (u16::from_be_bytes(*code), why),
                     None => (1005, &[][..]),
                 };
-                self.close = Some((code, format!("{code} {}", String::from_utf8_lossy(why)).trim_end().to_owned()));
+                let why = std::str::from_utf8(why).map_err(io::Error::other)?;
+                self.close = Some((code, format!("{code} {why}").trim_end().to_owned()));
                 frame(replies, CLOSE, &self.control)?;
             }
             PONG => {}
             _ if self.header[0] & 0x80 != 0 => {
                 self.open = false;
-                events.put_slice(b"\n\n");
-                if self.record.as_mut().is_some_and(|record| !record.end()) {
+                let mut body = std::mem::take(&mut self.message);
+                if self.compressed {
+                    body = self.inflate.as_mut().ok_or_else(|| io::Error::other("websocket: unnegotiated compression"))?
+                        .message(&mut body)?;
+                }
+                let text = std::str::from_utf8(&body).map_err(io::Error::other)?;
+                if self.record.as_mut().is_some_and(|record| body.len() > RECORD_MESSAGE || !record.end(&body)) {
                     self.record = None;
                 }
+                for line in text.split('\n') {
+                    events.put_slice(b"data: ");
+                    events.put_slice(line.as_bytes());
+                    events.put_u8(b'\n');
+                }
+                events.put_u8(b'\n');
             }
             _ => {}
         }
@@ -518,12 +589,14 @@ pub(crate) struct Turn<T> {
     /// 请求还没发完时上游已经说的话，下次读的时候先交出去。
     heard: BytesMut,
     decoder: Decoder,
+    pending_error: Option<io::Error>,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
-    pub(crate) fn new(io: T, message: Bytes) -> io::Result<Turn<T>> {
+    fn new(io: T, message: Bytes, inflate: Option<Inflate>) -> io::Result<Turn<T>> {
         let (out, heard) = (BytesMut::new(), BytesMut::new());
-        let mut turn = Turn { io, out, rest: message, heard, decoder: Decoder::default() };
+        let decoder = Decoder { inflate, ..Decoder::default() };
+        let mut turn = Turn { io, out, rest: message, heard, decoder, pending_error: None };
         turn.cut(TEXT)?;
         Ok(turn)
     }
@@ -548,6 +621,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
                 return Err(io::Error::other("websocket: connection lost without a close frame"));
             }
             self.decoder.feed(read.filled(), &mut self.heard, &mut self.out)?;
+            if self.heard.len() > MAX_MESSAGE || self.out.len() > MAX_MESSAGE {
+                return Err(io::Error::other("websocket: too much data while sending the request"));
+            }
             if self.decoder.close.is_some() {
                 return Ok(());
             }
@@ -555,19 +631,25 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
     }
 
     /// 复用前看一眼：对端关了，或空闲时来了数据消息，返回 true。ping 的回应排进待发。
-    fn poll_stale(&mut self, cx: &mut Context<'_>) -> bool {
+    fn poll_stale(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         let mut space = [0; 256];
         let mut events = BytesMut::new();
         loop {
             let mut read = ReadBuf::new(&mut space);
             match Pin::new(&mut self.io).poll_read(cx, &mut read) {
-                Poll::Pending => return self.decoder.close.is_some() || !events.is_empty(),
-                Poll::Ready(Err(_)) => return true,
+                Poll::Pending => {
+                    let data_header = self.decoder.have != 0 && self.decoder.header[0] & 0x0f < CLOSE;
+                    return Ok(self.decoder.close.is_some() || self.decoder.open || data_header);
+                }
+                Poll::Ready(Err(error)) => return Err(error),
                 Poll::Ready(Ok(())) => {}
             }
-            let bad = read.filled().is_empty() || self.decoder.feed(read.filled(), &mut events, &mut self.out).is_err();
-            if bad || self.decoder.close.is_some() || !events.is_empty() {
-                return true;
+            if read.filled().is_empty() {
+                return Ok(true);
+            }
+            self.decoder.feed(read.filled(), &mut events, &mut self.out)?;
+            if self.decoder.close.is_some() || !events.is_empty() {
+                return Ok(true);
             }
         }
     }
@@ -599,10 +681,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
     }
 
     /// 只有完整结束的连接能接着用。
-    pub(crate) fn reusable(self) -> Option<T> {
+    fn reusable(self) -> Option<(T, Option<Inflate>)> {
         let d = &self.decoder;
         let sent = self.out.is_empty() && self.rest.is_empty() && self.heard.is_empty();
-        (d.close.is_none() && !d.open && d.have == 0 && d.payload.is_none() && sent).then_some(self.io)
+        (self.pending_error.is_none() && d.close.is_none() && !d.open && d.have == 0 && d.payload.is_none() && sent)
+            .then_some((self.io, self.decoder.inflate))
     }
 
     /// 写出排着的帧。写不动时留着下次写。
@@ -631,6 +714,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Body for Turn<T> {
         if !this.heard.is_empty() {
             return Poll::Ready(Some(Ok(Frame::data(this.heard.split().freeze()))));
         }
+        if let Some(error) = this.pending_error.take() {
+            return Poll::Ready(Some(Err(error)));
+        }
         let mut space = [0; READ];
         loop {
             if let Err(e) = this.poll_send(cx) {
@@ -649,15 +735,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Body for Turn<T> {
                 return Poll::Ready(Some(Err(io::Error::other("websocket: connection lost without a close frame"))));
             }
             let mut events = BytesMut::new();
-            if let Err(e) = this.decoder.feed(read.filled(), &mut events, &mut this.out) {
-                return Poll::Ready(Some(Err(e)));
-            }
+            let result = this.decoder.feed(read.filled(), &mut events, &mut this.out);
             if !events.is_empty() {
-                // 排着的回应（pong、close）下次进来时先写；这里先试一次。
-                if let Err(e) = this.poll_send(cx) {
-                    return Poll::Ready(Some(Err(e)));
-                }
+                this.pending_error = result.and_then(|()| this.poll_send(cx)).err();
                 return Poll::Ready(Some(Ok(Frame::data(events.freeze()))));
+            }
+            if let Err(error) = result {
+                return Poll::Ready(Some(Err(error)));
             }
         }
     }
@@ -665,6 +749,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Body for Turn<T> {
 
 /// 账号，加上地址、代理、客户端密钥、下游会话和握手头合起来的哈希。没有会话的请求不进池。
 pub(crate) type Key = (u32, u64);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pub(crate) key: Key,
+    pub(crate) id: u64,
+    pub(crate) session: u64,
+}
 
 pub(crate) struct Conn<T> {
     io: T,
@@ -695,8 +786,11 @@ impl<T> Pool<T> {
         Conn { io, id: self.ids.fetch_add(1, Relaxed) + 1, born: Instant::now(), last: None }
     }
 
-    pub(crate) fn take(&self, key: Key) -> Option<Conn<T>> {
+    pub(crate) fn take(&self, key: Key, needed: Option<u64>) -> Option<Conn<T>> {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if needed.is_some_and(|id| idle.0.get(&key).is_none_or(|(conn, _)| conn.id != id)) {
+            return None;
+        }
         let (conn, since) = idle.0.remove(&key)?;
         if let Some(last) = &conn.last {
             idle.1 -= last.0.bytes;
@@ -749,7 +843,10 @@ impl<T> Pool<T> {
     }
 }
 
-pub(crate) type Socket = TokioIo<Upgraded>;
+pub(crate) struct Socket {
+    io: TokioIo<Upgraded>,
+    inflate: Option<Inflate>,
+}
 
 /// 退回 HTTP 的原因，记录里存这个数。
 pub(crate) const FALLBACK_COOLING: u8 = 1;
@@ -785,7 +882,7 @@ impl Unopened {
 
 /// 一轮进行中的回答。何时结束由调用方的旁路解析决定；丢掉时完好的连接还回池。
 pub(crate) struct Live {
-    turn: Option<Turn<Socket>>,
+    turn: Option<Turn<TokioIo<Upgraded>>>,
     pool: Arc<Pool<Socket>>,
     key: Option<Key>,
     id: u64,
@@ -800,9 +897,9 @@ pub(crate) struct Live {
 
 impl Live {
     pub(crate) fn new(pool: Arc<Pool<Socket>>, key: Option<Key>, conn: Conn<Socket>, message: Message) -> io::Result<Live> {
-        let Conn { io, id, born, .. } = conn;
+        let Conn { io: Socket { io, inflate }, id, born, .. } = conn;
         let Message { text, sent, .. } = message;
-        let mut turn = Turn::new(io, text)?;
+        let mut turn = Turn::new(io, text, inflate)?;
         turn.decoder.record = sent.is_some().then(Record::default);
         Ok(Live { turn: Some(turn), pool, key, id, born, early: None, over: None, sent })
     }
@@ -832,13 +929,20 @@ impl Live {
     /// 返回错误时请求可能已经写出去一部分或全部，不能重发。
     pub(crate) async fn send(&mut self, reused: bool) -> io::Result<bool> {
         let Some(turn) = &mut self.turn else { return Ok(true) };
-        if reused && std::future::poll_fn(|cx| Poll::Ready(turn.poll_stale(cx))).await {
-            return Ok(false);
+        if reused {
+            match std::future::poll_fn(|cx| Poll::Ready(turn.poll_stale(cx))).await {
+                Ok(true) => return Ok(false),
+                Ok(false) => {}
+                Err(error) => {
+                    log::debug!("WebSocket 在写入前失效：{error}");
+                    return Ok(false);
+                }
+            }
         }
         turn.send().await
     }
 
-    /// 仅在请求没发完，或首条消息前明确拒绝（1013）时返回可退回 HTTP 的原因。
+    /// 只有结束请求的分片尚未发送时，才允许退回 HTTP。
     pub(crate) async fn first(
         &mut self,
         whole: bool,
@@ -846,6 +950,9 @@ impl Live {
         mut first_byte: impl FnMut(Instant),
     ) -> io::Result<Option<String>> {
         let Some(turn) = &mut self.turn else { return Ok(None) };
+        if let Some((_, why)) = &turn.decoder.close && !turn.rest.is_empty() && turn.heard.is_empty() {
+            return Ok(Some(why.clone()));
+        }
         let mut early = BytesMut::new();
         let got = loop {
             let got = if idle.is_zero() {
@@ -866,10 +973,7 @@ impl Live {
                 return Ok(None);
             }
         };
-        match &turn.decoder.close {
-            Some((code, why)) if !turn.rest.is_empty() || (*code == 1013 && early.is_empty()) => Ok(Some(why.clone())),
-            _ => got.transpose().map(|_| None),
-        }
+        got.transpose().map(|_| None)
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -877,7 +981,25 @@ impl Live {
     }
 
     pub(crate) fn over(&mut self, good: bool) {
-        self.over.get_or_insert(good);
+        if self.over.is_some() {
+            return;
+        }
+        self.over = Some(good);
+        let turn = self.turn.take();
+        if !good {
+            return;
+        }
+        if let (Some(key), Some(mut turn)) = (self.key, turn) {
+            let record = turn.decoder.record.take();
+            let last = record.zip(self.sent.take()).and_then(|(record, sent)| {
+                let id = record.done?;
+                let bytes = record.kept + id.capacity() + size_of::<Turned>();
+                Some(Last(Turned { id, sent, output: record.output.into_boxed_slice(), bytes }))
+            });
+            if let Some((io, inflate)) = turn.reusable() {
+                self.pool.put(key, Conn { io: Socket { io, inflate }, id: self.id, born: self.born, last });
+            }
+        }
     }
 }
 
@@ -893,25 +1015,6 @@ impl Body for Live {
         match &mut this.turn {
             Some(turn) if this.over.is_none() => Pin::new(turn).poll_frame(cx),
             _ => Poll::Ready(None),
-        }
-    }
-}
-
-impl Drop for Live {
-    fn drop(&mut self) {
-        if self.over == Some(true)
-            && let Some(key) = self.key
-            && let Some(mut turn) = self.turn.take()
-        {
-            let record = turn.decoder.record.take();
-            let last = record.zip(self.sent.take()).and_then(|(record, sent)| {
-                let id = record.done?;
-                let bytes = record.kept + id.capacity() + size_of::<Turned>();
-                Some(Last(Turned { id, sent, output: record.output.into_boxed_slice(), bytes }))
-            });
-            if let Some(io) = turn.reusable() {
-                self.pool.put(key, Conn { io, id: self.id, born: self.born, last });
-            }
         }
     }
 }

@@ -129,6 +129,7 @@ pub fn whole(text: &[u8]) -> Option<Vec<u8>> {
         } else if let Some(response) = member(event.data, "response") {
             last = Some(response.to_vec());
         }
+        true
     });
     let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(&last?).ok()?;
     if all.get("output").is_none_or(|output| items(output.get().as_bytes()).is_empty()) {
@@ -150,6 +151,7 @@ pub fn reply(text: &[u8], original: &[u8]) -> Option<Vec<u8>> {
         } else if member(event.data, "response").is_some() {
             last = event.data.to_vec();
         }
+        true
     });
     let response = member(&last, "response").unwrap_or(&last);
     if sealed.is_empty() {

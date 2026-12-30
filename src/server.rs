@@ -432,10 +432,15 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
     let site = Arc::new(Site::load(&app.notices));
     let engine = Arc::new(Engine::new(app, stopped.clone()));
     let (alive, mut drained) = mpsc::channel::<()>(1);
+    let mut cleanup = tokio::time::interval(Duration::from_secs(60));
     let mut failing = false;
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
+            _ = cleanup.tick() => {
+                engine.references.sweep();
+                continue;
+            }
             _ = stopped.changed() => break,
         };
         let (stream, peer) = match accepted {
