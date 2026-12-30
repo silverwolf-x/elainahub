@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use elaina_plugin::outcome;
+use elaina_plugin::{outcome, uncertain};
 use elainahub::Gateway;
 use elainahub::config::FeatureConfig;
 use elainahub::forward::tap::Tap;
@@ -671,6 +671,62 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
     assert_eq!(bill[0]["state"], "unknown");
     assert_eq!(bill[0]["note"][0]["key"], "upstream.incomplete");
+
+    const ZERO: &str = r#"{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":0}}}"#;
+    const TEXT: &str = r#"{"type":"response.output_text.delta","delta":"hi"}"#;
+    for (n, events, has_content, retry, usage_state, state, nano) in [
+        (12, &[TEXT, ZERO][..], true, None, UsageState::Missing, CostState::Unknown, None),
+        (13, &[][..], false, None, UsageState::Missing, CostState::Unknown, None),
+        (14, &[r#"{"type":"response.completed","response":{"usage":{}}}"#][..], false, None,
+            UsageState::Missing, CostState::Unknown, None),
+        (15, &[r#"{"type":"response.completed","response":{"usage":{"other_tokens":1}}}"#][..], false, None,
+            UsageState::Missing, CostState::Unknown, None),
+        (16, &[][..], false, Some(samples[0].0), UsageState::Missing, CostState::Partial, Some(samples[0].1)),
+        (17, &[][..], false, Some(&[][..]), UsageState::Missing, CostState::Partial, None),
+        (18, &[ZERO][..], false, None, UsageState::Complete, CostState::Ok, Some(0)),
+        (19, &[ZERO][..], false, Some(&[][..]), UsageState::Complete, CostState::Partial, None),
+    ] {
+        let mut r = record(n, "by-hand", events, &plugins);
+        r.req.path = "/responses".into();
+        r.req.protocol = Protocol::Responses;
+        let t = &mut r.tries[0];
+        t.protocol = Protocol::Responses;
+        t.ttft_ms = has_content.then_some(1);
+        if events.is_empty() {
+            r.status = 502;
+            r.outcome = outcome::ERROR;
+            t.rule = uncertain::PREAMBLE;
+        }
+        if let Some(events) = retry {
+            let next = Try {
+                seq: 2,
+                ttft_ms: (!events.is_empty()).then_some(1),
+                rule: if events.is_empty() { uncertain::PREAMBLE } else { 0 },
+                events: events.iter().map(|event| Bytes::from_static(event.as_bytes())).collect(),
+                ..t.clone()
+            };
+            r.tries.push(next);
+            if !events.is_empty() {
+                r.status = 200;
+                r.outcome = outcome::OK;
+            }
+        }
+        let id = r.req.id;
+        let parsed = parse(r.clone(), &secrets, &HeaderRules::default());
+        assert_eq!(parsed.tries[0].usage_state, usage_state);
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, id)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, nano));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        if usage_state == UsageState::Missing {
+            assert_eq!(bill[0]["state"], "unknown");
+            assert_eq!(bill[0]["usd"], Value::Null);
+        } else {
+            assert_eq!(bill[0]["state"], "ok");
+            assert_eq!(bill[0]["usd"], json!(0.0));
+        }
+    }
 
     store.close();
     drop(store);

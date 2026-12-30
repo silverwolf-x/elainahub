@@ -18,7 +18,8 @@ function doubts(full: Full, bill: Bill): string[] {
   const told = bill.note.filter((one) => one.key !== "upstream.incomplete" && DOUBTS.includes(one.key)).map(say);
   const out: string[] = [];
   if (bill.note.some((one) => one.key === "upstream.incomplete")) out.push(t("requests.bill_cut"));
-  else if (bill.state === "unknown" || (bill.state === "partial" && !told.length)) out.push(t(full.result === "canceled" && bill.seq === full.tries.at(-1)?.seq ? "requests.bill_canceled" : bill.state === "unknown" ? "requests.bill_unknown" : "requests.bill_part"));
+  if (bill.state === "unknown") out.push(t("requests.bill_unknown"));
+  else if (bill.state === "partial" && !told.length && !out.length) out.push(t(full.result === "canceled" && bill.seq === full.tries.at(-1)?.seq ? "requests.bill_canceled" : "requests.bill_part"));
   if (bill.state === "unpriced" && !bill.pending) out.push(t("requests.bill_unpriced"));
   if (bill.state === "off") out.push(t("requests.bill_off"));
   if (bill.state === "unclassified") out.push(costName("unclassified"));

@@ -118,7 +118,7 @@ pub(super) fn made(db: &Db) -> Result<bool, DbError> {
 }
 
 /// 按主键扫描一次已记账的尝试。每条只访问一次，金额用整数累加。
-pub(super) fn settled(db: &Db, id: i64, billed: bool, made: bool) -> Result<Cost, DbError> {
+pub(super) fn settled(db: &Db, id: i64, billed: bool, made: bool, multiple: bool) -> Result<Cost, DbError> {
     let pending = db.int("SELECT EXISTS (SELECT 1 FROM unbilled WHERE request_id = ?1)", &[Value::Int(id)])? != 0;
     let (mut sum, mut estimated, mut missing_price, mut missing_usage, mut unclassified) =
         (None::<i64>, false, false, false, false);
@@ -140,13 +140,14 @@ pub(super) fn settled(db: &Db, id: i64, billed: bool, made: bool) -> Result<Cost
     }
     use CostState::{Off, Ok as Exact, Partial, Pending, Unknown, Unpriced};
     let (state, nano) = match sum {
+        None if missing_usage && multiple => (Partial, None),
         None if missing_price => (Unpriced, None),
         None if missing_usage => (Unknown, None),
         None if pending => (Pending, None),
         None if unclassified => (CostState::Unclassified, None),
         None if billed => (Off, None),
         None => (Exact, Some(0)),
-        Some(_) if missing_price || missing_usage || pending || estimated || unclassified => (Partial, sum),
+        Some(_) if missing_price || missing_usage || pending || estimated || unclassified => (Partial, sum.filter(|&nano| nano != 0)),
         Some(_) => (Exact, sum),
     };
     Ok(Cost { nano, state, pending })
@@ -200,18 +201,19 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
     }
     db.transaction(|tx| {
         let sql = "SELECT r.id, r.cost_nano, r.cost_state, r.operation IN (0, 2),
-             r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test')
+             r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'),
+             coalesce((SELECT attempts FROM request_info WHERE id = r.id), 0) > 1
              FROM request r WHERE r.id > ?1 AND r.id <= ?2 AND NOT EXISTS
                (SELECT 1 FROM request_cost c WHERE c.request_id = r.id)
              ORDER BY r.id LIMIT ?3";
         let rows = tx.rows(sql, &[Value::Int(from), Value::Int(stop), Value::Int(CHUNK as i64)], |r| {
             (r.int(0), (!r.is_null(1)).then(|| r.int(1)), CostState::from_code(r.int(2)), r.int(3) != 0,
                 Cell { channel: r.int(4) as u32, account: r.int(5) as u32, model: r.text(6), key: r.text(7),
-                    protocol: r.int(8) as u8, own: r.int(9) != 0 })
+                    protocol: r.int(8) as u8, own: r.int(9) != 0 }, r.int(10) != 0)
         })?;
         let made = made(tx)?;
         let mut attempts = tx.cached("SELECT status, rule, ttft_ms, usage_state FROM attempt WHERE request_id = ?1")?;
-        for (id, nano, old, chargeable, cell) in &rows {
+        for (id, nano, old, chargeable, cell, multiple) in &rows {
             let mut billed = false;
             if *chargeable {
                 attempts.bind_all(&[Value::Int(*id)])?;
@@ -225,9 +227,10 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
                 }
                 attempts.reset();
             }
-            let observed = settled(tx, *id, billed, made)?;
+            let observed = settled(tx, *id, billed, made, *multiple)?;
             let state = match (nano, observed.state) {
                 (Some(_), state) if *nano == observed.nano => state,
+                (None, CostState::Partial) if observed.nano.is_none() => CostState::Partial,
                 (Some(_), _) if *old == CostState::Partial => CostState::Partial,
                 (Some(_), _) | (None, CostState::Ok | CostState::Partial) => CostState::Unclassified,
                 (None, CostState::Off) if matches!(old, CostState::Off | CostState::Unknown | CostState::Unpriced) => *old,

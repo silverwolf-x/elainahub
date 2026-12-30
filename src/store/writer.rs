@@ -437,7 +437,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         channel_id: key.channel,
         account_id: key.account,
         usage: hour.usage,
-        usage_state: UsageState::Partial,
+        usage_state: if hour.usage == Usage::default() { UsageState::Missing } else { UsageState::Partial },
         compact: None,
         request_body: String::new(),
         error_body: String::new(),
@@ -734,7 +734,7 @@ fn save(
                 billed = true;
                 input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context), Value::Int(p.time_ms)])?;
             }
-            let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted())?;
+            let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted(), p.tries.len() > 1)?;
             inserts.add(tx, p, cost, cache, keep_headers)?;
             cost::classify(tx, p.id as i64, cost)?;
             cost::count_hour(tx, &cost::Cell::from(&key), key.hour, cost.state, 1, 1)?;
@@ -752,7 +752,7 @@ fn save(
                 owed::put(tx, &lost, key)?;
             }
             let mut hour = *hour;
-            let cost = cost::settled(tx, lost.id as i64, true, made && plugins.prices_wanted())?;
+            let cost = cost::settled(tx, lost.id as i64, true, made && plugins.prices_wanted(), false)?;
             let cost = if cost.nano.is_some() { Cost { state: cost::CostState::Partial, ..cost } } else { cost };
             hour.bill(cost);
             cost::count_hour(

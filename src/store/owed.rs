@@ -38,10 +38,12 @@ struct Owed {
     lost: u32,
     #[serde(default)]
     classified: bool,
+    #[serde(default)]
+    multiple: bool,
     cell: Cell,
 }
 
-/// 首字前失败且没报用量的尝试不进补算队列。
+/// 只为可能产生费用的尝试补算。
 pub(super) fn billed(p: &Parsed) -> impl Iterator<Item = &ParsedTry> {
     let priced = matches!(p.operation, operation::GENERATE | operation::COMPACT);
     p.tries.iter().filter(move |t| {
@@ -74,6 +76,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
             context: 0,
             lost: p.detail_lost,
             classified: true,
+            multiple: false,
             cell,
         });
     }
@@ -93,6 +96,7 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
             context: t.context,
             lost: 0,
             classified: true,
+            multiple: p.tries.len() > 1,
             cell: cell.clone(),
         })
     })
@@ -155,7 +159,8 @@ fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<Option<V
     let Some(before) = cost::of(tx, request as u64)? else { return Ok(None) };
     let sql = "SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
-        i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms
+        i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms,
+        coalesce((SELECT attempts FROM request_info WHERE id = r.id), 0) > 1
         FROM attempt_cost_input i JOIN attempt a USING (request_id, seq) JOIN request r ON r.id = i.request_id
         WHERE i.request_id = ?1 ORDER BY i.seq";
     let rows = tx.rows(sql, &[Value::Int(request)], |r| {
@@ -175,6 +180,7 @@ fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<Option<V
             context: r.int(15) as u64,
             lost: 0,
             classified: true,
+            multiple: r.int(23) != 0,
             cell: Cell {
                 channel: r.int(16) as u32, account: r.int(17) as u32, model: r.text(18),
                 key: r.text(19), protocol: r.int(20) as u8, own: r.int(21) != 0,
@@ -227,7 +233,7 @@ fn paid(tx: &Tx<'_>, request: i64, owed: &Owed, saved: Option<cost::Cost>) -> Re
         cost::Cost { state, pending: true, nano: None }
     });
     tx.cached("DELETE FROM unbilled WHERE request_id = ?1")?.run(&[Value::Int(request)])?;
-    let mut now = cost::settled(tx, request, true, true)?;
+    let mut now = cost::settled(tx, request, true, true, owed.multiple)?;
     if now.state == cost::CostState::Off {
         return Err(DbError::new(1, Said::new("error.feed.nothing")));
     }

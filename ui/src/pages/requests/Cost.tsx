@@ -32,7 +32,7 @@ export function CostBreakdown(props: { counts: CostCounts; listed?: CostCounts; 
 
 export function CostValue(props: { amount: number | null; state: CostState; pending: boolean }) {
   return <View class="shrink-0 flex-row items-center gap-1">
-    <If when={props.amount !== null} else={<Pill text={costName(props.state)} tone={props.state === "unpriced" ? "yellow" : "default"} />}>
+    <If when={props.amount !== null || props.state === "unknown" || props.state === "partial"} else={<Pill text={costName(props.state)} tone={props.state === "unpriced" ? "yellow" : "default"} />}>
       <Amount kind="money" digits={4} strong tone={props.state === "partial" ? "yellow" : undefined} value={props.amount} />
     </If>
     <If when={props.amount !== null && props.state === "unclassified"}><Label size="xs" tone="muted" text={costName("unclassified")} /></If>

@@ -350,9 +350,21 @@ pub struct Tokens {
     pub reasoning: u64,
 }
 
-/// 生成或压缩是否要计价。出过内容或报过用量就不能当免费；HTTP 成功后仍可能在流内被拒绝。
+/// 各种结果不明的转发规则，编号也用于尝试记录。
+pub mod uncertain {
+    pub const FIRST_EVENT: u8 = 12;
+    pub const PREAMBLE: u8 = 13;
+    pub const COMMITTED: u8 = 15;
+    pub const TIMEOUT: u8 = 16;
+    pub const UNDECODABLE: u8 = 60;
+}
+
+/// 生成或压缩是否可能已经产生费用。HTTP 成功后仍可能在流内被明确拒绝。
 pub fn billed(status: u16, rule: u8, has_content: bool, has_usage: bool) -> bool {
-    has_usage || has_content || rule == 0 && (200..300).contains(&status)
+    let success = (200..300).contains(&status);
+    has_usage || has_content || rule == 0 && success
+        || (status == 0 || success) && matches!(rule, uncertain::FIRST_EVENT | uncertain::PREAMBLE
+            | uncertain::COMMITTED | uncertain::TIMEOUT | uncertain::UNDECODABLE)
 }
 
 /// 写线程解析好的一次尝试。没有的文本是 [`Str::NONE`]，没有的小数是 NaN。
