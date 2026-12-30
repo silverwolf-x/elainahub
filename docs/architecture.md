@@ -132,7 +132,7 @@ tests/          公开接口测试
 
 正文默认不限。设置总额度后按入队顺序预留，已知长度一次预留，分块上传独占增长权并按块预留。单份超过单次或总额度回 413，暂时满额按 `wait_timeout` 等待。
 
-发给 Codex 登录账号、这次只能走 HTTP（渠道没开 WebSocket、握手失败、冷却中、被关闭帧退回）而正文带 `previous_response_id` 时，回 400，`code` 是 `previous_response_not_found`。AxonHub（`llm/transformer/openai/codex/outbound.go`）删掉这个字段照发；我们不删，因为客户端可能只发了新增内容，删了会答非所问还照样扣费。WebSocket 续接原样发。
+原生 Responses 的完成回包在内存登记响应 ID 和文件引用。提交引用时以客户端密钥和 ID 查绑定，限定为原渠道、账号、地址及适用的 WebSocket 连接。找不到或连接关闭时回 400 `previous_response_not_found`，客户端可提交完整对话。绑定保留 30 分钟，合计最多 16,384 条，每分钟清理到期项。
 
 ### 9.2 提交点
 
@@ -158,7 +158,7 @@ tests/          公开接口测试
 |---|---|
 | 单个请求体 | max_body_mb 默认不限 |
 | 全进程保留的请求体 | max_total_body_mb 默认不限 |
-| 单个 SSE 帧 | 不限 |
+| 单个 SSE 事件的数据 | 8 MiB |
 | 记录队列 | 4096 条且 32 MiB，满了按正文、头、明细的顺序丢，用量不丢 |
 
 ## 10. 路由与故障转移
@@ -251,7 +251,7 @@ R31 的账号提示按凭据类型区分。API 密钥显示密钥已失效，Cod
 | 纯等冷却 | 至多 60 s | 已在其他账号排队时按最早恢复时间重选 |
 | 空闲连接 | 90 s，每主机 64 个 | HTTP/1.1，复用标记跟随物理连接 |
 
-上游 WebSocket（`ws.rs`）：握手 15 s，发送计入首字超时，连接最长 50 分钟，空闲也留到 50 分钟（AxonHub 的默认值；续接只认原来那条连接），请求超过 1 MiB 按 1 MiB 分片、片间回 pong，仅握手回退、请求分片未发完或首消息前收到 1013 时退回 HTTP 并冷却 30 秒，其他关闭共用结果未知的重放预算。带明确会话头的 Codex 账号同一条连接的下一轮只发新增的 `input` 和 `previous_response_id`，对不上发全量，见 `docs/plans/96-websocket.md`。 续接记录每轮 1 MiB，空闲合计 32 MiB。
+上游 WebSocket 握手时限为 15 秒，连接寿命上限为 50 分钟。请求每 1 MiB 分片，片间回 pong。接收端按 RFC 7692 协商 `permessage-deflate`，每条消息收齐并验证 UTF-8 后交给 SSE，解压前后分别限 8 MiB。握手回退或确认请求未发完时可在同账号退回 HTTP，冷却 30 秒。已经发送的轮次遇到连接错误时停止。Codex 的自动续接沿用 `docs/plans/96-websocket.md`，续接记录每轮 1 MiB，空闲合计 32 MiB。
 
 ## 11. 渠道、账号与客户端密钥
 

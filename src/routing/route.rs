@@ -16,6 +16,7 @@ use crate::accounts::queue::Ticket;
 use crate::accounts::{Account, Block, Gate, InFlight, Job, Pool, Unfit, op_of};
 use crate::channels::names::{Names, is_marked};
 use crate::config::{Channel, Config, ModelConfig};
+use crate::forward::references::Owner;
 use crate::plugins::{Advice, Plugins};
 use crate::routing::sticky::Sticky;
 use crate::said::Said;
@@ -252,6 +253,7 @@ impl Lane {
 struct Ask<'a, C> {
     req: &'a RequestState,
     tried: &'a Tried,
+    owner: Option<&'a Owner>,
     ticket: u64,
     now_ms: i64,
     /// 能不能把请求转成这个协议。
@@ -296,6 +298,7 @@ impl Route {
         &self,
         req: &RequestState,
         tried: &Tried,
+        owner: Option<&Owner>,
         plugins: &Plugins,
         skipped: &mut Vec<(u32, Said)>,
         left: Option<Duration>,
@@ -306,7 +309,7 @@ impl Route {
         loop {
             let now = now_ms();
             let ask = Ask {
-                req, tried, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
+                req, tried, owner, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
                 converts: |to| plugins.converter(self.from, to).is_some(),
             };
             let mut scratch = SCRATCH.take();
@@ -393,6 +396,9 @@ impl Route {
     /// 现在能不能用它。`guess` 时只越过 R31 以外的推算冷却。
     fn skip<C: Fn(Protocol) -> bool>(&self, ask: &Ask<'_, C>, lane: &Lane, seat: &Seat, guess: bool) -> Option<Skip> {
         let (req, now_ms) = (ask.req, ask.now_ms);
+        if ask.owner.is_some_and(|owner| !owner.matches(&seat.account, &seat.prefix, seat.protocol, req.login)) {
+            return Some(Skip::Never("attempt.reference_unavailable"));
+        }
         let model = lane.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
         if seat.account.kind != AccountKind::ApiKey {
@@ -426,7 +432,7 @@ impl Route {
 
     /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的渠道里只剩名单上的账号。
     fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
-        let ask = Ask { req, tried: &Tried::default(), ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let ask = Ask { req, tried: &Tried::default(), owner: None, ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
         for lane in &self.lanes {
             let usable = |seat: &&Seat| self.skip(&ask, lane, seat, false).is_none();
             let mut open: Vec<&Seat> = lane.seats.iter().filter(usable).collect();
@@ -446,7 +452,7 @@ impl Route {
     /// 一次都没发出去时回什么状态码：都在限流是 429，只缺客户端自己的登录是 401，
     /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
-        let ask = Ask { req, tried: &Tried::default(), ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
+        let ask = Ask { req, tried: &Tried::default(), owner: None, ticket: 0, now_ms, converts: |to| plugins.converter(self.from, to).is_some() };
         let (mut limited, mut login, mut other) = (false, false, false);
         for lane in &self.lanes {
             for seat in lane.seats.iter() {

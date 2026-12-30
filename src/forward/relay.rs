@@ -23,7 +23,9 @@ use crate::App;
 use crate::accounts::{Account, Job, op_of};
 use crate::admin::live::Flight;
 use crate::forward::proxy::generates;
-use crate::forward::tap::{Event, Tap};
+use crate::forward::references::{self, Publish};
+use crate::forward::scan::member;
+use crate::forward::tap::{Event, Tap, type_of};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -116,6 +118,15 @@ impl Log {
 
     pub(crate) fn account(&self) -> Option<Arc<Account>> {
         self.live.as_ref().map(|live| live.pick.account.clone())
+    }
+
+    pub(super) fn publisher(&self, index: Arc<references::References>, scope: references::Scope,
+        socket: Option<ws::Binding>,
+    ) -> Option<Publish> {
+        let live = self.live.as_ref()?;
+        let req = &self.record.as_ref()?.req;
+        (live.pick.protocol == Protocol::Responses && req.protocol == Protocol::Responses && req.path == "/responses")
+            .then(|| Publish { index, scope, owner: references::Owner::new(&live.pick, req.login, socket) })
     }
 
     /// 当前渠道的流中断超时，取自请求开始时的配置快照。
@@ -410,6 +421,7 @@ pub(crate) struct Answer {
     /// 有一个事件只交出去了一半。
     torn: bool,
     bad_frame: bool,
+    pub(super) publish: Option<Publish>,
     pub(crate) queued: bool,
     pub(crate) preamble: bool,
     in_comment: bool,
@@ -430,6 +442,7 @@ impl Answer {
             tail_bytes: 0,
             torn: false,
             bad_frame: false,
+            publish: None,
             queued: false,
             preamble: true,
             in_comment: false,
@@ -492,7 +505,15 @@ impl Answer {
         let mut pieces = Vec::new();
         let mut result = Ok(());
         let pipe = &mut self.pipe;
+        let publish = &mut self.publish;
         let whole = log.observe(tap, chunk, |frame| {
+            if result.is_ok() && publish.is_some() && type_of(frame.name, frame.data) == b"response.completed"
+                && let Some(writer) = publish.take()
+            {
+                result = member(frame.data, "response")
+                    .ok_or_else(|| Said::new("attempt.bad_reference_reply"))
+                    .and_then(|body| writer.response(body));
+            }
             if result.is_ok() && let Pipe::Convert(convert) = pipe {
                 let name = std::str::from_utf8(frame.name)
                     .map_err(|error| Said::new("error.detail").with("detail", error.to_string()));
@@ -505,6 +526,10 @@ impl Answer {
         if tap.oversized() {
             self.bad_frame = true;
             return Err(Said::new("error.detail").with("detail", "An upstream SSE event exceeds 8 MiB"));
+        }
+        if tap.invalid_terminal() {
+            self.bad_frame = true;
+            return Err(Said::new("attempt.invalid_terminal"));
         }
         self.ready.extend(pieces);
         self.bad_frame |= result.is_err();
@@ -569,6 +594,15 @@ impl Answer {
         let Pipe::Convert(convert) = &mut self.pipe else { return Ok(()) };
         let body: Vec<Bytes> = self.ready.drain(..).collect();
         convert.event(event::BODY, &body.concat(), &mut self.ready)
+    }
+
+    pub(super) fn publish_body(&mut self) -> Result<(), Said> {
+        let Some(publish) = self.publish.take() else { return Ok(()) };
+        match self.ready.make_contiguous() {
+            [] => Ok(()),
+            [body] => publish.response(body),
+            chunks => publish.response(&chunks.concat()),
+        }
     }
 
     /// 上游正常结束：直通的把剩下的原样交出，转换的由插件收尾。
@@ -903,7 +937,7 @@ impl Relay {
             return;
         }
         // 该说的都说完了，之后连接怎么断都不影响客户端。
-        if self.done() {
+        if !self.answer.bad_frame && self.answer.tap.as_ref().is_some_and(Tap::ended) {
             match self.answer.end() {
                 Ok(()) => return self.settle(outcome::OK, 0, None),
                 Err(error) => reason = error,
@@ -1029,7 +1063,7 @@ impl Drop for Relay {
         if self.answer.source.is_none() || self.failed_inside() {
             return;
         }
-        if self.done() {
+        if !self.answer.bad_frame && self.answer.tap.as_ref().is_some_and(Tap::ended) {
             if let Some(Source::Http(body)) = self.answer.source.take()
                 && matches!(self.answer.head.version, hyper::Version::HTTP_10 | hyper::Version::HTTP_11)
                 && let Some(until) = self.linger

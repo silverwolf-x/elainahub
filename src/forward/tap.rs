@@ -273,7 +273,7 @@ fn text_of<'a>(object: &'a [u8], key: &str) -> &'a [u8] {
     quoted.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")).unwrap_or_default()
 }
 
-fn type_of<'a>(name: &'a [u8], data: &'a [u8]) -> &'a [u8] {
+pub(super) fn type_of<'a>(name: &'a [u8], data: &'a [u8]) -> &'a [u8] {
     let front = data.strip_prefix(b"{\"type\":\"").or_else(|| data.strip_prefix(b"{\"type\": \""));
     if let Some(rest) = front
         && let Some(end) = memchr(b'"', rest)
@@ -441,6 +441,7 @@ struct Watch {
     headers: Option<HeaderMap>,
     /// 回答没说完就停了（`response.incomplete`）。
     incomplete: bool,
+    invalid_terminal: bool,
 }
 
 impl Watch {
@@ -457,7 +458,12 @@ impl Watch {
         // 太长的事件，类型写在切下来的开头里。
         let front = if event.cut.is_empty() { event.data } else { event.cut };
         let look = match self.protocol {
-            Protocol::Messages => messages(type_of(event.name, front), event.data, hold),
+            Protocol::Messages => {
+                let kind = type_of(event.name, front);
+                self.invalid_terminal |= kind == b"message_stop"
+                    && event.cut.is_empty() && serde_json::from_slice::<IgnoredAny>(event.data).is_err();
+                messages(kind, event.data, hold)
+            }
             Protocol::Responses => {
                 let kind = type_of(event.name, front);
                 self.created |= kind == b"response.created";
@@ -467,6 +473,13 @@ impl Watch {
                     self.headers = limit_headers(event.data);
                 }
                 self.incomplete |= kind == b"response.incomplete";
+                if matches!(kind, b"response.completed" | b"response.incomplete") && event.cut.is_empty() {
+                    let expected = if kind == b"response.completed" { &b"completed"[..] } else { &b"incomplete"[..] };
+                    self.invalid_terminal |= member(event.data, "response").is_none_or(|reply| {
+                        let status = text_of(reply, "status");
+                        !reply.starts_with(b"{") || !status.is_empty() && status != expected || is_error(reply)
+                    });
+                }
                 self.compacted |= match kind {
                     b"response.output_item.added" | b"response.output_item.done" => compacted(front),
                     b"response.completed" => compacted_body(event.data),
@@ -573,6 +586,7 @@ impl Tap {
                 partial: false,
                 headers: None,
                 incomplete: false,
+                invalid_terminal: false,
             },
         }
     }
@@ -588,7 +602,7 @@ impl Tap {
         let whole = frames.feed(chunk, |event| {
             watch.see(event, chunk);
             *oversized |= !event.cut.is_empty() || event.data.len() > MAX_WIRE_EVENT;
-            if !*oversized {
+            if !*oversized && !watch.invalid_terminal {
                 each(event);
             }
         });
@@ -598,6 +612,10 @@ impl Tap {
 
     pub(crate) fn oversized(&self) -> bool {
         self.oversized
+    }
+
+    pub(super) fn invalid_terminal(&self) -> bool {
+        self.watch.invalid_terminal
     }
 
     pub fn gate(&self) -> Gate {
@@ -728,6 +746,11 @@ pub enum Reply {
 
 /// 看一段完整的非流式回复。有内容时只搜几个字段；没有内容才解析 JSON。
 pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
+    if protocol == Protocol::Responses
+        && (matches!(text_of(body, "status"), b"failed" | b"cancelled" | b"canceled") || is_error(body))
+    {
+        return Reply::Failed;
+    }
     let good = match protocol {
         Protocol::Chat => any_filled(body, &CHAT_TEXT),
         // 压缩块的摘要在 `content` 里，和整个回复的内容同名，所以只看里面的。

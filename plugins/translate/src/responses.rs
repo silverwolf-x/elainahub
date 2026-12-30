@@ -859,6 +859,9 @@ impl Reader for Upstream {
                     }
                 }
                 let stop = stop_of(response);
+                if data.str("type").unwrap_or(untyped) == "response.incomplete" && stop == Stop::End {
+                    return Err("The upstream left the response incomplete without a recognized reason".into());
+                }
                 for call in self.arguments.values() {
                     if !call.opened || !call.closed && !call.final_value {
                         return Err("The Responses stream ended with an unfinished tool call".into());

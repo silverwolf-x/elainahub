@@ -93,8 +93,10 @@
 | 客户端中途断开 | 同时关掉到上游的连接 | 已实测（假上游） | 压测 911717f |
 | 客户端读得慢 | 慢的流不拖住别的流 | 已实测（假上游） | 压测 911717f（20 条慢读） |
 | Chat 工具参数截断 | 未报停止原因且参数结构未闭合时按断流报错。明确报 length 时保留截断状态，Responses 的 local_shell 用空命令 | 只读过代码 | #154，flow.rs finish、custom_tools.rs payload |
-| 上游走 WebSocket | 请求超过 1 MiB 分片发，期间照常回心跳；空闲连接 50 分钟才关 | 已实测（假上游） | #147，src/forward/ws.rs |
-| WebSocket 只发新增内容 | Codex 同一条上游连接、参数相同且新 input 前缀匹配上一轮输入和输出时，只发 previous_response_id 和新增 input。否则发全量 | 已实测（假上游） | #150 历史记录，匹配条件本轮只读 src/forward/ws.rs |
+| 上游走 WebSocket | 发送仍按 1 MiB 分片。按 RFC 7692 协商 `permessage-deflate`，整条消息解压并检查 UTF-8 后再交给 SSE。单消息压缩前后各限 8 MiB | 部分实测 | #147 验证原有发送分片。本次接收、解压及超限路径为源码核对。forward/ws.rs |
+| WebSocket 只发新增内容 | Codex 同一连接、参数和历史前缀吻合时只发 `previous_response_id` 和新增 `input`。自动续接的首条消息明确回 `previous_response_not_found` 时可用原完整历史再发一次 | 部分实测 | #150 验证自动续接。新改动为源码核对。forward/proxy.rs socket、forward/ws.rs |
+| Responses 引用 | 原生完整回复登记响应 ID 和文件引用。使用原下游密钥、渠道、账号和地址。引用 WebSocket 回复时还要使用原连接。未知、过期、冲突及容量不足时返回错误 | 源码核对 | R12、R24、H28、R92、C4、C9、T45、T46、GT49。forward/references.rs、forward/scan.rs、routing/route.rs。允许的文件引用来自响应里的 `file_citation` 和 `file_path` |
+| Gemini 缓存引用 | 识别 `cachedContent` 和 `cached_content`。作用域未知时在本地拒绝 | 源码核对 | G12。当前基线没有创建 Gemini 缓存的入口 |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
 ## 5. 出错
@@ -102,7 +104,7 @@
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 错误码 | 上游的错误码带给 Chat、Responses 客户端 | 已实测（假上游） | #144，src/forward/proxy.rs |
-| 结果不明时重放 | 默认关闭，结果不明直接报错，开启后整个请求最多再发一次，可能重复扣费。建连失败和确认零写入的复用连接故障不消耗重放次数。提交后停止 | 源码核对 | routing/rules.rs R10–16、forward/upstream.rs Writes、forward/proxy.rs fail |
+| 结果不明时重放 | HTTP 默认关闭，开启后整个请求最多再发一次。已发送的 WebSocket 轮次和带绑定引用的请求停在原尝试。旧连接在发送前失效时，仅有完整请求的轮次重连 | 源码核对 | routing/rules.rs R10–16、forward/proxy.rs socket、fail，R92、C9、T45 |
 | 上下文超长 | 给 Claude 客户端的报错带固定标记，Claude Code 会自动压缩后重发 | 已实测（真实客户端 + 假上游） | #144，sdk rejected（用真实 Claude Code 接假上游试过） |
 | 超长的识别 | 按常见英文说法匹配，不保证认全各家 | 只读过代码 | sdk/src/lib.rs rejected |
 | 思考签名被拒 | 去掉历史思考在同一账号重试一次 | 已实测（假上游） | #147，src/routing/rules.rs |
@@ -154,7 +156,7 @@
 ### Codex
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
-| 原厂登录渠道 | 按它的要求改写请求；HTTP 上带 previous_response_id 回 400 让客户端重发全部 | 已实测（假上游） | #145 |
+| 原厂登录渠道 | 按它的要求改写请求。Codex 的 `previous_response_id` 只能走原 WebSocket 连接。连接不可用时回 400 `previous_response_not_found` | 部分实测 | #145 验证原 HTTP 拒绝。新绑定路径为源码核对。forward/proxy.rs |
 | 启动时自带的无编号内容 | 名单内的按用户文字传 | 只读过代码 | #144，responses.rs |
 | 只有原厂支持的压缩和引用 | 回错误说明原因 | 只读过代码 | plugin.toml 的提示语，responses.rs read |
 
@@ -167,7 +169,7 @@
 
 ## 7. 速度
 
-请求先校验 UTF-8，再边检查语法边建树，平均时间和空间 O(正文长度)。流式每个事件 O(事件长度)，写给 Responses 客户端时保留整份输出。工具配对 O(消息块数)。
+请求先校验 UTF-8，再边检查语法边建树，平均时间和空间 O(正文长度)。流式时间按输入和写出的字节线性，跨协议转换最多读 32 MiB 事件，写给 Responses 客户端时保留整份输出。工具配对 O(消息块数)。引用索引最多 16,384 条，每条保留 30 分钟。单项查写 O(log N)，空间 O(N)，清理只访问到期条目。每份正文最多提取 64 个引用，每个 ID 最多 512 字节。
 
 | 项目 | 行为 | 状态 | 依据 |
 |---|---|---|---|
