@@ -297,6 +297,10 @@ impl Flow {
         self.finished
     }
 
+    pub fn started(&self) -> bool {
+        self.begun
+    }
+
     /// 上游说过它为什么停。
     pub fn stopped(&self) -> bool {
         self.stop.is_some()
@@ -343,6 +347,7 @@ impl Flow {
         let fits = match self.client {
             protocol::CHAT => !self.complete_body || embedded.is_some() || url.starts_with("https://") || url.starts_with("http://"),
             protocol::RESPONSES | protocol::GEMINI => embedded.is_some(),
+            crate::aisdk::CLIENT => true,
             _ => false,
         };
         if !fits || self.complete_body && embedded.is_some_and(|(mime, data)| !mime.starts_with("image/") || data.is_empty()) {

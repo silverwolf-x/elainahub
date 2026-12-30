@@ -2,6 +2,7 @@
 //! 写线程清理时补算，并在同一个事务更新请求金额和小时分类。
 use std::{collections::HashSet, sync::Arc};
 
+use elaina_plugin::operation;
 use serde::{Deserialize, Serialize};
 
 use super::writer::lost_record;
@@ -26,6 +27,10 @@ struct Owed {
     channel: u32,
     account: u32,
     status: u16,
+    #[serde(default)]
+    operation: u8,
+    #[serde(default)]
+    outcome: u8,
     sent: String,
     official: Option<String>,
     tier_sent: Option<String>,
@@ -58,6 +63,8 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
             channel: p.channel_id,
             account: p.account_id,
             status: 0,
+            operation: p.operation,
+            outcome: p.outcome,
             sent: p.model.clone(),
             official: None,
             tier_sent: None,
@@ -78,6 +85,8 @@ pub(super) fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError>
             channel: t.channel_id,
             account: t.account_id,
             status: t.status,
+            operation: p.operation,
+            outcome: p.outcome,
             sent: t.facts.model_sent.clone(),
             official: t.official.as_deref().map(str::to_owned),
             tier_sent: t.facts.tier_sent.clone(),
@@ -107,6 +116,8 @@ fn restore(id: i64, owed: &Owed, plugins: &Arc<Plugins>) -> Parsed {
     };
     let hour = Hour { n: owed.lost.into(), usage: owed.usage, ..Hour::default() };
     let mut p = lost_record(&key, &hour, id as u64, plugins);
+    p.operation = owed.operation;
+    p.outcome = owed.outcome;
     if owed.lost > 0 {
         return p;
     }
@@ -152,7 +163,7 @@ fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<Option<V
     let sql = "SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
         i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms,
-        coalesce((SELECT attempts FROM request_info WHERE id = r.id), 0) > 1
+        coalesce((SELECT attempts FROM request_info WHERE id = r.id), 0) > 1, r.operation, r.outcome
         FROM attempt_cost_input i JOIN attempt a USING (request_id, seq) JOIN request r ON r.id = i.request_id
         WHERE i.request_id = ?1 ORDER BY i.seq";
     let rows = tx.rows(sql, &[Value::Int(request)], |r| {
@@ -163,6 +174,8 @@ fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64) -> Result<Option<V
             channel: r.int(1) as u32,
             account: r.int(2) as u32,
             status: r.int(3) as u16,
+            operation: r.int(24) as u8,
+            outcome: r.int(25) as u8,
             sent: r.text(4),
             official: text(5),
             tier_sent: text(6),
@@ -225,11 +238,12 @@ fn paid(tx: &Tx<'_>, request: i64, owed: &Owed, saved: Option<cost::Cost>) -> Re
         cost::Cost { state, pending: true, nano: None }
     });
     tx.cached("DELETE FROM unbilled WHERE request_id = ?1")?.run(&[Value::Int(request)])?;
-    let mut now = cost::settled(tx, request, true, true, owed.multiple)?;
+    let token_priced = operation::token_priced(owed.operation);
+    let mut now = cost::settled(tx, request, true, true, owed.multiple && token_priced)?;
     if now.state == cost::CostState::Off {
         return Err(DbError::new(1, Said::new("error.feed.nothing")));
     }
-    if owed.lost > 0 && now.nano.is_some() {
+    if token_priced && owed.lost > 0 && now.nano.is_some() {
         now.state = cost::CostState::Partial;
     }
     let hour = if owed.lost > 0 || !owed.classified { owed.time_ms.div_euclid(HOUR_MS) } else { request_hour(request) };

@@ -71,12 +71,13 @@ fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a [Row]> {
 #[derive(Default)]
 pub struct Manual {
     rates: HashMap<String, Rates>,
+    searches: HashMap<u32, u64>,
     /// 配置里的原样，给界面看。
     pub own: Json,
 }
 
 impl Manual {
-    pub fn parse(map: &Json) -> Result<Manual, String> {
+    pub fn parse(map: &Json, search: &Json) -> Result<Manual, String> {
         let mut all = HashMap::new();
         for (name, text) in map.as_object().into_iter().flatten() {
             let bad = || elaina_plugin::said!("price_bad", model = name).to_string();
@@ -92,7 +93,24 @@ impl Manual {
             let channel = name.split_once('/').and_then(|(id, model)| Some((id.parse::<u32>().ok()?, model)));
             all.insert(channel.map_or_else(|| key(name), |(id, model)| format!("{id}/{}", key(model))), rates);
         }
-        Ok(Manual { rates: all, own: map.clone() })
+        let mut searches = HashMap::new();
+        for (channel, usd) in search.as_object().into_iter().flatten() {
+            let bad = || elaina_plugin::said!("search_price_bad", channel = channel).to_string();
+            let id = if channel == "default" {
+                0
+            } else {
+                channel.parse::<u32>().ok().filter(|id| *id != 0).ok_or_else(bad)?
+            };
+            let amount = usd.as_f64().filter(|usd| (0.0..=1e6).contains(usd)).ok_or_else(bad)?;
+            if searches.insert(id, (amount * 1e9).round() as u64).is_some() {
+                return Err(bad());
+            }
+        }
+        Ok(Manual { rates: all, searches, own: map.clone() })
+    }
+
+    pub fn search(&self, channel: u32) -> Option<u64> {
+        self.searches.get(&channel).or_else(|| self.searches.get(&0)).copied()
     }
 
     /// 用户给这个写法单独定过价。
@@ -128,7 +146,7 @@ pub fn date(ms: i64) -> String {
 }
 
 /// 本机日期。
-fn today() -> String {
+pub(crate) fn today() -> String {
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     date(clock::local_ms(ms))
 }

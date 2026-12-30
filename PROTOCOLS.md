@@ -25,6 +25,28 @@
 - 转换只管生成回复的请求。数 Token、图片生成、语音、向量等接口不转换。
 - 客户端要整段回复、上游只给流时，网关收齐后拼成一份。
 
+### 单次请求接口
+
+这些接口沿用鉴权、模型选路、账号名额和费用记录。它们使用 Chat 渠道的 API 密钥和对应的原生端点。只有登录账号时按无兼容候选处理。
+
+| 接口 | 转发约定 | 状态 |
+|---|---|---|
+| `/v1/completions` | 保留 `prompt`、`suffix`、流事件和用量。流的内容从 `choices[].text` 识别 | 源码核对 |
+| `/v1/moderations` | 保留输入和输出数组顺序。缺省模型为 `omni-moderation-latest`。不计 Token 费用 | 源码核对 |
+| `/v1/rerank`、`/jina/v1/rerank` | 共用选路，保留文档和结果下标。上游仅报告输入 Token 时按输入量计费 | 源码核对 |
+| `/ai-sdk`、`/v1/ai-sdk` | 转换插件将 UI 消息发给 Chat API 密钥渠道，并返回 [AI SDK UI Message Stream v1](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)。请求体须提供 `model`。启用丢失记录时，记录转换省略的 `source-url`、`source-document`、`data-*` 部件。收到有效的 Chat `[DONE]`，或正常读完且已收到停止原因，都可以收尾。提前断流及错误只返回 `error` 事件。上游错误原因经凭据遮罩后放入 `errorText`，缺少原因时使用固定文案。`strict` 和 logprobs 的完整回复校验用于四协议转换 | 源码核对 |
+| `/alpha/search`、`/v1/alpha/search` | 保留请求字段及上游 HTTP 错误的 `type`、`code`。成功按次计费，失败免费。单价取费用插件的 `alpha_search_prices`，缺价记未定价。发送开始后、结果明确前取消时记费用未知。确认未发送的取消免费 | 源码核对 |
+| `/v1/decisions` | 要求 `input` 和非空 `questions` 数组，拒绝 `stream: true` | 源码核对 |
+| `/v1/systemone`、`/typesafe/v1/systemone` | JSON 请求使用 `state` 和非空 `questions` 对象。可在请求体或 URL 查询参数中指定模型，两处同时指定时须一致。保留答案的键 | 源码核对 |
+| `/v1/audio/speech` | 按块读写音频，保留内容类型。SSE 识别 `speech.audio.done` | 源码核对 |
+| `/v1/images/edits` | 保留图片和蒙版的原始字节，识别 `image_edit.completed`。带 `previous_request_id` 的续接拒绝 | 源码核对 |
+| `/v1/audio/transcriptions`、`/v1/audio/translations` | 按内容类型返回 JSON、纯文本、字幕或原生 SSE。转写 SSE 识别 `transcript.text.done` | 源码核对 |
+
+multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB 文件块读写临时文件，收完正文并检查单一 `model` 后才发给上游。临时磁盘空间为 O(上传字节)，容量限制沿用 `max_body_mb` 和 `max_total_body_mb`。本地文件读写失败返回 HTTP 507。
+
+原生 JSON 接口和 AI SDK 共用 Codex 正文元数据过滤。multipart 请求应用同一套出站头过滤，正文继续按块读取。
+`Api::of` 识别的请求级接口跳过引用扫描、解析和登记。唯一引用归属与普通选路共用原生接口和厂商的候选过滤条件。
+
 ## 2. 请求怎么转
 
 | 功能 | 我们怎么做 | 状态 | 依据 |
@@ -303,7 +325,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 | 重试和冷却 | 默认试完候选，可设尝试次数。按规则读取 Retry-After 并冷却出错目标，健康候选可立即接手，避免统一等待。结果未知时的重放见第 5 节，上游排队保活见第 4 节 | 只读过代码 | #156、#157，forward/proxy.rs run、hold、routing/rules.rs retry_after。对照 sub2api backend/internal/service/gateway_forward.go:87 的指数退避 |
 | 流式转发 | 下游需要数据才继续读上游，靠背压限制预读。与 sub2api 部分路径为计费继续读不同，中途断开就停止上游。空闲期限和 HTTP/1 已结束后的排空见第 4 节 | 部分实测 | #157，forward/relay.rs Relay::poll_frame、drop、drain。假上游测过中途取消和尾部复用，未覆盖所有代理。对照 sub2api backend/internal/service/gateway_forward_compat_stream.go:88 |
 | 日志和费用落盘 | 队列限 4096 条、32 MiB，SQLite 写线程每批最多 256 条，正常写完非满批后等 10 ms。为避免转发等待磁盘，超字节预算先去正文再去头，明细放不下就折入小时汇总。与 sub2api 默认满队列后同步执行不同 | 只读过代码 | #46，store/mod.rs Queue::push、fold、store/writer.rs run、flush、leave。退出时仍未写入的明细和汇总可能丢失，未保存条数不能还原内容。对照 sub2api backend/internal/service/usage_record_worker_pool.go:178 |
-| 请求费用分类与小时读回 | 插件按尝试计价，写线程按请求分类，在同一事务记录金额和小时计数。用请求编号中的时间确定小时，重算沿用实际计价时间。折叠明细时按计价插件快照分别汇总。补算按请求覆盖。过期明细从可跳转计数中扣除，仍可用欠账输入补齐小时金额和分类。缺少原费用依据的旧欠账保留并报错 | 已静态审阅，待实测 | #188，`src/store/cost.rs`、`src/store/owed.rs`、`src/store/writer.rs`、`src/store/query.rs` |
+| 请求费用分类与小时读回 | 插件按尝试计价，写线程按请求分类，在同一事务记录金额和小时计数。用请求编号中的时间确定小时，重算沿用实际计价时间。折叠明细时按计价插件快照和计费方式汇总，成功搜索按次数归入小时。补算按请求覆盖。过期明细从可跳转计数中扣除，仍可用欠账输入补齐小时金额和分类。缺少原费用依据的旧欠账保留并报错 | 已静态审阅，待实测 | #188、#194、#204，`src/store/cost.rs`、`src/store/owed.rs`、`src/store/writer.rs`、`src/store/query.rs` |
 | 停机和更新 | 和 new-api 一样分阶段退出，先停接收，给连接 3 秒收尾，再给运行时 1 秒，最后给存储 2 秒处理余项。更新每 200 ms 查看在途请求，最多等 300 秒，避免一直装不上 | 只读过代码 | #135、#162，lib.rs Gateway::shutdown、server.rs serve、store/mod.rs close、update.rs replace。对照 new-api main.go:272 |
 
 ### 不照搬的做法

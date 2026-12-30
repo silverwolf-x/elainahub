@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use elaina_plugin::outcome;
+use elaina_plugin::{operation, outcome};
 
 use super::clean::Cleaner;
 use super::query::{result_name, said};
@@ -419,7 +419,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         time_ms: key.hour * HOUR_MS,
         client: key.client.clone(),
         protocol: key.protocol,
-        operation: 0,
+        operation: operation::GENERATE,
         agent: 0,
         class: 0,
         path: String::new(),
@@ -758,7 +758,8 @@ fn save(
                 billed = true;
                 input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context), Value::Int(p.time_ms)])?;
             }
-            let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted(), p.tries.len() > 1)?;
+            let multiple = operation::token_priced(p.operation) && p.tries.len() > 1;
+            let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted(), multiple)?;
             inserts.add(tx, p, cost, cache, keep_headers)?;
             cost::classify(tx, p.id as i64, cost)?;
             cost::count_hour(tx, &cost::Cell::from(&key), key.hour, cost.state, 1, 1)?;
@@ -769,7 +770,13 @@ fn save(
     for (plugins, folded) in extra.lost.values() {
         for ((key, folded_cost), hour) in folded {
             let billed = *folded_cost != FoldedCost::Free;
-            let lost = lost_record(key, hour, next_id(), plugins);
+            let mut lost = lost_record(key, hour, next_id(), plugins);
+            if matches!(folded_cost, FoldedCost::Search | FoldedCost::SearchUnknown) {
+                lost.operation = operation::ALPHA_SEARCH;
+                if *folded_cost == FoldedCost::SearchUnknown {
+                    lost.outcome = outcome::CANCELED;
+                }
+            }
             let done = plugins.record_folded(&lost, tx, billed);
             errors.extend(done.errors);
             alive()?;
@@ -778,7 +785,11 @@ fn save(
             }
             let mut hour = *hour;
             let cost = cost::settled(tx, lost.id as i64, billed, made && plugins.prices_wanted(), false)?;
-            let cost = if billed && cost.nano.is_some() { Cost { state: cost::CostState::Partial, ..cost } } else { cost };
+            let cost = if *folded_cost == FoldedCost::Estimate && cost.nano.is_some() {
+                Cost { state: cost::CostState::Partial, ..cost }
+            } else {
+                cost
+            };
             hour.bill(cost);
             cost::count_hour(
                 tx, &cost::Cell::from(key), key.hour, cost.state, i64::try_from(hour.n).unwrap_or(i64::MAX), 0,
@@ -1140,8 +1151,10 @@ impl Writer {
                     self.shared.details_lost.fetch_add(1, Relaxed);
                     self.shared.note(Said::new("error.db.one").with("detail", e.to_string()));
                     let (key, hour) = hour_of(&p);
-                    let free = p.outcome == outcome::CANCELED && p.billable_tries().next().is_none();
-                    fold_hour(&mut self.extra.lost, &p.plugins, key, &hour, free);
+                    let billable = (p.operation == operation::ALPHA_SEARCH || p.outcome == outcome::CANCELED)
+                        && p.billable_tries().next().is_some();
+                    let cost = FoldedCost::of(p.operation, p.outcome, billable, &hour.usage);
+                    fold_hour(&mut self.extra.lost, &p.plugins, key, &hour, cost);
                 }
             }
         }

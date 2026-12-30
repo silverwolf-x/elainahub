@@ -1,7 +1,7 @@
 //! 花费。钱由 `cost` 插件算好，每次尝试一行，存在它自己的表里。写线程在同一个事务里把它加进请求那一行和小时汇总，
 //! 列表、合计、排序和看板只读那两处。只有账单的算式还读插件的表。
 //! `unbilled` 记录尚未完成的计价。请求分类和小时统计随金额在同一个事务更新。
-use elaina_plugin::outcome;
+use elaina_plugin::{operation, outcome};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value as Json, json};
 
@@ -18,13 +18,16 @@ const UNPRICED: i64 = 2;
 const UNKNOWN: i64 = 3;
 const CACHE_GUESSED: i64 = 4;
 const CAPPED: i64 = 5;
-/// 插件会计价的操作：生成和压缩。别的不花钱。
-const PRICED: &str = "r.operation IN (0, 2)";
 const HEAD_TRACE: &str =
     "LEFT JOIN header_trace h ON a.seq BETWEEN 1 AND 255 AND h.key = ((a.request_id << 8) | a.seq)";
 
 fn confirmed_unsent(row: &Stmt<'_>, at: i32) -> bool {
     !row.is_null(at) && row.int(at) == HeaderSend::NotSent as i64
+}
+
+pub(super) fn search_billable(status: u16, rule: u8, result: u8, may_have_sent: bool) -> bool {
+    elaina_plugin::search_billed(status, rule, result)
+        || may_have_sent && elaina_plugin::search_uncertain(status, rule, result)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
@@ -35,7 +38,7 @@ pub enum CostState {
     Partial = 1,
     /// 没有价格。
     Unpriced = 2,
-    /// 上游没报用量。
+    /// 缺少用量，或按次调用的结果不明。
     Unknown = 3,
     /// 当时没开计价。
     Off = 4,
@@ -207,14 +210,14 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
         return Ok(None);
     }
     db.transaction(|tx| {
-        let sql = "SELECT r.id, r.cost_nano, r.cost_state, r.operation IN (0, 2),
+        let sql = "SELECT r.id, r.cost_nano, r.cost_state, r.operation,
              r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'),
              coalesce((SELECT attempts FROM request_info WHERE id = r.id), 0) > 1, r.outcome
              FROM request r WHERE r.id > ?1 AND r.id <= ?2 AND NOT EXISTS
                (SELECT 1 FROM request_cost c WHERE c.request_id = r.id)
              ORDER BY r.id LIMIT ?3";
         let rows = tx.rows(sql, &[Value::Int(from), Value::Int(stop), Value::Int(CHUNK as i64)], |r| {
-            (r.int(0), (!r.is_null(1)).then(|| r.int(1)), CostState::from_code(r.int(2)), r.int(3) != 0,
+            (r.int(0), (!r.is_null(1)).then(|| r.int(1)), CostState::from_code(r.int(2)), r.int(3) as u8,
                 Cell { channel: r.int(4) as u32, account: r.int(5) as u32, model: r.text(6), key: r.text(7),
                     protocol: r.int(8) as u8, own: r.int(9) != 0 }, r.int(10) != 0, r.int(11) as u8)
         })?;
@@ -223,10 +226,13 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
             "SELECT a.seq, a.status, a.rule, a.ttft_ms, a.usage_state, h.send FROM attempt a
              {HEAD_TRACE} WHERE a.request_id = ?1 ORDER BY a.seq DESC"
         ))?;
-        for (id, nano, old, chargeable, cell, multiple, result) in &rows {
+        for (id, nano, old, op, cell, multiple, result) in &rows {
+            let search = *op == operation::ALPHA_SEARCH;
+            let token_priced = operation::token_priced(*op);
+            let multiple = *multiple && token_priced;
             let mut billed = false;
             let mut missing_cancel = None;
-            if *chargeable {
+            if search || token_priced {
                 attempts.bind_all(&[Value::Int(*id)])?;
                 let mut canceled = *result == outcome::CANCELED;
                 while attempts.step()? {
@@ -234,24 +240,31 @@ pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
                     let rule = attempts.int(2) as u8;
                     let has_usage = attempts.int(4) != state_code(UsageState::Missing);
                     let sent_cancel = canceled && !confirmed_unsent(&attempts, 5);
-                    if elaina_plugin::billed(status, rule, !attempts.is_null(3), has_usage, sent_cancel) {
-                        billed = true;
-                        if sent_cancel && status == 0 && rule == 0 && !has_usage {
+                    billed = if search {
+                        search_billable(status, rule, *result, sent_cancel)
+                    } else {
+                        elaina_plugin::billed(status, rule, !attempts.is_null(3), has_usage, sent_cancel)
+                    };
+                    if billed {
+                        if sent_cancel && (search || status == 0 && rule == 0 && !has_usage) {
                             missing_cancel = Some(attempts.int(0));
                         }
+                        break;
+                    }
+                    if search {
                         break;
                     }
                     canceled = false;
                 }
                 attempts.reset();
             }
-            let observed = settled(tx, *id, billed, made, *multiple)?;
+            let observed = settled(tx, *id, billed, made, multiple)?;
             if let Some(seq) = missing_cancel {
                 // 无用量时不会查长上下文价。已选中的尝试也供账单和重算使用。
                 tx.cached("INSERT OR IGNORE INTO attempt_cost_input VALUES (?1, ?2, 0, ?3)")?
                     .run(&[Value::Int(*id), Value::Int(seq), Value::Int(*id >> 10)])?;
                 if *old != CostState::Off {
-                    let state = if *multiple { CostState::Partial } else { CostState::Unknown };
+                    let state = if multiple { CostState::Partial } else { CostState::Unknown };
                     let before = Cost { nano: *nano, ..Cost::default() };
                     let now = Cost { state, nano: nano.filter(|&n| n != 0), ..observed };
                     replace(tx, *id, cell, request_hour(*id), 1, 1, before, now)?;
@@ -425,7 +438,7 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         return Ok(Vec::new());
     }
     let sql = format!(
-        "SELECT a.seq, {PRICED}, c.seq, c.cost_nano, c.state, p.source, p.rates,
+        "SELECT a.seq, r.operation, c.seq, c.cost_nano, c.state, p.source, p.rates,
            a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
            EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
            a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
@@ -447,23 +460,32 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
     let all = db.rows(&sql, &[id], |r| {
         let mut one = json!({ "seq": r.int(0), "state": CostState::Off, "usd": null, "source": r.text(5),
             "note": [], "lines": [] });
+        let op = r.int(1) as u8;
         if r.is_null(2) {
             let status = r.int(13) as u16;
             let rule = r.int(14) as u8;
+            let result = r.int(17) as u8;
+            let last = r.int(18) != 0;
             let has_usage = r.int(16) != state_code(UsageState::Missing);
             // 分类落盘后，计价输入的存在性不受请求头留存期限影响。
             let sent = if r.is_null(19) { !confirmed_unsent(r, 21) } else { !r.is_null(20) };
-            let sent_cancel = r.int(17) == i64::from(outcome::CANCELED) && r.int(18) != 0 && sent;
+            let sent_cancel = result == outcome::CANCELED && last && sent;
+            let search = op == operation::ALPHA_SEARCH;
+            let billed = if search {
+                last && search_billable(status, rule, result, sent)
+            } else {
+                operation::token_priced(op) && elaina_plugin::billed(status, rule, !r.is_null(15), has_usage, sent_cancel)
+            };
             if r.int(12) != 0 {
                 one["state"] = json!(CostState::Pending);
                 one["pending"] = true.into();
                 one["note"] = json!([Said::new(owed)]);
-            } else if r.int(1) == 0 || !elaina_plugin::billed(status, rule, !r.is_null(15), has_usage, sent_cancel) {
+            } else if !billed {
                 one["state"] = json!(CostState::Ok);
                 one["usd"] = 0.0.into();
                 one["note"] = json!([Said::new("bill.free")]);
             } else if r.is_null(19) || r.int(19) != CostState::Off as i64 {
-                let state = if sent_cancel && status == 0 && rule == 0 && !has_usage {
+                let state = if sent_cancel && (search || status == 0 && rule == 0 && !has_usage) {
                     CostState::Unknown
                 } else {
                     CostState::Unclassified
@@ -474,7 +496,8 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         }
         one["state"] = json!(state_of(r.int(4)));
         let mut note = Vec::new();
-        if r.int(16) != state_code(UsageState::Complete)
+        if operation::token_priced(op)
+            && r.int(16) != state_code(UsageState::Complete)
             && r.int(17) == i64::from(outcome::INCOMPLETE)
             && r.int(18) != 0
         {
@@ -498,9 +521,13 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
             CAPPED => note.push(Said::new("bill.capped")),
             _ => {}
         }
-        match lines([7, 8, 9, 10, 11].map(|at| r.int(at)), &rates, stored) {
-            Some(lines) => one["lines"] = lines.into(),
-            None => note.push(Said::new("bill.mismatch")),
+        if let Some(rate) = rates["per_call"].as_f64() {
+            note.push(Said::new("bill.per_call").with("usd", rate));
+        } else {
+            match lines([7, 8, 9, 10, 11].map(|at| r.int(at)), &rates, stored) {
+                Some(lines) => one["lines"] = lines.into(),
+                None => note.push(Said::new("bill.mismatch")),
+            }
         }
         if r.text(5) == "manual" {
             one["source"] = "".into();

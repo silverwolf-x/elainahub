@@ -17,7 +17,7 @@ use crate::forward::scan::session_header;
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::secrets::Secrets;
-use crate::store::add_usage;
+use crate::store::{add_usage, cost};
 pub use crate::store::redact::HeaderList;
 use crate::store::redact::{self, Known, redact, redact_pairs};
 use crate::types::{
@@ -115,14 +115,16 @@ pub struct Parsed {
 
 impl Parsed {
     pub(crate) fn billable_tries(&self) -> impl Iterator<Item = (usize, &ParsedTry)> {
-        let priced = matches!(self.operation, operation::GENERATE | operation::COMPACT);
         let last = self.tries.len().saturating_sub(1);
         self.tries.iter().enumerate().filter(move |(at, t)| {
             let not_sent = t.header_trace.as_ref().is_some_and(|trace| {
                 matches!(trace.send, crate::types::HeaderSend::NotSent)
             });
+            if self.operation == operation::ALPHA_SEARCH {
+                return *at == last && cost::search_billable(t.status, t.rule, self.outcome, !not_sent);
+            }
             let canceled = self.outcome == outcome::CANCELED && *at == last;
-            priced && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(),
+            operation::token_priced(self.operation) && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(),
                 t.usage_state != UsageState::Missing, canceled && !not_sent)
         })
     }
@@ -677,6 +679,9 @@ impl Found {
 
     /// 流里的用量是累计的。
     fn count(&mut self, u: &Tokens) -> bool {
+        if u.kind.as_deref() == Some("duration") {
+            return false;
+        }
         let counted_total = counted(u);
         if let Some((usage, read, reasoning)) = counted_total {
             self.merge(usage, read, reasoning);

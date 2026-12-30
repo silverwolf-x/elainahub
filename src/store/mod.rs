@@ -119,18 +119,32 @@ enum FoldedCost {
     Free,
     Missing,
     Estimate,
+    Search,
+    SearchUnknown,
+}
+
+impl FoldedCost {
+    fn of(op: u8, result: u8, billable: bool, usage: &Usage) -> Self {
+        if op == operation::ALPHA_SEARCH {
+            return match (billable, result) {
+                (true, outcome::OK) => Self::Search,
+                (true, outcome::CANCELED) => Self::SearchUnknown,
+                _ => Self::Free,
+            };
+        }
+        if !operation::token_priced(op) || result == outcome::CANCELED && !billable {
+            Self::Free
+        } else if *usage == Usage::default() {
+            Self::Missing
+        } else {
+            Self::Estimate
+        }
+    }
 }
 
 type LostHours = HashMap<usize, (Arc<Plugins>, HashMap<(HourKey, FoldedCost), Hour>)>;
 
-fn fold_hour(lost: &mut LostHours, plugins: &Arc<Plugins>, key: HourKey, hour: &Hour, free: bool) {
-    let cost = if free {
-        FoldedCost::Free
-    } else if hour.usage == Usage::default() {
-        FoldedCost::Missing
-    } else {
-        FoldedCost::Estimate
-    };
+fn fold_hour(lost: &mut LostHours, plugins: &Arc<Plugins>, key: HourKey, hour: &Hour, cost: FoldedCost) {
     lost.entry(Arc::as_ptr(plugins) as usize)
         .or_insert_with(|| (plugins.clone(), HashMap::new()))
         .1.entry((key, cost)).or_default().add(hour);
@@ -264,12 +278,19 @@ impl Queue {
         shared.details_lost.fetch_add(1, Relaxed);
         let last = r.tries.last();
         let (usage, state) = last.map(|t| usage_of(t, r.outcome)).unwrap_or_default();
-        let free = r.outcome == outcome::CANCELED && (!matches!(r.req.operation, operation::GENERATE | operation::COMPACT)
-            || !r.tries.iter().rev().enumerate().any(|(at, t)| {
-                let state = if at == 0 { state } else { usage_of(t, outcome::ERROR).1 };
-                elaina_plugin::billed(t.status, t.rule, t.ttft_ms.is_some(), state != UsageState::Missing,
-                    at == 0 && !matches!(t.head_send, HeaderSend::NotSent))
-            }));
+        let op = r.req.operation;
+        let billable = if op == operation::ALPHA_SEARCH {
+            last.is_some_and(|t| {
+                cost::search_billable(t.status, t.rule, r.outcome, !matches!(t.head_send, HeaderSend::NotSent))
+            })
+        } else {
+            r.outcome == outcome::CANCELED && operation::token_priced(op)
+                && r.tries.iter().rev().enumerate().any(|(at, t)| {
+                    let state = if at == 0 { state } else { usage_of(t, outcome::ERROR).1 };
+                    elaina_plugin::billed(t.status, t.rule, t.ttft_ms.is_some(), state != UsageState::Missing,
+                        at == 0 && !matches!(t.head_send, HeaderSend::NotSent))
+                })
+        };
         let key = HourKey {
             hour: request_hour(r.req.id as i64),
             channel: last.map_or(0, |t| t.channel_id),
@@ -280,7 +301,8 @@ impl Queue {
             protocol: r.req.protocol,
         };
         let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), usage, ..Hour::default() };
-        fold_hour(&mut self.lost, &r.plugins, key, &one, free);
+        let cost = FoldedCost::of(op, r.outcome, billable, &usage);
+        fold_hour(&mut self.lost, &r.plugins, key, &one, cost);
     }
 
     fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {
