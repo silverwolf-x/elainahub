@@ -70,9 +70,11 @@ const Money = (props: { row: Row }) => {
 };
 export function CostNotes(props: { row: Row; card?: boolean; detail?: boolean }) {
   const partial = () => !props.detail && props.row.cost_state === "partial";
+  const unclassified = () => !props.detail && !props.row.flying && props.row.cost_usd !== null && props.row.cost_state === "unclassified";
   const detail = () => open(props.row.id, "cost");
-  return <If when={props.row.cost_peak || props.row.cost_over || partial()}>
+  return <If when={props.row.cost_peak || props.row.cost_over || partial() || unclassified()}>
     <View class={`max-w-full min-w-0 flex-row items-center gap-1 ${props.detail ? "" : "justify-end"} ${props.card ? "flex-wrap" : "overflow-hidden"}`}>
+      <If when={unclassified()}><Label size="xs" tone="muted" text={costName("unclassified")} /></If>
       <If when={props.row.cost_peak}>
         <If when={props.detail} else={<Tap label={t("requests.cost_peak")} onPress={detail}><Pill text={t("models.peak")} tone="yellow" /></Tap>}><Pill text={t("models.peak")} tone="yellow" tip={t("requests.cost_peak")} /></If>
       </If>
