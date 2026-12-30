@@ -85,6 +85,7 @@ fn many_requests_refresh_once_and_save_first() {
         vendor: String::new(),
         endpoints: Vec::new(),
         models: Vec::new(),
+        messages_web_search: None,
         quota: Vec::new(),
         latency_ms: None,
         checked_at_ms: 0,
@@ -124,6 +125,7 @@ fn many_requests_refresh_once_and_save_first() {
         accounts: vec![account],
         base_url: String::new(),
         discovery,
+        web_search: BTreeMap::new(),
         hidden: Vec::new(),
         spend: Default::default(),
     };

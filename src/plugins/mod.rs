@@ -1019,10 +1019,10 @@ impl Converter {
         })
         .map_err(|why| Said::new("error.detail").with("detail", worded(plugin, &why)))?;
         let mut conversion = Conversion {
-            plugin: plugin.clone(), state, sink, losses: Vec::new(), effort: None, timed, broken: false, auto_cache: false,
+            plugin: plugin.clone(), state, sink, losses: Vec::new(), effort: None, timed, broken: false, request_flags: 0,
         };
         let mut parts = Vec::new();
-        conversion.take(&mut parts);
+        conversion.request_flags = conversion.take(&mut parts);
         let body = match parts.len() {
             1 => parts.swap_remove(0),
             _ => parts.concat().into(),
@@ -1033,7 +1033,7 @@ impl Converter {
 
 /// 一次进行中的转换。丢掉它就结束。
 pub struct Conversion {
-    pub(crate) auto_cache: bool,
+    pub(crate) request_flags: u64,
     plugin: Arc<Instance>,
     state: *mut c_void,
     sink: Sink,
@@ -1067,11 +1067,12 @@ impl Conversion {
         Ok(())
     }
 
-    fn take(&mut self, out: &mut Vec<Bytes>) {
+    fn take(&mut self, out: &mut Vec<Bytes>) -> u64 {
+        let mut flags = 0;
         for op in self.sink.ops.drain(..) {
             match op {
-                Op::Bytes(bytes, auto_cache) => {
-                    self.auto_cache |= auto_cache;
+                Op::Bytes(bytes, marked) => {
+                    flags |= marked;
                     out.push(bytes);
                 }
                 Op::Loss(path) => self.losses.push(path),
@@ -1079,6 +1080,7 @@ impl Conversion {
                 _ => {}
             }
         }
+        flags
     }
 
     /// 转换时丢掉的字段路径。
