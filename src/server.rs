@@ -361,7 +361,8 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
     let (parts, body) = request.into_parts();
     let (method, uri, mut headers) = (parts.method, parts.uri, parts.headers);
     let lists_models = method == Method::GET && matches!(uri.path(), "/v1/models" | "/models");
-    let target = protocol_of(uri.path());
+    let job = native::jobs::Target::parse(uri.path());
+    let target = job.as_ref().map(|job| (job.protocol(), job.path)).or_else(|| protocol_of(uri.path()));
     let protocol = target.map_or(Protocol::Chat, |(protocol, _)| protocol);
     let snapshot = engine.app.snapshot();
     let refuse = |status, key| error_reply(protocol, status, &Said::new(key).text(&snapshot.config.language));
@@ -400,6 +401,9 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, al
     }
     if let Some(upgrade) = live {
         return native::realtime(engine, &snapshot, call, body, upgrade, alive).await;
+    }
+    if let Some(job) = job {
+        return native::jobs::forward(engine, &snapshot, call, job, body).await;
     }
     proxy::forward(engine, &snapshot, call, body).await
 }

@@ -14,7 +14,8 @@ use http_body_util::BodyExt;
 use hyper::StatusCode;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::forward::scan::Scan;
@@ -265,6 +266,13 @@ fn splice(chunks: Vec<Bytes>, range: &Range<usize>, name: &Bytes) -> VecDeque<By
 pub struct SendBody {
     queue: VecDeque<Bytes>,
     remaining: u64,
+    file: Option<Spool>,
+}
+
+struct Spool {
+    file: tokio::fs::File,
+    buffer: Vec<u8>,
+    _slot: Option<SemaphorePermit<'static>>,
 }
 
 impl SendBody {
@@ -273,15 +281,24 @@ impl SendBody {
             Some((range, name)) => SendBody {
                 remaining: length - range.len() as u64 + name.len() as u64,
                 queue: splice(chunks, range, &name),
+                file: None,
             },
-            None => SendBody { queue: chunks.into(), remaining: length },
+            None => SendBody { queue: chunks.into(), remaining: length, file: None },
+        }
+    }
+
+    pub(crate) fn from_file(file: tokio::fs::File, length: u64, slot: Option<SemaphorePermit<'static>>) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            remaining: length,
+            file: Some(Spool { file, buffer: Vec::new(), _slot: slot }),
         }
     }
 }
 
 impl From<Bytes> for SendBody {
     fn from(body: Bytes) -> SendBody {
-        SendBody { remaining: body.len() as u64, queue: VecDeque::from([body]) }
+        SendBody { remaining: body.len() as u64, queue: VecDeque::from([body]), file: None }
     }
 }
 
@@ -289,8 +306,28 @@ impl HttpBody for SendBody {
     type Data = Bytes;
     type Error = io::Error;
 
-    fn poll_frame(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         let this = self.get_mut();
+        if let Some(spool) = &mut this.file {
+            if this.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            spool.buffer.resize(this.remaining.min(32 * 1024) as usize, 0);
+            let mut buf = ReadBuf::new(&mut spool.buffer);
+            let read = match Pin::new(&mut spool.file).poll_read(cx, &mut buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) if !buf.filled().is_empty() => buf.filled().len(),
+                Poll::Ready(result) => {
+                    this.remaining = 0;
+                    return Poll::Ready(Some(Err(result.err().unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "truncated video upload")
+                    }))));
+                }
+            };
+            this.remaining -= read as u64;
+            spool.buffer.truncate(read);
+            return Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut spool.buffer).into()))));
+        }
         Poll::Ready(this.queue.pop_front().map(|chunk| {
             this.remaining -= chunk.len() as u64;
             Ok(Frame::data(chunk))

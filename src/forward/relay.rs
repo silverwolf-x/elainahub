@@ -414,6 +414,7 @@ pub(crate) struct Answer {
     pub(crate) pipe: Pipe,
     /// 只有读得懂的 SSE 流才有。
     pub(crate) tap: Option<Tap>,
+    pub(crate) interactions: Option<crate::forward::native::jobs::Events>,
     pub(crate) sse: bool,
     /// 失败时留给日志的正文，至多 64 KiB。
     pub(crate) error: Bytes,
@@ -436,6 +437,7 @@ impl Answer {
             source: Some(source),
             pipe,
             tap: None,
+            interactions: None,
             sse: false,
             error: Bytes::new(),
             error_cut: false,
@@ -481,7 +483,7 @@ impl Answer {
 
     pub(crate) fn feed(&mut self, chunk: Bytes, log: &mut Log) -> Result<(), Said> {
         let whole = self.tap.as_mut().map_or(chunk.len(), |tap| log.observe(tap, &chunk));
-        if self.tap.is_none() && !chunk.is_empty() {
+        if self.interactions.as_mut().map_or(self.tap.is_none() && !chunk.is_empty(), |events| events.feed(&chunk)) {
             log.first_content();
         }
         // WebSocket 不会自己收尾，终止事件由旁路认。
@@ -760,6 +762,16 @@ impl Relay {
 
     /// 看旁路有没有新发现。
     fn watch(&mut self) {
+        if self.linger.is_none()
+            && let Some(terminal) = self.answer.interactions.as_ref().and_then(|events| events.terminal)
+        {
+            if terminal {
+                let headers = self.log.record().res_headers.clone();
+                self.log.succeed(&headers);
+            }
+            self.linger = Some(Instant::now() + LINGER);
+            self.timer = None;
+        }
         let Some(tap) = &mut self.answer.tap else { return };
         if matches!(self.answer.pipe, Pipe::Direct) {
             self.opened |= tap.created();
@@ -832,6 +844,9 @@ impl Relay {
 
     /// 这个协议的流是不是已经说完。
     fn done(&self) -> bool {
+        if let Some(events) = &self.answer.interactions {
+            return events.terminal == Some(true);
+        }
         let Some(tap) = &self.answer.tap else { return false };
         let strict = matches!(self.upstream(), Protocol::Messages | Protocol::Responses);
         tap.ended() || !strict && tap.finished()
@@ -843,6 +858,9 @@ impl Relay {
 
     /// 上游关了流。
     fn finish(&mut self) {
+        if self.answer.interactions.as_ref().is_some_and(|events| events.terminal.is_none()) {
+            return self.cut(Said::new("attempt.unfinished"));
+        }
         if let Err(e) = self.answer.last_event(&mut self.log) {
             return self.cut(e);
         }
@@ -862,6 +880,11 @@ impl Relay {
 
     /// 上游自己在流里报了错。原文已经给了客户端。
     fn failed_inside(&mut self) -> bool {
+        if self.answer.interactions.as_ref().is_some_and(|events| events.terminal == Some(false)) {
+            self.answer.source = None;
+            self.settle(outcome::INCOMPLETE, 0, None);
+            return true;
+        }
         let Some(error) = self.answer.tap.as_ref().and_then(Tap::failed).cloned() else { return false };
         if matches!(&self.answer.pipe, Pipe::Convert(c) if c.broken && c.fallback.is_none()) {
             return false;

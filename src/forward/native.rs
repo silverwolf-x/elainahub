@@ -1,12 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use elaina_plugin::{class, operation, outcome};
 use hyper::body::{Body as _, Incoming};
-use hyper::header::{CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderValue, LOCATION, UPGRADE};
+use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, HeaderValue, LOCATION, UPGRADE};
 use hyper::upgrade::OnUpgrade;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -15,17 +16,23 @@ use tokio::io::{copy, split};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::forward::outgoing::{HOP_BY_HOP, outgoing_headers, upstream_uri};
+use crate::forward::outgoing::{HOP_BY_HOP, outgoing_headers, upstream_uri, wire_headers};
 use crate::forward::proxy::{Call, Engine, read_error, reject};
 use crate::forward::relay::{Answer, Log, Pipe, Source};
 use crate::forward::upload::{SendBody, wait};
 use crate::forward::upstream::{HttpClient, explain};
 use crate::forward::ws;
-use crate::routing::route::{Queue, Tried};
+use crate::routing::route::{Native, Queue, Tried};
 use crate::said::Said;
 use crate::server::{Body, error_reply};
 use crate::types::{ReqFacts, RequestRecord, RequestState, Transport, Try};
 use crate::{Snapshot, now_ms};
+
+pub(crate) mod jobs;
+mod media;
+pub(crate) mod references;
+
+use references::{Binding, Owner};
 
 const SESSION_LIMIT: Duration = Duration::from_secs(60 * 60);
 
@@ -33,15 +40,25 @@ struct Ready {
     log: Log,
     client: HttpClient,
     request: Request<SendBody>,
+    owner: Owner,
+}
+
+struct Start<'a> {
+    model: &'a str,
+    stream: bool,
+    body_bytes: u64,
+    binding: Option<&'a Binding>,
+    version: Option<&'static str>,
 }
 
 async fn prepare(
     engine: &Engine,
     snapshot: &Snapshot,
     call: Call<'_>,
-    model: &str,
-    stream: bool,
+    start: Start<'_>,
 ) -> Result<Ready, Response<Body>> {
+    let Start { model, stream, body_bytes, binding, version } = start;
+    let owner = binding.map(|binding| &binding.owner);
     let app = &engine.app;
     let plugins = &snapshot.plugins;
     let mut log = Log::new(
@@ -59,7 +76,7 @@ async fn prepare(
                 model: model.to_owned(),
                 facts: ReqFacts::default(),
                 complete: true,
-                body_bytes: 0,
+                body_bytes,
                 headers: call.headers,
                 login: 0,
                 models: Vec::new(),
@@ -78,11 +95,18 @@ async fn prepare(
         return Err(reject(log, StatusCode::NOT_FOUND, Said::new("error.model_unserved").with("model", model)));
     };
     let mut queue = Queue::default();
-    queue.native = true;
+    queue.native = Some(owner.map_or(Native::ApiKey, |owner| Native::Account {
+        channel: owner.channel,
+        account: owner.account_id,
+    }));
     let tries = Tried::default();
     let RequestRecord { req, skipped, .. } = log.record();
     let mut stopped = engine.stopped.clone();
     let mut left = (snapshot.config.wait_timeout != 0).then(|| Duration::from_secs(snapshot.config.wait_timeout.into()));
+    if let Some(binding) = binding {
+        let ttl = binding.expires.saturating_duration_since(Instant::now());
+        left = Some(left.map_or(ttl, |limit| limit.min(ttl)));
+    }
     let budget = left;
     let pick = tokio::select! {
         biased;
@@ -90,20 +114,52 @@ async fn prepare(
         picked = wait(&mut left, route.pick(req, &tries, plugins, skipped, budget, &mut queue)) => picked,
     };
     queue.finish();
+    if binding.is_some_and(|binding| binding.expires <= Instant::now()) {
+        return Err(reject(log, StatusCode::GONE, Said::new("error.session_reference")));
+    }
     let Some(Some(Ok(pick))) = pick else {
-        return Err(reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.no_native_account")));
+        let key = if owner.is_some() { "attempt.session_account" } else { "attempt.no_native_account" };
+        return Err(reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new(key)));
     };
     let auth = match app.pool.auth(&pick.account).await {
         Ok(auth) => auth,
         Err(error) => return Err(reject(log, StatusCode::BAD_GATEWAY, error)),
     };
+    let prefix: Arc<str> = match version {
+        Some(version) if pick.prefix.ends_with("/v1beta") || pick.prefix.ends_with("/v1") => {
+            format!("{}/{version}", pick.prefix.rsplit_once('/').expect("version suffix").0).into()
+        }
+        _ => pick.prefix.clone(),
+    };
     let (mut headers, _) = outgoing_headers(&log.record().req.headers, true);
     auth.apply(call.protocol, &mut headers);
+    let authorization = authorization_scope(&headers);
+    if owner.is_some_and(|owner| {
+        owner.account.as_ptr() != Arc::as_ptr(&pick.account) || owner.version != auth.version
+            || owner.prefix != prefix || owner.authorization != authorization
+    }) {
+        return Err(reject(log, StatusCode::GONE, Said::new("error.session_reference")));
+    }
+    let owner = Owner {
+        channel: pick.channel.id,
+        account: Arc::downgrade(&pick.account),
+        account_id: pick.account.id,
+        version: auth.version,
+        authorization,
+        prefix,
+        model: model.into(),
+    };
     let upstream = match app.upstreams.for_account(&pick.channel, &pick.account, &snapshot.config.proxy) {
         Ok(client) => client,
         Err(error) => return Err(reject(log, StatusCode::BAD_GATEWAY, error)),
     };
-    let url = format!("{}{}{}{}", pick.prefix, log.record().req.path, if call.query.is_empty() { "" } else { "?" }, call.query);
+    let query = call.query.split('&').filter(|part| {
+        let name = part.split_once('=').map_or(*part, |(name, _)| name);
+        let name = percent_decode_str(name).decode_utf8_lossy();
+        !part.is_empty() && !matches!(name.to_ascii_lowercase().as_str(), "key" | "api_key" | "access_token" | "x-goog-api-key")
+    }).collect::<Vec<_>>().join("&");
+    let url = format!("{}{}{}{}", owner.prefix, log.record().req.path, if query.is_empty() { "" } else { "?" }, query);
+    wire_headers(&url, None, &mut headers);
     let uri = match upstream_uri(&url, false, &mut headers) {
         Ok(uri) => uri,
         Err(error) => return Err(reject(log, StatusCode::BAD_GATEWAY, error)),
@@ -124,7 +180,7 @@ async fn prepare(
         ttft_ms: None,
         rule: 0,
         why: pick.why,
-        body_bytes: 0,
+        body_bytes,
         req_headers: HeaderMap::new(),
         res_headers: HeaderMap::new(),
         events: Vec::new(),
@@ -141,7 +197,22 @@ async fn prepare(
     *request.method_mut() = call.method;
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
-    Ok(Ready { log, client: upstream, request })
+    Ok(Ready { log, client: upstream, request, owner })
+}
+
+fn authorization_scope(headers: &HeaderMap) -> [u8; 32] {
+    let mut digest = DigestContext::new(&SHA256);
+    for name in ["authorization", "x-api-key", "x-goog-api-key", "openai-organization", "openai-project", "x-goog-user-project"] {
+        let values = headers.get_all(name);
+        digest.update(&(values.iter().count() as u64).to_be_bytes());
+        for value in values {
+            digest.update(&(value.as_bytes().len() as u64).to_be_bytes());
+            digest.update(value.as_bytes());
+        }
+    }
+    let mut scope = [0; 32];
+    scope.copy_from_slice(digest.finish().as_ref());
+    scope
 }
 
 fn offers_upgrade(headers: &HeaderMap) -> bool {
@@ -153,6 +224,9 @@ fn offers_upgrade(headers: &HeaderMap) -> bool {
 async fn upstream_error(mut log: Log, response: Response<Incoming>, engine: &Engine) -> Response<Body> {
     let (mut head, body) = response.into_parts();
     let status = head.status;
+    if head.headers.get(CONTENT_ENCODING).is_some_and(|value| value != "identity") {
+        return reject(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response_encoding"));
+    }
     for name in HOP_BY_HOP {
         head.headers.remove(name);
     }
@@ -187,19 +261,23 @@ pub(crate) async fn realtime(
     if call.method != Method::GET {
         return fail(StatusCode::METHOD_NOT_ALLOWED, "error.session_method");
     }
-    let key = call.headers.get("sec-websocket-key").and_then(|key| key.to_str().ok())
+    let keys = call.credentials.get_all("sec-websocket-key");
+    let mut keys = keys.iter();
+    let key = keys.next().and_then(|key| key.to_str().ok())
         .filter(|key| key.len() == 24 && STANDARD.decode(key).is_ok_and(|value| value.len() == 16));
-    let Some(key) = key.filter(|_| offers_upgrade(&call.headers)
+    let Some(key) = key.filter(|_| keys.next().is_none() && offers_upgrade(&call.headers)
         && call.headers.get("sec-websocket-version").is_some_and(|v| v == "13")
         && body.is_end_stream()) else {
         return fail(StatusCode::BAD_REQUEST, "error.realtime_upgrade");
     };
     let key = key.to_owned();
-    if call.headers.get_all("sec-websocket-protocol").iter().any(|value| {
+    let protocols = call.headers.get_all("sec-websocket-protocol");
+    if protocols.iter().any(|value| {
         value.to_str().map_or(true, |value| value.split(',').any(|token| token.trim() != "realtime"))
     }) {
         return fail(StatusCode::BAD_REQUEST, "error.realtime_protocol");
     }
+    let has_protocol = protocols.iter().next().is_some();
     let mut model = None;
     let mut query = Vec::new();
     for part in call.query.split('&') {
@@ -216,7 +294,8 @@ pub(crate) async fn realtime(
     }
     let Some(model) = model else { return fail(StatusCode::BAD_REQUEST, "error.model_field") };
     call.query = query.join("&");
-    let Ready { mut log, client, mut request } = match prepare(engine, snapshot, call, &model, true).await {
+    let start = Start { model: &model, stream: true, body_bytes: 0, binding: None, version: None };
+    let Ready { mut log, client, mut request, .. } = match prepare(engine, snapshot, call, start).await {
         Ok(ready) => ready,
         Err(response) => return response,
     };
@@ -258,7 +337,11 @@ pub(crate) async fn realtime(
     if response.status().is_client_error() || response.status().is_server_error() {
         return upstream_error(log, response, engine).await;
     }
-    if response.status() != StatusCode::SWITCHING_PROTOCOLS
+    let selected_headers = response.headers().get_all("sec-websocket-protocol");
+    let mut selected = selected_headers.iter();
+    let wrong_protocol = selected.next().is_some_and(|value| value != "realtime" || !has_protocol)
+        || selected.next().is_some();
+    if wrong_protocol || response.status() != StatusCode::SWITCHING_PROTOCOLS
         || !offers_upgrade(response.headers()) || !ws::accepted(response.headers(), &key)
     {
         return reject(log, StatusCode::BAD_GATEWAY, Said::new("error.realtime_upstream"));
@@ -271,6 +354,7 @@ pub(crate) async fn realtime(
         }
     }
     head.headers.remove(CONTENT_LENGTH);
+    head.headers.remove(CONTENT_ENCODING);
     head.headers.remove(LOCATION);
     head.headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     log.record().status = StatusCode::SWITCHING_PROTOCOLS.as_u16();

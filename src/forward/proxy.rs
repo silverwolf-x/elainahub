@@ -68,13 +68,14 @@ const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
 pub(crate) struct Engine {
     pub(crate) app: Arc<App>,
     pub(crate) stopped: tokio::sync::watch::Receiver<bool>,
+    pub(crate) native_references: crate::forward::native::references::Index,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
 }
 
 impl Engine {
     pub(crate) fn new(app: Arc<App>, stopped: tokio::sync::watch::Receiver<bool>) -> Engine {
-        Engine { app, stopped, no_compact: Mutex::default() }
+        Engine { app, stopped, native_references: Default::default(), no_compact: Mutex::default() }
     }
 }
 

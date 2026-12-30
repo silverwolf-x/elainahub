@@ -25,6 +25,11 @@
 - 转换只管生成回复的请求。数 Token、图片生成、语音、向量等接口不转换。
 - 客户端要整段回复、上游只给流时，网关收齐后拼成一份。
 - OpenAI Realtime 的 WebSocket 入口是 GET /v1/realtime，简写 /realtime，仅使用支持原生 Chat 地址的 API 密钥账号。
+- Gemini Interactions 支持创建、查询、取消和删除，接受 /v1beta/interactions、/v1/interactions 和简写 /interactions。
+- OpenAI 兼容视频支持 POST /v1/videos、GET 和 DELETE /v1/videos/{id}、GET /v1/videos/{id}/content。可省略 /v1，/videos/generations 和 /video/generations 归一为 /videos。
+- [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket) 使用标准升级和 API 密钥。[AxonHub](https://github.com/looplj/axonhub/blob/a3a36e4/internal/server/routes.go) 和 [new-api](https://github.com/QuantumNous/new-api/blob/06d1b71/router/relay-router.go) 都给实时接口独立入口。
+- [Gemini Interactions](https://ai.google.dev/api/interactions) 的资源与事件按官方字段处理，对照 [AxonHub](https://github.com/looplj/axonhub/blob/a3a36e4/internal/server/routes.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。
+- 视频沿用 [OpenAI 视频接口](https://developers.openai.com/api/docs/guides/video-generation) 的资源路径。任务生命周期对照 [new-api](https://github.com/QuantumNous/new-api/blob/06d1b71/router/video-router.go) 和 [sub2api](https://github.com/Wei-Shaw/sub2api/blob/920c286/backend/internal/server/routes/gateway.go)。OpenAI 自有 Videos API 于 2026-09-24 停服，当前用途是接兼容上游。[OpenAI 停服记录](https://developers.openai.com/api/docs/deprecations#2026-03-24-sora-2-video-generation-models-and-videos-api)
 
 ## 2. 请求怎么转
 
@@ -95,6 +100,8 @@
 | 上游走 WebSocket | 请求超过 1 MiB 分片发，期间照常回心跳；空闲连接 50 分钟才关 | 已实测（假上游） | #147，src/forward/ws.rs |
 | WebSocket 只发新增内容 | Codex 同一条上游连接、参数相同且新 input 前缀匹配上一轮输入和输出时，只发 previous_response_id 和新增 input。否则发全量 | 已实测（假上游） | #150 历史记录，匹配条件本轮只读 src/forward/ws.rs |
 | Realtime 双向连接 | 校验上游握手后升级下游，双向原样传事件及关闭帧。每方向一个固定缓冲，连接断开或满 60 分钟归还账号名额。一次建连对应一个上游账号 | 只读过代码 | OpenAI Realtime WebSocket 指南，src/forward/native.rs |
+| Gemini Interactions 续接 | 在发送引用 ID 前绑定客户端密钥、原生渠道、账号和凭据版本。SSE 从 interaction.created 登记，等待完成事件，断流按失败收尾。引用保留在内存 24 小时，至多 16384 条，创建前预留 | 只读过代码 | Gemini Interactions API，src/forward/native/jobs.rs、src/forward/native/references.rs |
+| 视频任务 | 创建成功先绑定操作账号和客户端密钥，再交付任务 ID。查询、下载和删除都按绑定选同一账号。multipart 暂存后按原始字节向上游分块发送，每份至多 64 MiB、同时至多 8 份，文件关闭即回收。模型缺省 sora-2，表单填写上游模型原名 | 只读过代码 | OpenAI 视频接口历史文档，src/forward/native/jobs.rs、src/forward/native/media.rs |
 | HTTP 连接复用 | 按物理连接标记是否用过。HTTP/1 已收到结束事件后，最多同时续读 64 条，在原 2 秒期限内读到 64 KiB 就停，最后一帧可能超出 | 部分实测 | #157，src/forward/upstream.rs reused、relay.rs drain。假上游延迟 250 ms 收尾仍复用，80 KB 尾部换连接，持续注释约 2 秒关闭。未强制复现端口回收 |
 
 ## 5. 出错
