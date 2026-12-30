@@ -727,7 +727,7 @@ impl Flow {
         }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
         self.collect = streams && !self.streaming();
-        let edited = if self.generates && plugins.body_enabled() {
+        let edited = if self.generates && self.snapshot.plugins.body_enabled() {
             match apart(self.upload.size() as usize, || self.edit_body(&channel, target, &model_sent)) {
                 Ok(edited) => edited,
                 Err((status, message)) => {
