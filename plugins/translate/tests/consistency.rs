@@ -385,6 +385,19 @@ fn reasoning_names(kit: &Kit) -> Check {
         let content = blocks(&turn.play(&[chunk(&delta), chunk(&json!({"content": "答"})), chat_end("stop")])?);
         same!((content.len(), &content[0]["thinking"], &content[1]["text"]), (2, &json!("想"), &json!("答")));
     }
+    let off = json!({"input": "hi", "reasoning": {"effort": "none"}}).to_string();
+    for upstream in [CHAT, MESSAGES] {
+        let turn = kit.open((RESPONSES, upstream), "MiniMax-M3", false, &off)?;
+        same!(turn.sent["thinking"], json!({"type": "disabled"}));
+        for model in ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"] {
+            let turn = kit.open((RESPONSES, upstream), model, false, &off)?;
+            holds!(
+                turn.sent.get("thinking").is_none() && turn.sent.get("reasoning_effort").is_none()
+                    && turn.sent.pointer("/output_config/effort").is_none(),
+                "强制思考的型号不能发送关闭字段"
+            );
+        }
+    }
     Ok(())
 }
 

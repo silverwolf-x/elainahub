@@ -43,6 +43,7 @@
 | 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs（正常顺序的两轮经 DeepSeek，251a238 通过；重排和补缺没测） |
 | 思考强度 | 优先用价表，其次用渠道档位，取最近的非关闭档。官方 Anthropic 的 Chat 请求转 Messages，中转站保留 Chat | 部分实测 | #159，lib.rs fit_effort、discover.rs prefixes。假上游验证 Haiku 4.5 改走 Messages；[官方 Chat 忽略 reasoning_effort](https://platform.claude.com/docs/en/api/openai-sdk) |
 | 关掉思考 | 完整档位表和明确的 false 优先。缺少标注时 DeepSeek Responses 写 none，其他未知型号不猜。无法关闭时降档或省略并记损失 | 部分实测 | #159，litellm.rs about、lib.rs fit_effort。假上游验证 Gemini 预算 0 转 [DeepSeek Responses](https://api-docs.deepseek.com/api/create-response/) 为 none |
+| MiniMax 关闭思考 | 转到 MiniMax-M3 的 Chat 或 Messages 时用 `thinking.type: disabled`，价表声明强制思考时记有损。M4、M4-Highspeed 和 M3.1-Flash 要求思考，省略关闭字段并记有损。 | 源码核对 | [MiniMax Chat](https://platform.minimax.io/docs/api-reference/text-openai-api#thinking-control)、[MiniMax Messages](https://platform.minimax.io/docs/api-reference/text-anthropic-api#thinking-control) |
 | 输出上限 | Claude 手动思考不提高客户端上限。预算触顶时尽量给回答留 4096，思考至少 1024，上限 ≤1024 时关闭思考。压低或取消预算均记损失 | 部分实测 | #159，messages.rs write。Haiku 4.5 假上游验证未指定上限和 2000、1025、1024 三个边界值。[Claude 预算约束](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) |
 | 预算与档位 | 0 关闭，正预算依次按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | 已实测（假上游） | #154，559b7eb 只测 5000、5001、15000、15001、30000、30001 到 Responses 的映射。其余只读代码。ir.rs Reasoning，AxonHub anthropic/thinking.go |
 | 不要显示思考 | 传给 Gemini、Claude 上游，回给这两种客户端时滤掉思考文字 | 已实测（假上游） | #144，flow.rs Flow::thinking（假上游只核对了发给 Gemini 的内容） |
@@ -231,7 +232,6 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content。MiMo 关思
 - Chat 客户端只能收 annotations，不向 Chat 上游推测搜索专用型号。Gemini 不混用函数和搜索。没有价表能力、仅缓存搜索或未知渠道混用可选搜索时，按原厂工具策略处理。打开网页、页内查找不转成搜索。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，无法写上限的渠道可能多次搜索。
 - Claude 搜索单独收费，[官方价格](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)为每千次 10 美元，另计 Token。跨协议转 Claude 默认关闭。费用插件只收到 Token，未计搜索次数。跨协议遇到 pause_turn 保留正文并按未完成收尾，记录停止原因损失，不自动续跑。未验证真实厂商、计费或客户端对无密文引用的处理。
 - Claude 客户端收图（另有人在做）。
-- MiniMax 关思考：没找到官方写法。
 - 切换中转站后旧思考签名让官方 Claude 回 400：现在靠去掉思考重试和固定标记，没专门实测。
 - 大请求在没有分片的路径上的发送、客户端侧长时间空闲的关闭时间。
 

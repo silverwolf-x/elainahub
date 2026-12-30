@@ -621,9 +621,13 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             || kimi
             || name.contains("glm-5.3")
             || name.contains("glm-5.4");
-        // MiniMax 只回传历史推理；关思考没查到它的官方写法，不写。
-        let unknown = name.contains("minimax");
-        if carries && !forced && !unknown && effort == Some(Effort::None) {
+        if let Some(can_disable) = models::minimax_can_disable(name) && effort == Some(Effort::None) {
+            if can_disable && !forced {
+                o.object("thinking", |o| o.str("type", "disabled"));
+            } else {
+                context.lose(Field::Reasoning);
+            }
+        } else if carries && !forced && !name.contains("minimax") && effort == Some(Effort::None) {
             // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {

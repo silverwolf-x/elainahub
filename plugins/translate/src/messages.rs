@@ -438,6 +438,7 @@ const FAST_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-m
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let version = models::claude(context.model);
+    let minimax = models::minimax_can_disable(context.model_lower);
     let adaptive = context.adaptive();
     let modern = version.is_some_and(|v| v >= (4, 7));
     // 客户端没给上限：渠道写了的优先，再是价表里这个模型的，最后是插件设置。
@@ -564,6 +565,13 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     o.str("type", "enabled");
                     o.put("budget_tokens", budget);
                 });
+            }
+            None if off && minimax.is_some() => {
+                if minimax == Some(true) && context.about.thinks != about::ALWAYS_THINKING {
+                    o.object("thinking", |o| o.str("type", "disabled"));
+                } else {
+                    context.lose(Field::Reasoning);
+                }
             }
             // 5 代起多数型号关不掉推理，只能用最低一档。
             None if off && context.about.wire & about::BETWEEN_TOOLS != 0 => {
