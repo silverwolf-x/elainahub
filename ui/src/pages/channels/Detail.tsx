@@ -3,8 +3,10 @@ import { computed, List, signal, View, windowSize } from "nsh";
 import { type Channel, firstOf, paceOf, rateOf } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { FAILURES, toRequests } from "../../shell/routes";
+import { HOUR, midnight } from "../../span";
 import * as T from "../../text";
 import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone, widthOf } from "../../ui";
+import { CostBreakdown } from "../requests/Cost";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
 import { channelFaces, Fleet, gaugeOf, Level, PrintLine, printOf, pursesOf, sharingSite, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
@@ -32,7 +34,8 @@ function numbers(channel: Channel): StatItem[] {
   return [
     { key: "count", ...see(t("common.see_today")), label: t("channels.requests_today"), icon: "requests", value: T.count(now?.requests ?? 0), note: now?.requests ? <If when={now.errors}><Jump label={t("board.see_failed")} query={{ ...mine, ...FAILURES }}><Mini icon="bad" tone="red" text={T.count(now.errors)} tip={t("board.see_failed")} /></Jump></If> : undefined },
     { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
-      note: now?.requests ? <If when={now.unpriced}><Jump label={t("common.see_unpriced")} query={{ ...mine, unpriced: "1" }}><Mini icon="warn" tone="yellow" text={T.count(now.unpriced)} tip={t("common.see_unpriced")} /></Jump></If> : undefined },
+      note: now ? <CostBreakdown counts={now.cost_counts} listed={now.cost_listed} onPick={(state) =>
+        toRequests({ ...mine, since: String(Math.floor(midnight() / HOUR) * HOUR), cost_state: state })} /> : undefined },
     { key: "rate", ...see(t("common.see_today")), label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },
     { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.ttft"), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: now?.requests ? <If when={pace != null}><Mini icon="speed" tone={T.level.speed(pace!)} text={T.speed(pace!)} tip={t("channels.speed")} /></If> : undefined },
     { key: "ok", label: t("channels.usable_accounts"), icon: "account", value: String(good), unit: `/${channel.accounts.length}`, tone: good ? undefined : "red", note: channel.accounts.length ? <View class="flex-1"><Fleet accounts={channel.accounts} /></View> : undefined },

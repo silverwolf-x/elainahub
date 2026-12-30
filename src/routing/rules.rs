@@ -4,6 +4,7 @@
 use std::sync::LazyLock;
 
 use elaina_plugin::operation;
+use elaina_plugin::uncertain::{COMMITTED, FIRST_EVENT, PREAMBLE, TIMEOUT, UNDECODABLE};
 use hyper::HeaderMap;
 use regex_lite::Regex;
 use serde_json::Value;
@@ -86,7 +87,7 @@ const fn cool(base_s: i64, max_s: i64, after: u8) -> Option<Cool> {
 }
 
 macro_rules! rules {
-    ($($id:literal $scope:ident $next:ident $cool:expr, $when:expr;)*) => {
+    ($($id:tt $scope:ident $next:ident $cool:expr, $when:expr;)*) => {
         &[$(Rule { id: $id, scope: Scope::$scope, next: Next::$next, cool: $cool, when: $when }),*]
     };
 }
@@ -98,13 +99,13 @@ pub static RULES: &[Rule] = rules! {
         f.seen.kind == AccountKind::ClientLogin && (f.seen.status == 403 || f.bad_key())
     };
     14 None         Candidate   None, |f| f.lost(Lost::Convert);
-    15 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
+    COMMITTED Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
     10 Endpoint     Endpoint    cool(10, 300, 3), |f| f.lost(Lost::Connect);
     11 None         SameOnce    None, |f| f.lost(Lost::Reused);
-    12 Route        UnknownOnce cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
-    13 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Preamble);
-    16 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Timeout);
-    60 None         Stop        None, |f| f.lost(Lost::Undecodable);
+    FIRST_EVENT Route        UnknownOnce cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
+    PREAMBLE Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Preamble);
+    TIMEOUT Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Timeout);
+    UNDECODABLE None         Stop        None, |f| f.lost(Lost::Undecodable);
     61 None         Candidate   None, |f| f.lost(Lost::Empty);
     20 Account      Candidate   None, |f| f.window().is_some();
     21 Account      Candidate   cool(1800, 21600, 1), |f| f.broke();

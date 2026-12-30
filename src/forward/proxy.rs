@@ -1158,10 +1158,7 @@ impl Flow {
         let (mut headers, live) = loop {
             let reused = idle.is_some();
             let (headers, conn) = match idle.take() {
-                Some(conn) => {
-                    self.log.this().head_send = HeaderSend::ReusedWebsocket;
-                    (HeaderMap::new(), conn)
-                }
+                Some(conn) => (HeaderMap::new(), conn),
                 None => {
                     let mut hand = Request::new(SendBody::from(Bytes::new()));
                     *hand.uri_mut() = parts.uri.clone();
@@ -1169,15 +1166,10 @@ impl Flow {
                     for name in [CONTENT_LENGTH, CONTENT_TYPE, CONTENT_ENCODING, ACCEPT] {
                         hand.headers_mut().remove(name);
                     }
-                    let this = self.log.this();
-                    this.head_send = HeaderSend::Unknown;
-                    let opened = ws::open(client, hand, &mut this.ws_head).await;
-                    if this.ws_head.is_some() {
-                        this.head_send = HeaderSend::Websocket;
-                    }
-                    match opened {
+                    match ws::open(client, hand, &mut self.log.this().ws_head).await {
                         Ok((headers, io)) => (headers, pool.opened(io)),
                         Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status()) => {
+                            self.log.this().head_send = HeaderSend::Websocket;
                             return Ok(Sent::Answered(*response));
                         }
                         Err(unopened) => {
@@ -1196,12 +1188,19 @@ impl Flow {
             let delta = message.delta;
             let mut live = ws::Live::new(pool.clone(), key, conn, message).map_err(failed)?;
             let end = deadline(self.sent_at, self.log.first_timeout());
+            // 握手只建立连接。发送 response.create 时，这一轮才可能产生费用。
+            self.log.this().head_send = if reused { HeaderSend::ReusedWebsocket } else { HeaderSend::Websocket };
             match before(end, live.send(reused)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
                 Ok(true) => {}
                 // 旧连接已经坏了，什么都没写，换新连接发一次。
-                Ok(false) if required.is_some() => return Ok(Sent::NoContinuation),
-                Ok(false) if reused => continue,
                 Ok(false) => {
+                    self.log.this().head_send = HeaderSend::NotSent;
+                    if required.is_some() {
+                        return Ok(Sent::NoContinuation);
+                    }
+                    if reused {
+                        continue;
+                    }
                     self.leave_socket(&pool, account, url, ws::FALLBACK_CLOSED, "no bytes written".into());
                     return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
                 }
@@ -1232,8 +1231,13 @@ impl Flow {
                     return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
                 }
                 // 这条连接不再用，下一轮开新的，自然是全量。
-                Ok(Ok(None)) if required.is_some() && live.lost() => return Ok(Sent::NoContinuation),
-                Ok(Ok(None)) if delta && live.lost() => resend = true,
+                Ok(Ok(None)) if (required.is_some() || delta) && live.lost() => {
+                    if required.is_some() {
+                        return Ok(Sent::NoContinuation);
+                    }
+                    self.log.this().head_send = HeaderSend::NotSent;
+                    resend = true;
+                }
                 Ok(Ok(None)) => break (headers, live),
             }
         };

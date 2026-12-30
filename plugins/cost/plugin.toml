@@ -7,7 +7,7 @@ plugin_requests = true
 default = true
 name = { zh = "模型和价格", en = "Models and prices" }
 about = { zh = "按官方美元定价计算每个请求的费用。", en = "Calculates the cost of each request at official USD list prices." }
-off = { zh = "不再显示费用", en = "Costs are no longer shown" }
+off = { zh = "停止计算新请求的费用", en = "Stops calculating costs for new requests" }
 
 [text]
 settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }

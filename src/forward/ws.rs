@@ -532,6 +532,9 @@ impl Decoder {
         if self.have < 2 {
             return Ok(());
         }
+        if (self.header[1] & 0x80 != 0) != self.masked {
+            return Err(io::Error::other("websocket: bad frame mask"));
+        }
         let short = self.header[1] & 0x7f;
         let need = match short {
             126 => 4,
@@ -542,7 +545,7 @@ impl Decoder {
             return Ok(());
         }
         let compressed = self.header[0] & 0x40 != 0;
-        if self.header[0] & 0x30 != 0 || (self.header[1] & 0x80 != 0) != self.masked
+        if self.header[0] & 0x30 != 0
             || compressed && (self.inflate.is_none() || self.header[0] & 0x0f != TEXT)
         {
             return Err(io::Error::other("websocket: bad frame header"));

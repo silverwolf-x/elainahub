@@ -296,6 +296,7 @@ fetch = "Fetching %{url} failed: %{why}"
 nothing = "The plugin returned nothing to save"
 
 [bill]
+reprice_missing = "The usage details needed to recalculate this request are unavailable"
 late_own = "Backfilled with your custom prices of %{date}"
 late = "Backfilled with the price list of %{date}"
 off_peak = "Off-peak price"
@@ -817,6 +818,7 @@ regex = "Bad regular expression: %{detail}"
 model_regex = "Model name %{name}: %{why}"
 
 [error.db]
+cost_bucket = "The expense totals for hour %{hour} are missing or inconsistent"
 header_trace = "Could not read or write the request header trace"
 sqlite = "SQLite %{code}: %{why}"
 rollback = "%{why}; rollback failed too: %{then}"
@@ -864,9 +866,13 @@ score = "Each score in top must be a finite number"
 
 [site]
 importing = "A site is being imported or synced; wait for it to finish"
-unknown_kind = "Cannot tell whether this is new-api or sub2api: %{why}"
+unknown_kind = "Cannot identify the site. new-api: %{new_api}. sub2api: %{sub2api}."
 request_failed = "Request to %{path} failed: %{detail}"
+read_failed = "Unable to read the response from %{path} (HTTP %{status}): %{detail}"
+http_status = "%{path} returned HTTP %{status}"
 bad_answer = "Unable to parse the response from %{path} (HTTP %{status})"
+business_error = "The site reported an error for %{path} (HTTP %{status})"
+unit_missing = "%{path} returned an invalid or missing quota_per_unit (HTTP %{status})"
 refused = "The site refused %{path} (HTTP %{status}): %{detail}"
 captcha = "This site asks for a CAPTCHA at sign-in; use an access token instead"
 two_factor = "This account has two-factor authentication; use an access token instead"
