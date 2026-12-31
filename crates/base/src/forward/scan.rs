@@ -776,7 +776,7 @@ pub(super) fn json_string_eq(raw: &[u8], text: &str) -> bool {
 }
 
 /// 在已验证的 JSON 对象里改写或删除指定成员。出现重复键时删除所有匹配项。
-pub(super) fn rewrite_member(
+pub fn rewrite_member(
     raw: &[u8], key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>, ()> {
     let open = skip_ws(raw, 0);

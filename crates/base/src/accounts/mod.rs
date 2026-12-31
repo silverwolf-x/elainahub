@@ -375,9 +375,8 @@ pub struct Account {
     /// 官方 Anthropic 渠道上的 API 密钥：它查的是限额，不是余额。
     official: AtomicBool,
     /// 低 32 位为在途数，高位标记排队和已转交的名额。
-    inflight: AtomicU64,
+    lanes: [queue::Lane; 2],
     limits: AtomicU64,
-    head: AtomicU64,
     /// 分钟号和这一分钟的请求数，各占 32 位。
     minute: AtomicU64,
     /// 最满窗口的千分比（低 16 位）和重置时间（Unix 秒，其余位）。
@@ -429,8 +428,7 @@ impl Account {
             channel: channel.id,
             kind: config.kind,
             official: AtomicBool::new(official_key(channel, config)),
-            inflight: AtomicU64::new(0),
-            head: AtomicU64::new(0),
+            lanes: Default::default(),
             limits: AtomicU64::new(queue::limits(config)),
             minute: AtomicU64::new(0),
             used: AtomicU64::new(u64::from(u16::MAX)),
@@ -547,7 +545,7 @@ impl Account {
     }
 
     pub fn inflight(&self) -> u32 {
-        self.inflight.load(Relaxed) as u32
+        (self.lanes[0].count.load(Relaxed) as u32).saturating_add(self.lanes[1].count.load(Relaxed) as u32)
     }
 
 
@@ -643,7 +641,7 @@ impl Account {
             }
         }
         let retry_ms = self.retry_ms.load(Relaxed);
-        let full = self.full(0, now_ms).is_some();
+        let full = self.full(0, now_ms, 0).is_some();
         let expires_ms = self.expires_ms.load(Relaxed);
         let expired = expires_ms != 0 && expires_ms <= now_ms;
         let live = read(&self.live);
@@ -758,7 +756,7 @@ fn rpm_window(packed: u64) -> (u64, i64) {
 }
 
 /// 占着一个并发位的守卫。请求取消时也会归还。
-pub struct InFlight(Arc<Account>);
+pub struct InFlight(Arc<Account>, bool);
 
 
 type Gates = HashMap<u32, Vec<Arc<Gate>>>;
