@@ -1,5 +1,5 @@
 import { desktopFolded, rail } from "../ui/Page";
-import { cleanup, keymap, LayoutAnimation, reduceMotion, type ViewRef, colorScheme, computed, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { cleanup, keymap, LayoutAnimation, reduceMotion, colorScheme, computed, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
 import { Button as Base, Sheet, NavPage, NavStack } from "nsh/base";
 import { t } from "nsh/i18n";
 import { adminToken, Failure, followHello, locked, redeem, restore, signIn, why } from "../api";
@@ -146,12 +146,9 @@ function Screens() {
 
 export function Shell() {
   const floating = signal(false);
-  let trigger: ViewRef | undefined;
-  const focusTrigger = () => setTimeout(() => { if (!narrow()) trigger?.focus(); });
-  const close = () => { if (floating()) { floating.set(false); focusTrigger(); } };
   const toggle = () => {
     if (tablet()) {
-      if (floating()) close(); else floating.set(true);
+      floating.update((on) => !on);
       return;
     }
     if (!reduceMotion()) LayoutAnimation.configureNext({ duration: 180, update: { type: "easeOut" } });
@@ -159,7 +156,7 @@ export function Shell() {
     Storage.setItem("desktop-nav-folded", desktopFolded() ? "1" : "0").catch(fail);
   };
   effect(() => {
-    if (!tablet()) close();
+    if (!tablet()) floating.set(false);
     if (!narrow() && adminToken() && !locked()) return keymap.bind("mod+b", () => { if (!covered()) toggle(); }, { when: "notEditing" });
   });
   const sidebar = (overlay: boolean) => {
@@ -171,10 +168,10 @@ export function Shell() {
           <View tooltip={tip(compact() ? "elainahub" : undefined)} class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
           <If when={!compact()}><Text class="text-sm font-semibold text-foreground">elainahub</Text></If>
         </View>
-        <Links overlay={overlay} close={overlay ? close : undefined} />
+        <Links overlay={overlay} close={overlay ? () => floating.set(false) : undefined} />
         <View class="flex-1" />
         <View class={`items-center ${tablet() ? "gap-3" : "gap-1"} border-t border-border pt-2 ${compact() ? "" : "flex-row"}`}>
-          <IconButton size="md" hitSlop={tablet() ? 6 : 0} onRef={ref => { if (!overlay) trigger = ref; }} icon={compact() ? "next" : "back"} expanded={!compact() || floating()} label={label()} tip={label() + " · " + keymap.label("mod+b")} onPress={toggle} />
+          <IconButton size="md" hitSlop={tablet() ? 6 : 0} icon={compact() ? "next" : "back"} expanded={!compact() || floating()} label={label()} tip={label() + " · " + keymap.label("mod+b")} onPress={toggle} />
           <If when={!compact()}><View class="flex-1" /></If>
           <Theme />
         </View>
@@ -191,7 +188,7 @@ export function Shell() {
         <View class={narrow() ? "flex-1" : "flex-1 flex-row"}>
           <If when={!narrow()}>
             {sidebar(false)}
-            <Sheet open={floating()} onOpenChange={({ open }) => { if (!open) close(); }} side="left" accessibilityLabel={t("shell.nav")} backdropClass="bg-scrim" popupClass="h-full w-48 bg-background shadow-2xl">
+            <Sheet open={floating()} onOpenChange={({ open }) => floating.set(open)} side="left" accessibilityLabel={t("shell.nav")} backdropClass="bg-scrim" popupClass="h-full w-48 bg-background shadow-2xl">
               {sidebar(true)}
             </Sheet>
           </If>

@@ -1,11 +1,11 @@
-import { widthOf } from "../ui/tokens";
 import { t } from "nsh/i18n";
 import { batch, cleanup, computed, effect, type JSX, locale, signal, untracked, View, windowSize } from "nsh";
 import { firstOf, getState, getValues, inputOf, listen, online, paceOf, rateOf } from "../api";
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
-import { Button, ColumnPicker, complain, DataTable, Empty, FilterTag, IconButton, Label, Mini, Offset, type Option, Pager, Popup, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, Shown, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
+import { Button, ColumnPicker, complain, DataTable, Empty, FilterTag, Icon, IconButton, Label, Mini, Offset, type Option, Pager, Popup, PressArea, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, Shown, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
+import { RING } from "../ui/tokens";
 import { Cached, card, columns, layout, RESULT, short } from "./requests/cells";
 import { CostBreakdown, COST_FILTERS, costName } from "./requests/Cost";
 import { Detail } from "./requests/Detail";
@@ -89,7 +89,7 @@ function Tally() {
   return (
     <View role="group" accessibilityLabel={t("requests.filtered_sum")} class="flex-row flex-wrap items-center gap-x-3">
       <If when={narrow()} else={<Label size="xs" strong text={t("requests.filtered_sum")} />}>
-        <IconButton hitSlop={9} icon={expanded() ? "up" : "down"} expanded={expanded()} label={t(expanded() ? "requests.collapse_sum" : "requests.expand_sum")} onPress={() => expanded.update(value => !value)} />
+        <PressArea hitSlop={9} accessibilityLabel={t(expanded() ? "requests.collapse_sum" : "requests.expand_sum")} expanded={expanded()} onPress={() => expanded.update((on) => !on)} class={`h-6.5 flex-row items-center gap-1 ${RING}`}><Label size="xs" strong text={t("requests.sum")} /><Icon name={expanded() ? "up" : "down"} size="xs" tone="muted" /></PressArea>
       </If>
       <If when={totalsProblem()}>{(error) => <StateMark icon="warn" tone="yellow" text={t(totals() ? "requests.totals_stale" : "requests.totals_failed")} tip={error()} />}</If>
       <Figure name={t("nav.requests")} value={totals() && T.count(totals()!.count)}>
@@ -141,23 +141,11 @@ const Chosen = (props: { kinds: readonly Kind[] }) => (
 const Clear = () => <If when={active().length || query().q}><Button size="sm" variant="ghost" text={t("common.clear_filters")} onPress={clear} /></If>;
 const Own = () => <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />;
 function Filters() {
-  const room = signal(0);
-  // 不含右边的开关和列设置。选择器：边框和内距 22，间隔 7，箭头 12 或清除 18。
-  const compact = computed(() => {
-    let needed = 224;
-    for (const kind of shown()) {
-      const field = kind === "result" && query().status ? "status" : kind;
-      const selected = !!query()[field];
-      const text = selected ? nameOf(field) : kind === "result" ? t("common.status") : NAMES[kind];
-      needed += 8 + 29 + (selected ? 18 : 12) + Math.min(160, widthOf(text, 14));
-    }
-    if (active().length || query().q) needed += 30 + widthOf(t("common.clear_filters"), 12);
-    return room() < needed;
-  });
+  const compact = () => windowSize().width < 900;
   return (
     <View class="flex-row items-start gap-2">
-      <View onLayout={({ bounds }) => room.set(bounds.size.width)} class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
-        <SearchField class={narrow() ? "w-full" : compact() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
+      <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
+        <SearchField class={narrow() ? "w-full" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
         <If when={compact()} else={<Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} />}</Each>}>
           <Popup label={t("requests.filters")} text={t("requests.filters")} n={active().length}>
             <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
@@ -206,8 +194,8 @@ export function Requests() {
     untracked(() => batch(() => { restoring.set(true); void reload(); }));
   });
   effect(() => { if (!front()) return; filtered(); untracked(() => void sum()); });
-  // 列宽上限换档（窗口或侧栏变了）、换语言会重建表格，建好后滚回原处。
-  effect(() => { locale(); columns.forEach((one) => one.maxWidth); untracked(() => restoring.set(true)); });
+  // 换语言会重建表格，建好后滚回原处。
+  effect(() => { locale(); untracked(() => restoring.set(true)); });
   let lastTop = untracked(topRevision);
   effect(() => {
     const next = topRevision();

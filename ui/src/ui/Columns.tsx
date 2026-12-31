@@ -41,7 +41,7 @@ export function createLayout(name: string) {
     },
     move: (next: string[]) => { order.set(next); save(); },
     resize: (column: string, width: number) => { widths = { ...widths, [column]: Math.round(width) }; save(); },
-    show: (column: string, on: boolean) => { shown.update(({ [column]: _, ...rest }) => ({ ...rest, [column]: on })); save(); },
+    show: (column: string, on: boolean) => { shown.update((old) => ({ ...old, [column]: on })); save(); },
     reset: () => { apply({ order: [], shown: {}, widths: {} }); save(); },
   };
 }

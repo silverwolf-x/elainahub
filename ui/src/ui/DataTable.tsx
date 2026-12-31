@@ -26,12 +26,10 @@ export interface TableColumn<T> {
   fit?: (row: T) => string[];
   /** 定宽时给图标、药丸留的地方。 */
   fitPadding?: number;
-  /** 定宽和拖动最宽到多少，超出的写省略号。 */
-  maxWidth?: number;
   /** 多出来的宽度分几份，默认一份。名称列多分。 */
   share?: number;
   /** 表头与两行内容使用同一对齐方式。 */
-  align?: "start" | "center" | "end";
+  align?: "start" | "end";
   /** 能按这列排序。true 是由外面排；给函数就在这里排，没有值的排最后。 */
   sort?: true | ((row: T) => string | number | null | undefined);
   /** 第一次点从小到大还是从大到小。不给就是：数字和由外面排的从大到小，名字从小到大。 */
@@ -99,13 +97,15 @@ export function DataTable<T extends { id: string | number }>(props: {
 }) {
   let table: DataTableRef | undefined;
   let list: ListRef | undefined;
+  const cards = () => props.cards ?? windowSize().width < 760;
+  const center = () => props.align === "center";
   effect(() => {
     const jump = props.jump;
     if (!jump) return;
     const later = setTimeout(() => {
       const y = jump.to();
-      table?.scrollToOffset({ x: 0, y }, false);
-      list?.scrollTo({ y, animated: false });
+      if (!cards()) table?.scrollToOffset({ x: 0, y }, false);
+      else if (count()) list?.scrollTo({ y, animated: false });
       jump.done();
     });
     cleanup(() => clearTimeout(later));
@@ -126,12 +126,11 @@ export function DataTable<T extends { id: string | number }>(props: {
   const data = computed(() => Array.from({ length: count() }, (_, i) => texts()[i] ?? ROW));
   /** 页面每次刷新都可能给一个新数组。里面还是那几列就当没变，不然格子全部重建，开着的菜单会关，焦点会丢。O(列数)。 */
   const ordered = computed(() => props.layout?.arrange(props.columns) ?? props.columns, { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
-  const centered = (c: TableColumn<T>) => (props.align ?? c.align) === "center";
   const isShown = (one: TableColumn<T>) => props.layout?.isShown(one) ?? !one.hidden;
-  /** 两头的格子多空一点，和卡片标题对齐。 */
+  /** 两头的格子多空一点，和卡片标题对齐。居中的表各列一样，换先后不改宽度。 */
   const pads = computed(() => {
     const shown = ordered().filter(isShown);
-    return new Map(shown.map((one, i) => [one.key, centered(one) ? (i === 0 || i === shown.length - 1 ? "px-4" : "px-1.5") : `${i ? "pl-1.5" : "pl-4"} ${i === shown.length - 1 ? "pr-4" : "pr-1.5"}`]));
+    return new Map(shown.map((one, i) => [one.key, center() ? "px-1.5" : `${i ? "pl-1.5" : "pl-4"} ${i === shown.length - 1 ? "pr-4" : "pr-1.5"}`]));
   });
   /** 多出来的宽度按 share 分。后面紧跟右对齐列的左对齐列不分：那一列分到的已经是它俩之间的空白。 */
   const shares = computed(() => {
@@ -149,11 +148,11 @@ export function DataTable<T extends { id: string | number }>(props: {
     const arrow = () => <Icon name={way() === "ascending" ? "up" : "down"} size="xs" tone="brand" label={t(way() === "ascending" ? "ui.ascending" : "ui.descending")} />;
     return (
       <>
-        <If when={way() && centered(one())}><View class="w-3 shrink-0" /></If>
-        <If when={way() && !centered(one()) && isEnd(one())}>{arrow()}</If>
+        <If when={way() && center()}><View class="w-3 shrink-0" /></If>
+        <If when={way() && !center() && isEnd(one())}>{arrow()}</If>
         <If when={way() ? undefined : one().icon}>{(name) => <Icon name={name()} size="sm" tone={one().tint ?? "muted"} />}</If>
         <Text class={`truncate min-w-0 text-xs ${way() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{one().title}</Text>
-        <If when={way() && (centered(one()) || !isEnd(one()))}>{arrow()}</If>
+        <If when={way() && (center() || !isEnd(one()))}>{arrow()}</If>
       </>
     );
   };
@@ -163,7 +162,7 @@ export function DataTable<T extends { id: string | number }>(props: {
     return (
       <If when={one()}>
         {(one) => (
-          <View tooltip={tip(one().note)} class={`group size-full flex-row items-center gap-1 ${pad()} ${centered(one()) ? "justify-center" : isEnd(one()) ? "justify-end" : ""} ${one().sort ? "cursor-pointer hover:bg-accent active:bg-muted" : ""}`}><If when={one().head} else={title(one)}>{(head) => head()()}</If></View>
+          <View tooltip={tip(one().note)} class={`group size-full flex-row items-center gap-1 ${pad()} ${center() ? "justify-center" : isEnd(one()) ? "justify-end" : ""} ${one().sort ? "cursor-pointer hover:bg-accent active:bg-muted" : ""}`}><If when={one().head} else={title(one)}>{(head) => head()()}</If></View>
         )}
       </If>
     );
@@ -172,11 +171,10 @@ export function DataTable<T extends { id: string | number }>(props: {
   const opener = computed(() => (props.onRow ? ordered().find((one) => isShown(one) && !one.head)?.key : undefined));
   const columns = computed(() => ordered().map((one) => {
     const pad = pads().get(one.key) ?? "px-1.5";
-    const center = centered(one);
     const end = isEnd(one);
     const wide = untracked(() => props.layout?.width(one.key));
     return {
-      key: one.key, title: one.title, width: wide ?? one.width, minWidth: props.layout ? 48 : one.width, maxWidth: one.maxWidth, autoFit: props.fitPage != null && wide === undefined, fitPadding: (pad === "px-4" ? 32 : 12) + (one.fitPadding ?? 0), grow: wide === undefined ? (props.fitPage != null ? 1 : shares().get(one.key)) : undefined, hidden: !isShown(one), align: center ? "center" as const : end ? "end" as const : "start" as const,
+      key: one.key, title: one.title, width: wide ?? one.width, minWidth: props.layout ? 48 : one.width, autoFit: props.fitPage != null && wide === undefined, fitPadding: 12 + (one.fitPadding ?? 0), grow: wide === undefined ? (props.fitPage != null ? 1 : shares().get(one.key)) : undefined, hidden: !isShown(one), align: center() ? "center" as const : end ? "end" as const : "start" as const,
       renderCell: (cell: { row: number }) => {
         // 行数变少的那一刻，旧格子还会读一次，留住上一行。行没换就不往下传，只重画真变了的格子。
         const row = computed<T>((last: T | undefined) => view()[cell.row] ?? last!);
@@ -184,15 +182,15 @@ export function DataTable<T extends { id: string | number }>(props: {
           if (one.pills) return <If when={one.pills(row()).length} else={<Text class="text-sm text-faint">–</Text>}><Pills list={one.pills(row())} /></If>;
           if (one.cell) return one.cell(row);
           if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} strong={one.amount.strong} tone={one.amount.tone?.(row())} value={one.amount.value(row())} />;
-          return <Text class={`truncate min-w-0 shrink text-sm text-card-foreground ${center ? "text-center" : ""}`}>{one.text?.(row()) ?? ""}</Text>;
+          return <Text class={`truncate min-w-0 shrink text-sm text-card-foreground ${center() ? "text-center" : ""}`}>{one.text?.(row()) ?? ""}</Text>;
         };
         const lines = (one: TableColumn<T>) => (!props.twoLines || one.whole ? first(one) : (
-          <View class={`w-full ${center ? "items-center" : isEnd(one) ? "items-end" : ""}`}>
-            <View class={center ? "w-full h-5 flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{first(one)}</View>
-            <View class={center ? "w-full flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{one.second?.(row)}</View>
+          <View class={`w-full ${center() ? "items-center" : isEnd(one) ? "items-end" : ""}`}>
+            <View class={center() ? "w-full h-5 flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{first(one)}</View>
+            <View class={center() ? "w-full flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{one.second?.(row)}</View>
           </View>
         ));
-        const box = `size-full justify-center ${pad} ${center ? "items-center" : end ? "items-end" : "items-start"}`;
+        const box = `size-full justify-center ${pad} ${center() ? "items-center" : end ? "items-end" : "items-start"}`;
         return (
           <View class="size-full">
             <If when={opener() === one.key} else={<If when={one.press} else={<View class={box}>{lines(one)}</View>}><Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => from(row(), () => one.press!(row()))}>{lines(one)}</Tap></If>}>
@@ -215,9 +213,11 @@ export function DataTable<T extends { id: string | number }>(props: {
     return <Base ref={(ref: ViewRef) => { door.view = ref; }} accessibilityLabel={one.label} onPress={() => from(one.row(), one.onPress)} class={`${one.class} ${RING}`}>{one.children}</Base>;
   };
   const card = (row: () => T) => <Door row={row} onPress={() => props.onRow?.(row())} class="border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted">{props.card(row)}</Door>;
+  /** 没有行时留着原来的表，列名不跳位。 */
+  const fitPage = computed<string | undefined>((last) => (last !== undefined && !filled() ? last : props.fitPage));
   return (
-    <If when={props.cards ?? windowSize().width < 760} else={
-      <Each of={[`${props.layout?.epoch() ?? 0} ${props.fitPage ?? ""} ${props.columns.map((one) => (props.fitPage == null ? one.width : one.maxWidth)).join()}`]} key={(made) => made}>
+    <If when={cards()} else={
+      <Each of={[`${props.layout?.epoch() ?? 0} ${fitPage() ?? props.columns.map((one) => one.width).join()}`]} key={(made) => made}>
         {() => (
           <BaseTable
             ref={(ref: DataTableRef) => (table = ref)} onScroll={({ offset }) => props.onOffset?.(offset.y)}

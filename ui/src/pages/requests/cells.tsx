@@ -3,7 +3,7 @@ import { View } from "nsh";
 import { inputOf, paceOf, rateOf, type Row, type Said, say } from "../../api";
 import type { TableColumn as Column } from "../../ui/DataTable";
 import * as T from "../../text";
-import { Amount, Brand, Client, createLayout, effortPill, Icon, type IconName, Label, Mini, modelBrand, pageWidth, Pill, type PillSpec, protocolPill, protocolTone, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
+import { Amount, Brand, Client, createLayout, effortPill, Icon, type IconName, Label, Mini, modelBrand, pageWidth, Pill, type PillSpec, protocolPill, protocolTone, Tap, textWidth, tip, type Tone, type Transport, transportPill } from "../../ui";
 import { guardSignals, type Kind, open, opened, query, toggle } from "./state";
 import { CostValue, costName, filterOf } from "./Cost";
 
@@ -168,6 +168,8 @@ function ModelNotes(props: { row: Row }) {
   </View>;
 }
 const channelOf = (row: Row) => row.channel || t("requests.no_channel");
+/** 定宽用的文字最长 210（约 28 个字母），长名字不把别的列挤出去。格子里照写全文，拖宽能看全。 */
+const clip = (text: string) => { let width = 0; return [...text].filter((one) => (width += textWidth(one)) <= 210).join(""); };
 
 /** 接口药丸。走 WebSocket 的更深，悬停里写明；它只说网关到上游这一段，所以转换过的只看上游那个。 */
 const wire = (id: Row["protocol"], ws: boolean): PillSpec & { tip: string } => ({ ...protocolPill(id), tone: protocolTone(id, ws), tip: [protocolPill(id).tip, ws && t("ui.over_ws")].filter(Boolean).join("\n") });
@@ -223,9 +225,9 @@ export const columns: Column<Row>[] = [
       <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
   session,
-  { key: "channel", get maxWidth() { const width = pageWidth(); return width < 910 ? 180 : width < 1270 ? 200 : 240; }, fit: (r) => [channelOf(r), r.account], fitPadding: 18, get title() { return t("common.channel"); }, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", fit: (r) => [clip(channelOf(r)), clip(`${r.account}    `)], fitPadding: 4, get title() { return t("common.channel"); }, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" center text={row().account} /></Tap></If> },
-  { key: "model", get maxWidth() { return pageWidth() < 910 ? 200 : 260; }, fit: (r) => [r.model, modelText(r)], fitPadding: 24, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
+  { key: "model", fit: (r) => [clip(r.model), clip(modelText(r))], fitPadding: 24, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong center text={row().model} tip={row().model} /></View>,
     second: (row) => <ModelNotes row={row()} /> },
   { key: "effort", hidden: true, fit: (r) => efforts(r).map((one) => one.text).concat("–"), fitPadding: 14, get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
@@ -264,19 +266,21 @@ export const columns: Column<Row>[] = [
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={speedTone(row(), speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];
 
-/** 窄屏一条一张卡。 */
+const hasPills = (r: Row) => marked(r, true) || r.task_query || r.cost_peak || r.cost_over || whole(r) || converted(r) || r.class === "subagent";
+/** 窄屏一条一张卡。药丸都在同一行。 */
 export function card(row: () => Row) {
   return (
     <View class="gap-1">
       <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow tip={row().model} /><View class="shrink-0"><Money row={row()} /></View></View>
       <If when={row().error}><Failed row={row()} /></If>
-      <View class="min-h-5 flex-row items-center gap-1.5"><Label text={channelOf(row())} size="xs" tone="muted" grow tip={channelOf(row())} /><TaskQuery row={row()} /><Marks row={row()} inline /><CostNotes row={row()} /></View>
+      <View class="min-h-5 flex-row items-center gap-1.5"><Label text={channelOf(row())} size="xs" tone="muted" grow tip={channelOf(row())} /></View>
       <View class="min-h-5 flex-row flex-wrap items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Status row={row()} compact /><Tries row={row()} compact /><Amount kind="time" digits={2} value={row().duration_ms} />
-        <If when={!row().error && used(row())}><If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={whole(row())}><Pill {...transportPill("sync")} tip={t("requests.no_ttft")} /></If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={speedTone(row(), speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If></If></View>
-      <If when={converted(row())}><View class="flex-row items-center gap-1"><Pill {...direct(row())} /><ProtocolConversion row={row()} /></View></If>
-      <If when={row().class === "subagent"}><View class="flex-row items-center gap-1.5">
-        <If when={row().session}>{(id) => <Label size="xs" tone="muted" text={t("requests.session_n", { id: short(id()) })} />}</If>
-        <Subagent />
+        <If when={!row().error && used(row())}><If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={speedTone(row(), speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If></If></View>
+      <If when={hasPills(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-1.5">
+        <Marks row={row()} inline /><TaskQuery row={row()} /><CostNotes row={row()} />
+        <If when={whole(row())}><Pill {...transportPill("sync")} tip={t("requests.no_ttft")} /></If>
+        <If when={converted(row())}><View class="shrink-0 flex-row items-center gap-1"><Pill {...direct(row())} /><ProtocolConversion row={row()} /></View></If>
+        <If when={row().class === "subagent"}><Subagent /><If when={row().session}>{(id) => <Label size="xs" tone="muted" text={t("requests.session_n", { id: short(id()) })} />}</If></If>
       </View></If>
       <If when={!row().error}>
         <If when={used(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-x-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <View class="flex-row items-center gap-1"><Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} /><Label size="xs" tone="muted" text={T.tokens(row().usage.cache_read)} tip={t("common.cache_read")} /></View>}</If>

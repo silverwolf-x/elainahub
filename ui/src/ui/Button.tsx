@@ -64,7 +64,6 @@ export interface IconButtonProps {
   tip?: string;
   /** 画得小，按得到的地方往外多出多少。 */
   hitSlop?: number;
-  onRef?: (view: ViewRef) => void;
   icon: IconName;
   /** 读屏的名字，也是悬停提示。 */
   label: string;
@@ -83,7 +82,7 @@ export function IconButton(props: IconButtonProps) {
   cleanup(() => { me = undefined; });
   return (
     <Base
-      ref={(ref: ViewRef) => { me = ref; props.onRef?.(ref); }}
+      ref={(ref: ViewRef) => (me = ref)}
       disabled={props.disabled || props.busy}
       busy={props.busy}
       accessibilityLabel={props.label}
