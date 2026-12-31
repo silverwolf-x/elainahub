@@ -214,8 +214,9 @@ function modelWidth(r: Row, visible: ReadonlySet<string>) {
     guardTip(r) ? badge(t("channels.guard_badge")) : 0, tier ? badge(tier.text) : 0,
     r.compact ? badge(t("requests.compaction")) : 0, r.compact?.after ? small("→ " + T.tokens(r.compact.after)) : 0,
   ]);
-  // 次行的报错和上游名仅占剩余空间，完整内容由 Tap 的提示和详情展示。
-  return Math.max(Math.min(320, 26 + Math.ceil(widthOf(r.model,14) * 1.04)), pills);
+  const note = r.error ? errorText(r.error) : renamed(r);
+  // 放不下时先从这里缩，所以多要的只占余量。名称和次行各有上限，长报错撑不坏整表，全文在提示和详情里。
+  return Math.max(Math.min(420, 26 + Math.ceil(widthOf(r.model,14) * 1.04)), Math.min(320, pills + (note ? 6 + small(note) : 0)));
 }
 function costWidth(r: Row) {
   const filter = filterOf(r.cost_state);
@@ -238,9 +239,9 @@ export const columns: Column<Row>[] = [
       <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
   session,
-  { key: "channel", priority: Infinity, shrinkTo: 88, measure: (r) => Math.min(240, Math.max(widthOf(channelOf(r),14), r.account ? 18 + small(r.account) : 0)), get title() { return t("common.channel"); }, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", priority: Infinity, shrinkTo: 144, measure: (r) => Math.min(280, Math.max(widthOf(channelOf(r),14), r.account ? 18 + small(r.account) : 0)), get title() { return t("common.channel"); }, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" center text={row().account} /></Tap></If> },
-  { key: "model", priority: Infinity, dependsOn: "effort", shrinkTo: 132, measure: modelWidth, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
+  { key: "model", priority: Infinity, dependsOn: "effort", shrinkTo: 184, measure: modelWidth, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong center text={row().model} tip={row().model} /></View>,
     second: (row) => <ModelNotes row={row()} /> },
   { key: "effort", hidden: true, measure: (r) => Math.max(...efforts(r).map(p => badge(p.text)), small("–")), get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
