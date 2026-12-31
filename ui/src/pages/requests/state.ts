@@ -51,7 +51,7 @@ export function resize(next: number) {
 export const at = () => Math.max(1, Math.floor(Number(query().page)) || 1);
 /** 翻到后面时只看编号不大于它的，新请求不会把行往后挤。 */
 const pin = () => (at() > 1 ? Number(query().upto) || undefined : undefined);
-export const pages = () => Math.max(1, Math.ceil((totals()?.count ?? 0) / size()));
+export const pages = () => Math.max(1, Math.ceil((totals()?.rows ?? 0) / size()));
 
 export const all = signal<Row[]>([]);
 export const guardSignals = signal<ReadonlyMap<number, string>>(new Map());

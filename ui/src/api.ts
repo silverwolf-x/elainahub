@@ -190,7 +190,7 @@ export const paceOf = (sum: { gen_ms: number; gen_tokens: number }) => (sum.gen_
 export type CostState = "ok" | "partial" | "unpriced" | "unknown" | "off" | "pending" | "unclassified";
 export type CostCounts = Partial<Record<CostState, number>>;
 export interface Totals {
-  count: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
+  count: number; rows: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
   /** 首字和总耗时各自只加成功且有数据的，次数分开给。 */
   ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; duration_n: number; first_ms: number | null; last_ms: number | null;
   gen_ms: number; gen_tokens: number;
@@ -233,7 +233,7 @@ export interface Bill {
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
 /** first_text_ms 是首段正文交给客户端的时间，没有正文和旧记录是 null。 */
-export interface Detail extends Row { first_text_ms: number | null; req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean }
+export interface Detail extends Row { first_text_ms: number | null; req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean; earlier: Try[] }
 
 /** 能排序的列。 */
 export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
@@ -293,7 +293,7 @@ export function nameRow<T extends { account: string; account_id: number }>(row: 
 export const getRequest = (id: number) => readRequestLog(async (signal) => {
   const got = await readAdmin<Detail>(`requests/${id}`, signal);
   const [row] = await named([got], signal);
-  return { ...row, tries: await named(got.tries, signal) };
+  return { ...row, earlier: await named(got.earlier, signal), tries: await named(got.tries, signal) };
 });
 
 // ---- 实时推送

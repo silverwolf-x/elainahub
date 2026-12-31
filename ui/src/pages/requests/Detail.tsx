@@ -299,17 +299,19 @@ function summary(row: Row & { first_text_ms?: number | null }, attempt?: Try): S
 }
 
 function timeline(full: Full, evidence?: Evidence) {
-  const origin = full.tries.find((one) => one.started_ms != null)?.started_ms ?? 0;
+  // 并进来的更早几次排在前面。插件的标记按 seq 对，只认这次请求自己的。
+  const all = [...full.earlier, ...full.tries], own = new Set(full.tries);
+  const origin = all.find((one) => one.started_ms != null)?.started_ms ?? 0;
   let cursor = 0, span = 0;
   const groups: { one: Try; last: boolean; count: number; duration: number; error: string; model: string; modelHint: string; fallback: string; runs: { start: number; end: number; parts: Parameters<typeof Segments>[0]["parts"]; hint: string }[] }[] = [];
-  for (const one of full.tries) {
+  for (const one of all) {
     const last = one === full.tries.at(-1);
     const ok = last && full.result === "ok";
     const start = one.started_ms == null ? cursor : Math.max(0, one.started_ms - origin);
     const { duration, parts: known } = phases(one, full.stream);
     const end = start + duration;
     cursor = end;
-    const check = evidence?.get(one.seq)?.get("model");
+    const check = own.has(one) ? evidence?.get(one.seq)?.get("model") : undefined;
     const reported = check?.value;
     const model = last ? "" : !one.model_matches_sent && one.model_last !== one.model_sent ? one.model_last ?? reported ?? "" : reported ?? "";
     const error = last && full.error ? "" : errorText(one.error || one.rule || "");
@@ -349,7 +351,7 @@ function Timeline(props: { data: ReturnType<typeof timeline>["groups"][number]; 
 
 function Attempts(props: { full: Full; evidence: Evidence }) {
   const data = computed(() => timeline(props.full, props.evidence));
-  return <Each of={data().groups} key={(group) => group.one.seq}>{(group) => {
+  return <Each of={data().groups} key={(_, i) => i}>{(group) => {
     const one = () => group().one;
     const look = () => RESULT[group().last ? props.full.result : "error"];
     return <View class="gap-1">
@@ -424,7 +426,8 @@ export function Detail() {
   const plugins = usePluginViews({ slot: "request", get subject() { return full()?.tries.length ? full()?.id : undefined; } });
   const pluginRows = computed(() => requestViews(plugins()));
   const last = () => full()?.tries.at(-1);
-  const single = computed(() => full()?.tries.length === 1 ? timeline(full()!) : null);
+  const tried = (got: Full) => got.earlier.length + got.tries.length;
+  const single = computed(() => full() && tried(full()!) === 1 ? timeline(full()!) : null);
   const blocks = computed(() => {
     const record = full();
     return record ? changes(record, last()).filter((block) => block.list.length || block.note) : [];
@@ -457,7 +460,7 @@ export function Detail() {
       if (opened() !== selection) return;
       full.set(got);
       // 一次尝试都没有时，原因只写在最上面的概要里，不能滚过去。
-      show(part === "tries" && got.tries.length <= 1 ? "top" : part);
+      show(part === "tries" && tried(got) <= 1 ? "top" : part);
     } catch (error) {
       if (opened() !== selection) return;
       if (tries > 0 && error instanceof Failure && error.status === 404) {
@@ -500,7 +503,7 @@ export function Detail() {
             <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
               <Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} />
               <Where one={row()} size="xs" />
-              <If when={(full()?.tries.length ?? 0) === 1 && last()?.why}><Pill text={say(last()?.why)} tip={t("requests.why_picked")} /></If>
+              <If when={full()?.tries.length === 1 && !full()!.earlier.length && last()?.why}><Pill text={say(last()?.why)} tip={t("requests.why_picked")} /></If>
               <If when={row().client}><See kind="client" value={row().client} name={row().client}><Client name={row().client} /></See></If>
               <If when={row().class === "main" || row().class === "subagent"}><Pill text={t(row().class === "main" ? "requests.main_agent" : "requests.subagent")} /></If>
               <If when={row().session}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); change({ session: id() }); }} />}</If>
@@ -512,9 +515,9 @@ export function Detail() {
       )}</If>
       <If when={failed()}><Empty icon="warn" title={t("requests.detail_failed")} text={failed()}><Button text={t("common.retry")} icon="refresh" onPress={() => { const now = opened(); if (now) void load(now.id, now.part, 0); }} /></Empty></If>
       <If when={!full() && !failed() && !live()}><Label tone="muted" text={t("requests.detail_loading")} /></If>
+      <If when={full() && tried(full()!) > 1 ? full() : null}>{(detail) => <View class="gap-3" ref={(view: ViewRef) => (places.tries = view)}><Attempts full={detail()} evidence={pluginRows().evidence} /></View>}</If>
       <If when={full()?.tries.length ? full() : null}>{(detail) => (
         <>
-          <If when={detail().tries.length > 1}><View class="gap-3" ref={(view: ViewRef) => (places.tries = view)}><Attempts full={detail()} evidence={pluginRows().evidence} /></View></If>
           <Comparison full={detail()} attempt={detail().tries.at(-1)!} evidence={pluginRows().evidence} />
           <RequestPluginRows list={pluginRows().views} />
           <If when={detail().compact}>{(one) => <Mini icon="reasoning" tip={t("requests.compaction")} text={`${t("requests.compaction")} ${T.tokens(one().before)} → ${one().after == null ? "–" : T.tokens(one().after!)}`} />}</If>
