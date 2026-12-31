@@ -1121,6 +1121,8 @@ pub struct RequestDetail {
     pub skipped: Vec<(u32, Said)>,
     /// 并进这一行的更早几次请求里的尝试，按时间排，不带请求头。不和 `tries` 混：账单和插件按 `seq` 对。
     pub earlier: Vec<TryView>,
+    /// 更早的请求里没带出来的条数。
+    pub earlier_omitted: u64,
     pub tries: Vec<TryView>,
 }
 

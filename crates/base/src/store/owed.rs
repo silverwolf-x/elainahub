@@ -270,10 +270,10 @@ pub const START: Cursor = (CostState::Partial, 0);
 /// “未定价”里没有计价输入、填了价也算不了的，归到“费用不全”。返回下一块从哪取，`None` 是扫完了。
 /// 一个请求一个事务：金额、尝试、小时汇总和分类一起改，中途退出后再扫不会重复算。
 /// 走分类索引和插件表主键，整轮 O(未定价请求数 + 费用不全请求数 × 尝试数)。
-pub fn recost(db: &Db, plugins: &Arc<Plugins>, (state, after): Cursor) -> Result<(Settled, Option<Cursor>), DbError> {
-    let mut all = Settled::default();
+/// 结果记进 `all`：中途遇到磁盘类错误返回 `Err` 时，已经提交的请求仍在里面。
+pub fn recost(db: &Db, plugins: &Arc<Plugins>, (state, after): Cursor, all: &mut Settled) -> Result<Option<Cursor>, DbError> {
     if !cost::made(db)? {
-        return Ok((all, None));
+        return Ok(None);
     }
     let found = db.rows(
         "SELECT c.request_id, c.pending = 0 AND (c.state = ?3 OR EXISTS
@@ -325,7 +325,7 @@ pub fn recost(db: &Db, plugins: &Arc<Plugins>, (state, after): Cursor) -> Result
             }
         }
     }
-    Ok((all, next))
+    Ok(next)
 }
 
 fn restore_request(request: i64, first: &Owed, rest: &[Owed], plugins: &Arc<Plugins>) -> Parsed {

@@ -390,7 +390,8 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
            a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
            EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
            a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
-           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state, i.seq, h.send, a.why <> ?2
+           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state, i.seq, h.send, a.why <> ?2,
+           EXISTS (SELECT 1 FROM attempt_cost_input WHERE request_id = ?1)
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
          LEFT JOIN request_cost rc ON rc.request_id = a.request_id
@@ -425,8 +426,8 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
             let search = op == operation::ALPHA_SEARCH;
             let billed = if !sent || r.int(22) == 0 {
                 false
-            } else if !r.is_null(19) {
-                // 计价输入覆盖所有尝试，且不随请求头一起过期。
+            } else if !r.is_null(19) && r.int(23) != 0 {
+                // 计价输入覆盖所有尝试，且不随请求头一起过期。整个请求都没有的是旧请求，按状态判断。
                 !r.is_null(20)
             } else if search {
                 last && search_billable(status, rule, result, sent && (result != outcome::CANCELED || sent_cancel))

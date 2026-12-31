@@ -72,6 +72,7 @@ const RATE: &str = "CREATE TABLE IF NOT EXISTS usage_rate_hourly (
 /// `compact` 见 `CompactKind`，NULL 是没有压缩。`compact_before` 和 `compact_out` 是压缩那一轮的输入和输出。
 /// `cost_nano` 是十亿分之一美元，NULL 是没算出来，原因在 `cost_state`，见 `CostState`。
 /// `resent_by` 是重发它的那条请求，有值的在列表里并进那一行，见 `crate::resends`。
+/// `tries` 是连同并进来的更早几次一共试了几次，写入时累加；NULL 是没有并进来的，看 `request_info.attempts`。
 /// `usage_hourly` 的 `own` 是网关自己发的（见 `Origin::is_own`）。`unbilled` 见 `owed.rs`。
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -85,7 +86,7 @@ CREATE TABLE request (
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
   usage_state INTEGER NOT NULL, origin TEXT NOT NULL, compact INTEGER, compact_before INTEGER,
-  cost_nano INTEGER, cost_state INTEGER NOT NULL, resent_by INTEGER);
+  cost_nano INTEGER, cost_state INTEGER NOT NULL, resent_by INTEGER, tries INTEGER);
 CREATE INDEX request_account ON request (account_id);
 CREATE INDEX request_session ON request (session) WHERE session IS NOT NULL;
 CREATE TABLE request_info (
@@ -196,7 +197,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
     // auto_vacuum 只在建第一张表之前有效。
     db.exec(
         "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-         PRAGMA journal_size_limit = 4194304",
+         PRAGMA journal_size_limit = 4194304; PRAGMA cache_size = -2048",
     )?;
     if empty {
         db.transaction(|tx| {
@@ -237,9 +238,13 @@ fn open(path: &Path) -> Result<Db, DbError> {
 }
 
 /// 旧记录按正文插件留的哈希认重发：同一会话、模型、字节数、访问密钥里相邻两条，前一条失败、正文哈希相同、
-/// 结束到后一条开始不超过 15 秒。没装过正文插件的库没有哈希，只加列。O(请求数 × log 请求数)。
+/// 结束到后一条开始不超过 15 秒。
+/// 流式已经交出过内容才断的不算失败；非流式没有列可判断。没装过正文插件的库没有哈希，只加列。O(请求数 × log 请求数)。
 fn mark_resends(tx: &Tx<'_>) -> Result<(), DbError> {
-    tx.exec("ALTER TABLE request ADD COLUMN resent_by INTEGER")?;
+    tx.exec(
+        "ALTER TABLE request ADD COLUMN resent_by INTEGER;
+         ALTER TABLE request ADD COLUMN tries INTEGER",
+    )?;
     if tx.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_bodies_ref'", &[])? == 0 {
         return Ok(());
     }
@@ -247,7 +252,7 @@ fn mark_resends(tx: &Tx<'_>) -> Result<(), DbError> {
     tx.exec(DELIVERY)?;
     tx.exec(
         "WITH sent AS (
-           SELECT r.id, (r.outcome <> 0 OR r.status = 0 OR r.status >= 400) AS bad, f.hash,
+           SELECT r.id, (r.outcome <> 0 OR r.status = 0 OR r.status >= 400) AND r.ttft_ms IS NULL AS bad, f.hash,
              (r.id >> 10) + coalesce(d.total_ms, r.duration_ms) AS ended,
              lead(r.id) OVER w AS next, lead(f.hash) OVER w AS next_hash
            FROM request r JOIN request_info i ON i.id = r.id
@@ -259,10 +264,24 @@ fn mark_resends(tx: &Tx<'_>) -> Result<(), DbError> {
            WHERE bad AND hash = next_hash AND (next >> 10) - ended BETWEEN 0 AND 15000)
          UPDATE request SET resent_by = (SELECT next FROM pair WHERE pair.id = request.id)
          WHERE id IN (SELECT id FROM pair)",
+    )?;
+    // 每串从最早一条往后累加一次，O(n log n)。
+    tx.exec(
+        "CREATE INDEX IF NOT EXISTS request_resent ON request (resent_by) WHERE resent_by IS NOT NULL;
+         CREATE TEMP TABLE chain (id INTEGER PRIMARY KEY, total INTEGER);
+         INSERT INTO chain WITH RECURSIVE c(id, total) AS (
+           SELECT r.id, max(i.attempts, 1) FROM request r JOIN request_info i ON i.id = r.id
+           WHERE r.resent_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM request p WHERE p.resent_by = r.id)
+           UNION ALL SELECT n.id, c.total + max(i.attempts, 1) FROM c JOIN request o ON o.id = c.id
+             JOIN request n ON n.id = o.resent_by JOIN request_info i ON i.id = n.id)
+         SELECT id, total FROM c;
+         UPDATE request SET tries = (SELECT total FROM chain WHERE chain.id = request.id)
+           WHERE id IN (SELECT resent_by FROM request WHERE resent_by IS NOT NULL);
+         DROP TABLE chain",
     )
 }
 
-/// 版本 7 原地搬到 8：`attempt_timing` 去掉三列，按现有明细补出输出速率的小时汇总，`request` 加 `resent_by`。
+/// 版本 7 原地搬到 8：`attempt_timing` 去掉三列，按现有明细补出输出速率的小时汇总，`request` 加 `resent_by`、`tries`。
 /// 不用 `DROP COLUMN`，系统的 SQLite 可能太旧。分组的键和 `hour_of` 一样。O(请求数)，只跑一次。
 fn migrate(tx: &Tx<'_>) -> Result<(), DbError> {
     // 拿到写锁后再看一次，别的进程可能刚搬完。
@@ -552,6 +571,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
 struct Inserts<'a> {
     request: Stmt<'a>,
     resent: Stmt<'a>,
+    chained: Stmt<'a>,
     info: Stmt<'a>,
     attempt: Stmt<'a>,
     timing: Stmt<'a>,
@@ -567,9 +587,13 @@ impl<'a> Inserts<'a> {
         Ok(Inserts {
             request: tx.cached(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,NULL)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,NULL,NULL)",
             )?,
             resent: tx.cached("UPDATE request SET resent_by = ?1 WHERE id = ?2 AND resent_by IS NULL")?,
+            chained: tx.cached(
+                "UPDATE request SET tries = ?3 + (SELECT coalesce(o.tries, max(i.attempts, 1))
+                 FROM request o JOIN request_info i ON i.id = o.id WHERE o.id = ?2) WHERE id = ?1",
+            )?,
             info: tx.cached(
                 "INSERT INTO request_info VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             )?,
@@ -625,7 +649,9 @@ impl<'a> Inserts<'a> {
         ])?;
         if let Some(old) = p.resends {
             self.resent.run(&[Value::Int(id), int(old)])?;
-            if tx.changes() != 1 {
+            if tx.changes() == 1 {
+                self.chained.run(&[Value::Int(id), int(old), Value::Int(view.attempts.max(1).into())])?;
+            } else {
                 log::warn!("请求 {old} 没能并入重发它的 {id}：原记录不在库里，或已经并过");
             }
         }

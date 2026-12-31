@@ -58,6 +58,8 @@ pub struct Cleaner {
     recost: Option<owed::Cursor>,
     /// 这一轮有没算成的，下次清理从头再试。
     recost_failed: bool,
+    /// 这一轮只为补算和重算而跑，没清过期的，不能推迟下次清理。
+    partial: bool,
 }
 
 impl Cleaner {
@@ -65,7 +67,7 @@ impl Cleaner {
         let next = Instant::now() + FIRST;
         Cleaner {
             next, last: None, step: None, forced: false, trimming: false, trimmed: false, removed_details: false,
-            recost: Some(owed::START), recost_failed: false,
+            recost: Some(owed::START), recost_failed: false, partial: false,
         }
     }
 
@@ -80,6 +82,7 @@ impl Cleaner {
     pub(super) fn force(&mut self) {
         self.step = Some(Step::Start);
         self.forced = true;
+        self.partial = false;
     }
 
     /// 超出总上限，不等到整点。
@@ -93,7 +96,8 @@ impl Cleaner {
     /// 花费插件重新运行了，等价表交给它就去补算，不等到整点。
     pub fn soon(&mut self) {
         // 马上补一轮欠账：直接从补算那一步开始。正清到一半的从头再走一遍，免得已经过了那一步。
-        self.step = Some(if self.step.is_none() { Step::Unbilled } else { Step::Start });
+        self.partial = self.step.is_none();
+        self.step = Some(if self.partial { Step::Unbilled } else { Step::Start });
     }
 
     /// 价格可能变了：“未定价”的从头重算一遍。
@@ -105,7 +109,8 @@ impl Cleaner {
 
     fn done(&mut self) {
         let now = Instant::now();
-        *self = Cleaner { next: now + EVERY, last: Some(now), recost: self.recost, ..Cleaner::new() };
+        let (next, last) = if self.partial { (self.next, self.last) } else { (now + EVERY, Some(now)) };
+        *self = Cleaner { next, last, recost: self.recost, recost_failed: self.recost_failed, ..Cleaner::new() };
     }
 }
 
@@ -298,9 +303,12 @@ impl Writer {
             },
             Step::Unpriced => {
                 let plugins = self.plugins.as_ref().filter(|p| p.prices_running());
-                match self.cleaner.recost.zip(plugins).map(|(from, p)| owed::recost(db, p, from)) {
+                match self.cleaner.recost.zip(plugins) {
                     None => Step::Pairs,
-                    Some(Ok((all, next))) => {
+                    Some((from, p)) => {
+                        let mut all = owed::Settled::default();
+                        let next = owed::recost(db, p, from, &mut all);
+                        // 中途出错时已经提交的那部分照样要刷新。
                         self.shared.report_plugins(all.errors);
                         if let Some(e) = all.failed {
                             self.cleaner.recost_failed = true;
@@ -314,18 +322,22 @@ impl Writer {
                             // 发送失败只会是没有人订阅。
                             let _ = self.shared.live.send(None);
                         }
-                        if next.is_some() {
-                            self.cleaner.recost = next;
-                            Step::Unpriced
-                        } else {
-                            self.cleaner.recost = std::mem::take(&mut self.cleaner.recost_failed).then_some(owed::START);
-                            Step::Pairs
+                        match next {
+                            Ok(Some(next)) => {
+                                self.cleaner.recost = Some(next);
+                                Step::Unpriced
+                            }
+                            Ok(None) => {
+                                self.cleaner.recost = std::mem::take(&mut self.cleaner.recost_failed).then_some(owed::START);
+                                Step::Pairs
+                            }
+                            // 游标不动，下次清理接着这一块算。
+                            Err(e) => {
+                                self.shared.write_errors.fetch_add(1, Relaxed);
+                                self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
+                                Step::Pairs
+                            }
                         }
-                    }
-                    Some(Err(e)) => {
-                        self.shared.write_errors.fetch_add(1, Relaxed);
-                        self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
-                        Step::Pairs
                     }
                 }
             }

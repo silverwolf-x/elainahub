@@ -351,7 +351,9 @@ function Timeline(props: { data: ReturnType<typeof timeline>["groups"][number]; 
 
 function Attempts(props: { full: Full; evidence: Evidence }) {
   const data = computed(() => timeline(props.full, props.evidence));
-  return <Each of={data().groups} key={(_, i) => i}>{(group) => {
+  return <>
+    <If when={props.full.earlier_omitted}><Label size="xs" tone="muted" wrap text={t("requests.earlier_omitted", { n: props.full.earlier_omitted })} /></If>
+    <Each of={data().groups} key={(_, i) => i}>{(group) => {
     const one = () => group().one;
     const look = () => RESULT[group().last ? props.full.result : "error"];
     return <View class="gap-1">
@@ -372,7 +374,7 @@ function Attempts(props: { full: Full; evidence: Evidence }) {
       <If when={group().fallback}><Label size="xs" tone="yellow" wrap text={group().fallback} /></If>
       <Timeline data={group()} span={data().span} track />
     </View>;
-  }}</Each>;
+  }}</Each></>;
 }
 
 const COST_ICONS = { input: "input", cache_read: "cache", cache_write: "cacheWrite", cache_write_1h: "cacheWrite", output: "output" } as const;

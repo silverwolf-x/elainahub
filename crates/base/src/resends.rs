@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::forward::upload::Upload;
 use crate::forward::zstd::xxh64_parts;
+use crate::apart;
 use crate::types::{Protocol, RequestState};
 
 /// 前一条结束到后一条开始最多隔这么久。
@@ -35,11 +36,11 @@ impl Failed {
     }
 }
 
-/// 整个请求体的哈希。正文已经放掉或落了盘的没有。O(正文)，不拼接不复制。
+/// 整个请求体的哈希。正文已经放掉或落了盘的没有。O(正文)，不拼接不复制；大正文让出工作线程，调用方仍等它算完。
 fn hash(upload: &Upload) -> Option<u64> {
     let parts = upload.kept();
     let held: u64 = parts.iter().map(|part| part.len() as u64).sum();
-    (held == upload.size()).then(|| xxh64_parts(parts.iter().map(|part| &part[..]), 0))
+    (held == upload.size()).then(|| apart(held as usize, || xxh64_parts(parts.iter().map(|part| &part[..]), 0)))
 }
 
 /// 按客户端自己带来的会话编号存。

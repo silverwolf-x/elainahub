@@ -53,9 +53,7 @@ const PAGE: &str = concat!("SELECT r.id, r.protocol, i.channel, r.model, i.repor
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
             AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws,
     r.cost_nano, c.state, c.pending, g.gen_ms, g.gen_tokens, r.operation,
-    CASE WHEN EXISTS (SELECT 1 FROM request p WHERE p.resent_by = r.id) THEN (
-        WITH RECURSIVE s(id) AS (SELECT r.id UNION ALL SELECT p.id FROM s JOIN request p ON p.resent_by = s.id)
-        SELECT sum(max(n.attempts, 1)) FROM s JOIN request_info n ON n.id = s.id) ELSE i.attempts END
+    coalesce(r.tries, i.attempts)
     FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value CROSS JOIN request_info i ON i.id = r.id
     LEFT JOIN request_cost c ON c.request_id = r.id
     LEFT JOIN request_timing d ON d.request_id = r.id
@@ -624,17 +622,32 @@ fn tries(db: &Db, id: i64, heads: &mut HashMap<u32, Heads>) -> Result<Vec<TryVie
     })
 }
 
+/// 详情里最多带出这么多条更早的请求。
+const EARLIER: usize = 1000;
+
 /// 并进这一行的更早几次请求里的尝试，按时间排，不带请求头。没有尝试的那条（选路前就被拒）用请求自己的结果补一项。
-/// 走 `request_resent` 索引，O(并进来的条数 + 尝试数)。
-fn earlier(db: &Db, id: i64) -> Result<Vec<TryView>, DbError> {
-    let found = db.rows(
+/// 只带最近的 `EARLIER` 条，第二个值是没带的条数。走 `request_resent` 索引，O(并进来的条数 × log + 尝试数)。
+fn earlier(db: &Db, id: i64) -> Result<(Vec<TryView>, u64), DbError> {
+    let mut ids = db.rows(
         "WITH RECURSIVE s(id) AS (SELECT id FROM request WHERE resent_by = ?1
            UNION ALL SELECT p.id FROM s JOIN request p ON p.resent_by = s.id)
-         SELECT s.id, i.attempts, r.status, coalesce(d.total_ms, r.duration_ms), i.error, r.channel_id, r.account_id,
-           i.channel, i.account, i.body_bytes
-         FROM s JOIN request r ON r.id = s.id JOIN request_info i ON i.id = s.id
-         LEFT JOIN request_timing d ON d.request_id = s.id ORDER BY s.id",
+         SELECT id FROM s",
         &[Value::Int(id)],
+        |r| r.int(0),
+    )?;
+    if ids.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    let omitted = ids.len().saturating_sub(EARLIER) as u64;
+    ids.truncate(EARLIER);
+    let ids = serde_json::json!(ids).to_string();
+    let found = db.rows(
+        "SELECT r.id, i.attempts, r.status, coalesce(d.total_ms, r.duration_ms), i.error, r.channel_id, r.account_id,
+           i.channel, i.account, i.body_bytes
+         FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value CROSS JOIN request_info i ON i.id = r.id
+         LEFT JOIN request_timing d ON d.request_id = r.id ORDER BY r.id",
+        &[Value::Text(&ids)],
         |r| (r.int(0), r.int(1), TryView {
             seq: 0,
             status: small(r, 2),
@@ -682,7 +695,7 @@ fn earlier(db: &Db, id: i64) -> Result<Vec<TryView>, DbError> {
             all.extend(got);
         }
     }
-    Ok(all)
+    Ok((all, omitted))
 }
 
 fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, DbError> {
@@ -691,6 +704,7 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
     let Some(view) = views.pop() else { return Ok(None) };
     let mut all = headers(db, &mut Pairs::new(db, secrets)?, key)?;
     let tries = tries(db, key, &mut all)?;
+    let (earlier, earlier_omitted) = earlier(db, key)?;
     let client = all.remove(&0).unwrap_or_default();
     let mut rest =
         db.prepare("SELECT r.operation, i.agent, r.outcome, i.body_bytes, i.skipped,
@@ -714,7 +728,8 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
         outcome: small(&rest, 2),
         body_bytes: small(&rest, 3),
         skipped,
-        earlier: earlier(db, key)?,
+        earlier,
+        earlier_omitted,
         tries,
     }))
 }

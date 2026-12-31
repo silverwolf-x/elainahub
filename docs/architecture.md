@@ -405,8 +405,8 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `crates/base/s
 
 ## 17. 存储
 
-`telemetry.db` 用系统的 SQLite。主要的表：`request`（筛选、排序和合计要用的列）、`request_info`（显示时才读的）、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `crates/base/src/store/writer.rs`。版本记在 `PRAGMA user_version`。版本 7 打开时在一个事务里搬到 8（`attempt_timing` 去掉三列旧速率字段，按现有明细补出 `usage_rate_hourly`，删掉 `usage_timing_hourly`，别的表不动），失败就整体回滚、旧库原样留着并显示错误；明细已清理的小时没有速率。别的版本和损坏的库改名后另建。升到 8 以后再用旧版程序打开，旧版会把库改名放一边，不删。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
-客户端失败后 15 秒内原样重发的请求（见 `crates/base/src/resends.rs`），旧记录的 `resent_by` 指向新记录：列表和翻页只算最后一条，详情带出更早几次的尝试，合计和小时汇总仍按原始条数。版本 7 搬迁时按正文插件留的哈希回填。
+`telemetry.db` 用系统的 SQLite。主要的表：`request`（筛选、排序和合计要用的列）、`request_info`（显示时才读的）、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `crates/base/src/store/writer.rs`。版本记在 `PRAGMA user_version`。版本 7 打开时在一个事务里搬到 8（`attempt_timing` 去掉三列旧速率字段，按现有明细补出 `usage_rate_hourly`，删掉 `usage_timing_hourly`，`request` 加 `resent_by` 和 `tries` 两列，其余不动），失败就整体回滚、旧库原样留着并显示错误；明细已清理的小时没有速率。别的版本和损坏的库改名后另建。升到 8 以后再用旧版程序打开，旧版会把库改名放一边，不删。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
+客户端失败后 15 秒内原样重发的请求（见 `crates/base/src/resends.rs`），旧记录的 `resent_by` 指向新记录：列表和翻页只算最后一条，它的 `tries` 在写入时累加出整串的总次数；详情带出最近 1000 条更早请求的尝试并写明还有多少条没列，合计和小时汇总仍按原始条数。版本 7 搬迁时按正文插件留的哈希回填：流式交出过内容才断的不折；非流式没有记录可判断，照折。
 数据目录下除数据库外还有 `images/`：模型画出来的图，文件名是内容的 SHA-256 加扩展名，Gemini 的思考签名存在同名 `.sig`。保留 7 天、总量最多 500 MB，随每小时一次的清理先删过期的，再从最旧的删到上限以内；这一步只记一笔错误，不影响其他清理。“存储”页能看到占用，也能清掉。
 
 ## 18. 价格与费用
