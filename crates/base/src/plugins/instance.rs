@@ -126,6 +126,7 @@ pub mod allow {
     pub const PICK: u32 = 1 << op::AVOID;
     pub const BODY: u32 = 1 << op::BYTES | 1 << op::RULE_HIT | 1 << op::DENY_BODY;
     pub const OUTBOUND: u32 = 1 << op::REMOVE_HEADER | 1 << op::SET_HEADER;
+    pub const WIRE: u32 = OUTBOUND | 1 << op::BYTES | 1 << op::DENY_BODY;
     pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS | 1 << op::EFFORT;
     pub const RECORD: u32 = 1 << op::ROW | 1 << op::FINDING | 1 << op::NOTIFY;
     pub const MODELS: u32 = 1 << op::RESULT;
@@ -506,10 +507,11 @@ impl Instance {
                 self.strike(&super::coded(Said::new("error.plugins.slow").with("n", ms)));
             }
         }
-        let rejected = (sink.allowed == allow::BODY).then(|| sink.refused.first().cloned()).flatten();
+        let strict = matches!(sink.allowed, allow::BODY | allow::WIRE);
+        let rejected = strict.then(|| sink.refused.first().cloned()).flatten();
         sink.refused.drain(..).for_each(|why| self.refuse(why));
         let error = sink.error.take().or(rejected);
-        if code == status::OK && (sink.allowed != allow::BODY || error.is_none()) {
+        if code == status::OK && (!strict || error.is_none()) {
             if let Some(why) = error {
                 self.complain(&why);
             }

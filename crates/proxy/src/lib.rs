@@ -401,6 +401,7 @@ async fn forward_turn(
     let sse = api.is_none() && bound.is_none() && req.stream
         && req.facts.compact.is_none() && req.operation != operation::COMPACT
         && !(generates && plugins.body_enabled())
+        && !plugins.wire_enabled()
         && !req.headers.contains_key(hyper::header::UPGRADE)
         && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"));
     let config = &snapshot.config;
@@ -2409,7 +2410,7 @@ impl Flow {
             let seq = self.log.this().seq;
             self.log.record().efforts.push((seq, effort));
             let pipe = Pipe::Convert(Box::new(Convert::new(conversion, None)));
-            let body = self.send_body(Some(body), None, billing)?;
+            let body = self.send_body(Some(body), None, billing, headers)?;
             return Ok((native_path(target, model, true), body, pipe));
         }
         let converter = plugins.converter(self.protocol, target);
@@ -2417,6 +2418,11 @@ impl Flow {
         if self.upload.form.is_some() {
             if model.is_empty() || model.trim() != model || model.chars().any(char::is_control) {
                 return Err(Unsendable::Convert(Said::new("error.multipart_model")));
+            }
+            if plugins.wire_enabled() {
+                let account = self.log.this().account_id;
+                let key = plugins.wire_key(&self.log.record().req, account, &self.engine.app.secrets);
+                plugins.wire(headers, &[], key).map_err(|why| Unsendable::Reject(StatusCode::FORBIDDEN, why))?;
             }
             let name = renamed.as_ref().map(|(_, range)| (range, Bytes::copy_from_slice(model.as_bytes())));
             return Ok((self.log.record().req.path.clone(), self.upload.body(name), Pipe::Direct));
@@ -2426,7 +2432,7 @@ impl Flow {
         {
             let range = range.clone();
             let field = format!(r#""model":{},"#, serde_json::Value::from(model));
-            let body = self.send_body(adapted, Some((&range, field.into())), billing)?;
+            let body = self.send_body(adapted, Some((&range, field.into())), billing, headers)?;
             return Ok((self.log.record().req.path.clone(), body, Pipe::Direct));
         }
         let mut path = self.log.record().req.path.clone();
@@ -2482,7 +2488,7 @@ impl Flow {
                                 let seq = self.log.this().seq;
                                 self.log.record().efforts.push((seq, Some(effort)));
                             }
-                            return Ok((path, self.send_body(Some(body), None, billing)?, Pipe::Direct));
+                            return Ok((path, self.send_body(Some(body), None, billing, headers)?, Pipe::Direct));
                         }
                         self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
                         self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same
@@ -2533,7 +2539,7 @@ impl Flow {
                         } else {
                             body
                         };
-                        let body = self.send_body(Some(body), None, billing)?;
+                        let body = self.send_body(Some(body), None, billing, headers)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
                     Err(why) if !same || chat_request => return Err(Unsendable::Convert(why.into())),
@@ -2549,7 +2555,7 @@ impl Flow {
             }
         }
         if self.protocol == Protocol::Gemini {
-            let body = self.send_body(adapted, None, billing)?;
+            let body = self.send_body(adapted, None, billing, headers)?;
             return Ok((path, body, Pipe::Direct));
         }
         let edited = if self.rewritten {
@@ -2601,7 +2607,7 @@ impl Flow {
             edited
         };
         let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
-        let body = self.send_body(edited, rename, billing)?;
+        let body = self.send_body(edited, rename, billing, headers)?;
         Ok((path, body, Pipe::Direct))
     }
 
@@ -2649,6 +2655,7 @@ impl Flow {
 
     fn send_body(
         &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>, billing: bool,
+        headers: &mut HeaderMap,
     ) -> Result<SendBody, Unsendable> {
         let edited = if self.codex_request.active() {
             let input = edited.clone().unwrap_or_else(|| self.upload.whole());
@@ -2680,7 +2687,8 @@ impl Flow {
             None
         };
         // 只有正文里可能带计费行、或已有改好的正文时才物化并封签；没有计费行的原样上传继续走下面的流式改名。
-        if billing && (edited.is_some() || projected.is_some() || self.upload.scan.billing_candidate()) {
+        let plugins = &self.snapshot.plugins;
+        if plugins.wire_enabled() || billing && (edited.is_some() || projected.is_some() || self.upload.scan.billing_candidate()) {
             // 计费行的 cch 按最终字节算：先把模型名换好，再封签，不再交给发送层延后替换。
             let body = projected.or(edited).unwrap_or_else(|| self.upload.whole());
             let swap = rename.and_then(|(original, name)| {
@@ -2696,7 +2704,12 @@ impl Flow {
                 Some((range, name)) => spliced(&body, range, &name),
                 None => body,
             };
-            return Ok(adapt::claude_billing(&body).unwrap_or(body).into());
+            let body = if plugins.wire_enabled() {
+                let account = self.log.this().account_id;
+                let scope = plugins.wire_key(&self.log.record().req, account, &self.engine.app.secrets);
+                plugins.wire(headers, &body, scope).map_err(|why| Unsendable::Reject(StatusCode::FORBIDDEN, why))?.unwrap_or(body)
+            } else { body };
+            return Ok(if billing { adapt::claude_billing(&body).unwrap_or(body) } else { body }.into());
         }
         let Some(body) = projected.or(edited) else { return Ok(self.upload.body(rename)) };
         let length = body.len() as u64;
