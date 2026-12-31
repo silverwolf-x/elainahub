@@ -175,14 +175,24 @@ async function findSources() {
   for (const name of components) output(`${name}_changed`, compile[name]);
 }
 
-// 等同一次运行里的 ui 任务做完。它的产物由下一步下载。
+// 等同一次运行里的 ui 任务传完产物，不等它收尾。产物由下一步下载。
+// 重跑时上一次的产物还在，所以只认这次任务开始之后建的。
+// 每轮最多 2 个请求。第一分钟每秒查一次，之后每 5 秒，15 分钟最多约 460 个。GITHUB_TOKEN 每仓库每小时限 1000 个。
 async function waitUi() {
   const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt } = process.env;
-  for (const start = Date.now(); Date.now() - start < 15 * 60_000; await sleep(3_000)) {
+  const start = Date.now();
+  const passed = () => Date.now() - start;
+  for (; passed() < 15 * 60_000; await sleep(passed() < 60_000 ? 1_000 : 5_000)) {
     for await (const job of pages(`runs/${id}/attempts/${attempt}/jobs?per_page=100`, "jobs")) {
-      if (job.name !== "ui" || job.status !== "completed") continue;
-      if (job.conclusion === "success") return;
-      throw new Error(`界面任务的结果是 ${job.conclusion}：${job.html_url}`);
+      if (job.name !== "ui") continue;
+      if (job.status === "completed") {
+        if (job.conclusion === "success") return;
+        throw new Error(`界面任务的结果是 ${job.conclusion}：${job.html_url}`);
+      }
+      if (job.status !== "in_progress") continue;
+      for await (const item of pages(`runs/${id}/artifacts?name=ui&per_page=100`, "artifacts")) {
+        if (Date.parse(item.created_at) >= Date.parse(job.started_at)) return;
+      }
     }
   }
   throw new Error("等了 15 分钟，界面任务还没做完");
