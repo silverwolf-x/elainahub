@@ -611,7 +611,7 @@ impl Plugin for Translate {
         let model = view.model.text().unwrap_or_default();
         let model_lower = if client == upstream { String::new() } else { model.to_ascii_lowercase() };
         let mut context = Context {
-            history: carry::Policy::new(settings.reasoning_carry, &body, &quirks, model,
+            history: carry::Policy::new(settings.reasoning_carry, &body, &quirks,
                 upstream == protocol::CHAT && quirks.str("vendor") == Some("mistral")),
             client,
             model,

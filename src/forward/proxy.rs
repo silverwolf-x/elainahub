@@ -30,7 +30,7 @@ use crate::forward::encoding::encoded;
 use crate::forward::multipart::Multipart;
 use crate::forward::native::{Api, SearchReply};
 use crate::forward::outgoing::{
-    HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, carries_reasoning, escaped, native_path, outgoing_headers,
+    HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, escaped, native_path, outgoing_headers,
     provider_id, quirks, translate_headers, upstream_uri, wire_headers,
 };
 use crate::forward::privacy::{self, BodyCache, MessagesPrivacy};
@@ -2362,12 +2362,13 @@ impl Flow {
         let same = target == self.protocol;
         let chat_adapter = same && target == Protocol::Chat && converter.as_ref().is_some_and(|c| c.id() == "translate");
         let chat_request = chat_adapter && op == operation::GENERATE && matches!(provider_id(channel), "bailian" | "mistral");
+        let replay = discover::replay(provider_id(channel), model);
         // 同协议直通也要过插件：要求回传历史思考的厂商，缺思考字段的助手消息要补占位。
         let carry_request = same && matches!(target, Protocol::Chat | Protocol::Messages | Protocol::Responses)
             && converter.as_ref().is_some_and(|c| c.id() == "translate")
             && forced.is_none()
             && op == operation::GENERATE
-            && carries_reasoning(channel, model);
+            && replay.is_some();
         // 曾经跨协议的对话可能在路由调整后只剩同协议目标，不能把本地标记发给它。
         let tagged = same && matches!(target, Protocol::Messages | Protocol::Responses) && self.upload.scan.tagged_seal;
         // 其他同协议转换只在需清理本地签名标记时调用。
@@ -2387,7 +2388,7 @@ impl Flow {
                 let limit = [self.snapshot.config.max_body_mb, self.snapshot.config.max_total_body_mb]
                     .into_iter().filter(|&n| n != 0).min().map_or(u64::MAX, |n| u64::from(n) << 20);
                 let budget = limit.saturating_sub(body.len() as u64).min(32 << 20) as usize;
-                let quirks = quirks(channel, !self.uncached, forced.is_some(), web_search, budget);
+                let quirks = quirks(channel, prefix, replay, !self.uncached, forced.is_some(), web_search, budget);
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body, about };

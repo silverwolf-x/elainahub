@@ -369,8 +369,17 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Conte
     let is_content = |p: &Part<'_>| matches!(p, Part::Text(_) | Part::Refusal(_) | Part::Media(_));
     let calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
     let pad = message.role == Role::Assistant && context.history.pad(calls);
-    if pad && !message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
-        list.item().push_str(r#"{"type":"reasoning","summary":[]}"#);
+    // 别的项目实测 DeepSeek 不认排在正文后面的思考：没有本厂签名的合成一条，放在正文和调用之前。
+    // 官方地址不认密文，带签名的也不例外。
+    let merged = pad && context.history.every && (context.history.unsealed || !message.parts.iter().any(|p| {
+        matches!(p, Part::Thinking(t) if context.settings.signature && t.own(&context.vendor).is_some_and(|s| !s.redacted))
+    }));
+    if merged || pad && !message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
+        let text = carry::restored(&message.parts, &mut context.losses, Field::Thinking.path(context.client));
+        list.object(|o| {
+            o.str("type", "reasoning");
+            carry::reasoning(o, context.history, &text);
+        });
     }
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
@@ -381,6 +390,7 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Conte
                 o.str("role", role);
                 o.list("content", |l| group.iter().for_each(|p| write_content(l, p, kind)));
             }),
+            Part::Thinking(_) if merged => {}
             Part::Thinking(thinking) => {
                 match thinking.own(&context.vendor).filter(|s| context.settings.signature && !s.redacted) {
                     Some(seal) => list.object(|o| {
@@ -395,21 +405,13 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Conte
                         });
                         o.str("encrypted_content", &seal.value);
                     }),
-                    // 厂商要求回传历史思考，又没有本厂签名的推理：文字放回摘要，不加密文。
-                    // 只有摘要的历史再转过去就不会丢；别的厂商没有密文照样丢。
+                    // 厂商要求回传历史思考，又没有本厂签名的推理：放回文字，不加密文。别的厂商没有密文照样丢。
                     None if context.history.plain => {
                         let text = carry::restored(group, &mut context.losses, Field::Thinking.path(context.client));
                         if !text.is_empty() || pad {
                             list.object(|o| {
                                 o.str("type", "reasoning");
-                                o.list("summary", |l| {
-                                    if !text.is_empty() {
-                                        l.object(|o| {
-                                            o.str("type", "summary_text");
-                                            o.str("text", &text);
-                                        });
-                                    }
-                                });
+                                carry::reasoning(o, context.history, &text);
                             });
                         }
                     }
