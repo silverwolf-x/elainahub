@@ -21,9 +21,10 @@ pub(super) const MAX_WIRE_EVENT: usize = 8 * 1024 * 1024;
 const LONG_HEAD: usize = 32 * 1024;
 const LONG_TAIL: usize = 64 * 1024;
 const MAX_KEPT: usize = 8;
-/// 只有前导时可暂存的上限。
-const HOLD_EVENTS: usize = 64;
-const HOLD_BYTES: usize = 256 * 1024;
+/// 只有前导时可暂存的上限，和单个事件的上限相同。长思考 600 秒、每秒 10 个 200 字节的空事件约 1.2 MB。
+const HOLD_BYTES: usize = MAX_WIRE_EVENT;
+/// 上游给的事件类型最多记这么长。
+const MAX_KIND: usize = 96;
 /// 除 data 外的行只认 `event:`，用不着更长。
 const MAX_LINE: usize = 1024;
 
@@ -554,7 +555,9 @@ struct Watch {
     created: bool,
     protocol: Protocol,
     api: Option<Api>,
+    /// 出现内容前收到几个事件，最后一个是什么类型。只用来说明失败。
     events: usize,
+    last: Vec<u8>,
     bytes: usize,
     content: bool,
     blocked: bool,
@@ -580,11 +583,15 @@ impl Watch {
     }
 
     fn see(&mut self, event: &Event<'_>, chunk: &Bytes) {
-        self.events += 1;
         let (hold, first) = (!self.content, self.kept.is_empty());
         // 太长的事件，类型写在切下来的开头里。
         let front = if event.cut.is_empty() { event.data } else { event.cut };
         let kind = type_of(event.name, front);
+        if hold {
+            self.events += 1;
+            self.last.clear();
+            self.last.extend_from_slice(&kind[..kind.len().min(MAX_KIND)]);
+        }
         let look = match self.protocol {
             Protocol::Messages => {
                 self.invalid_terminal |= kind == b"message_stop" && event.cut.is_empty() && invalid_object(event.data);
@@ -642,7 +649,7 @@ impl Watch {
         }
         if look.unknown && self.unknown.is_none() {
             let kind = if kind.is_empty() { b"(missing)".as_slice() } else { kind };
-            self.unknown = Some(String::from_utf8_lossy(&kind[..kind.len().min(96)]).into_owned().into_boxed_str());
+            self.unknown = Some(String::from_utf8_lossy(&kind[..kind.len().min(MAX_KIND)]).into_owned().into_boxed_str());
         }
         self.finished |= look.finished;
         self.ended |= look.ended;
@@ -807,6 +814,7 @@ impl Tap {
                 protocol,
                 api,
                 events: 0,
+                last: Vec::new(),
                 bytes: 0,
                 content: false,
                 blocked: false,
@@ -885,11 +893,18 @@ impl Tap {
             Gate::Failed
         } else if w.ended {
             Gate::Empty
-        } else if w.events >= HOLD_EVENTS || w.bytes >= HOLD_BYTES {
+        } else if w.bytes >= HOLD_BYTES {
             Gate::Overflow
         } else {
             Gate::Hold
         }
+    }
+
+    /// 扣着的前导：几个事件、多少字节、最后一个的类型。没写类型的按 SSE 规定叫 message。
+    pub(super) fn held(&self) -> (usize, usize, String) {
+        let w = &self.watch;
+        let last = if w.last.is_empty() { b"message".as_slice() } else { &w.last[..] };
+        (w.events, w.bytes, String::from_utf8_lossy(last).into_owned())
     }
 
     pub fn content(&self) -> bool {

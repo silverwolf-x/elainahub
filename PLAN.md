@@ -79,6 +79,7 @@ flowchart LR
 | 会话粘性 | 开，60 分钟 |
 | 额度阈值 `quota_percent` | 95 |
 | 空回复故障转移 `retry_empty` | 关 |
+| 联网搜索故障转移 `retry_search` | 开 |
 | 一个请求最多尝试 `max_tries` | 0，试完可用候选 |
 | 首字超时、流中断超时 | 600 秒、180 秒 |
 | 单渠道最大重试次数 `max_same_channel_retries` | 2 次 |

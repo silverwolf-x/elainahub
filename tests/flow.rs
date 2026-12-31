@@ -48,6 +48,10 @@ event: response.output_text.delta\n\
 data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n\
 event: response.completed\n\
 data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_answer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_answer\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n";
+/// Claude 长思考时的保活，模型名带 ping 的假上游先发一长串。
+const PING: &str = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
+const PINGS: usize = 8000;
+
 const KEEPALIVE: &str = "data: {\"type\":\"keepalive\"}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
@@ -169,6 +173,11 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     } else if path.starts_with("/moved/") {
                         *response.status_mut() = hyper::StatusCode::TEMPORARY_REDIRECT;
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
+                    } else if path.starts_with("/down/") {
+                        *response.status_mut() = hyper::StatusCode::BAD_GATEWAY;
+                    } else if path.starts_with("/pings/") {
+                        *response.body_mut() = Full::new(Bytes::from(PING.repeat(PINGS) + SSE));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.starts_with("/limited/") && body.windows(12).any(|w| w == br#""rate-limit""#) {
                         *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
                         response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
@@ -650,21 +659,32 @@ fn failover_stream_usage_and_restart() {
             assert!(got.headers.contains(key), "{key}");
         }
     }
+    // 长思考时上游先发很多保活，个数和总量都不算失败，也不能重发。
+    let mut pings = channel(format!("{mock}/pings/v1"));
+    pings["discovery"]["models"] = json!(["ping-model"]);
+    api.admin(&gateway, "POST", "/api/upstreams", pings);
+    let before = seen.lock().expect("lock").len();
+    let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"ping-model","stream":true}"#.into());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(body == (PING.repeat(PINGS) + SSE).as_bytes(), "保活或正文不完整：{} 字节", body.len());
+    assert_eq!(seen.lock().expect("lock").len() - before, 1);
     #[cfg(feature = "translate")]
     {
-        let [bad, good] = ["bad", "good"].map(|name| {
+        let [limited, down, good] = ["limited", "down", "good"].map(|name| {
             let prefix = format!("{mock}/{name}/search/v1");
             let mut one = channel(prefix.clone());
-            one["discovery"]["models"] = json!(["search-origin"]);
+            one["discovery"]["models"] = json!(["search-origin", "search-late"]);
             one["aliases"] = json!({"search-alias": "search-origin"});
             one["discovery"]["messages_web_search"] = json!({
                 "prefix": prefix,
-                "models": {"search-origin": true}
+                "models": {"search-origin": true, "search-late": true}
             });
             api.admin(&gateway, "POST", "/api/upstreams", one)["id"].clone()
         });
         api.set(&gateway, "/feature/translate/claude_search", &json!(true));
-        api.set(&gateway, &format!("/upstream/{bad}/enabled"), &json!(false));
+        for id in [&limited, &down] {
+            api.set(&gateway, &format!("/upstream/{id}/enabled"), &json!(false));
+        }
         let good_search = format!("/upstream/{good}/web_search");
         api.set(&gateway, &good_search, &json!({
             "messages": {"prefix": format!("{mock}/good/search/v1"), "models": {"search-origin": false}}
@@ -694,15 +714,43 @@ fn failover_stream_usage_and_restart() {
                 assert_eq!(body["tools"][1]["type"], search);
             }
         }
-        api.set(&gateway, &format!("/upstream/{bad}/enabled"), &json!(true));
-        let talk = [headers[0], ("session_id", "search-error")];
-        let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
-        assert_eq!(status, 529, "{}", String::from_utf8_lossy(&body));
-        {
-            let seen = seen.lock().expect("lock");
-            assert_eq!(seen.len() - before, 3);
-            assert_eq!(seen[before + 2].path, "/bad/search/v1/messages");
+        for id in [&limited, &down] {
+            api.set(&gateway, &format!("/upstream/{id}/enabled"), &json!(true));
         }
+        // 开关关着时 429 照样换账号，502 可能已经搜过，停在这里。开着时一直试到成功，客户端只看到成功。
+        ask["input"] = json!("rate-limit");
+        for (model, on, want, sent) in [
+            ("search-late", false, 502, &["limited", "down"][..]),
+            ("search-alias", true, 200, &["limited", "down", "down", "down", "good"][..]),
+        ] {
+            api.set(&gateway, "/server/retry_search", &json!(on));
+            ask["model"] = json!(model);
+            let before = seen.lock().expect("lock").len();
+            let (status, body) = api.send("POST", &responses, &[headers[0], ("session_id", model)], ask.to_string());
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, want, "{body}");
+            assert_eq!(body.contains("response.completed"), on, "{body}");
+            let paths: Vec<_> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
+            let sent: Vec<_> = sent.iter().map(|name| format!("/{name}/search/v1/messages")).collect();
+            assert_eq!(paths, sent, "{model}");
+        }
+        // 换了几次也只有一行记录，写最后成功的渠道，不留中途的错误。前面三行是上面的 400 和两次 200。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let rows = loop {
+            let found = api.admin(&gateway, "GET", "/api/requests?model=search-alias", json!(null));
+            let rows = found["items"].as_array().expect("requests").clone();
+            if rows.iter().any(|row| row["attempts"] == 5) {
+                break rows;
+            }
+            assert!(Instant::now() < deadline, "请求没有入账：{found}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        let row = rows.iter().find(|row| row["attempts"] == 5).expect("retried request");
+        assert_eq!((&row["status"], &row["channel_id"], &row["error"]), (&json!(200), &good, &json!("")), "{row}");
+        let detail = api.admin(&gateway, "GET", &format!("/api/requests/{}", row["id"]), json!(null));
+        let statuses: Vec<_> = detail["tries"].as_array().expect("tries").iter().map(|t| t["status"].clone()).collect();
+        assert_eq!(statuses, [429, 502, 502, 502, 200], "{detail}");
         // 思考签名对不上时上游还没开始回答，带着付费搜索也要去掉思考重发一次。新型号不许关思考，自适应的不能改。
         let prefix = format!("{mock}/bound/v1");
         let mut one = channel(prefix.clone());

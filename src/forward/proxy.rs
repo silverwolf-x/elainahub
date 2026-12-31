@@ -652,6 +652,8 @@ static NO_HEADERS: LazyLock<HeaderMap> = LazyLock::new(HeaderMap::new);
 
 /// 换一条新连接重放。
 const REPLAY: &str = "attempt.replay";
+/// 比这小的块，扣留时复制出来。
+const SMALL_CHUNK: usize = 4096;
 
 enum Step {
     Next,
@@ -750,7 +752,7 @@ struct Flow {
     uncached: bool,
     /// 本次转换实际添加了自动缓存标记。
     auto_cache: bool,
-    /// 本次转换可能发出按次计费的操作。
+    /// 本次转换可能发出按次计费的操作，而且设置里关了联网搜索故障转移。
     no_replay: bool,
     /// 本次正文请官方 Claude 丢掉对不上的思考块，要配一个 beta 头。
     drops_thoughts: bool,
@@ -1717,10 +1719,6 @@ impl Flow {
                 let headers = answer.head.headers.clone();
                 let op = self.log.record().req.operation;
                 let status = rules::normalize(&error);
-                // 明确的 Chat 错误没有可分类的状态码，不按断流或未知路由换号重发。
-                if status == 0 && self.log.this().protocol == Protocol::Chat {
-                    self.no_replay = true;
-                }
                 let message = told(&mut self.log, &error, Said::new("attempt.stream_error"));
                 if self.rewritten || self.collect {
                     // 客户端等的是一段 JSON，不能给它事件流。
@@ -1890,6 +1888,10 @@ impl Flow {
                     continue;
                 }
             }
+            // hyper 每次读至少备 8 KiB，小块的切片会拖住整段读缓冲。扣着的按实际字节留。
+            if chunk.len() < SMALL_CHUNK {
+                chunk = Bytes::copy_from_slice(&chunk);
+            }
             total += chunk.len();
             if total > MAX_WHOLE {
                 if self.api == Some(Api::AlphaSearch) {
@@ -1934,7 +1936,10 @@ impl Flow {
         let tap = self.log.tap.as_ref()?;
         let gate = tap.gate();
         if gate == Gate::Overflow {
-            return Some(Held::Lost(Lost::Preamble, Said::new("attempt.stream_preamble_limit")));
+            let (events, bytes, last) = tap.held();
+            let last = self.log.masked(last);
+            let said = Said::new("attempt.stream_preamble_limit").with("events", events).with("bytes", bytes);
+            return Some(Held::Lost(Lost::Preamble, said.with("last", last)));
         }
         if self.log.compacts() == Some(CompactKind::Remote) {
             // 收完才知道压没压成，中途不提交。
@@ -2087,8 +2092,10 @@ impl Flow {
         // 超时的上游可能还在做，500 可能是请求本身的错，这些只按次数重试，免得重复收费。
         // 搜索失败 Codex 自己会重发，每个渠道问过一遍就回错误，不在这里等恢复。
         let again = unsent || !search && rules::unavailable(decision.rule, seen.status);
-        // 上游嫌正文不合规矩、没开始回答，搜索也没有做过，改好正文再发不会重复收费。
-        let refused = matches!(decision.rule, 41 | 46 | 47 | 48);
+        // 上游嫌正文不合规矩，或直接用 HTTP 状态拒绝：没开始回答，搜索也没有做过，再发不会重复收费。
+        // 流内错误的 HTTP 状态是 200，408 的上游可能已执行，都不算直接拒绝。
+        let http = self.log.this().status;
+        let refused = matches!(decision.rule, 41 | 46 | 47 | 48) || (300..500).contains(&http) && http != 408;
         // 别的单次接口按次或按量收费，发出去过就不重发。搜索失败不收费，照常换渠道。
         if (self.no_replay && !refused || self.api.is_some() && !search) && may_have_sent {
             decision.next = Next::Stop;
@@ -2369,7 +2376,8 @@ impl Flow {
                             return Ok((path, self.send_body(Some(body), None)?, Pipe::Direct));
                         }
                         self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
-                        self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same;
+                        self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same
+                            && !self.snapshot.config.retry_search;
                         if !same
                             && matches!(target, Protocol::Messages | Protocol::Chat)
                             && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
