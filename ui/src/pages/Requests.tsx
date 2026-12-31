@@ -89,7 +89,7 @@ function Tally() {
   return (
     <View role="group" accessibilityLabel={t("requests.filtered_sum")} class="flex-row flex-wrap items-center gap-x-3">
       <If when={narrow()} else={<Label size="xs" strong text={t("requests.filtered_sum")} />}>
-        <IconButton icon={expanded() ? "up" : "down"} expanded={expanded()} label={t(expanded() ? "requests.collapse_sum" : "requests.expand_sum")} onPress={() => expanded.update(value => !value)} />
+        <IconButton hitSlop={9} icon={expanded() ? "up" : "down"} expanded={expanded()} label={t(expanded() ? "requests.collapse_sum" : "requests.expand_sum")} onPress={() => expanded.update(value => !value)} />
       </If>
       <If when={totalsProblem()}>{(error) => <StateMark icon="warn" tone="yellow" text={t(totals() ? "requests.totals_stale" : "requests.totals_failed")} tip={error()} />}</If>
       <Figure name={t("nav.requests")} value={totals() && T.count(totals()!.count)}>
@@ -139,6 +139,7 @@ const Chosen = (props: { kinds: readonly Kind[] }) => (
   <Each of={props.kinds.filter((kind) => query()[kind])} key={(kind) => kind}>{(kind) => <FilterTag name={NAMES[kind()]} value={nameOf(kind())} onRemove={() => pick(kind(), "")} />}</Each>
 );
 const Clear = () => <If when={active().length || query().q}><Button size="sm" variant="ghost" text={t("common.clear_filters")} onPress={clear} /></If>;
+const Own = () => <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />;
 function Filters() {
   const room = signal(0);
   // 不含右边的开关和列设置。选择器：边框和内距 22，间隔 7，箭头 12 或清除 18。
@@ -156,19 +157,17 @@ function Filters() {
   return (
     <View class="flex-row items-start gap-2">
       <View onLayout={({ bounds }) => room.set(bounds.size.width)} class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
-        <SearchField class={compact() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
+        <SearchField class={narrow() ? "w-full" : compact() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
         <If when={compact()} else={<Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} />}</Each>}>
           <Popup label={t("requests.filters")} text={t("requests.filters")} n={active().length}>
             <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
           </Popup>
         </If>
+        <If when={narrow()}><Clear /><View class="ml-auto"><Own /></View></If>
         <Chosen kinds={compact() ? active() : !options("class").some((option) => option.value === query().class) ? ["class", "session"] : ["session"]} />
-        <Clear />
+        <If when={!narrow()}><Clear /></If>
       </View>
-      <View class="h-8 shrink-0 flex-row items-center gap-2">
-        <Switch label={t("requests.own")} text={t("requests.own")} on={own()} onChange={showOwn} />
-        <If when={!narrow()}><ColumnPicker layout={layout} columns={columns} /></If>
-      </View>
+      <If when={!narrow()}><View class="h-8 shrink-0 flex-row items-center gap-2"><Own /><ColumnPicker layout={layout} columns={columns} /></View></If>
     </View>
   );
 }

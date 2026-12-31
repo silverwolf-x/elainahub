@@ -21,6 +21,8 @@ const FRAME = `shrink-0 flex-row items-center justify-center border disabled:opa
 
 export interface ButtonProps {
   text: string;
+  /** 读屏的名字，不给就念 text。 */
+  label?: string;
   icon?: IconName;
   /** 右边的小箭头，表示会展开。 */
   chevron?: boolean;
@@ -45,7 +47,7 @@ export function Button(props: ButtonProps) {
       ref={(ref: ViewRef) => (me = ref)}
       disabled={props.disabled || props.busy}
       busy={props.busy}
-      accessibilityLabel={props.text}
+      accessibilityLabel={props.label ?? props.text}
       tooltip={tip(props.tip)}
       onPress={() => pressed(() => me, props.onPress)}
       class={`${FRAME} ${small() ? SIZE.buttonSmall : SIZE.button} ${look().box} ${props.class ?? ""}`}
@@ -60,6 +62,8 @@ export function Button(props: ButtonProps) {
 export interface IconButtonProps {
   expanded?: boolean;
   tip?: string;
+  /** 画得小，按得到的地方往外多出多少。 */
+  hitSlop?: number;
   onRef?: (view: ViewRef) => void;
   icon: IconName;
   /** 读屏的名字，也是悬停提示。 */
@@ -84,6 +88,7 @@ export function IconButton(props: IconButtonProps) {
       busy={props.busy}
       accessibilityLabel={props.label}
       expanded={props.expanded}
+      hitSlop={props.hitSlop}
       tooltip={tip(props.tip ?? props.label)}
       onPress={() => pressed(() => me, props.onPress)}
       class={`${FRAME} ${props.size === "md" ? SIZE.iconButton : SIZE.iconButtonSmall} ${look().box}`}

@@ -136,7 +136,7 @@ export function DataTable<T extends { id: string | number }>(props: {
     const selected = ordered().filter(wanted);
     const visible = new Set(selected.map(c => c.key));
     const folded = new Set<string>();
-    const rank = (c: TableColumn<T>) => (props.layout?.explicit(c.key) ? 100 : 0) + (c.priority ?? 0);
+    const rank = (c: TableColumn<T>) => (props.layout?.explicit(c.key) ?? 0) * 100 + (c.priority ?? 0);
     const drop = selected.filter(c => manual[c.key] == null && c.priority !== Infinity).sort((a,b) => rank(a) - rank(b));
     const widths = new Map<string, number>();
     const available = room() || Infinity;

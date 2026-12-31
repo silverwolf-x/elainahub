@@ -158,7 +158,7 @@ function ModelNotes(props: { row: Row; card?: boolean }) {
     </View>
     </If>
     <If when={props.row.error} else={
-      <If when={props.card ? "" : renamed(props.row)}>{(name) => <Tap label={only("model", name(), name())} onPress={() => toggle("model", name())}><Label size="xs" tone="yellow" center text={name()} /></Tap>}</If>
+      <If when={props.card ? "" : renamed(props.row)}>{(name) => <Tap label={only("model", name(), name())} onPress={() => toggle("model", name())}><Label size="xs" tone="muted" center text={name()} /></Tap>}</If>
     }>
       <Tap label={error()} onPress={() => open(props.row.id, "tries")}><Label size="xs" tone="red" center={!props.card} text={error()} /></Tap>
     </If>
@@ -222,7 +222,7 @@ function modelWidth(r: Row, visible: ReadonlySet<string>) {
   ]);
   const note = r.error ? errorText(r.error) : renamed(r);
   // 放不下时先从这里缩，所以多要的只占余量。名称和次行各有上限，长报错撑不坏整表，全文在提示和详情里。
-  return Math.max(Math.min(420, 26 + Math.ceil(widthOf(r.model,14) * 1.04)), Math.min(320, pills + (note ? 6 + small(note) : 0)));
+  return Math.max(Math.min(420, 52 + Math.ceil(widthOf(r.model,14) * 1.04)), Math.min(320, pills + (note ? 6 + small(note) : 0)));
 }
 const costPending = (r: Row) => !r.flying && r.cost_pending && r.cost_state !== "pending";
 const costAmount = (r: Row) => r.flying || r.cost_usd === null ? 0 : amountWidth("money", r.cost_usd, 4) + 4 + (approximate(r.cost_state, r.cost_usd) ? small("≈") : 0);
@@ -250,16 +250,19 @@ export const columns: Column<Row>[] = [
   { key: "channel", priority: Infinity, shrinkTo: 168, measure: (r) => Math.min(280, Math.max(widthOf(channelOf(r),14), r.account ? 18 + small(r.account) : 0)), get title() { return t("common.channel"); }, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" center text={row().account} /></Tap></If> },
   { key: "model", priority: Infinity, dependsOn: "effort", shrinkTo: 200, measure: modelWidth, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
-    cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong center text={row().model} tip={row().model} /></View>,
+    // 右边补一个图标宽，名称才在列中间；放不下时先缩掉它。
+    cell: (row) => <View class="max-w-full min-w-0 flex-row items-center"><View class="min-w-0 shrink flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong center text={row().model} tip={row().model} /></View><View class="min-w-0" style={{ width: 24, flexShrink: 9999 }} /></View>,
     second: (row) => <ModelNotes row={row()} /> },
   { key: "effort", hidden: true, measure: (r) => Math.max(...efforts(r).map(p => badge(p.text)), small("–")), get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pill {...effortPill(sent())} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
-  { key: "protocol", priority: 1, measure: (r) => Math.max(badge(direct(r).text), (converted(r) ? small("→") + 4 + badge(protocolPill(r.upstream_protocol!).text) : 0) + (r.task_query ? badge(t("requests.task_query")) : 0)), get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, pills: (row) => [direct(row)],
+  { key: "protocol", priority: 1, measure: (r) => Math.max(badge(direct(r).text), (converted(r) ? 2 * (small("→") + 4) + badge(protocolPill(r.upstream_protocol!).text) : 0) + (r.task_query ? badge(t("requests.task_query")) : 0)), get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, pills: (row) => [direct(row)],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => [only("protocol", row.protocol, protocolPill(row.protocol).tip), converted(row) ? conversionTip(row, row.upstream_protocol!) : row.upstream_ws && t("ui.over_ws")].filter(Boolean).join("\n"),
     second: (row) => (
       <>
         <ProtocolConversion row={row()} />
+        {/* 和箭头一样宽，药丸才和上一行的对齐。 */}
+        <If when={converted(row())}><View style={{ width: small("→") + 2 }} /></If>
         <TaskQuery row={row()} />
       </>
     ) },
@@ -301,9 +304,9 @@ export function card(row: () => Row) {
         <Subagent />
       </View></If>
       <If when={!row().error}>
-        <If when={used(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-x-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} />}</If>
+        <If when={used(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-x-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <View class="flex-row items-center gap-1"><Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} /><Label size="xs" tone="muted" text={T.tokens(row().usage.cache_read)} tip={t("common.cache_read")} /></View>}</If>
           <If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={whole(row())}><Pill {...transportPill("sync")} tip={t("requests.no_ttft")} /></If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={speedTone(row(), speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If>
-          <If when={row().usage.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={row().usage.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If><If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></View></If>
+          <If when={row().usage.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If><If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></View></If>
       </If>
     </View>
   );

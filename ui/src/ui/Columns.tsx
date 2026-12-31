@@ -32,7 +32,8 @@ export function createLayout(name: string) {
   Storage.getItem(key).then((text) => { if (text) apply(JSON.parse(text)); }).catch(complain);
   return {
     epoch, folded, settled,
-    explicit: (column: string) => shown()[column] === true,
+    /** 手动打开的列里排第几，后打开的大，没手动打开是 0。 */
+    explicit: (column: string) => (shown()[column] ? Object.keys(shown()).indexOf(column) + 1 : 0),
     width: (column: string): number | undefined => widths[column],
     isShown: (column: Pick<Column<never>, "key" | "hidden">) => shown()[column.key] ?? !column.hidden,
     /** 照存的先后排。后来才有的列放在它本来的位置。O(列数 log 列数)。 */
@@ -45,7 +46,7 @@ export function createLayout(name: string) {
     },
     move: (next: string[]) => { order.set(next); save(); },
     resize: (column: string, width: number) => { widths = { ...widths, [column]: Math.round(width) }; save(); },
-    show: (column: string, on: boolean) => { shown.update((old) => ({ ...old, [column]: on })); save(); },
+    show: (column: string, on: boolean) => { shown.update(({ [column]: _, ...rest }) => ({ ...rest, [column]: on })); save(); },
     reset: () => { apply({ order: [], shown: {}, widths: {} }); save(); },
   };
 }
@@ -54,11 +55,16 @@ export function createLayout(name: string) {
 export function ColumnPicker<T>(props: { layout: Layout; columns: Column<T>[] }) {
   const list = () => props.layout.arrange(props.columns);
   const left = () => list().filter((one) => props.layout.isShown(one)).length;
+  const folded = () => props.layout.folded();
   return (
-    <Popup icon="settings" label={t("ui.columns")}>
-      <View class="w-44 gap-0.5">
+    <Popup icon="settings" n={folded().size} label={folded().size ? t("ui.columns_folded", { n: folded().size }) : t("ui.columns")}>
+      <View class={`${folded().size ? "w-72" : "w-44"} gap-0.5`}>
         <Each of={list()} key={(one) => one.key}>
-          {(one) => <View class="h-7 justify-center"><Checkbox label={one().title} text={props.layout.folded().has(one().key) ? t("ui.columns_narrow", { name: one().title }) : one().title} on={props.layout.isShown(one())} disabled={props.layout.isShown(one()) && left() === 1} onChange={(on) => props.layout.show(one().key, on)} /></View>}
+          {(one) => {
+            const narrow = () => folded().has(one().key);
+            const name = () => (narrow() ? t("ui.columns_narrow", { name: one().title }) : one().title);
+            return <View class="h-7 flex-row items-center justify-between"><Checkbox label={name()} text={name()} on={props.layout.isShown(one())} disabled={props.layout.isShown(one()) && left() === 1} onChange={(on) => props.layout.show(one().key, on)} /><If when={narrow()}><Button size="sm" text={t("ui.columns_prefer")} label={t("ui.columns_prefer_one", { name: one().title })} onPress={() => props.layout.show(one().key, true)} /></If></View>;
+          }}
         </Each>
         <View class="mt-1.5 border-t border-line pt-2"><Button size="sm" icon="undo" text={t("ui.columns_reset")} onPress={() => props.layout.reset()} /></View>
       </View>

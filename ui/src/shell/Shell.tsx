@@ -9,7 +9,7 @@ import { RequestsHead } from "../pages/Requests";
 import { BoardHead } from "../pages/Board";
 import { ModelsHead } from "../pages/Models";
 import { ChannelsHead, ChannelsHost, channelsName, ChannelsTitle } from "../pages/Channels";
-import { Icon, IconButton, Offset, Page, Shown, tip, toast, Toaster } from "../ui";
+import { covered, Icon, IconButton, Offset, Page, Shown, tip, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { accountsDown, Banners } from "./Banners";
 import { back, below, dropLogin, follow, go, login, offsetOf, PAGES, read, route, type Spot, stack } from "./routes";
@@ -70,13 +70,14 @@ function flip() {
   setColorScheme(next);
 }
 const narrow = () => windowSize().width < 760;
+const tablet = () => !narrow() && windowSize().width < 1200;
 
 /** 顶栏右边各页的主操作（时间范围、刷新、添加）。页面导出一个 XxxHead，在这里登记一行。 */
 const HEADS: Partial<Record<string, () => JSX.Element>> = { board: BoardHead, requests: RequestsHead, channels: ChannelsHead, models: ModelsHead };
 
 /** 顶栏左边不只是页名的页，在这里登记。 */
 const TITLES: Partial<Record<string, () => JSX.Element>> = { channels: ChannelsTitle };
-const Theme = () => <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? t("shell.light") : t("shell.dark")} onPress={flip} />;
+const Theme = () => <IconButton size="md" hitSlop={tablet() ? 6 : 0} icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? t("shell.light") : t("shell.dark")} onPress={flip} />;
 
 /** 返回按钮写要回到的那一页，不写“返回”。名字不只是页名的页在这里登记。 */
 const NAMES: Partial<Record<string, (args: string[]) => string>> = { channels: channelsName };
@@ -109,7 +110,7 @@ function Links(props: { overlay?: boolean; close?: () => void }) {
         const alert = () => one().id === "channels" && accountsDown();
         return (
           <Base role="link" selected={on()} tooltip={tip(compact() ? t(`nav.${one().id}`) : undefined)} accessibilityLabel={alert() ? `${t(`nav.${one().id}`)} ${t("shell.accounts_down")}` : t(`nav.${one().id}`)} onPress={() => { props.close?.(); go(one().id); }}
-            class={`${narrow() ? "h-11.5 flex-1 items-center justify-center gap-0.5" : compact() ? "h-8.5 items-center justify-center" : "h-8.5 flex-row items-center gap-2.5 px-2.5"} rounded-(--radius) ${on() ? "bg-brand-soft" : "hover:bg-accent active:bg-muted"} ${WASH} ${RING}`}>
+            class={`${narrow() ? "h-11.5 flex-1 items-center justify-center gap-0.5" : `${tablet() ? "h-11" : "h-8.5"} items-center ${compact() ? "justify-center" : "flex-row gap-2.5 px-2.5"}`} rounded-(--radius) ${on() ? "bg-brand-soft" : "hover:bg-accent active:bg-muted"} ${WASH} ${RING}`}>
             <View><Icon name={one().icon} tone={on() ? "brand" : "muted"} /><If when={alert()}><View class="absolute -right-1 -top-1 size-2 rounded-full bg-destructive" /></If></View>
             <If when={!compact()}><Text class={`${narrow() ? "text-xs" : "text-sm"} ${on() ? "font-semibold text-brand" : "text-foreground"}`}>{t(`nav.${one().id}`)}</Text></If>
           </Base>
@@ -144,7 +145,6 @@ function Screens() {
 }
 
 export function Shell() {
-  const tablet = () => !narrow() && windowSize().width < 1200;
   const floating = signal(false);
   let trigger: ViewRef | undefined;
   const focusTrigger = () => setTimeout(() => { if (!narrow()) trigger?.focus(); });
@@ -157,25 +157,24 @@ export function Shell() {
     if (!reduceMotion()) LayoutAnimation.configureNext({ duration: 180, update: { type: "easeOut" } });
     desktopFolded.update(old => !old);
     Storage.setItem("desktop-nav-folded", desktopFolded() ? "1" : "0").catch(fail);
-    focusTrigger();
   };
   effect(() => {
     if (!tablet()) close();
-    if (!narrow() && adminToken() && !locked()) return keymap.bind("mod+b", toggle, { when: "notEditing" });
+    if (!narrow() && adminToken() && !locked()) return keymap.bind("mod+b", () => { if (!covered()) toggle(); }, { when: "notEditing" });
   });
   const sidebar = (overlay: boolean) => {
     const compact = () => !overlay && rail();
     const label = () => t(compact() ? "shell.expand_nav" : "shell.collapse_nav");
     return (
-      <View role="navigation" accessibilityLabel={t("shell.nav")} class={`h-full gap-0.5 pb-3 ${compact() ? "w-14 px-2" : "w-48 px-3"}`}>
+      <View role="navigation" accessibilityLabel={t("shell.nav")} class={`h-full gap-0.5 pb-3 ${compact() ? `w-14 ${tablet() ? "px-1.5" : "px-2"}` : "w-48 px-3"}`}>
         <View class={`h-14 flex-row items-center ${compact() ? "justify-center" : "gap-2.5 px-2"}`}>
           <View tooltip={tip(compact() ? "elainahub" : undefined)} class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
           <If when={!compact()}><Text class="text-sm font-semibold text-foreground">elainahub</Text></If>
         </View>
         <Links overlay={overlay} close={overlay ? close : undefined} />
         <View class="flex-1" />
-        <View class={`items-center gap-1 border-t border-border pt-2 ${compact() ? "" : "flex-row"}`}>
-          <IconButton size="md" onRef={ref => { if (!overlay) trigger = ref; }} icon={compact() ? "next" : "back"} expanded={!compact() || floating()} label={label()} tip={label() + " · " + keymap.label("mod+b")} onPress={toggle} />
+        <View class={`items-center ${tablet() ? "gap-3" : "gap-1"} border-t border-border pt-2 ${compact() ? "" : "flex-row"}`}>
+          <IconButton size="md" hitSlop={tablet() ? 6 : 0} onRef={ref => { if (!overlay) trigger = ref; }} icon={compact() ? "next" : "back"} expanded={!compact() || floating()} label={label()} tip={label() + " · " + keymap.label("mod+b")} onPress={toggle} />
           <If when={!compact()}><View class="flex-1" /></If>
           <Theme />
         </View>
