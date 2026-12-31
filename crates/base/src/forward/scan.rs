@@ -753,7 +753,10 @@ pub fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
             return None;
         }
         let end = string_end(object, i)?;
-        let found = &object[i + 1..end] == key.as_bytes();
+        let found = json_string_eq(&object[i..=end], key);
+        if object.get(skip_ws(object, end + 1)) != Some(&b':') {
+            return None;
+        }
         let start = skip_ws(object, skip_ws(object, end + 1) + 1);
         let stop = value_end(object, start)?;
         if found {
@@ -764,6 +767,12 @@ pub fn member<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
             return None;
         }
     }
+}
+
+pub(super) fn json_string_eq(raw: &[u8], text: &str) -> bool {
+    let Some(value) = raw.strip_prefix(b"\"").and_then(|value| value.strip_suffix(b"\"")) else { return false };
+    value == text.as_bytes()
+        || value.contains(&b'\\') && serde_json::from_slice::<String>(raw).is_ok_and(|value| value == text)
 }
 
 /// 在已验证的 JSON 对象里改写或删除指定成员。出现重复键时删除所有匹配项。
@@ -830,21 +839,38 @@ pub(super) fn rewrite_member(
     Ok(Some(body))
 }
 
-/// 去掉 Responses 请求里带加密内容的推理条目，其余字节不动。没有可去的返回 `None`。
-/// 压缩条目也是加密的，但它就是对话历史本身，去掉会丢上下文，所以留着。
+/// 去掉 Responses 请求里未被引用的加密推理，保留压缩历史及其余输入。
 pub fn without_encrypted_reasoning(body: &[u8]) -> Option<Vec<u8>> {
     let input = member(body, "input")?;
-    let all = items(input);
-    let mut kept = all.clone();
-    kept.retain(|item| {
-        !member(item, "encrypted_content").is_some_and(|v| v.starts_with(b"\""))
-            || !member(item, "type").is_some_and(|kind| kind == b"\"reasoning\"")
-    });
-    if kept.len() == all.len() {
+    Some(replaced(body, input, &without_encrypted_input(input)?))
+}
+
+pub(super) fn without_encrypted_input(input: &[u8]) -> Option<Vec<u8>> {
+    use std::collections::HashSet;
+
+    if memmem::find(input, b"encrypted_content").is_none() && memmem::find(input, b"\\u").is_none() {
         return None;
     }
-    let start = input.as_ptr() as usize - body.as_ptr() as usize;
-    Some([&body[..=start], &kept.join(&b","[..]), &body[start + input.len() - 1..]].concat())
+    fn id(item: &[u8]) -> Option<Cow<'_, str>> {
+        let raw = member(item, "id")?;
+        if let Ok(text) = serde_json::from_slice::<&str>(raw) {
+            return Some(Cow::Borrowed(text));
+        }
+        serde_json::from_slice::<String>(raw).ok().map(Cow::Owned)
+    }
+    let references: HashSet<_> = array_items(input).filter(|item| match member(item, "type") {
+        None | Some(b"null") => member(item, "role").is_none() && member(item, "content").is_none(),
+        Some(kind) => json_string_eq(kind, "item_reference"),
+    }).filter_map(id).collect();
+    let mut changed = false;
+    let kept: Vec<_> = array_items(input).filter(|item| {
+        let removed = member(item, "type").is_some_and(|kind| json_string_eq(kind, "reasoning"))
+            && member(item, "encrypted_content").is_some_and(|value| value.starts_with(b"\"") && value != b"\"\"")
+            && !id(item).is_some_and(|id| references.contains(&id));
+        changed |= removed;
+        !removed
+    }).collect();
+    changed.then(|| [&b"["[..], &kept.join(&b","[..]), b"]"].concat())
 }
 
 /// 去掉 Messages 请求里历史回复的 thinking 块，其余字节不动。没有可去的返回 `None`。只剩思考的回复整条去掉。
