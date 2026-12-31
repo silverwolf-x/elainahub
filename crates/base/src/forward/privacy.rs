@@ -99,6 +99,26 @@ pub fn headers(headers: &mut HeaderMap) -> Vec<Box<str>> {
     losses
 }
 
+/// 官方上游用不到第三方客户端的归属头。只登记字段名。
+pub fn upstream_headers(headers: &mut HeaderMap, prefix: &str) -> Vec<Box<str>> {
+    let mut losses = self::headers(headers);
+    let official = [(AccountKind::Codex, Protocol::Responses), (AccountKind::Claude, Protocol::Messages)]
+        .into_iter()
+        .any(|(kind, protocol)| oauth::official(kind, protocol).is_some_and(|url| &*url == prefix));
+    if official {
+        let attribution: Vec<_> = headers.keys().filter(|name| {
+            let name = name.as_str();
+            matches!(name, "http-referer" | "x-title" | "x-platform")
+                || name.starts_with("x-zcode-") || name.starts_with("x-os-")
+        }).cloned().collect();
+        for name in attribution {
+            headers.remove(&name);
+            losses.push(name.as_str().into());
+        }
+    }
+    losses
+}
+
 #[derive(Deserialize)]
 struct TurnMetadata {
     #[serde(default, deserialize_with = "metadata_text")]

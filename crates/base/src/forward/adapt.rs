@@ -98,11 +98,8 @@ pub fn claude_beta_path(path: &mut String) {
     *path = fixed;
 }
 
-/// 按账号生成稳定的 metadata.user_id（新版 JSON 写法）。设备号、账号号由本机密钥和账号编号派生。
-/// 会话号优先沿用客户端的会话标识，同样按账号隔离；没有就是该账号固定的一个值。O(会话长度)。
-pub fn claude_user_id(secrets: &Secrets, account: u32, session: Option<&[u8]>, carried: Option<&str>) -> String {
-    let device = hex(&secrets.derive(format!("elainahub:claude:device:{account}").as_bytes()));
-    let account_uuid = uuid(&secrets.derive(format!("elainahub:claude:account:{account}").as_bytes()));
+/// 在原会话种子上按账号派生稳定 UUID。O(会话长度)。
+pub fn claude_session_id(secrets: &Secrets, account: u32, session: Option<&[u8]>, carried: Option<&str>) -> String {
     let seed = carried
         .map(str::as_bytes)
         .filter(|seed| !seed.is_empty())
@@ -110,7 +107,13 @@ pub fn claude_user_id(secrets: &Secrets, account: u32, session: Option<&[u8]>, c
         .unwrap_or_default();
     let mut input = format!("elainahub:claude:session:{account}:").into_bytes();
     input.extend_from_slice(seed);
-    let session_id = uuid(&secrets.derive(&input));
+    uuid(&secrets.derive(&input))
+}
+
+/// 设备号和账号号由本机密钥和账号编号派生，正文和请求头共用会话 UUID。
+pub fn claude_user_id(secrets: &Secrets, account: u32, session_id: &str) -> String {
+    let device = hex(&secrets.derive(format!("elainahub:claude:device:{account}").as_bytes()));
+    let account_uuid = uuid(&secrets.derive(format!("elainahub:claude:account:{account}").as_bytes()));
     format!(
         "{{\"device_id\":\"{device}\",\"account_uuid\":\"{account_uuid}\",\"session_id\":\"{session_id}\"}}"
     )
