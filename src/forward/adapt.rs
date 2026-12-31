@@ -511,3 +511,116 @@ pub(super) fn codex_body(raw: &[u8], originator: &str) -> Option<Bytes> {
     body.extend_from_slice(&raw[start + metadata.len()..]);
     Some(body.into())
 }
+
+const CACHE_BREAKPOINT: &str = "prompt_cache_breakpoint";
+const RESPONSE_STATE: [&str; 3] = ["previous_response_id", "response_id", "conversation"];
+
+#[derive(Default)]
+pub(super) struct CodexRequest {
+    pub(super) normalize: bool,
+    pub(super) reset_account: bool,
+}
+
+impl CodexRequest {
+    pub(super) fn active(&self) -> bool {
+        self.normalize || self.reset_account
+    }
+
+    /// 按次投影最终 Responses 正文，保留未改字段的 JSON 原值。
+    pub(super) fn project(&self, raw: &[u8]) -> Result<Option<Bytes>, crate::said::Said> {
+        let escaped = memmem::find(raw, b"\\u").is_some();
+        let has = |field: &str| escaped || memmem::find(raw, field.as_bytes()).is_some();
+        let reset = self.reset_account && (has("encrypted_content") || RESPONSE_STATE.into_iter().any(has));
+        let normalize = self.normalize && (has("system") || has("web_search_preview") || has(CACHE_BREAKPOINT));
+        if !reset && !normalize {
+            return Ok(None);
+        }
+        super::privacy::read_body(raw, "Responses")?;
+        let mut edited = None;
+        if reset {
+            drop_fields(raw, &mut edited, &RESPONSE_STATE);
+        }
+        if normalize {
+            drop_fields(raw, &mut edited, &[CACHE_BREAKPOINT]);
+            change_field(raw, &mut edited, "tools", |tools| edit_array(tools, normalize_search_tool));
+            change_field(raw, &mut edited, "tool_choice", normalize_search_tool);
+        }
+        change_field(raw, &mut edited, "input", |input| {
+            let stripped = reset.then(|| scan::without_encrypted_input(input)).flatten();
+            let normalized = normalize.then(|| {
+                edit_array(stripped.as_deref().unwrap_or(input), normalize_codex_item)
+            }).flatten();
+            normalized.or(stripped)
+        });
+        Ok(edited.map(Bytes::from))
+    }
+}
+
+fn drop_fields(raw: &[u8], edited: &mut Option<Vec<u8>>, keys: &[&str]) {
+    for key in keys {
+        let current = edited.as_deref().unwrap_or(raw);
+        if scan::member(current, key).is_some()
+            && let Ok(Some(next)) = scan::rewrite_member(current, key, |_| None)
+        {
+            *edited = Some(next);
+        }
+    }
+}
+
+fn change_field(
+    raw: &[u8], edited: &mut Option<Vec<u8>>, key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) {
+    let current = edited.as_deref().unwrap_or(raw);
+    if let Some(next) = scan::member(current, key).and_then(project)
+        && let Ok(Some(next)) = scan::rewrite_member(current, key, |_| Some(next))
+    {
+        *edited = Some(next);
+    }
+}
+
+/// 只在有成员变化时复制数组，其他项及分隔符保持原样。
+fn edit_array(raw: &[u8], mut project: impl FnMut(&[u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut edited = None;
+    let mut from = 0;
+    for item in scan::array_items(raw) {
+        if let Some(next) = project(item) {
+            let start = offset(raw, item);
+            let body = edited.get_or_insert_with(|| Vec::with_capacity(raw.len()));
+            body.extend_from_slice(&raw[from..start]);
+            body.extend_from_slice(&next);
+            from = start + item.len();
+        }
+    }
+    edited.map(|mut body| {
+        body.extend_from_slice(&raw[from..]);
+        body
+    })
+}
+
+fn normalize_codex_item(item: &[u8]) -> Option<Vec<u8>> {
+    let mut edited = normalize_search_tool(item);
+    change_field(item, &mut edited, "role", |role| {
+        scan::json_string_eq(role, "system").then(|| br#""developer""#.to_vec())
+    });
+    drop_fields(item, &mut edited, &[CACHE_BREAKPOINT]);
+    for key in ["content", "output"] {
+        change_field(item, &mut edited, key, |parts| edit_array(parts, |part| {
+            let mut edited = None;
+            drop_fields(part, &mut edited, &[CACHE_BREAKPOINT]);
+            edited
+        }));
+    }
+    edited
+}
+
+fn normalize_search_tool(tool: &[u8]) -> Option<Vec<u8>> {
+    let kind = scan::member(tool, "type")?;
+    let is = |name| scan::json_string_eq(kind, name);
+    let mut edited = None;
+    if is("web_search_preview") || is("web_search_preview_2025_03_11") {
+        change_field(tool, &mut edited, "type", |_| Some(br#""web_search""#.to_vec()));
+    } else if ["allowed_tools", "additional_tools", "tool_search_output", "namespace"].into_iter().any(is) {
+        change_field(tool, &mut edited, "tools", |tools| edit_array(tools, normalize_search_tool));
+    }
+    edited
+}
