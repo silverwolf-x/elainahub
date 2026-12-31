@@ -708,8 +708,8 @@ async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, usag
                     }
                     let stream = CODEX_SSE.replacen(r#""delta":"hi""#, r#""delta":"hi","headers":{"X-Model-Etag":"single","keep":"untouched"}"#, 1);
                     let request: Value = serde_json::from_slice(&body).unwrap();
-                    let stream = request.pointer("/metadata/echo").and_then(Value::as_str)
-                        .or_else(|| request.pointer("/metadata/project").and_then(Value::as_str))
+                    let stream = request.pointer("/input/0/content/3/text").and_then(Value::as_str)
+                        .or_else(|| request.pointer("/input/0/content/1/text").and_then(Value::as_str))
                         .map_or_else(|| stream.clone(), |path| stream.replace(r#""hi""#, &json!(path).to_string()));
                     let mut response = Response::new(Full::new(Bytes::from(stream)));
                     response.headers_mut().insert("x-models-etag", "catalog".parse().unwrap());
@@ -941,6 +941,7 @@ fn codex_adaptation() {
     check_reset(&off);
 
     // 三处同时携带私有值；用管理页的设置接口启用规则，然后在假上游检查实际载荷。
+    let privacy_start = seen.lock().unwrap().len();
     let mut copies = ask.clone();
     copies["turnMetadata"] = serde_json::from_str(&turn).expect("metadata object");
     copies["turn_metadata"] = turn.clone().into();
@@ -965,9 +966,9 @@ fn codex_adaptation() {
         }
     }
     let rules = json!([
-        {"scope":"request_body", "path":"/metadata/project", "action":"anonymize_project"},
-        {"scope":"request_body", "path":"/metadata/session", "action":"isolate_session"},
         {"scope":"request_body", "path":"/prompt_cache_key", "action":"isolate_cache_key"},
+        {"scope":"request_body", "path":"/input/0/content/1/text", "action":"anonymize_project"},
+        {"scope":"request_body", "path":"/input/0/content/2/text", "action":"isolate_session"},
         {"scope":"desktop_git_context", "selector":"$.repos[*].remote", "action":"remove_field"},
         {"scope":"desktop_git_context", "path":"/repos/*/branch", "action":"regex_replace",
          "pattern":"(?P<team>dev)-(.*)", "replacement":"${2}-${team}-$$"}
@@ -976,7 +977,9 @@ fn codex_adaptation() {
     let mut private = ask.clone();
     private["input"] = json!([{"role":"user","content":[{"type":"input_text",
         "text":r#"<external_codex_git_state><environment_context><git>{"repos":[{"remote":"private-origin","branch":"dev-next"}]}</git></environment_context></external_codex_git_state>"#}]}]);
-    private["metadata"] = json!({"project":"/local/example", "session":"sample"});
+    private["input"][0]["content"].as_array_mut().unwrap().extend([
+        json!({"type":"input_text","text":"/local/example"}), json!({"type":"input_text","text":"sample"}),
+    ]);
     private["prompt_cache_key"] = json!("sample");
     let send_private = |request: &Value| {
         let (status, reply) = api.send("POST", &responses, &privacy_headers, request.to_string());
@@ -997,28 +1000,31 @@ fn codex_adaptation() {
     private["input"].as_array_mut().unwrap().push(actual_tool.clone());
     let (wire, reply) = send_private(&private);
     assert_eq!(wire["input"][1]["output"], actual_tool["output"]);
-    let alias = wire["metadata"]["project"].as_str().unwrap();
+    let alias = wire.pointer("/input/0/content/1/text").unwrap().as_str().unwrap();
     assert!(alias.starts_with("/workspace/"));
     assert!(reply.contains("/local/example") && !reply.contains(alias));
     let git = wire["input"][0]["content"][0]["text"].as_str().unwrap();
     assert!(git.contains("next-dev-$") && !git.contains("private-origin"));
-    assert!(wire["metadata"]["session"].as_str().unwrap().starts_with("session-"));
+    let session = "/input/0/content/2/text";
+    assert!(wire.pointer(session).unwrap().as_str().unwrap().starts_with("session-"));
     assert!(wire["prompt_cache_key"].as_str().unwrap().starts_with("cache-"));
     // 下一请求只回显前一请求的别名，不应持有它的逆映射。
-    private["metadata"].as_object_mut().unwrap().remove("project");
-    private["metadata"]["echo"] = json!(alias);
+    private["input"][0]["content"][1]["text"] = json!("/local/other");
+    private["input"][0]["content"].as_array_mut().unwrap().push(json!({"type":"input_text","text":alias}));
     let (again, reply) = send_private(&private);
     assert!(reply.contains(alias) && !reply.contains("/local/example"));
-    assert_eq!(wire["metadata"]["session"], again["metadata"]["session"]);
+    assert_eq!(wire.pointer(session), again.pointer(session));
     assert_eq!(wire["prompt_cache_key"], again["prompt_cache_key"]);
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(true));
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(false));
     let (other, _) = send_private(&private);
-    assert_ne!(wire["metadata"]["session"], other["metadata"]["session"]);
+    assert_ne!(wire.pointer(session), other.pointer(session));
     assert_ne!(wire["prompt_cache_key"], other["prompt_cache_key"]);
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
     api.admin(&gateway, "POST", "/api/plugins/privacy-rules/disable", json!({}));
+
+    assert_eq!(seen.lock().unwrap().len() - privacy_start, 5);
 
     // 打开开关。
     api.set(&gateway, "/feature/codex-fidelity/codex_adaptation", &json!(true));
@@ -1148,7 +1154,7 @@ fn codex_adaptation() {
     api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/enable", json!({}));
 
     let total = seen.lock().expect("lock").len();
-    assert!(total >= 4 && total <= 10, "{total}");
+    assert!((4..=10).contains(&(total - 5)), "{total}");
 
     let plugins = api.admin(&gateway, "GET", "/api/plugins", json!(null));
     let guardian = plugins["items"].as_array().unwrap().iter().find(|p| p["id"] == "codex-guardian").unwrap();

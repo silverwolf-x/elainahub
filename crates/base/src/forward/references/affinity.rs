@@ -14,7 +14,7 @@ pub struct Affinity {
 impl Affinity {
     pub fn capture(url: &str, headers: &HeaderMap) -> Option<Arc<Self>> {
         if !headers.contains_key(SET_COOKIE) { return None; }
-        let endpoint: Uri = url.split('?').next()?.parse().ok()?;
+        let endpoint: Uri = url.parse().ok()?;
         let mut parts = [None, None];
         let mut ttl = Duration::from_secs(1800);
         for header in headers.get_all(SET_COOKIE) {
@@ -54,7 +54,7 @@ impl Affinity {
 
     pub fn cookie(&self, url: &Uri) -> Option<HeaderValue> {
         (self.until > Instant::now() && self.endpoint.scheme() == url.scheme()
-            && self.endpoint.authority() == url.authority() && self.endpoint.path() == url.path())
+            && self.endpoint.authority() == url.authority() && self.endpoint.path_and_query() == url.path_and_query())
             .then(|| self.value.clone())
     }
 }

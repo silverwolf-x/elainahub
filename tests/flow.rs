@@ -478,7 +478,7 @@ fn responses_inbound_websocket() {
     cookies.append("set-cookie", "other=test-ignore".parse().unwrap());
     let pin = base::forward::references::Affinity::capture(url, &cookies).unwrap();
     assert_eq!(pin.cookie(&url.parse().unwrap()).unwrap(), "__oailb=test-route");
-    for foreign in ["https://other.example/v1/responses", "https://relay.example/other", "http://relay.example/v1/responses"] {
+    for foreign in ["https://other.example/v1/responses", "https://relay.example/other", "http://relay.example/v1/responses", "https://relay.example/v1/responses?tenant=other"] {
         assert!(pin.cookie(&foreign.parse().unwrap()).is_none());
     }
     cookies.append("set-cookie", "__oailb=test-conflict".parse().unwrap());
