@@ -32,6 +32,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 
 - 仓库里没有 C 代码要编，所以 Linux 上不装 mingw，也不下微软的 SDK。链接用 Rust 自带的 `rust-lld`，运行库和导入库用官方的 `rust-mingw` 包，参数在 `.cargo/config.toml`。
 - 加依赖时不能带进 C 代码，否则 Linux 上找不到交叉编译器，编译会失败。
+- PR 的产物用了 Rust 还没转正的开关 `-Zthreads`：编本仓库的 crate 时，编译前端用多线程。它靠 `RUSTC_BOOTSTRAP=1` 打开，写在 `check.sh` 的 `job_build` 里，只包住本仓库的 crate。依赖、发布版、测试版和插件 DLL 都不用。编译器更新后若出问题，删掉那一段就恢复。
 - 只在一个目标上出现的问题，另一边测不出来：PR 的产物编过、测过，不等于发布版编得过。发版前在本机测草稿里的便携包。
 
 ## 编译和合进 dev

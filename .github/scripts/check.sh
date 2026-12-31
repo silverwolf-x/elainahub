@@ -42,6 +42,16 @@ job_build() {
     return 1
   fi
   mkdir -p dist/build
+  # 本仓库的 crate 用多线程的编译前端，线程数等于核数。-Zthreads 还没转正，靠 RUSTC_BOOTSTRAP=1 打开。
+  # 只在 rustc 自己的进程里设，依赖和它们的构建脚本看不到。cargo 探测编译器时没有 CARGO_CRATE_NAME，原样放行。
+  # 编译器更新后出问题，删掉这一段就恢复。
+  cat > dist/rustc-wrapper <<'EOF'
+#!/bin/sh
+[ -z "$CARGO_CRATE_NAME" ] || exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads=0
+exec "$@"
+EOF
+  chmod +x dist/rustc-wrapper
+  export RUSTC_WORKSPACE_WRAPPER=$PWD/dist/rustc-wrapper
   # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
   # tests/plugin.rs 要用 sample.dll，在这里一起编。单独编一次，特性组合不同，几个依赖要重编。
   cargo build --locked --target $target --workspace --tests --keep-going --timings --features sample,sample/dll,notify --message-format=json-render-diagnostics > dist/build.json || {
