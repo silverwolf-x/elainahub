@@ -77,9 +77,11 @@ export const offsetOf = (spot: Spot) => ({ from: () => savedOffset(spot())(), sa
 /** 从头打开一个地址。 */
 function open(address: string) {
   const [root, ...more] = pile(address);
-  stack.popToRoot();
-  top().set(root);
-  UrlScheme.setUrl(root);
+  batch(() => {
+    stack.popToRoot();
+    top().set(root);
+    UrlScheme.setUrl(root);
+  });
   // 等下面那页的历史写好再往上叠，它才有自己的地址。
   if (more.length) setTimeout(() => more.forEach(put));
 }
@@ -117,10 +119,12 @@ export const go = (page: PageId, ...args: string[]) => clean(() => {
     return follow();
   }
   if (page !== "channels" || !args[0]) {
-    if (args.length) offsets.get(address)?.set(0);
-    stack.popToRoot();
-    now[0].set(address);
-    UrlScheme.setUrl(address, { history: "push" });
+    batch(() => {
+      if (args.length) offsets.get(address)?.set(0);
+      stack.popToRoot();
+      now[0].set(address);
+      UrlScheme.setUrl(address, { history: "push" });
+    });
   } else if (adding(top()) && args[0] === "new" && windowSize().width >= 760) turn(address); // 左右两栏同时看得见，换一家还是这一页
   else if (adding(top()) && args[0] !== "new") {
     // 加完了，添加的页不留在下面。
