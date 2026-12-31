@@ -1,13 +1,14 @@
 import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
-import { type Bill, type Detail as Full, Failure, getRequest, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
+import { type Bill, type Detail as Full, Failure, getRequest, getModels, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Switch, Tap, type StatItem, type Tone, transportPill } from "../../ui";
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
-import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
+import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, RECORD_GRACE_MS, reload, rows, sum } from "./state";
-import { costName } from "./Cost";
+import { showUnpriced } from "../Models";
+import { showPlugin } from "../Plugins";
 
 const TIMES = [
   ["sent_ms", "requests.timing_sent"], ["first_byte_ms", "requests.timing_byte"],
@@ -29,6 +30,20 @@ const LINES = { get input() { return t("common.input"); }, get cache_read() { re
 
 /** 让金额不准的说明，写进 doubts，不再当普通说明列一遍。 */
 const DOUBTS = ["upstream.incomplete", "bill.no_tier", "bill.capped", "bill.cache_guessed"];
+const unpriced = (bill: Bill) => bill.state === "unpriced" && !bill.pending;
+/** 缺价而且填了价能重算的才上警告色、给填价按钮。 */
+const fillable = (full: Full, bill: Bill) => full.can_reprice && unpriced(bill);
+/** 去现有的填价界面。认得出官方型号的在模型页；搜索单价和认不出的名字只有费用插件的设置能填。 */
+async function fillPrice(search: boolean, model: string) {
+  try {
+    const official = search ? undefined : (await getModels()).names.find((one) => one.official === model || one.members.some((member) => member.model === model))?.official;
+    opened.set(null);
+    if (official) showUnpriced(official);
+    else showPlugin("cost");
+  } catch (error) {
+    complain(error);
+  }
+}
 /** 这次尝试的金额为什么不能照单全收，可以不止一条。网关只告诉整个请求取消了，那就是最后一次尝试。 */
 function doubts(full: Full, bill: Bill): string[] {
   const told = bill.note.filter((one) => one.key !== "upstream.incomplete" && DOUBTS.includes(one.key)).map(say);
@@ -36,9 +51,9 @@ function doubts(full: Full, bill: Bill): string[] {
   if (bill.note.some((one) => one.key === "upstream.incomplete")) out.push(t("requests.bill_cut"));
   if (bill.state === "unknown") out.push(t("requests.bill_unknown"));
   else if (bill.state === "partial" && !told.length && !out.length) out.push(t(full.result === "canceled" && bill.seq === full.tries.at(-1)?.seq ? "requests.bill_canceled" : "requests.bill_part"));
-  if (bill.state === "unpriced" && !bill.pending) out.push(t("requests.bill_unpriced"));
+  if (unpriced(bill)) out.push(t(bill.search ? "requests.bill_unpriced_search" : "requests.bill_unpriced"));
   if (bill.state === "off") out.push(t("requests.bill_off"));
-  if (bill.state === "unclassified") out.push(costName("unclassified"));
+  if (bill.state === "unclassified") out.push(t("requests.bill_gone"));
   return [...out, ...told];
 }
 type Pair = [name: string, value: string];
@@ -277,24 +292,26 @@ function summary(row: Row & { first_text_ms?: number | null }, attempt?: Try): S
   const duration: StatItem = { key: "duration", label: t("requests.total"), icon: "duration", value: T.duration(row.duration_ms), tip: t("requests.total_note") };
   if (row.flying) return [...(row.ttft_ms == null ? [] : [first]), duration,
     ...(row.bytes ? [{ key: "bytes", label: t("requests.bytes_received"), icon: "input" as const, value: `${Math.ceil(row.bytes / 1024)} KB` }] : [])];
-  const output = row.stream && (row.gen_ms || (attempt && phases(attempt, true).parts?.output));
+  const output = row.stream && attempt && phases(attempt, true).parts?.output;
   return [first, { key: "output", label: t("common.output"), icon: "output", value: output ? T.duration(output) : "–",
-    ...(speed == null ? {} : { note: <Label size="xs" tone={T.level.speed(speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
+    ...(speed == null ? {} : { note: <Label size="xs" tone={speedTone(row, speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
     duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd) }];
 }
 
 function timeline(full: Full, evidence?: Evidence) {
-  const origin = full.tries.find((one) => one.started_ms != null)?.started_ms ?? 0;
+  // 并进来的更早几次排在前面。插件的标记按 seq 对，只认这次请求自己的。
+  const all = [...full.earlier, ...full.tries], own = new Set(full.tries);
+  const origin = all.find((one) => one.started_ms != null)?.started_ms ?? 0;
   let cursor = 0, span = 0;
   const groups: { one: Try; last: boolean; count: number; duration: number; error: string; model: string; modelHint: string; fallback: string; runs: { start: number; end: number; parts: Parameters<typeof Segments>[0]["parts"]; hint: string }[] }[] = [];
-  for (const one of full.tries) {
+  for (const one of all) {
     const last = one === full.tries.at(-1);
     const ok = last && full.result === "ok";
     const start = one.started_ms == null ? cursor : Math.max(0, one.started_ms - origin);
     const { duration, parts: known } = phases(one, full.stream);
     const end = start + duration;
     cursor = end;
-    const check = evidence?.get(one.seq)?.get("model");
+    const check = own.has(one) ? evidence?.get(one.seq)?.get("model") : undefined;
     const reported = check?.value;
     const model = last ? "" : !one.model_matches_sent && one.model_last !== one.model_sent ? one.model_last ?? reported ?? "" : reported ?? "";
     const error = last && full.error ? "" : errorText(one.error || one.rule || "");
@@ -334,7 +351,9 @@ function Timeline(props: { data: ReturnType<typeof timeline>["groups"][number]; 
 
 function Attempts(props: { full: Full; evidence: Evidence }) {
   const data = computed(() => timeline(props.full, props.evidence));
-  return <Each of={data().groups} key={(group) => group.one.seq}>{(group) => {
+  return <>
+    <If when={props.full.earlier_omitted}><Label size="xs" tone="muted" wrap text={t("requests.earlier_omitted", { n: props.full.earlier_omitted })} /></If>
+    <Each of={data().groups} key={(_, i) => i}>{(group) => {
     const one = () => group().one;
     const look = () => RESULT[group().last ? props.full.result : "error"];
     return <View class="gap-1">
@@ -355,7 +374,7 @@ function Attempts(props: { full: Full; evidence: Evidence }) {
       <If when={group().fallback}><Label size="xs" tone="yellow" wrap text={group().fallback} /></If>
       <Timeline data={group()} span={data().span} track />
     </View>;
-  }}</Each>;
+  }}</Each></>;
 }
 
 const COST_ICONS = { input: "input", cache_read: "cache", cache_write: "cacheWrite", cache_write_1h: "cacheWrite", output: "output" } as const;
@@ -365,7 +384,7 @@ function Costs(props: { full: Full }) {
   const narrow = () => windowSize().width < 520;
   return <>
     <CostNotes row={props.full} detail />
-    <If when={!props.full.bill.length}><Label size="xs" tone="yellow" wrap text={t("requests.bill_unknown")} /></If>
+    <If when={!props.full.bill.length}><Label size="xs" tone="muted" wrap text={t("requests.bill_unknown")} /></If>
     <Each of={billed()} key={(bill) => bill.seq}>{(bill) => {
       const usage = () => tries().get(bill().seq)?.usage ?? props.full.usage;
       return <View class="gap-1">
@@ -385,7 +404,8 @@ function Costs(props: { full: Full }) {
             </View>
           </View>
         )}</Each>
-        <If when={doubts(props.full, bill()).length}><Label size="xs" tone="yellow" wrap text={doubts(props.full, bill()).join(" · ")} /></If>
+        <If when={doubts(props.full, bill()).length}><Label size="xs" tone={fillable(props.full, bill()) ? "yellow" : "muted"} wrap text={doubts(props.full, bill()).join(" · ")} /></If>
+        <If when={fillable(props.full, bill())}><View class="flex-row"><Button size="sm" icon="edit" text={t("requests.fill_price")} onPress={() => void fillPrice(!!bill().search, tries().get(bill().seq)?.model_sent || props.full.model)} /></View></If>
       </View>;
     }}</Each>
   </>;
@@ -408,7 +428,8 @@ export function Detail() {
   const plugins = usePluginViews({ slot: "request", get subject() { return full()?.tries.length ? full()?.id : undefined; } });
   const pluginRows = computed(() => requestViews(plugins()));
   const last = () => full()?.tries.at(-1);
-  const single = computed(() => full()?.tries.length === 1 ? timeline(full()!) : null);
+  const tried = (got: Full) => got.earlier.length + got.tries.length;
+  const single = computed(() => full() && tried(full()!) === 1 ? timeline(full()!) : null);
   const blocks = computed(() => {
     const record = full();
     return record ? changes(record, last()).filter((block) => block.list.length || block.note) : [];
@@ -441,7 +462,7 @@ export function Detail() {
       if (opened() !== selection) return;
       full.set(got);
       // 一次尝试都没有时，原因只写在最上面的概要里，不能滚过去。
-      show(part === "tries" && got.tries.length <= 1 ? "top" : part);
+      show(part === "tries" && tried(got) <= 1 ? "top" : part);
     } catch (error) {
       if (opened() !== selection) return;
       if (tries > 0 && error instanceof Failure && error.status === 404) {
@@ -484,7 +505,7 @@ export function Detail() {
             <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
               <Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} />
               <Where one={row()} size="xs" />
-              <If when={(full()?.tries.length ?? 0) === 1 && last()?.why}><Pill text={say(last()?.why)} tip={t("requests.why_picked")} /></If>
+              <If when={full()?.tries.length === 1 && !full()!.earlier.length && last()?.why}><Pill text={say(last()?.why)} tip={t("requests.why_picked")} /></If>
               <If when={row().client}><See kind="client" value={row().client} name={row().client}><Client name={row().client} /></See></If>
               <If when={row().class === "main" || row().class === "subagent"}><Pill text={t(row().class === "main" ? "requests.main_agent" : "requests.subagent")} /></If>
               <If when={row().session}>{(id) => <Button size="sm" icon="sessions" text={t("requests.session_n", { id: short(id()) })} onPress={() => { opened.set(null); change({ session: id() }); }} />}</If>
@@ -496,9 +517,9 @@ export function Detail() {
       )}</If>
       <If when={failed()}><Empty icon="warn" title={t("requests.detail_failed")} text={failed()}><Button text={t("common.retry")} icon="refresh" onPress={() => { const now = opened(); if (now) void load(now.id, now.part, 0); }} /></Empty></If>
       <If when={!full() && !failed() && !live()}><Label tone="muted" text={t("requests.detail_loading")} /></If>
+      <If when={full() && tried(full()!) > 1 ? full() : null}>{(detail) => <View class="gap-3" ref={(view: ViewRef) => (places.tries = view)}><Attempts full={detail()} evidence={pluginRows().evidence} /></View>}</If>
       <If when={full()?.tries.length ? full() : null}>{(detail) => (
         <>
-          <If when={detail().tries.length > 1}><View class="gap-3" ref={(view: ViewRef) => (places.tries = view)}><Attempts full={detail()} evidence={pluginRows().evidence} /></View></If>
           <Comparison full={detail()} attempt={detail().tries.at(-1)!} evidence={pluginRows().evidence} />
           <RequestPluginRows list={pluginRows().views} />
           <If when={detail().compact}>{(one) => <Mini icon="reasoning" tip={t("requests.compaction")} text={`${t("requests.compaction")} ${T.tokens(one().before)} → ${one().after == null ? "–" : T.tokens(one().after!)}`} />}</If>

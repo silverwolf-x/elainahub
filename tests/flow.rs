@@ -147,14 +147,55 @@ fn zstd(plain: &[u8]) -> Vec<u8> {
     STANDARD.decode(sample).expect("base64")
 }
 
+async fn interrupt_upstream(upgraded: hyper::upgrade::OnUpgrade) {
+    use base::forward::ws::{Decoder, TEXT, pack};
+    let mut io = TokioIo::new(upgraded.await.unwrap());
+    let mut decoder = Decoder::default();
+    decoder.masked = true;
+    let mut buffer = [0; 4096];
+    loop {
+        let size = io.read(&mut buffer).await.unwrap();
+        assert_ne!(size, 0);
+        let mut frames = bytes::BytesMut::new();
+        let mut stopped = false;
+        decoder.decode(&buffer[..size], &mut |opcode, data| {
+            assert_eq!(opcode, TEXT);
+            let event: Value = serde_json::from_slice(data).unwrap();
+            if event["type"] == "response.create" {
+                assert!(data.starts_with(br#"{"type":"response.create","#));
+                for line in ANSWER.lines().filter_map(|line| line.strip_prefix("data: ")).take(2) {
+                    pack(&mut frames, true, TEXT, line.as_bytes(), false)?;
+                }
+            } else {
+                assert_eq!(event, json!({"type":"response.interrupt","mode":"discard_partial_items","response_id":"resp_answer"}));
+                let cancelled = br#"{"type":"response.cancelled","response":{"id":"resp_answer","status":"cancelled","output":[]}}"#;
+                pack(&mut frames, true, TEXT, cancelled, false)?;
+                stopped = true;
+            }
+            Ok(())
+        }).unwrap();
+        io.write_all(&frames).await.unwrap();
+        if stopped { return; }
+    }
+}
+
 async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate, response_id: &'static str) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
         let (seen, gate) = (seen.clone(), gate.clone());
         tokio::spawn(async move {
-            let service = service_fn(move |request: Request<Incoming>| {
+            let service = service_fn(move |mut request: Request<Incoming>| {
                 let (seen, gate) = (seen.clone(), gate.clone());
                 async move {
+                    if request.uri().path() == "/interrupt/v1/responses"
+                        && let Some(key) = request.headers().get("sec-websocket-key").and_then(|key| key.to_str().ok())
+                    {
+                        let accept = base::forward::ws::accept_key(key);
+                        tokio::spawn(interrupt_upstream(hyper::upgrade::on(&mut request)));
+                        return Ok(Response::builder().status(101).header("connection", "upgrade")
+                            .header("upgrade", "websocket").header("sec-websocket-accept", accept)
+                            .body(Full::new(Bytes::new())).unwrap());
+                    }
                     let (parts, body) = request.into_parts();
                     let body = body.collect().await.expect("body").to_bytes();
                     let path = parts.uri.path().to_owned();
@@ -202,6 +243,12 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         *response.body_mut() = Full::new(Bytes::from_static(reply.as_bytes()));
                     } else if path.ends_with("/responses/compact") {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                    } else if path == "/early-answer/v1/responses" && body.windows(b"\"previous_response_id\"".len()).any(|v| v == b"\"previous_response_id\"") {
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"code":"previous_response_not_found","message":"Missing continuation"}}"#));
+                    } else if path == "/early-answer/v1/responses" && body.windows(12).any(|v| v == br#""bad-prompt""#) {
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"code":"invalid_input","message":"Bad input"}}"#));
                     } else if path == "/early-answer/v1/responses" {
                         *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -260,7 +307,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                 }
             });
             // The client may drop pooled connections at shutdown.
-            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades().await;
         });
     }
 }
@@ -426,12 +473,40 @@ fn start(dir: &Path) -> Gateway {
 
 #[test]
 fn responses_inbound_websocket() {
+    let url = "https://relay.example/v1/responses";
+    let mut cookies = hyper::HeaderMap::new();
+    cookies.append("set-cookie", "__oailb=test-route; Secure; Path=/v1".parse().unwrap());
+    cookies.append("set-cookie", "other=test-ignore".parse().unwrap());
+    let mut request = hyper::HeaderMap::new();
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    request.insert("authorization", "Bearer fixture-a".parse().unwrap());
+    let pin = base::forward::references::Affinity::capture(url, &request, &cookies).unwrap();
+    assert_eq!(pin.cookie(&url.parse().unwrap(), &request).unwrap(), "__oailb=test-route");
+    for foreign in ["https://other.example/v1/responses", "https://relay.example/other", "http://relay.example/v1/responses", "https://relay.example/v1/responses?tenant=other"] {
+        assert!(pin.cookie(&foreign.parse().unwrap(), &request).is_none());
+    }
+    request.insert("authorization", "Bearer fixture-b".parse().unwrap());
+    assert!(pin.cookie(&url.parse().unwrap(), &request).is_none());
+    request.append("authorization", "Bearer fixture-a".parse().unwrap());
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    request.insert("authorization", "Bearer fixture-a".parse().unwrap());
+    cookies.append("set-cookie", "__oailb=test-conflict".parse().unwrap());
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    for (url, official) in [
+        ("https://api.openai.com/v1/responses", true),
+        ("https://API.OPENAI.COM.:443/v1/responses/?x=1", true),
+        ("https://api.openai.com.example/v1/responses", false),
+        ("https://api.openai.com:8443/v1/responses", false),
+        ("https://api.openai.com/custom/responses", false),
+    ] {
+        assert_eq!(base::forward::ws::official_responses_endpoint(&url.parse().unwrap()), official, "{url}");
+    }
     use tokio::net::TcpStream;
     use tokio::time::timeout;
 
     async fn connect(address: &str, key: &str) -> (String, BufReader<TcpStream>) {
         let mut socket = BufReader::new(TcpStream::connect(address).await.expect("connect"));
-        let request = format!("GET /v1/responses HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+        let request = format!("GET /v1/responses HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nSession-Id: flow-session\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
         socket.get_mut().write_all(request.as_bytes()).await.expect("handshake");
         let mut headers = String::new();
         loop {
@@ -474,6 +549,11 @@ fn responses_inbound_websocket() {
     let mut responses = channel(format!("http://{upstream_address}/early-answer/v1"));
     responses["discovery"]["endpoints"][0]["protocol"] = json!("responses");
     api.admin(&gateway, "POST", "/api/upstreams", responses);
+    let mut native = channel(format!("http://{upstream_address}/interrupt/v1"));
+    native["websocket"] = json!(true);
+    native["discovery"]["models"] = json!(["interrupt-model"]);
+    native["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+    api.admin(&gateway, "POST", "/api/upstreams", native);
     let key = api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"]
         .as_str().expect("key").to_owned();
     let url = gateway.url();
@@ -501,6 +581,22 @@ fn responses_inbound_websocket() {
                 assert_eq!(error["error"]["code"], code);
             }
 
+            let interrupt = masked(1, br#"{"type":"response.interrupt","mode":"discard_partial_items","response_id":"unknown"}"#);
+            socket.get_mut().write_all(&interrupt).await.expect("interrupt");
+            let (_, bytes) = read(&mut socket).await;
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"type":"response.interrupt.failed","response_id":"unknown"}));
+
+            let start = masked(1, br#"{"type":"response.create","model":"interrupt-model","input":"test"}"#);
+            socket.get_mut().write_all(&start).await.unwrap();
+            for kind in ["response.created", "response.output_text.delta"] {
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
+            }
+            let stop = masked(1, br#"{"type":"response.interrupt","mode":"discard_partial_items","response_id":"resp_answer"}"#);
+            socket.get_mut().write_all(&stop).await.unwrap();
+            let (_, bytes) = read(&mut socket).await;
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], "response.cancelled");
+
             let one = masked(1, br#"{"type":"response.create","model":"real-model","input":"one"}"#);
             let two = masked(1, br#"{"type":"response.create","model":"real-model","input":"two","stream":true}"#);
             socket.get_mut().write_all(&[one, two].concat()).await.expect("send two turns");
@@ -512,6 +608,34 @@ fn responses_inbound_websocket() {
                     assert_eq!(event["type"], kind);
                 }
             }
+            let follow = br#"{"type":"response.create","model":"real-model","input":"three","previous_response_id":"resp_answer"}"#;
+            socket.get_mut().write_all(&masked(1, follow)).await.expect("continue");
+            for kind in ["response.created", "response.output_text.delta", "response.completed"] {
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
+            }
+            let bad = masked(1, br#"{"type":"response.create","model":"real-model","input":"bad-prompt"}"#);
+            for _ in 0..3 {
+                socket.get_mut().write_all(&bad).await.expect("send rejected prompt");
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["status"], 400);
+            }
+            let (_, mut reconnect) = connect(address, &key).await;
+            reconnect.get_mut().write_all(&bad).await.expect("frozen session");
+            let (_, bytes) = read(&mut reconnect).await;
+            let frozen: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(frozen["error"]["code"], "session_frozen");
+            assert!(frozen["error"]["remaining_seconds"].as_u64().unwrap() > 0);
+            let http = Request::post(format!("http://{address}/v1/responses"))
+                .header("authorization", format!("Bearer {key}"))
+                .header("session-id", "flow-session")
+                .header("content-type", "application/json")
+                .body(Bytes::from_static(br#"{"model":"real-model","input":"blocked"}"#).into()).unwrap();
+            let response = api.client.request(http).await.unwrap();
+            assert_eq!(response.status(), 429);
+            assert!(response.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap() > 0);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"], "session_frozen");
             socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
             assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
         }).await.expect("Responses WebSocket timed out");
@@ -522,10 +646,16 @@ fn responses_inbound_websocket() {
             assert!(!call.headers.contains("sec-websocket-"));
             serde_json::from_str(&call.body).expect("upstream body")
         }).collect();
-    assert_eq!(requests, [
+    assert_eq!(requests.len(), 7);
+    assert_eq!(requests[..2], [
         json!({"model":"real-model","input":"one","stream":true}),
         json!({"model":"real-model","input":"two","stream":true}),
     ]);
+    assert_eq!(requests[2]["previous_response_id"], "resp_answer");
+    assert!(requests[3].get("previous_response_id").is_none());
+    assert_eq!(requests[3]["input"][0]["content"], "two");
+    assert_eq!(requests[3]["input"][1]["content"][0]["text"], "hello");
+    assert_eq!(requests[3]["input"][2]["content"], "three");
     drop(gateway);
     let _ = std::fs::remove_dir_all(dir);
 }

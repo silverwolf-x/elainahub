@@ -1,5 +1,7 @@
 //! 一个请求的记录，以及提交之后发给客户端的正文。
 //! 每块时间 O(块长)，直通时不复制、不分配。日志的整理（提取用量、脱敏）推迟到写线程。
+mod catalog;
+
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
@@ -31,6 +33,7 @@ use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Output, Tap, type_of};
 use crate::forward::upload::Upload;
+use crate::resends;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
 use crate::routing::route::Pick;
@@ -88,6 +91,13 @@ pub struct Log {
     pub early: Option<Arc<AtomicBool>>,
     pub skip_request_body: bool,
     pub skip_record: bool,
+    /// 客户端写的模型名，请求体收完才有。失败了按它认重发；插件之后可能改 `req.model`。
+    pub asked: Option<String>,
+    /// 失败的回复交出去之前算好的请求体指纹，那时正文还没放掉。
+    hashed: Option<u64>,
+    failure_counted: bool,
+    pub upstream_failure: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub upstream_success: Option<Box<dyn Fn() + Send + Sync>>,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -101,7 +111,8 @@ impl Log {
         let record = Some(Box::new(record));
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None, handed: None, reached: [false; 2],
-            committed: false, early: None, skip_request_body: false, skip_record: false, guesses: 0,
+            committed: false, early: None, skip_request_body: false, skip_record: false, asked: None, hashed: None, guesses: 0,
+            failure_counted: false, upstream_failure: None, upstream_success: None,
         }
     }
 
@@ -134,6 +145,7 @@ impl Log {
         self.flight.routed(req, &entry.model_sent, pick.protocol, pick.channel.id, pick.account.id);
         self.live = Some(Live { pick, began_ms: millis(self.start) });
         self.reached = [false; 2];
+        self.failure_counted = false;
         self.record().tries.push(entry);
     }
 
@@ -183,8 +195,16 @@ impl Log {
         self.live.as_ref().map_or(AccountKind::ApiKey, |live| live.pick.account.kind)
     }
 
+    pub fn note_upstream_failure(&mut self) {
+        if !self.failure_counted && let Some(failure) = &self.upstream_failure {
+            self.failure_counted = true;
+            failure();
+        }
+    }
+
     /// 响应头成功，但正文或流内事件报了错。内部探测只记录判定，不在这里操作号池。
     pub fn rejection(&mut self, error: &[u8]) -> Decision {
+        self.note_upstream_failure();
         self.classify(rules::normalize(error), &HeaderMap::new(), error, None)
     }
 
@@ -214,6 +234,17 @@ impl Log {
         self.record.as_deref().is_some_and(|record| !record.body_rules.is_empty())
     }
 
+    /// 回复定下来了，正文不会再重放，放掉它。失败的先算指纹给重发认领用，成功的不算。失败时 O(正文)。
+    pub fn release(&mut self, status: u16, outcome: u8) {
+        let Some(upload) = &self.upload else { return };
+        if crate::store::failed(status, outcome) && self.asked.is_some()
+            && self.record.as_deref().is_some_and(|record| record.req.facts.session_known)
+        {
+            self.hashed = resends::hash(upload);
+        }
+        upload.release();
+    }
+
     /// 提交前就失败时，把请求正文留给要它的插件。
     pub fn keep_request(&mut self) {
         if let Some(upload) = &self.upload
@@ -232,7 +263,7 @@ impl Log {
     pub fn sent(&mut self) {
         let now = millis(self.start);
         let timing = &mut self.this().timing;
-        timing.uncertain |= timing.sent_ms.replace(now).is_some();
+        timing.sent_ms = Some(now);
         timing.first_byte_ms = None;
         let record = self.record.as_deref().expect("record is only taken in drop");
         let seq = record.tries.len() as u32;
@@ -310,11 +341,9 @@ impl Log {
         let ended = tap.ended() || tap.failed().is_some();
         self.reached[0] |= progress.blocks != 0 || progress.call;
         self.reached[1] |= progress.text;
-        if progress.blocks != 0 || ended || progress.uncertain || progress.hidden {
+        if progress.blocks != 0 || ended {
             let now = millis(self.start);
             let timing = &mut self.this().timing;
-            timing.uncertain |= progress.uncertain;
-            timing.hidden |= progress.hidden;
             if ended {
                 timing.upstream_end_ms.get_or_insert(now);
             }
@@ -322,11 +351,6 @@ impl Log {
                 let first = timing.first_content_ms.is_none();
                 timing.first_content_ms.get_or_insert(now);
                 timing.last_output_ms = Some(now);
-                timing.blocks = (timing.blocks + progress.blocks).min(2);
-                timing.answers = (timing.answers + progress.answers).min(2);
-                if progress.answers != 0 {
-                    timing.first_answer_ms.get_or_insert(now);
-                }
                 if progress.text {
                     timing.first_text_ms.get_or_insert(now);
                 }
@@ -432,6 +456,9 @@ impl Log {
         this.duration_ms = stopped.saturating_sub(this.timing.sent_ms.unwrap_or(live.began_ms));
         let took_ms = this.duration_ms;
         // 用户中途按停的，上游已经建好了缓存。数 token 走单独的限流，不说明这个账号能用。
+        if outcome == outcome::OK && let Some(success) = &self.upstream_success {
+            success();
+        }
         let served = outcome == outcome::OK || outcome == outcome::CANCELED && committed;
         if let Some(record) = self.record.as_deref().filter(|_| served)
             && matches!(record.req.operation, operation::GENERATE | operation::COMPACT)
@@ -486,6 +513,13 @@ impl Drop for Log {
         }
         if record.error_body.is_empty() && record.error.is_none() {
             record.error_identifiers = None;
+        }
+        // 在客户端拿到结果之前记好，它紧接着重发时才认得出。
+        // 流式已经交出过内容才断的不算，和旧库搬迁一个口径。
+        if crate::store::failed(record.status, record.outcome) && record.ttft_ms.is_none()
+            && let (Some(model), Some(upload)) = (self.asked.take(), &self.upload)
+        {
+            self.app.resends.failed(&record.req, model, self.hashed.or_else(|| resends::hash(upload)));
         }
         let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。
@@ -646,6 +680,7 @@ pub struct Answer {
     in_comment: bool,
     /// 回给客户端前要还原工具名前缀时这里有状态。
     pub restore: Option<Restore>,
+    catalog: Option<catalog::Metadata>,
     /// 直通时，`ready` 里第几块带着首个有效内容、首段正文，从 1 数，0 是没有。
     marks: [usize; 2],
     /// 转换过的看写出去的流。找到首段正文就不用了。
@@ -672,8 +707,37 @@ impl Answer {
             preamble: true,
             in_comment: false,
             restore: None,
+            catalog: None,
             marks: [0; 2],
             outgoing: None,
+        }
+    }
+
+    pub fn watch_catalog(&mut self, account: Arc<Account>, model: String) {
+        let catalog = catalog::Metadata { account, model };
+        for name in ["x-models-etag", "x-model-etag"] {
+            if let Some(tag) = self.head.headers.remove(name) && let Ok(value) = tag.to_str() {
+                catalog.observe(name, value);
+            }
+        }
+        self.catalog = Some(catalog);
+    }
+
+    pub fn rewrites_body(&self) -> bool {
+        self.restore.is_some() || self.catalog.is_some()
+    }
+
+    pub fn clean_catalog_body(&mut self) {
+        let Some(catalog) = &self.catalog else { return };
+        let chunks = self.ready.make_contiguous();
+        let replacement = match chunks {
+            [] => None,
+            [only] => catalog.json(only),
+            many => catalog.json(&many.concat()),
+        };
+        if let Some(new) = replacement {
+            self.replace(new.into());
+            self.head.headers.remove(CONTENT_LENGTH);
         }
     }
 
@@ -787,6 +851,7 @@ impl Answer {
         let mut pieces = Vec::new();
         let mut result = Ok(());
         let restore = &self.restore;
+        let catalog = &self.catalog;
         let pipe = &mut self.pipe;
         let publish = &mut self.publish;
         let Some(whole) = log.observe(chunk, |frame| {
@@ -798,10 +863,12 @@ impl Answer {
             if result.is_ok() && let Pipe::Convert(convert) = &mut *pipe {
                 let name = std::str::from_utf8(frame.name)
                     .map_err(|error| Said::new("error.detail").with("detail", error.to_string()));
-                let restored = restore.as_ref().and_then(|names| names.json(frame.data));
+                let cleaned = catalog.as_ref().and_then(|meta| meta.json(frame.data));
+                let data = cleaned.as_deref().unwrap_or(frame.data);
+                let restored = restore.as_ref().and_then(|names| names.json(data));
                 result = name.and_then(|name| {
                     translate(&mut convert.conversion, &mut convert.broken, &convert.fallback,
-                        (event::SSE, name, restored.as_deref().unwrap_or(frame.data)), &mut pieces)
+                        (event::SSE, name, restored.as_deref().unwrap_or(data)), &mut pieces)
                 });
             }
         }) else {
@@ -830,7 +897,7 @@ impl Answer {
         } else {
             self.ready.extend(pieces);
         }
-        if self.restore.is_some() && matches!(self.pipe, Pipe::Direct)
+        if self.rewrites_body() && matches!(self.pipe, Pipe::Direct)
             && (if whole == 0 { self.tail_bytes + chunk.len() } else { chunk.len() - whole }) > MAX_WIRE_EVENT
         {
             return Err(Said::new("attempt.whole_reply_large"));
@@ -844,14 +911,17 @@ impl Answer {
         if whole > 0 {
             self.torn = false;
             let mut complete = chunk.split_to(whole);
-            if let Some(restore) = &self.restore {
+            if self.rewrites_body() {
                 if self.tail_bytes != 0 {
                     self.tail.push(complete);
                     complete = self.tail.concat().into();
                     self.tail.clear();
                     self.tail_bytes = 0;
                 }
-                if let Some(new) = restore.events(&complete) {
+                if let Some(new) = self.catalog.as_ref().and_then(|meta| meta.events(&complete)) {
+                    complete = new.into();
+                }
+                if let Some(new) = self.restore.as_ref().and_then(|restore| restore.events(&complete)) {
                     complete = new.into();
                 }
             } else {
@@ -864,7 +934,7 @@ impl Answer {
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.interactions.is_none() && self.restore.is_none() && (self.torn || self.tail_bytes > MAX_TAIL) {
+        if self.interactions.is_none() && !self.rewrites_body() && (self.torn || self.tail_bytes > MAX_TAIL) {
             self.flush();
             self.torn = true;
         }

@@ -89,14 +89,6 @@ impl<'a> Node<'a> {
         Ok(self.get(key, Said::new("config.need_text"), |item| item.as_str().map(str::to_owned))?.unwrap_or_default())
     }
 
-    fn minimum_version(&self, key: &str) -> Result<String, Problem> {
-        let value = self.text(key)?;
-        if !value.is_empty() && semver::Version::parse(&value).is_err() {
-            return Err(self.wrong(key, Said::new("error.detail").with("detail", format!("{key}: expected a SemVer version (for example, 1.2.3) or an empty string"))));
-        }
-        Ok(value)
-    }
-
     fn required(&self, key: &str) -> Result<String, Problem> {
         let text = self.text(key)?;
         if text.trim().is_empty() { Err(self.wrong(key, Said::new("config.missing").with("key", key))) } else { Ok(text) }
@@ -520,12 +512,17 @@ fn web_search(node: &Node<'_>) -> Result<BTreeMap<Protocol, WebSearchModels>, Pr
 }
 
 fn client(node: &Node<'_>) -> Result<ClientConfig, Problem> {
-    node.known(&["id", "key", "models", "enabled", "role"]);
+    node.known(&["id", "key", "models", "enabled", "role", "codex_profile"]);
     let id = node.required("id")?;
     if id.chars().count() > 64 || id.chars().any(char::is_control) {
         return Err(node.wrong("id", Said::new("config.client_id")));
     }
+    let codex_profile = node.text("codex_profile")?;
+    if !super::profile::valid_selection(&codex_profile) {
+        return Err(node.wrong("codex_profile", Said::new("config.codex_profile")));
+    }
     Ok(ClientConfig {
+        codex_profile,
         id,
         key: node.text("key")?,
         models: node.list("models")?.unwrap_or_else(|| vec!["*".into()]),
@@ -621,8 +618,7 @@ pub fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Config, Ve
     if let Some(server) = root.child("server")? {
         server.known(&[
             "listen", "allowed_hosts", "image_base_url", "proxy", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
-            "retry_search", "claude_adaptation", "codex_adaptation",
-            "require_codex_client", "min_codex_desktop_version", "min_codex_cli_version",
+            "retry_search",
             "strategy", "sticky", "max_tries", "max_same_channel_retries", "retry_delay_ms", "stream_timeout", "first_timeout",
             "stream_header_after", "stream_keepalive", "stream_preamble_idle", "stream_progress_timeout",
             "max_body_mb", "max_total_body_mb", "wait_timeout",
@@ -644,11 +640,6 @@ pub fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Config, Ve
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
         config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);
         config.retry_search = server.flag("retry_search")?.unwrap_or(true);
-        config.claude_adaptation = server.flag("claude_adaptation")?.unwrap_or(false);
-        config.codex_adaptation = server.flag("codex_adaptation")?.unwrap_or(false);
-        config.require_codex_client = server.flag("require_codex_client")?.unwrap_or(false);
-        config.min_codex_desktop_version = server.minimum_version("min_codex_desktop_version")?;
-        config.min_codex_cli_version = server.minimum_version("min_codex_cli_version")?;
         config.max_body_mb = server.number("max_body_mb", config.max_body_mb, 0..=u32::MAX)?;
         config.max_total_body_mb = server.number("max_total_body_mb", config.max_total_body_mb, 0..=u32::MAX)?;
         config.wait_timeout = server.number("wait_timeout", config.wait_timeout, 0..=u32::MAX)?;

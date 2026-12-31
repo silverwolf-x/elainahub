@@ -66,10 +66,9 @@ async function editable() {
   const s = await call<SettingsState>("GET", "state");
   return [
     s.language, s.listen, s.allowed_hosts, s.proxy, s.close_to_tray, s.sticky_minutes, s.quota_percent, s.retry_empty, s.retry_search,
-    s.claude_adaptation, s.codex_adaptation, s.require_codex_client, s.min_codex_desktop_version, s.min_codex_cli_version,
     s.strategy, s.sticky, s.wait_timeout, s.max_body_mb, s.max_total_body_mb, s.max_tries, s.max_same_channel_retries,
     s.retry_delay_ms, s.stream_timeout, s.first_timeout, s.stream_header_after, s.stream_keepalive, s.stream_preamble_idle,
-    s.stream_progress_timeout, s.storage, s.headers, s.clients.map((c) => [c.id, c.models, c.enabled]),
+    s.stream_progress_timeout, s.storage, s.headers, s.clients.map((c) => [c.id, c.models, c.enabled, c.codex_profile]),
   ];
 }
 

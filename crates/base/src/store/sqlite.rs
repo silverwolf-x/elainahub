@@ -164,7 +164,7 @@ impl Db {
         // Even a failed open returns a handle that has to be closed, which `Db` does on drop.
         let db = Db { raw, read_only, deadline: Cell::new(None), kept: RefCell::default() };
         db.check(code)?;
-        // 每个连接最多缓存 256 KiB 的页，默认是 2 MiB。
+        // 每个连接最多缓存 256 KiB 的页，默认是 2 MiB。遥测库的写连接例外，打开后改成 2 MiB，见 `writer::open`。
         let cache = |db: &Db| db.exec("PRAGMA cache_size = -256");
         if let Some(end) = deadline {
             db.bounded_until(end, cache)?;

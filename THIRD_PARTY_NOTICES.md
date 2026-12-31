@@ -2,6 +2,11 @@
 
 elainahub 移植或改写了下面这些项目的代码。每处来源也写在对应插件的 `plugin.toml` 的 `[[source]]` 里。
 
+## codex-proxy-rs v3.71.0
+
+- 仓库：https://github.com/zyycn/codex-proxy-rs ，标签 v3.71.0，提交 `8f13e01dc723aa819475e921c8bc2655e00089af`，许可证 Apache-2.0。
+- `plugins/codex-fidelity` 参考客户端版本门槛、账号模型目录、模型版本变化通知和额度预热。 `plugins/responses-websocket` 参考中断、历史重放及会话保护。对应源码路径见各插件的 `[[source]]`。
+
 ## pansy
 
 - 仓库：https://github.com/pansy-ai/pansy ，提交 2c32011859d269d193d3d02636bf33f5b47eb4be
@@ -295,7 +300,7 @@ Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 ## OpenAI Codex
 
 - 仓库：https://github.com/openai/codex ，提交 b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e
-- 用在 `plugins/agent-codex/src/instructions.md`：原样复制 `codex-rs/models-manager/prompt.md`，没有改动。
+- 用在 `plugins/codex-fidelity/src/instructions.md`：原样复制 `codex-rs/models-manager/prompt.md`，没有改动。
 - 许可证是 Apache License 2.0，全文见上面 Switchyard 一节。下面是它的 NOTICE。
 
 ```text

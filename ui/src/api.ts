@@ -168,8 +168,8 @@ export interface Row {
   session: string | null;
   result: Result; status: number; attempts: number; aborted: boolean; error: Said | "";
   gw_us: number; ttft_ms: number | null; duration_ms: number;
+  /** 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的毫秒数。不算速率的两个都是 0。合计里是这些请求的和。 */
   gen_ms: number; gen_tokens: number;
-  gen_reason: "non_stream" | "failed" | "canceled" | "incomplete" | "reasoning" | "unknown_window" | "single_chunk" | "short_window" | "usage_unknown" | null;
   usage: Usage;
   /** 实时快照才有：已收字节和等待数据库行的状态。 */
   flying?: boolean; bytes?: number; awaiting_record?: boolean; model_names?: string[]; handed_ms?: number | null;
@@ -190,7 +190,7 @@ export const paceOf = (sum: { gen_ms: number; gen_tokens: number }) => (sum.gen_
 export type CostState = "ok" | "partial" | "unpriced" | "unknown" | "off" | "pending" | "unclassified";
 export type CostCounts = Partial<Record<CostState, number>>;
 export interface Totals {
-  count: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
+  count: number; rows: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
   /** 首字和总耗时各自只加成功且有数据的，次数分开给。 */
   ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; duration_n: number; first_ms: number | null; last_ms: number | null;
   gen_ms: number; gen_tokens: number;
@@ -206,7 +206,7 @@ export interface Try {
   seq: number; channel: string; account: string; channel_id: number; account_id: number; model_sent: string;
   status: number; started_ms: number | null; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
   rule: Said | 0; error: Said | null; usage: Usage; usage_state: "complete" | "partial" | "missing";
-  timing: AttemptTiming | null; gen_reason: string | null;
+  timing: AttemptTiming | null;
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
   effort_sent: string | null;
   effort_reported: string | null;
@@ -228,10 +228,12 @@ export interface Bill {
   seq: number; state: Row["cost_state"]; usd: number | null; source: string; note: Said[];
   /** 没算出来，等着补算。 */
   pending?: boolean;
+  /** 按次计费的搜索。 */
+  search?: boolean;
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
 /** first_text_ms 是首段正文交给客户端的时间，没有正文和旧记录是 null。 */
-export interface Detail extends Row { first_text_ms: number | null; req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean }
+export interface Detail extends Row { first_text_ms: number | null; req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean; earlier: Try[]; earlier_omitted: number }
 
 /** 能排序的列。 */
 export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
@@ -291,7 +293,7 @@ export function nameRow<T extends { account: string; account_id: number }>(row: 
 export const getRequest = (id: number) => readRequestLog(async (signal) => {
   const got = await readAdmin<Detail>(`requests/${id}`, signal);
   const [row] = await named([got], signal);
-  return { ...row, tries: await named(got.tries, signal) };
+  return { ...row, earlier: await named(got.earlier, signal), tries: await named(got.tries, signal) };
 });
 
 // ---- 实时推送
@@ -593,7 +595,7 @@ export interface Banner { code: string; level: string; say: Said; time_ms: numbe
 // ---- 插件页
 /** 插件清单里的文字：直接一串，或者按语言分开写。 */
 export type Words = Record<string, string> | string | undefined;
-export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Words }
+export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Words; note?: Words }
 export interface PluginAction { id: string; slot?: string; label: Words; confirm?: Words }
 export interface Plugin {
   id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: Said | null; warning: Said | null; sha256: string; last_error: Said | null;
@@ -605,11 +607,10 @@ export interface PluginEvent { time_ms: number; plugin: string; kind: string; ti
 export interface PluginList { items: Plugin[]; paused: Said | null; events: PluginEvent[] }
 
 // ---- 设置页
-export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
+export interface ClientKey { id: string; codex_profile?: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
-  sticky_minutes: number; quota_percent: number; retry_empty: boolean; retry_search: boolean; claude_adaptation: boolean; codex_adaptation: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
-  require_codex_client: boolean; min_codex_desktop_version: string; min_codex_cli_version: string;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean; retry_search: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
   stream_header_after: number; stream_keepalive: number; stream_preamble_idle: number; stream_progress_timeout: number;
   image_base_url: string;
   storage: { detail_days: number; finding_days: number; max_mb: number; image_days: number; image_max_mb: number }; data_dir: string; clients: ClientKey[];

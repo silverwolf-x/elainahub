@@ -15,7 +15,7 @@
 | 功能（位置） | 做什么 | 好在哪里 | 来源 | 钩子 | 热路径代价 | 关掉后 | 默认 | 状态 |
 |---|---|---|---|---|---|---|---|---|
 | `agent-claude-code`<br/>`plugins/agent-claude-code` | 认出 Claude Code：会话、请求类别、模型列表形状 | 会话先看官方请求头，没有才从正文的 `metadata.user_id` 取，不要求用户配置 | [Claude Code 官方文档](https://code.claude.com/docs/en/llm-gateway-protocol.md)，规则<br/>[axonhub `middleware/trace.go:185-213`](https://github.com/looplj/axonhub/blob/19146b488d5bc4a442a20e36437450c1a511bd99/internal/server/middleware/trace.go#L185-L213)，移植<br/>[CLIProxyAPI `api/server_routes.go:675-715`](https://github.com/router-for-me/CLIProxyAPI/blob/41c5a700726273757b3b754fea054f6ebc31e68d/internal/api/server_routes.go#L675-L715)，移植 | 身份识别 | 读几个头，最多再取正文一个字段 | 其他客户端 | 开 | 已做 |
-| `agent-codex`<br/>`plugins/agent-codex` | 认出 Codex：任务类型、模型目录、结束事件 | Codex 的模型目录和别家形状不同，发错就看不到模型 | [codex `src/responses_metadata.rs:187-194`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/core/src/responses_metadata.rs#L187-L194)，思路<br/>[sub2api `handler/openai_codex_models_handler.go:18-130`](https://github.com/Wei-Shaw/sub2api/blob/97961b43669befc1e4f8eb8771405adcc60d889c/backend/internal/handler/openai_codex_models_handler.go#L18-L130)，思路<br/>[sub2api `routes/gateway.go:86`](https://github.com/Wei-Shaw/sub2api/blob/97961b43669befc1e4f8eb8771405adcc60d889c/backend/internal/server/routes/gateway.go#L86)，思路 | 身份识别 | 每请求读几个头 | 其他客户端 | 开 | 已做 |
+| `codex-fidelity`<br/>`plugins/codex-fidelity` | Codex 识别、模型目录、版本门槛和官方登录请求适配 | Codex 的模型目录和别家形状不同，发错就看不到模型 | [codex `src/responses_metadata.rs:187-194`](https://github.com/openai/codex/blob/0b24cbb599bfce78ebcde2736dac3182bdb2e810/codex-rs/core/src/responses_metadata.rs#L187-L194)，思路<br/>[sub2api `handler/openai_codex_models_handler.go:18-130`](https://github.com/Wei-Shaw/sub2api/blob/97961b43669befc1e4f8eb8771405adcc60d889c/backend/internal/handler/openai_codex_models_handler.go#L18-L130)，思路<br/>[sub2api `routes/gateway.go:86`](https://github.com/Wei-Shaw/sub2api/blob/97961b43669befc1e4f8eb8771405adcc60d889c/backend/internal/server/routes/gateway.go#L86)，思路 | 身份识别 | 每请求读几个头 | 其他客户端 | 开 | 已做 |
 
 ### 凭据
 
@@ -69,7 +69,7 @@
 
 - 往返头记录的体积是实测，设计阶段原型测得，见架构文档 15.4。
 - `cred-client-login` 默认编译进来，但要你添加客户端自带登录的账号 才会用到。
-- 客户端特征适配的开关默认关，只在 `config.toml` 的 `[server]` 或管理接口里改，界面没有控件。用例在 `tests/client_adaptation.rs`，只过代码核对，没在本机跑过，也没接真实登录账号验证；版本号写死在常量里，不自动跟官方版本。
+- 客户端特征适配的独立开关默认关闭，可在“插件 → Codex 客户端能力 → 设置”编辑，文件位置是 `[feature.codex-fidelity]`。插件默认开启。用例见 `tests/client_adaptation.rs`，真实登录账号尚未验证。适配版本号写在常量里。
 - axonhub 的 `llm/` 目录是 LGPL-3.0，其余部分是 Apache-2.0，所以同一个仓库会同时出现“移植”和“重写”。
 - 界面 `ui/` 也能整个去掉，思路来自 GoModel 的轻量控制台。
 

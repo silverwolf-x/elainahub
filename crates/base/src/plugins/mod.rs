@@ -400,6 +400,42 @@ pub fn safe_start() {
     SAFE.store(true, Relaxed);
 }
 
+/// 开启的 Codex 客户端能力。版本下限在配置快照建立时解析。
+pub struct CodexFidelity {
+    pub default_profile: String,
+    pub cli_history: Vec<String>,
+    pub desktop_history: Vec<String>,
+    pub claude_adaptation: bool,
+    pub codex_adaptation: bool,
+    pub account_request_fields: bool,
+    pub catalog_refresh_seconds: u64,
+    pub cli_version: Option<semver::Version>,
+    pub quota_warmup_seconds: u64,
+    pub require_codex_client: bool,
+    pub min_desktop: Option<semver::Version>,
+    pub min_cli: Option<semver::Version>,
+}
+
+impl CodexFidelity {
+    pub fn negotiated_version(&self, key_profile: &str) -> Option<hyper::header::HeaderValue> {
+        let selection = if key_profile.is_empty() { &self.default_profile } else { key_profile };
+        let (preset, mode) = selection.split_once('/')?;
+        let history = match preset {
+            "cli" => &self.cli_history,
+            "desktop" => &self.desktop_history,
+            _ => return None,
+        };
+        let version = if mode == "latest" {
+            history.first()?.as_str()
+        } else if let Some(lag) = mode.strip_prefix("lag-") {
+            history.get(lag.parse::<usize>().ok()?)?.as_str()
+        } else {
+            mode
+        };
+        hyper::header::HeaderValue::from_str(version).ok()
+    }
+}
+
 /// 一份配置快照里启用的插件。旧请求拿着旧的一份跑完。
 #[derive(Default)]
 pub struct Plugins {
@@ -416,10 +452,12 @@ pub struct Plugins {
     pick: Vec<Arc<Instance>>,
     outbound: Vec<Arc<Instance>>,
     body: Vec<Arc<Instance>>,
+    wire: Vec<Arc<Instance>>,
     head: Vec<Arc<Instance>>,
     record: Vec<Arc<Instance>>,
     converters: Vec<(Protocol, Protocol, Arc<Instance>)>,
     keeps_body: bool,
+    codex_fidelity: Option<(Arc<Instance>, CodexFidelity)>,
 }
 
 /// 编号的低 10 位在低流量时总是 0，混进毫秒那一段才能 64 取 1。
@@ -595,9 +633,19 @@ impl Plugins {
         found.cloned().ok_or_else(|| coded(Said::new("error.plugin.not_running").with("id", id)))
     }
 
+    pub fn codex_fidelity(&self) -> Option<&CodexFidelity> {
+        self.codex_fidelity.as_ref().filter(|(plugin, _)| !plugin.stopped()).map(|(_, settings)| settings)
+    }
+
     /// 算花费的插件在不在运行。
     pub fn prices_running(&self) -> bool {
         self.running(PRICES).is_ok()
+    }
+
+    /// 两份快照的价格设置不一样。
+    pub fn price_settings_differ(&self, other: &Plugins) -> bool {
+        let of = |all: &Plugins| all.features.get(PRICES).map(|f| f.settings.clone());
+        of(self) != of(other)
     }
 
     /// 用户开着算花费的插件。插件出错停用时，符合条件的请求还会等着补算。
@@ -817,6 +865,58 @@ impl Plugins {
         Ok(())
     }
 
+    /// 读取当前在运行的策略插件已经校验的设置。
+    pub fn active_settings<T>(&self, id: &str, read: impl FnOnce(&serde_json::Value) -> T) -> Option<T> {
+        let plugin = self.all.iter().find(|p| p.id() == id && !p.stopped())?;
+        Some(read(&plugin.settings.lock().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    pub fn wire_enabled(&self) -> bool {
+        !self.wire.is_empty()
+    }
+
+    pub fn wire_key(&self, req: &RequestState, account: u32, secrets: &Secrets) -> [u8; 32] {
+        let session = crate::forward::scan::cache_session(req).map(|id| secrets.fingerprint(id.as_ref()));
+        let seed = serde_json::to_vec(&("wire", account, req.client.as_ref(), session)).expect("scope tuple");
+        secrets.derive(&seed)
+    }
+
+    pub fn wire(&self, headers: &mut HeaderMap, raw: &[u8], scope_key: [u8; 32]) -> Result<Option<Bytes>, Said> {
+        self.wire_attempt(headers, raw, scope_key, &mut None)
+    }
+
+    pub fn wire_attempt(&self, headers: &mut HeaderMap, raw: &[u8], scope_key: [u8; 32],
+        restore: &mut Option<crate::forward::adapt::Restore>) -> Result<Option<Bytes>, Said> {
+        let mut edited: Option<Bytes> = None;
+        for plugin in &self.wire {
+            if plugin.stopped() {
+                return Err(failure(plugin, &not_ready()));
+            }
+            let Some(hook) = plugin.vtable.wire else { continue };
+            let shown = view::Shown::new(headers, self.core.known());
+            let view = elaina_plugin::WireView {
+                headers: shown.headers(), body: Str::new(edited.as_deref().unwrap_or(raw)), scope_key,
+            };
+            let mut sink = Sink::new(allow::WIRE);
+            plugin.call(&mut sink, false, true, |this, out| hook(this, &view, out)).map_err(|why| failure(plugin, &why))?;
+            for op in sink.ops {
+                match op {
+                    Op::RemoveHeader(ref name) | Op::SetHeader(ref name, _)
+                        if crate::store::redact::is_secret(name.as_str()) || name.as_str().starts_with("proxy-")
+                            || matches!(name.as_str(), "chatgpt-account-id" | "host" | "content-length" | "connection" | "upgrade") =>
+                        return Err(failure(plugin, &coded(Said::new("error.plugin.header_forbidden").with("name", name.as_str())))),
+                    Op::DenyBody(name) => return Err(failure(plugin, &name)),
+                    Op::RestorePath(alias, original) => { restore.get_or_insert_with(Default::default).path(alias, original); }
+                    Op::Bytes(bytes, _) => edited = Some(bytes),
+                    Op::RemoveHeader(name) => { headers.remove(name); }
+                    Op::SetHeader(name, value) => { headers.insert(name, value); }
+                    _ => unreachable!("wire operations"),
+                }
+            }
+        }
+        Ok(edited)
+    }
+
     pub fn body_enabled(&self) -> bool {
         !self.body.is_empty() || self.features.get(PROMPT_RULES).is_some_and(|f| f.enabled == Some(true))
     }
@@ -1033,6 +1133,28 @@ impl Plugins {
 
     /// 按钩子分好数组。`all` 已按 `order` 排好。
     fn arrange(&mut self) {
+        self.codex_fidelity = self.running("codex-fidelity").ok().map(|plugin| {
+            let settings = {
+                let values = plugin.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let flag = |key: &str| values[key].as_bool().unwrap_or(false);
+                let version = |key: &str| values[key].as_str().and_then(|text| text.parse().ok());
+                CodexFidelity {
+                    default_profile: values["default_profile"].as_str().unwrap_or_default().to_owned(),
+                    cli_history: crate::config::profile::history(values["cli_history"].as_str().unwrap_or_default()).unwrap_or_default(),
+                    desktop_history: crate::config::profile::history(values["desktop_history"].as_str().unwrap_or_default()).unwrap_or_default(),
+                    claude_adaptation: flag("claude_adaptation"),
+                    codex_adaptation: flag("codex_adaptation"),
+                    account_request_fields: flag("account_request_fields"),
+                    catalog_refresh_seconds: values["catalog_refresh_seconds"].as_u64().unwrap_or(0),
+                    quota_warmup_seconds: values["quota_warmup_seconds"].as_u64().unwrap_or(0),
+                    require_codex_client: flag("require_codex_client"),
+                    min_desktop: version("min_codex_desktop_version"),
+                    min_cli: version("min_codex_cli_version"),
+                    cli_version: version("cli_version"),
+                }
+            };
+            (plugin, settings)
+        });
         let using = |bit: u32| -> Vec<Arc<Instance>> {
             self.all.iter().filter(|p| p.vtable.hooks & bit != 0).cloned().collect()
         };
@@ -1042,6 +1164,7 @@ impl Plugins {
         self.pick = using(hook::PICK);
         self.outbound = using(hook::OUTBOUND);
         self.body = using(hook::BODY);
+        self.wire = using(hook::WIRE);
         self.head = using(hook::HEAD);
         let converters = using(hook::CONVERT);
         self.converters = converters

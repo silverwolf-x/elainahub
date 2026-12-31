@@ -1,0 +1,87 @@
+id = "responses-websocket"
+version = "0.1.0"
+order = 112
+group = "client"
+icon = "client"
+default = true
+name = { zh = "Responses WebSocket", en = "Responses WebSocket" }
+about = { zh = "基于 codex-proxy-rs v3.71.0，控制 Responses 入站中断、历史重放、会话保护及上游连接的压缩协商。", en = "Based on codex-proxy-rs v3.71.0. Controls incoming Responses interrupts, history replay, session protection and upstream compression negotiation." }
+off = { zh = "客户端仍可发起请求，中断、历史重放和会话保护关闭。上游握手省略压缩扩展。", en = "Clients can still create responses. Interrupts, history replay and session protection are disabled. Upstream handshakes omit the compression offer." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/gateway-api/src/data_plane/responses/websocket"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。在现有转发任务中接入中断和单次历史重放，入站队列上限为四条。", en = "Based on codex-proxy-rs v3.71.0. Integrated interrupts and one history replay into the existing forwarding task with a four-request inbound queue." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/gateway-core/src/engine/session_protection.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。复用本地客户密钥和会话作用域，在插件设置中提供冻结阈值。", en = "Based on codex-proxy-rs v3.71.0. Scoped session protection to the local client key and session with configurable thresholds." }
+
+[[setting]]
+key = "upstream_compression"
+type = "bool"
+default = true
+label = { zh = "上游 WS 协商消息压缩（关闭此项或插件时不发送扩展声明）", en = "Negotiate upstream WebSocket message compression (disable this setting or plugin to omit the extension offer)" }
+
+[[setting]]
+key = "inbound_idle_seconds"
+type = "int"
+default = 300
+min = 1
+max = 86400
+label = { zh = "入站 WS 等待下一次请求的空闲时限（秒，新连接生效）", en = "Inbound WebSocket idle timeout between requests (seconds, new connections)" }
+
+[[setting]]
+key = "inbound_lifetime_seconds"
+type = "int"
+default = 3600
+min = 1
+max = 86400
+label = { zh = "入站 WS 连接续用时限（秒，当前请求完成后关闭，新连接生效）", en = "Inbound WebSocket reuse lifetime (seconds, closes between requests, new connections)" }
+
+[[setting]]
+key = "interrupt"
+type = "bool"
+default = true
+label = { zh = "允许客户端中断当前上游 WebSocket 响应", en = "Allow clients to interrupt the current upstream WebSocket response" }
+
+[[setting]]
+key = "replay"
+type = "bool"
+default = true
+label = { zh = "续接引用丢失时重放一次完整历史", en = "Replay the full history once when a continuation is lost" }
+
+[[setting]]
+key = "session_protection"
+type = "bool"
+default = true
+label = { zh = "上游连续失败时暂时冻结客户端会话", en = "Temporarily freeze a client session after repeated upstream failures" }
+
+[[setting]]
+key = "failure_threshold"
+type = "int"
+default = 3
+min = 1
+max = 65535
+label = { zh = "触发冻结的上游失败次数", en = "Upstream failures required to freeze a session" }
+
+[[setting]]
+key = "window_seconds"
+type = "int"
+default = 600
+min = 1
+max = 604800
+label = { zh = "统计上游失败的时间窗口（秒）", en = "Window for counting upstream failures (seconds)" }
+
+[[setting]]
+key = "freeze_seconds"
+type = "int"
+default = 3600
+min = 1
+max = 604800
+label = { zh = "会话冻结时长（秒）", en = "Session freeze duration (seconds)" }

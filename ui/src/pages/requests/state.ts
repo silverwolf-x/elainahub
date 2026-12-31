@@ -51,7 +51,7 @@ export function resize(next: number) {
 export const at = () => Math.max(1, Math.floor(Number(query().page)) || 1);
 /** 翻到后面时只看编号不大于它的，新请求不会把行往后挤。 */
 const pin = () => (at() > 1 ? Number(query().upto) || undefined : undefined);
-export const pages = () => Math.max(1, Math.ceil((totals()?.count ?? 0) / size()));
+export const pages = () => Math.max(1, Math.ceil((totals()?.rows ?? 0) / size()));
 
 export const all = signal<Row[]>([]);
 export const guardSignals = signal<ReadonlyMap<number, string>>(new Map());
@@ -110,7 +110,7 @@ let ticking: ReturnType<typeof setInterval> | undefined;
 const tick = () => now.set(Date.now());
 const NO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0, reasoning: 0 } as Row["usage"];
 /** 结束后才知道的字段。别的都由实时推送给，写法和记录一样。 */
-const BLANK = { reported_model: "", model_mismatch: false, tier_used: null, compact: null, result: "ok", aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, gen_reason: null, usage: NO_USAGE, cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
+const BLANK = { reported_model: "", model_mismatch: false, tier_used: null, compact: null, result: "ok", aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, usage: NO_USAGE, cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
 // 连接本来就一直开着（横幅要用），在途表在这里记，切到请求页时马上就有。
 listen((event, data) => {
   if (event === "plugin") {

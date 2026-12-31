@@ -67,6 +67,8 @@ pub struct Model {
     /// 同一个模型的其他官方写法：带日期的、别名。价格完全一样。
     pub same: Vec<String>,
     pub rows: Vec<Row>,
+    /// 每次搜索多少纳美元。
+    pub search: Option<u64>,
     /// 能力和停用日期。旧版存盘的和内嵌里没带的是 `None`。
     pub about: Option<(About, Option<Box<str>>)>,
 }
@@ -230,14 +232,19 @@ impl Table {
                 None => None,
                 Some(value) => Some(about(value).ok_or_else(|| bad("about".to_owned()))?),
             };
-            models.push(Model { name: name.clone(), vendor, same, rows, about });
+            let search = pico(entry, "search").map_err(bad)?.map(|micro| micro * 1000);
+            models.push(Model { name: name.clone(), vendor, same, rows, search, about });
         }
         let (updated, checked) = (date.into(), all["checked"] == true);
         Ok(Table { text, updated, day, checked, models, index })
     }
 
     /// `key` 是 `names::key` 的结果。O(1)。
+    pub fn model(&self, key: &str) -> Option<&Model> {
+        self.index.get(key).and_then(|at| self.models.get(*at))
+    }
+
     pub fn rows(&self, key: &str) -> Option<&[Row]> {
-        self.index.get(key).and_then(|at| self.models.get(*at)).map(|m| m.rows.as_slice())
+        self.model(key).map(|m| m.rows.as_slice())
     }
 }

@@ -56,6 +56,20 @@ function Create() {
   );
 }
 
+const editingProfile = signal<{ id: string; value: string; before: string } | null>(null);
+function Profile() {
+  const close = () => editingProfile.set(null);
+  const save = async () => {
+    const draft = editingProfile();
+    if (draft && await put(pointer("client", draft.id, "codex_profile"), draft.value.trim(), draft.before, draft.id)) close();
+  };
+  return <Dialog open={!!editingProfile()} onClose={close} title={t("settings.codex_profile")}
+    footer={<><Button text={t("common.cancel")} onPress={close} /><Button text={t("common.save")} variant="primary" onPress={save} /></>}>
+    <TextField label={t("settings.codex_profile")} value={editingProfile()?.value ?? ""} onChange={(value) => { const draft = editingProfile(); if (draft) editingProfile.set({ ...draft, value }); }} />
+    <Label tone="muted" text={t("settings.codex_profile_help")} />
+  </Dialog>;
+}
+
 const keyOf = async (id: string) => (await call<{ key: string }>("GET", `clients/${encodeURIComponent(id)}/key`)).key;
 function Key(props: { client: ClientKey }) {
   const one = () => props.client;
@@ -68,7 +82,7 @@ function Key(props: { client: ClientKey }) {
         <Label mono tone="muted" text={"••••" + one().key_tail} />
         <CopyButton label={t("settings.copy_key_of", { id: one().id })} text={() => keyOf(one().id)} />
         <IconButton icon="edit" label={t("settings.models_of", { id: one().id })} onPress={() => void pickModels(one())} />
-        <MoreMenu label={t("settings.more_of", { id: one().id })} items={[{ text: t("common.see_requests"), icon: "requests", onSelect: () => toRequests({ key: one().id }) }, { text: t("settings.rotate_key"), icon: "refresh", onSelect: rotate }, null, { text: t("common.delete"), icon: "trash", danger: true, onSelect: remove }]} />
+        <MoreMenu label={t("settings.more_of", { id: one().id })} items={[{ text: t("settings.codex_profile"), icon: "edit", onSelect: () => { const value = one().codex_profile ?? ""; editingProfile.set({ id: one().id, value, before: value }); } }, { text: t("common.see_requests"), icon: "requests", onSelect: () => toRequests({ key: one().id }) }, { text: t("settings.rotate_key"), icon: "refresh", onSelect: rotate }, null, { text: t("common.delete"), icon: "trash", danger: true, onSelect: remove }]} />
         <Switch label={t("common.enable_name", { name: one().id })} on={one().enabled} onChange={(on) => void put(pointer("client", one().id, "enabled"), on, !on, one().id)} />
       </View>
     </Row>
@@ -92,6 +106,7 @@ export function Access() {
         <Each of={state()!.clients} key={(one) => one.id}>{(one) => <Key client={one()} />}</Each>
         <If when={!state()!.clients.length}><Row title={t("settings.no_keys")} /></If>
       </Card>
+      <Profile />
       <Models />
       <Create />
     </>

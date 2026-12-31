@@ -58,7 +58,7 @@ fn wrong_abi(theirs: u32) -> String {
 
 /// 标记后面是 4 字节小端长度和清单原文。标记末尾的数字是接口版本。O(文件长度)。
 fn embedded(data: &[u8]) -> Result<&str, String> {
-    let stem = &MANIFEST_MAGIC[..MANIFEST_MAGIC.len() - 2];
+    let stem = &MANIFEST_MAGIC[..b"ELAINA-PLUGIN-".len()];
     let mut other = None;
     for at in memchr::memmem::find_iter(data, stem) {
         let rest = &data[at + stem.len()..];

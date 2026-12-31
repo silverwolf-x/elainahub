@@ -467,9 +467,11 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         _ => context.max_tokens(),
     };
     let mut max_tokens = request.max_tokens.unwrap_or(most);
-    // 反过来也换。只给不用 beta 头就支持快速模式的型号写：别的型号会报错，网关也不补头。
+    // Chat 转换给 Opus 4.6 写 fast 时，转发层在最终正文上检查并补快速模式协议头。
+    let beta_fast = context.client == elaina_plugin::protocol::CHAT
+        && context.model.rsplit('/').next() == Some("claude-opus-4-6");
     let fast = matches!(request.tier.as_deref(), Some("priority" | "fast"))
-        && FAST_MODELS.iter().any(|name| context.model.contains(name));
+        && (beta_fast || FAST_MODELS.iter().any(|name| context.model.contains(name)));
     let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_) | Choice::Search))
         && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());

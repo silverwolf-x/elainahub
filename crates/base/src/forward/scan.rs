@@ -19,7 +19,7 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
 }
 
 /// `open` 指向开引号，返回闭引号下标。
-fn string_end(b: &[u8], open: usize) -> Option<usize> {
+pub(super) fn string_end(b: &[u8], open: usize) -> Option<usize> {
     let mut i = open + 1;
     loop {
         i += memchr2(b'"', b'\\', b.get(i..)?)?;
@@ -213,7 +213,7 @@ impl Slot {
             (Slot::Root, b"top_p") => Slot::TopP,
             (Slot::Root, b"prompt_cache_key") => Slot::CacheKey,
             (Slot::Root, b"metadata") => Slot::Metadata,
-            (Slot::Root, b"client_metadata") => Slot::ClientMetadata,
+            (Slot::Root, b"client_metadata" | b"turnMetadata" | b"turn_metadata" | b"x-codex-turn-metadata" | b"request_country" | b"access_programs") => Slot::ClientMetadata,
             (Slot::Root, b"reasoning" | b"output_config") => Slot::Reasoning,
             (Slot::Root, b"generationConfig" | b"generation_config") => Slot::Generation,
             (Slot::Root, b"system" | b"instructions" | b"systemInstruction" | b"system_instruction") => Slot::System,
@@ -776,7 +776,7 @@ pub(super) fn json_string_eq(raw: &[u8], text: &str) -> bool {
 }
 
 /// 在已验证的 JSON 对象里改写或删除指定成员。出现重复键时删除所有匹配项。
-pub(super) fn rewrite_member(
+pub fn rewrite_member(
     raw: &[u8], key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>, ()> {
     let open = skip_ws(raw, 0);

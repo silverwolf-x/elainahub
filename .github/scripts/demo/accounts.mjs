@@ -52,6 +52,8 @@ export async function seedAccounts({ F, admin, set, fail, request }) {
     key:'demo-bedrock-research',proxy:'http://127.0.0.1:9',enabled:false})).id);
   const cedar = (await api('state')).channels.find(c=>c.id===ids.api);
   await set({
+    '/client/default/codex_profile':'cli/latest',
+    '/feature/codex-fidelity/cli_history':'1.2.0,1.1.0',
     ['upstream.'+ids.api+'.aliases']:{'atlas-instruct-latest':model},
     ['name.'+retired+'.enabled']:false,
     ['upstream.'+ids.api+'.account.'+cedar.accounts[0].id+'.headers']:{'OpenAI-Organization':'org-demo-cedar-research-0001'},

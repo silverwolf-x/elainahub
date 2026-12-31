@@ -19,7 +19,7 @@ use elaina_plugin::{
 use serde_json::{Value as Json, json};
 
 use merge::merge;
-use prices::{Manual, Price, Terms, date, find, priced, today};
+use prices::{Manual, Price, Terms, date, find, priced, search_listed, today};
 use table::{Rates, Table, Tier, Why, why};
 
 /// 联不上网时用的那份。
@@ -182,28 +182,43 @@ impl Cost {
         Ok(id)
     }
 
-    fn search(&self, manual: &Manual, view: &RecordView<'_>, out: &Out) -> Result<(), String> {
-        let (seq, channel, count, uncertain) = if view.detail_lost > 0 {
-            (0, view.channel, view.detail_lost, view.outcome == outcome::CANCELED)
+    /// 单价先用手填的（渠道，再 default），没有才用价表里该型号的。
+    fn search(&self, (manual, table): (&Manual, &Table), view: &RecordView<'_>, out: &Out) -> Result<(), String> {
+        let (seq, channel, official, sent, count, uncertain) = if view.detail_lost > 0 {
+            let sent = view.request.model.text();
+            (0, view.channel, None, sent, view.detail_lost, view.outcome == outcome::CANCELED)
         } else if let Some(last) = view.tries.items().last() {
             // 写入时只传可能收费的尝试，补算时只还原已选中的尝试。
             let uncertain = !elaina_plugin::search_billed(last.status, last.rule, view.outcome);
-            (last.seq, last.channel, 1, uncertain)
+            let official = view.try_official(view.tries.items().len() - 1);
+            (last.seq, last.channel, official, last.model_sent.text(), 1, uncertain)
         } else {
             return Ok(());
         };
-        let rate = if uncertain { None } else { manual.search(channel) };
+        // 认名字和按词元计价一样：先官方名，没有价再看发出去的写法。
+        let listed = || [official, sent].into_iter().flatten().find_map(|name| search_listed(table, name));
+        let rate = if uncertain {
+            None
+        } else {
+            let own = manual.search(channel).map(|rate| (rate, None));
+            own.or_else(|| listed().map(|rate| (rate, Some(table.updated.clone()))))
+        };
         let (amount, price, state) = match rate {
             None if uncertain => (None, None, State::Unknown),
             None => (None, None, State::Unpriced),
-            Some(rate) => {
+            Some((rate, listed)) => {
                 let total = u128::from(rate) * u128::from(count);
                 let amount = i64::try_from(total).ok();
                 let state = if amount.is_some() { State::Exact } else { State::Capped };
                 let kind = "/alpha/search";
-                let note = if view.late() { format!("late own {}", today()) } else { String::new() };
+                let note = match &listed {
+                    _ if !view.late() => String::new(),
+                    Some(date) => format!("late {date}"),
+                    None => format!("late own {}", today()),
+                };
                 let rates = Rates { input: rate, output: 0, read: None, write: None, write_1h: None };
-                let snap = Price { rates, source: "manual".into(), note, over: None };
+                let source = listed.unwrap_or_else(|| "manual".into());
+                let snap = Price { rates, source, note, over: None };
                 let price = self.store_price(fingerprint(kind, &snap), view.time_ms, kind, &snap.source, out, || {
                     json!({ "per_call": rate as f64 / 1e9, "note": snap.note })
                 })?;
@@ -325,7 +340,7 @@ impl Plugin for Cost {
         let (manual, table) = (self.manual.get(), self.table.get());
         let prices: (&Manual, &Table) = (&manual, &table);
         match view.request.operation {
-            operation::ALPHA_SEARCH => return self.search(&manual, view, out),
+            operation::ALPHA_SEARCH => return self.search(prices, view, out),
             op if !operation::token_priced(op) => return Ok(()),
             _ => {}
         }

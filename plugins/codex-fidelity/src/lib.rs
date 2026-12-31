@@ -1,6 +1,7 @@
 //! 认出 Codex 和它要的模型目录的形状。会话和请求类别由主程序读，不管是什么客户端。规则见 docs/plans/10-agents.md。
 //!
 mod client;
+mod profile;
 
 use elaina_plugin::{Host, Out, Plugin, RequestView, agent, hook, operation, plugin};
 use serde_json::{Value as Json, json};
@@ -42,8 +43,33 @@ impl Plugin for Codex {
     const HOOKS: u32 = hook::REQUEST;
     type Convert = ();
 
-    fn create(_host: Host, _settings: &str) -> Result<Self, String> {
-        Ok(Codex)
+    fn create(_host: Host, settings: &str) -> Result<Self, String> {
+        let plugin = Codex;
+        plugin.configure(settings)?;
+        Ok(plugin)
+    }
+
+    fn configure(&self, settings: &str) -> Result<(), String> {
+        let values: Json = serde_json::from_str(settings)
+            .map_err(|error| elaina_plugin::said!("settings_bad", detail = error.to_string()).to_string())?;
+        if !profile::valid_selection(values["default_profile"].as_str().unwrap_or_default()) {
+            return Err(elaina_plugin::said!("invalid_profile").to_string());
+        }
+        for key in ["cli_history", "desktop_history"] {
+            if profile::history(values[key].as_str().unwrap_or_default()).is_none() {
+                return Err(elaina_plugin::said!("invalid_history", field = key).to_string());
+            }
+        }
+        for key in ["min_codex_desktop_version", "min_codex_cli_version", "desktop_app_version", "desktop_core_version", "cli_version"] {
+            let text = values[key].as_str().unwrap_or_default();
+            if !text.is_empty() && text.parse::<semver::Version>().is_err() {
+                if key.starts_with("min_") {
+                    return Err(elaina_plugin::said!("invalid_minimum_version", field = key).to_string());
+                }
+                return Err(elaina_plugin::said!("invalid_recorded_version", field = key).to_string());
+            }
+        }
+        Ok(())
     }
 
     fn request(&self, view: &RequestView<'_>, out: &Out) -> Result<(), String> {

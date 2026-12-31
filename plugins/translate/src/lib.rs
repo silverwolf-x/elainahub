@@ -34,6 +34,8 @@ use json::Node;
 struct Settings {
     ai_sdk: bool,
     signature: bool,
+    /// 上游没给签名时给 Claude 客户端的思考补伪造签名。
+    fake_signature: bool,
     reasoning_carry: bool,
     custom_tools: bool,
     cache_marks: bool,
@@ -54,6 +56,7 @@ impl Settings {
         Ok(Settings {
             ai_sdk: on("ai_sdk"),
             signature: on("signature"),
+            fake_signature: on("fake_signature"),
             reasoning_carry: on("reasoning_carry"),
             custom_tools: on("custom_tools"),
             cache_marks: on("cache_marks"),
@@ -584,6 +587,7 @@ impl Plugin for Translate {
                     logprobs: false,
                     keep_seals: false,
                     carry: settings.reasoning_carry,
+                    forge: false,
                     losses,
                     hide: false,
                     links: None,
@@ -677,7 +681,11 @@ impl Plugin for Translate {
         if context.about.wire & about::NO_SAMPLING != 0 {
             drop_sampling(&mut request, &mut context);
         }
-        let names = names::apply(&mut request, upstream)?;
+        let names = if client == protocol::CHAT && upstream == protocol::RESPONSES {
+            names::chat_responses(&mut request)
+        } else {
+            names::apply(&mut request, upstream)?
+        };
         search::settle(&mut request, &mut context, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);
@@ -727,6 +735,7 @@ impl Plugin for Translate {
                 logprobs: request.logprobs.is_some(),
                 keep_seals: settings.signature,
                 carry: settings.reasoning_carry,
+                forge: settings.fake_signature && settings.signature,
                 losses,
                 hide: request.hide_thoughts,
                 links,

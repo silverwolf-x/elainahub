@@ -19,9 +19,18 @@ pub(super) const PRIVATE_HEADERS: &[&str] = &[
     "x-codex-installation-id",
     "x-codex-parent-thread-id",
     "x-codex-window-id",
+    "x-codex-guardian",
+    "x-openai-subagent",
+    "x-codex-routing-hint",
+    "x-openai-memgen-request",
+    "x-openai-internal-codex-residency",
+    "x-openai-account-routing-override",
+    "x-openai-fedramp",
 ];
+const TURN_KEYS: [&str; 3] = ["turnMetadata", "turn_metadata", TURN_METADATA];
 const CLIENT_METADATA: &str = "client_metadata";
-const BILLING: &str = "x-anthropic-billing-header:";
+/// 计费行的行首标记，和 adapt.rs 共用。
+pub(super) const BILLING: &str = "x-anthropic-billing-header:";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MessagesPrivacy {
@@ -40,10 +49,16 @@ struct Projection {
     output: Adapted,
 }
 
+/// 这次发送是否保留并改写官方计费行：官方 Claude 地址加上 Claude 登录或客户端自带登录。
+pub fn keeps_billing(target: Protocol, prefix: &str, account: AccountKind) -> bool {
+    oauth::official(AccountKind::Claude, target).is_some_and(|url| &*url == prefix)
+        && matches!(account, AccountKind::Claude | AccountKind::ClientLogin)
+}
+
 impl MessagesPrivacy {
     pub fn new(target: Protocol, prefix: &str, account: AccountKind) -> Self {
+        let strip_billing = !keeps_billing(target, prefix, account);
         let claude = oauth::official(AccountKind::Claude, target).is_some_and(|url| &*url == prefix);
-        let strip_billing = !claude || !matches!(account, AccountKind::Claude | AccountKind::ClientLogin);
         Self { strip_billing, strip_user: !claude }
     }
 
@@ -100,9 +115,9 @@ pub fn headers(headers: &mut HeaderMap) -> Vec<Box<str>> {
 }
 
 /// 官方上游用不到第三方客户端的归属头。只登记字段名。
-pub fn upstream_headers(headers: &mut HeaderMap, prefix: &str) -> Vec<Box<str>> {
+pub fn upstream_headers(headers: &mut HeaderMap, prefix: &str, clean_attribution: bool) -> Vec<Box<str>> {
     let mut losses = self::headers(headers);
-    let official = [(AccountKind::Codex, Protocol::Responses), (AccountKind::Claude, Protocol::Messages)]
+    let official = clean_attribution && [(AccountKind::Codex, Protocol::Responses), (AccountKind::Claude, Protocol::Messages)]
         .into_iter()
         .any(|(kind, protocol)| oauth::official(kind, protocol).is_some_and(|url| &*url == prefix));
     if official {
@@ -143,8 +158,6 @@ fn turn_metadata(raw: &[u8]) -> Result<Option<&'static str>, ()> {
 struct ClientMetadata {
     #[serde(default, deserialize_with = "metadata_text")]
     originator: Option<String>,
-    #[serde(default, rename = "x-openai-subagent", deserialize_with = "metadata_text")]
-    subagent: Option<String>,
     #[serde(default, rename = "x-codex-turn-metadata", deserialize_with = "metadata_text")]
     turn: Option<String>,
     #[serde(flatten)]
@@ -166,7 +179,6 @@ fn client_metadata(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
     };
     let kept: BTreeMap<_, _> = [
         ("originator", fields.originator.as_deref()),
-        ("x-openai-subagent", fields.subagent.as_deref()),
         (TURN_METADATA, turn),
     ].into_iter().filter_map(|(name, value)| value.map(|value| (name, value))).collect();
     if kept.is_empty() {
@@ -178,6 +190,8 @@ fn client_metadata(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
 pub fn may_have_client_metadata(raw: &[u8]) -> bool {
     raw.trim_ascii_start().first() == Some(&b'{')
         && (memchr::memmem::find(raw, CLIENT_METADATA.as_bytes()).is_some()
+            || ["request_country", "access_programs"].iter().any(|key| memchr::memmem::find(raw, key.as_bytes()).is_some())
+            || TURN_KEYS.iter().any(|key| memchr::memmem::find(raw, key.as_bytes()).is_some())
             || memchr::memmem::find(raw, b"\\u").is_some())
 }
 
@@ -195,6 +209,31 @@ pub fn project_body(raw: &[u8]) -> Result<Option<(Bytes, &'static str)>, Said> {
     }).map_err(|_| bad(CLIENT_METADATA))?;
     if edit.is_some() && loss != CLIENT_METADATA {
         log::debug!("丢弃无效的 {CLIENT_METADATA}");
+    }
+    let mut edit = edit;
+    for key in ["request_country", "access_programs"] {
+        let current = edit.as_deref().unwrap_or(raw);
+        if let Some(next) = rewrite_member(current, key, |_| None).map_err(|_| bad(key))? {
+            loss = key;
+            edit = Some(next);
+        }
+    }
+    for key in TURN_KEYS {
+        let current = edit.as_deref().unwrap_or(raw);
+        if let Some(next) = rewrite_member(current, key, |value| {
+            let projected = if value.first() == Some(&b'"') {
+                let text = serde_json::from_slice::<String>(value).ok()?;
+                serde_json::to_vec(turn_metadata(text.as_bytes()).ok()??).ok()?
+            } else {
+                turn_metadata(value).ok()??.as_bytes().to_vec()
+            };
+            Some(projected)
+        }).map_err(|_| bad(key))? {
+            if edit.is_none() {
+                loss = key;
+            }
+            edit = Some(next);
+        }
     }
     Ok(edit.map(|body| (body.into(), loss)))
 }

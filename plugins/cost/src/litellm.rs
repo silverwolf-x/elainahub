@@ -57,7 +57,7 @@ const COSTS: [&str; 5] = [
 ];
 const TIERS: [&str; 3] = ["flex", "priority", "ultrafast"];
 /// 单价以外还要看的字段。
-const OTHERS: [&str; 7] = [
+const OTHERS: [&str; 8] = [
     "litellm_provider",
     "mode",
     "deprecation_date",
@@ -65,6 +65,7 @@ const OTHERS: [&str; 7] = [
     "off_peak_pricing",
     "scheduled_pricing",
     "provider_specific_entry",
+    "search_context_cost_per_query",
 ];
 
 /// 能力清单要看的字段，顺序同 `about::CAN`。空的那项（出图）看输出形式。
@@ -302,6 +303,11 @@ fn entry(raw: &Map<String, Json>) -> Option<Json> {
     let mut entry = row((0, ""), base, None);
     if !more.is_empty() {
         entry["more"] = more.into();
+    }
+    // 每次搜索的价。分低中高三档，请求里的档位插件看不到，按默认的 medium；没写或是 0 当作没有。
+    let search = raw.get("search_context_cost_per_query").and_then(|all| all["search_context_size_medium"].as_f64());
+    if let Some(search) = search.filter(|usd| *usd > 0.0) {
+        entry["search"] = search.into();
     }
     Some(entry)
 }
