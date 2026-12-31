@@ -1500,6 +1500,8 @@ impl Flow {
             }
         };
         let req = &self.log.record().req;
+        let compression = self.snapshot.plugins.active_settings("responses-websocket", |settings|
+            settings["upstream_compression"].as_bool().unwrap_or(true)).unwrap_or(false);
         let required = self.bound.as_ref().and_then(|bound| bound.owner.socket);
         let session = required.map_or_else(|| {
             if req.facts.session == 0 && self.scope.is_some() { req.id } else { req.facts.session }
@@ -1507,7 +1509,7 @@ impl Flow {
         // 每轮都变的头不进键，否则永远复用不上。换凭据、改代理会换键，旧连接空闲到期关掉。
         let key = (session != 0).then(|| {
             let mut hasher = DefaultHasher::new();
-            (url, proxy, &*req.client, session, self.identity).hash(&mut hasher);
+            (url, proxy, &*req.client, session, self.identity, compression).hash(&mut hasher);
             self.scope.hash(&mut hasher);
             parts.headers.get(hyper::header::COOKIE).hash(&mut hasher);
             let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
@@ -1545,7 +1547,7 @@ impl Flow {
                         hand.headers_mut().remove(name);
                     }
                     let end = self.first_deadline().into_iter().chain(retry_by).min();
-                    let opened = before(end, ws::open(client, hand, official_order, &mut self.log.this().ws_head)).await;
+                    let opened = before(end, ws::open(client, hand, official_order, compression, &mut self.log.this().ws_head)).await;
                     match opened.map_err(|_| (Lost::UnsentTimeout, Said::rule(17)))? {
                         Ok((headers, mut io)) => {
                             if self.guardian_wire && self.guardian_role.is_none() {

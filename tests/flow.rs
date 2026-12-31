@@ -162,6 +162,7 @@ async fn interrupt_upstream(upgraded: hyper::upgrade::OnUpgrade) {
             assert_eq!(opcode, TEXT);
             let event: Value = serde_json::from_slice(data).unwrap();
             if event["type"] == "response.create" {
+                assert!(data.starts_with(br#"{"type":"response.create","#));
                 for line in ANSWER.lines().filter_map(|line| line.strip_prefix("data: ")).take(2) {
                     pack(&mut frames, true, TEXT, line.as_bytes(), false)?;
                 }

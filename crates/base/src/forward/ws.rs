@@ -105,16 +105,21 @@ fn responses_beta(headers: &mut HeaderMap) {
 }
 
 /// 把请求头改成握手头，返回用来核对回应的键。
-fn handshake(headers: &mut HeaderMap) -> io::Result<String> {
+fn handshake(headers: &mut HeaderMap, compression: bool) -> io::Result<String> {
     let mut nonce = [0; 16];
     random::fill(&mut nonce).map_err(|_| io::Error::other("random"))?;
     let key = STANDARD.encode(nonce);
     headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert(HeaderName::from_static("sec-websocket-version"), HeaderValue::from_static("13"));
-    headers.insert(HeaderName::from_static("sec-websocket-extensions"), HeaderValue::from_static(
-        "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
-    ));
+    if compression {
+        headers.insert(HeaderName::from_static("sec-websocket-extensions"), HeaderValue::from_static(
+            "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
+        ));
+    } else {
+        headers.remove("sec-websocket-extensions");
+    }
+    headers.remove("sec-websocket-protocol");
     let value = HeaderValue::from_str(&key).map_err(io::Error::other)?;
     headers.insert(HeaderName::from_static("sec-websocket-key"), value);
     responses_beta(headers);
@@ -204,7 +209,9 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 /// 101 回应里的 `sec-websocket-accept` 对不对。
 pub fn accepted(headers: &HeaderMap, key: &str) -> bool {
     let want = accept_key(key);
-    headers.get("sec-websocket-accept").is_some_and(|v| v.as_bytes() == want.as_bytes())
+    let values = headers.get_all("sec-websocket-accept");
+    let mut values = values.iter();
+    values.next().is_some_and(|v| v.as_bytes() == want.as_bytes()) && values.next().is_none()
 }
 
 pub fn accept_key(key: &str) -> String {
@@ -232,10 +239,11 @@ pub async fn open(
     client: &HttpClient,
     mut request: Request<SendBody>,
     official_order: bool,
+    compression: bool,
     trace: &mut Option<(HeaderMap, HeaderMap)>,
 ) -> Result<(HeaderMap, Socket), Unopened> {
     *request.method_mut() = Method::GET;
-    let key = handshake(request.headers_mut()).map_err(Unopened::Upgrade)?;
+    let key = handshake(request.headers_mut(), compression).map_err(Unopened::Upgrade)?;
     if official_order {
         order_headers(request.headers_mut(), CODEX_WS_ORDER);
     }
@@ -248,6 +256,11 @@ pub async fn open(
         *trace = Some((sent, received));
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(Unopened::Refused(Box::new(response)));
+        }
+        if !offers_upgrade(response.headers()) || response.headers().contains_key("sec-websocket-protocol")
+            || (!compression && response.headers().contains_key("sec-websocket-extensions"))
+        {
+            return Err(Unopened::Upgrade(io::Error::other("websocket: unsolicited handshake selection")));
         }
         if !accepted(response.headers(), &key) {
             return Err(Unopened::Upgrade(io::Error::other("websocket: bad accept")));
@@ -271,7 +284,7 @@ pub fn create(body: &[u8], track: bool) -> Option<Create> {
     let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
     all.remove("stream");
     all.remove("background");
-    all.insert("type".to_owned(), RawValue::from_string(r#""response.create""#.to_owned()).ok()?);
+    all.remove("type");
     // 上游那边另有历史的请求，单看输入核对不了：不记，下一轮也就发全量。
     let elsewhere = ["previous_response_id", "conversation", "prompt", "context_management"];
     let track = track && !elsewhere.iter().any(|key| all.get(*key).is_some_and(|v| v.get() != "null"));
@@ -306,12 +319,24 @@ pub struct Message {
     pub sent: Option<Sent>,
 }
 
+#[derive(serde::Serialize)]
+struct CreateEnvelope<'a, T> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    fields: &'a T,
+}
+
+fn create_text<T: serde::Serialize>(fields: &T) -> Option<Vec<u8>> {
+    serde_json::to_vec(&CreateEnvelope { kind: "response.create", fields }).ok()
+}
+
 impl Create {
     /// 这条连接记着上一轮、别的参数都没变、历史原样带着上一轮的输入和输出时，只发新增的项和
     /// `previous_response_id`；有一样对不上就发全量。输入按原文字节累加哈希，一遍同时核对旧前缀和算出新值。
     /// 时间 O(请求体)，空间 O(消息)。
     pub fn message(&self, last: Option<&Last>) -> Option<Message> {
-        let full = || serde_json::to_vec(&self.all).ok();
+        let full = || create_text(&self.all);
         let input = self.all.get("input").filter(|_| self.track).map(|raw| items(raw.get().as_bytes()));
         let Some(input) = input.filter(|input| !input.is_empty()) else {
             return Some(Message { text: full()?.into(), delta: false, sent: None });
@@ -358,7 +383,7 @@ impl Create {
         let mut all: BTreeMap<&str, &RawValue> = self.all.iter().map(|(k, v)| (k.as_str(), &**v)).collect();
         all.insert("input", &suffix);
         all.insert("previous_response_id", &id);
-        serde_json::to_vec(&all).ok()
+        create_text(&all)
     }
 }
 

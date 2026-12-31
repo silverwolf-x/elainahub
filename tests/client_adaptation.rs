@@ -1274,26 +1274,64 @@ fn codex_adaptation() {
     assert_header_order(http, &["x-codex-window-id", "session-id", "authorization", "user-agent"]);
     drop(history);
 
+    let create = base::forward::ws::create(br#"{"input":[9007199254740993],"type":"unused","stream":true}"#, false).unwrap();
+    assert_eq!(&create.message(None).unwrap().text[..], br#"{"type":"response.create","input":[9007199254740993]}"#);
+
     // 直连同一个假上游，逐项检查握手，不受账号退回 HTTP 后的冷却影响。
+    // 直接读取 HTTP/1 字节，保留重复行及次序；未声明扩展时拒绝上游擅自选用压缩。
+    api.rt.block_on(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/responses", listener.local_addr().unwrap());
+        let receive = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(stream);
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" { break; }
+                lines.push(line);
+            }
+            let values = |name: &str| lines.iter().filter_map(|line| line.split_once(':'))
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim().to_owned()).collect::<Vec<_>>();
+            assert_eq!(values("x-wire-value"), ["one", "one", "two"]);
+            assert!(values("sec-websocket-extensions").is_empty());
+            let key = &values("sec-websocket-key")[0];
+            let accept = base::forward::ws::accept_key(key);
+            let response = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+            socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+        };
+        let request = Request::builder().uri(uri).header("x-wire-value", "one")
+            .header("x-wire-value", "one").header("x-wire-value", "two").body(Bytes::new().into()).unwrap();
+        let mut trace = None;
+        let ((), result) = tokio::join!(receive, base::forward::ws::open(&api.client, request, false, false, &mut trace));
+        assert!(matches!(result, Err(base::forward::ws::Unopened::Upgrade(_))));
+    });
     let beta = "responses_websockets=2026-02-06";
-    for (lines, expected) in [
-        (vec![""], vec![beta]),
-        (vec![beta], vec![beta]),
-        (vec!["other=v1", "other=v2"], vec!["other=v1", "other=v2", beta]),
-        (vec!["other=v1, responses_websockets=2026-02-06", beta, "other=v1"], vec!["other=v1", beta, "other=v1"]),
+    for (compression, lines, expected) in [
+        (false, vec![""], vec![beta]),
+        (true, vec![beta], vec![beta]),
+        (false, vec!["other=v1", "other=v2"], vec!["other=v1", "other=v2", beta]),
+        (true, vec!["other=v1, responses_websockets=2026-02-06", beta, "other=v1"], vec!["other=v1", beta, "other=v1"]),
     ] {
         let mut request = Request::builder().uri(format!("http://{address}/codex/v1/responses"));
+        request = request.header("sec-websocket-extensions", "unrequested").header("sec-websocket-protocol", "unrequested");
         for line in lines {
             request = request.header("openai-beta", line);
         }
         let request = request.body(Bytes::new().into()).unwrap();
-        let result = api.rt.block_on(base::forward::ws::open(&api.client, request, true, &mut None));
+        let result = api.rt.block_on(base::forward::ws::open(&api.client, request, true, compression, &mut None));
         assert!(matches!(result, Err(base::forward::ws::Unopened::Refused(response)) if response.status() == 404));
         let captured = last(&seen);
         assert_eq!(captured.path, "websocket");
         let tokens: Vec<_> = captured.headers.lines().filter_map(|line| line.strip_prefix("openai-beta="))
             .flat_map(|value| value.split(',').map(str::trim)).collect();
         assert_eq!(tokens, expected);
+        assert_eq!(header_of(&captured, "sec-websocket-protocol"), None);
+        assert_eq!(header_of(&captured, "sec-websocket-extensions"), compression.then_some(
+            "permessage-deflate; server_no_context_takeover; client_no_context_takeover"));
         assert_eq!(header_of(&captured, "x-codex-exclude"), None);
         assert_eq!(header_of(&captured, "x-codex-exclude-stream-fields"), None);
     }
