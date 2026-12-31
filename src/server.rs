@@ -1,4 +1,7 @@
 //! 监听、鉴权、拆凭据和分派。
+#[path = "../plugins/agent-codex/src/client.rs"]
+mod codex_client;
+
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -28,7 +31,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::accounts::client_login::Login;
 use crate::admin::webui::Site;
-use crate::config::Role;
+use crate::config::{Config, Role};
 use crate::forward::native::Api;
 use crate::forward::proxy::{Call, Engine};
 use crate::forward::relay::Relay;
@@ -285,18 +288,44 @@ fn take_credentials(headers: &mut HeaderMap, snapshot: &Snapshot) -> (HeaderMap,
 }
 
 /// 认出官方客户端。S2 的 agent 插件可以改判。
-fn agent_of(headers: &HeaderMap) -> u8 {
-    let starts = |name: &str, prefix: &str| {
-        let value = headers.get(name).map(HeaderValue::as_bytes).unwrap_or_default();
-        value.get(..prefix.len()).is_some_and(|v| v.eq_ignore_ascii_case(prefix.as_bytes()))
-    };
-    if starts("user-agent", "claude-cli/") {
-        agent::CLAUDE_CODE
-    } else if starts("originator", "codex") || starts("user-agent", "codex") {
+fn agent_of(headers: &HeaderMap, codex: bool) -> u8 {
+    let claude = headers.get("user-agent").and_then(|value| value.as_bytes().get(..b"claude-cli/".len()))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"claude-cli/"));
+    if codex {
         agent::CODEX
+    } else if claude {
+        agent::CLAUDE_CODE
     } else {
         agent::OTHER
     }
+}
+
+fn codex_rejection(config: &Config, protocol: Protocol, client: Option<(codex_client::Kind, Option<&str>)>) -> Option<Response<Body>> {
+    use codex_client::Kind;
+    let Some((kind, current)) = client else {
+        return config.require_codex_client.then(|| coded_reply(
+            protocol, StatusCode::FORBIDDEN, "OpenAI requests require a recognized Codex client.",
+            Some("codex_client_required".into()),
+        ));
+    };
+    let (client, minimum) = match kind {
+        Kind::Desktop => ("codex_desktop", &config.min_codex_desktop_version),
+        Kind::Cli => ("codex_cli", &config.min_codex_cli_version),
+        Kind::Remote => return None,
+    };
+    let min_version = minimum.parse::<semver::Version>().ok()?;
+    let current_version = current.and_then(|version| version.parse::<semver::Version>().ok());
+    let (code, message, current) = match current_version {
+        Some(version) if version.cmp_precedence(&min_version).is_lt() =>
+            ("client_version_too_old", "The Codex client is below the minimum supported version.", current),
+        Some(_) => return None,
+        None => ("client_version_unavailable", "The Codex client did not provide a valid version.", None),
+    };
+    };
+    Some(json_reply(StatusCode::BAD_REQUEST, &json!({"error": {
+        "message": message, "type": "invalid_request_error", "param": null, "code": code,
+        "client": client, "current_version": current, "min_version": minimum,
+    }})))
 }
 
 /// 只认 IP 地址、本机名、Docker 里指回宿主机的名字，以及用户允许的名字。
@@ -396,11 +425,21 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, lo
     if client.config.role != Role::Inference {
         return refuse(StatusCode::FORBIDDEN, "error.detector_infer");
     }
-    if method != Method::POST && target.is_some_and(|(_, path)| Api::of(path).is_some()) {
+    let native = target.and_then(|(_, path)| Api::of(path));
+    if method != Method::POST && native.is_some() {
         let mut response = refuse(StatusCode::METHOD_NOT_ALLOWED, "error.native_method");
         response.headers_mut().insert(ALLOW, HeaderValue::from_static("POST"));
         return response;
     }
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let version = headers.get("version").map(|value| value.to_str().unwrap_or_default());
+    let codex = codex_client::identify(header("user-agent"), header("originator"), version);
+    let openai = matches!(protocol, Protocol::Responses | Protocol::Chat)
+        && !matches!(native, Some(Api::Rerank | Api::Decisions | Api::SystemOne | Api::AiSdk));
+    if openai && let Some(response) = codex_rejection(&snapshot.config, protocol, codex) {
+        return response;
+    }
+    let agent = agent_of(&headers, codex.is_some());
     let (credentials, login) = take_credentials(&mut headers, &snapshot);
     // 只信真实连接或管理员配置的外部地址，覆盖客户端伪造的值，出站时删除。
     let base = if snapshot.config.image_base_url.is_empty() {
@@ -412,7 +451,6 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, lo
     if let Ok(value) = HeaderValue::from_str(&base) {
         headers.insert("x-elaina-image-base", value);
     }
-    let agent = agent_of(&headers);
     let query = uri.query().unwrap_or_default().split('&').filter(|p| !p.starts_with("key="));
     let call = Call {
         id,

@@ -609,6 +609,7 @@ export interface ClientKey { id: string; models: string[]; enabled: boolean; rol
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
   sticky_minutes: number; quota_percent: number; retry_empty: boolean; retry_search: boolean; claude_adaptation: boolean; codex_adaptation: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
+  require_codex_client: boolean; min_codex_desktop_version: string; min_codex_cli_version: string;
   stream_header_after: number; stream_keepalive: number; stream_preamble_idle: number; stream_progress_timeout: number;
   image_base_url: string;
   storage: { detail_days: number; finding_days: number; max_mb: number; image_days: number; image_max_mb: number }; data_dir: string; clients: ClientKey[];
