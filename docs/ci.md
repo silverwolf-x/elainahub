@@ -2,22 +2,37 @@
 
 GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。测试在本机跑，本机什么都不编译，界面和安装包也不例外。版本都不锁定，工具、动作和依赖跟最新的大版本。
 
-## 每种事件最多一个任务
+## 什么时候跑什么
 
 | 触发 | 任务 | 做什么 |
 |---|---|---|
-| 发往 dev 或 main 的 PR 转正式（`land.mjs` 发起） | `build` | 只改了文档就失败。按组件输入分流，上传一份 `build`，保留 7 天 |
+| 发往 dev 或 main 的 PR 转正式（`land.mjs` 发起） | `build`、`plan`，改了界面再加 `ui` | 只改了文档就失败。按组件输入分流，上传一份 `build`，保留 7 天 |
 | 推功能分支或 dev、开 PR、往 PR 推送、转草稿 | 无 | 不建运行 |
 | 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，缓存名变了才存，不传产物 |
-| 手动，任何分支运行 `gh workflow run ci.yml --ref 分支名` | `build` | 编 Rust 和界面，上传一份 `build`。只有 dev 和 main 存缓存 |
-| 手动，带 `-f test_build=true` | `build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（留 7 天）。不存缓存，不发布 |
+| 手动，任何分支运行 `gh workflow run ci.yml --ref 分支名` | `build`、`plan`、`ui` | 编 Rust 和界面，上传一份 `build`。只有 dev 和 main 存缓存 |
+| 手动，带 `-f test_build=true` | `test_build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（留 7 天）。不用缓存，不发布 |
 | 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
+- `build` 在 Linux 上交叉编 Windows 程序，所有 PR 都等它。`plan` 和它同时开始，几秒判断界面要不要编。`ui` 在 Windows 上打包网页和托盘面板，因为 NSH 的桌面包只能在它自己的系统上打。只改 Rust 的 PR 不开 `ui`，界面从旧运行取。改了界面时，`build` 编完 Rust 后等 `ui` 的产物再组包，`ui` 失败它也失败。
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
 - 推送不代表写完，所以不触发编译。写完了跑 `node .github/scripts/land.mjs --build <PR 号>`，脚本把 PR 转草稿再转正式，触发一次。发往 dev 和 main 的 PR 一样。同一个 PR 又触发时，取消还没编完的旧运行。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。发往 main 的 PR 触发以后又有新提交，要再触发一次。
-- PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。界面用官方 `native-shell/setup-nsh` 安装 NSH，再打包网页和托盘面板，打包时设 `CARGO=none`。`build` 和 `release` 都用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)让装 NSH、打包界面和 Rust 同时进行，在 `wait-all` 汇合，任一边失败任务就失败。
-- 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
+- PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。界面用官方 `native-shell/setup-nsh` 安装 NSH，再打包网页和托盘面板，打包时设 `CARGO=none`。
+- `build` 用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)装工具链，同时检出代码、找旧产物。`release` 在后台装 NSH、打包界面、生成发版说明、下载解开 Inno Setup，同时编主程序。都在 `wait-all` 汇合，任一边失败任务就失败。
+- 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的参数。
+
+## 两个编译目标
+
+| | PR、手动、合进 main | 发布版、测试版、插件 DLL |
+|---|---|---|
+| 在哪编 | `ubuntu-latest` | `windows-latest` |
+| 目标 | `x86_64-pc-windows-gnullvm` | `x86_64-pc-windows-msvc` |
+| C 运行库 | Windows 自带的 UCRT（`api-ms-win-crt-*`） | 静态链接 |
+| 优化 | 没有 | 有 |
+
+- 仓库里没有 C 代码要编，所以 Linux 上不装 mingw，也不下微软的 SDK。链接用 Rust 自带的 `rust-lld`，运行库和导入库用官方的 `rust-mingw` 包，参数在 `.cargo/config.toml`。
+- 加依赖时不能带进 C 代码，否则 Linux 上找不到交叉编译器，编译会失败。
+- 只在一个目标上出现的问题，另一边测不出来：PR 的产物编过、测过，不等于发布版编得过。发版前在本机测草稿里的便携包。
 
 ## 编译和合进 dev
 
@@ -93,9 +108,9 @@ node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目�
 
 ## 公用动作和缓存
 
-检出、工具链和依赖缓存用 `actions/checkout`、`dtolnay/rust-toolchain@stable` 和 `Swatinem/rust-cache`。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，NSH 不存缓存（避免挤掉 Rust 缓存），配套产物按组件输入键查找。
+检出和依赖缓存用 `actions/checkout` 和 `Swatinem/rust-cache`。工具链用镜像自带的 `rustup` 装最新稳定版，只装 rustc、cargo 和标准库。Linux 镜像自带的已是最新时只补目标的标准库，装完把 rustc 的库读进内存。Windows 上装到 D 盘。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，NSH 不存缓存（避免挤掉 Rust 缓存），配套产物按组件输入键查找。
 
-缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。`release` 不用缓存，里面只有调试版的依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
+缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
 
 ## 发布版的编法
 

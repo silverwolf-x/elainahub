@@ -151,7 +151,7 @@ tests/          公开接口测试
 
 ### 9.3 压缩
 
-上游可以压缩回复，网关解开后再读用量、判断重试和转发，都在 `src/forward/encoding.rs`。
+上游可以压缩回复，网关解开后再读用量、判断重试和转发，都在 `src/forward/encoding.rs`。zstd 用 `src/forward/zstd.rs` 里自己写的解码器，不带 C 代码；gzip 和 deflate 用 flate2。
 
 - 向上游要的编码是客户端要的和网关会解的（zstd、gzip、deflate）的交集，写法和优先级照抄。客户端没要、交集为空或者是分段下载，就要不压缩的。网关不会解 br，不向上游要。
 - 流式、非流式、失败回复、任务接口和登录目录共用一处解压。客户端收到明文，去掉 `content-encoding` 和 `content-length`。
