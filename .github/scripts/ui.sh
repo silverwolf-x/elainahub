@@ -6,18 +6,24 @@ if [ "$(uname)" = Linux ]; then
   # Windows 包里有托盘的运行库，Linux 包里没有。先定下版本，两个包才一定配套。
   base=https://github.com/longbridge/nsh/releases
   tag=$(curl -fsSI --retry 3 -o /dev/null -w '%{redirect_url}' $base/latest)
-  kit=$RUNNER_TEMP/nsh-kit
-  mkdir -p "$kit"
+  base=$base/download/${tag##*/}
+  root=$PWD kit=$RUNNER_TEMP/nsh-kit
+  mkdir -p "$kit/nsh/runtime"
+  cd "$kit"
+  # 两个包同时下，都校验官方的 sha256。Windows 包只有托盘要用，放在后台，打托盘前等它。
   (
-    cd "$kit"
-    curl -fsSL --retry 3 --parallel --remote-name-all $base/download/"${tag##*/}"/nsh-{linux-x86_64.tar.gz,windows-x86_64.zip}{,.sha256}
-    sha256sum -c nsh-linux-x86_64.tar.gz.sha256 nsh-windows-x86_64.zip.sha256
-    tar -xzf nsh-linux-x86_64.tar.gz nsh/bin/nsh
+    curl -fsSL --retry 3 --remote-name-all "$base"/nsh-windows-x86_64.zip{,.sha256}
+    sha256sum -c nsh-windows-x86_64.zip.sha256
     unzip -q nsh-windows-x86_64.zip 'nsh/runtime/windows/*' -x '*-host.exe' '*dxcompiler*'
-  )
+    # nsh 只有在 Windows 上才能往程序里写版本信息和 manifest，这里让链接器带进去。-debug:none 去掉符号表。
+    printf '\n"%s"\n' "$root/ui/tray.res" -Xlink=-debug:none >> nsh/runtime/windows/nsh-windows-app.link/link.rsp
+  ) & windows=$!
+  # nsh 在包的末尾，整个包都要读，所以边下边解。
+  curl -fsSLO --retry 3 "$base/nsh-linux-x86_64.tar.gz.sha256"
+  curl -fsSL --retry 3 "$base/nsh-linux-x86_64.tar.gz" | tee -p nsh-linux-x86_64.tar.gz | tar -xzf - nsh/bin/nsh
+  sha256sum -c nsh-linux-x86_64.tar.gz.sha256
+  cd "$root"
   PATH=$kit/nsh/bin:$PATH
-  # nsh 只有在 Windows 上才能往程序里写版本信息和 manifest，这里让链接器带进去。
-  printf '\n"%s"\n' "$PWD/ui/tray.res" >> "$kit/nsh/runtime/windows/nsh-windows-app.link/link.rsp"
   # 官方的 windows-linker 也是 rust-lld，用工具链自带的就不用再下。
   NSH_LLD=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld
   export PATH NSH_LLD
@@ -28,13 +34,16 @@ rm -rf dist/ui dist/tray "$out"
 mkdir -p dist
 cd ui
 nsh --version
+# 打网页要用的组件，边检查边装。
+nsh component add web & web=$!
 # 里面会跑 nsh check。打包不查类型，靠它拦。
 node ../.github/scripts/i18n.mjs
+wait $web
 # 不让打包工具用本机的 Rust 重编运行器。
 export CARGO=none
 nsh package --target web -o "$out"
 # 没有链接器也能打包，但程序会大 20 MB。
-[ -n "${NSH_LLD:-}" ] || nsh component add windows-linker
+if [ -n "${NSH_LLD:-}" ]; then wait $windows; else nsh component add windows-linker; fi
 # 不给 PATH，找不到 Inno Setup，就不会顺手做一个用不上的安装包。
 env -u 'ProgramFiles(x86)' PATH= "$(command -v nsh)" package Tray.tsx --target windows --name elainahub-tray -o "$out/tray"
 cd ..

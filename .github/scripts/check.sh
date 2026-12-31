@@ -41,7 +41,10 @@ job_build() {
   elif [ "$?" -ne 1 ]; then
     return 1
   fi
-  mkdir -p dist/build
+  mkdir -p dist/build ~/incremental target/$target/debug
+  # 增量数据单独存取，放在 target 外面，见 ci.yml。
+  rm -rf target/$target/debug/incremental
+  ln -s ~/incremental target/$target/debug/incremental
   # 本仓库的 crate 用多线程的编译前端，线程数等于核数。-Zthreads 还没转正，靠 RUSTC_BOOTSTRAP=1 打开。
   # 只在 rustc 自己的进程里设，依赖和它们的构建脚本看不到。cargo 探测编译器时没有 CARGO_CRATE_NAME，原样放行。
   # 编译器更新后出问题，删掉这一段就恢复。
@@ -62,7 +65,7 @@ EOF
   [ "$failed" = 0 ] || return "$failed"
   # 取回的增量数据里，换了编号的 crate 留着旧目录，rustc 不会删。这次没用到的删掉，不然每存一次就多一批。
   local dir
-  for dir in target/$target/debug/incremental/*/; do
+  for dir in ~/incremental/*/; do
     [ "$dir" -nt dist/rustc-wrapper ] || rm -rf "$dir"
   done
   # 每个测试程序和它的包目录（测试时的工作目录）。

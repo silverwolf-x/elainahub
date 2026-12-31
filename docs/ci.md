@@ -18,7 +18,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 - 推送不代表写完，所以不触发编译。写完了跑 `node .github/scripts/land.mjs --build <PR 号>`，脚本把 PR 转草稿再转正式，触发一次。发往 dev 和 main 的 PR 一样。同一个 PR 又触发时，取消还没编完的旧运行。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。发往 main 的 PR 触发以后又有新提交，要再触发一次。
 - PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。打包界面时设 `CARGO=none`。`nsh package` 不查类型，类型错误和缺的翻译由 `i18n.mjs` 里的 `nsh check` 拦下。
-- `build` 用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)装工具链，同时检出代码、找旧产物、解析依赖、取缓存，编 Rust 前用 `wait` 等它装完。打包界面也是后台步骤，用 `nice` 降低优先级，组包前用 `wait-all` 等它。界面没改时那一步被跳过，`wait-all` 不等被跳过的步骤。`release` 在后台装 NSH、打包界面、生成发版说明、下载解开 Inno Setup，同时编主程序。等待时任一边失败，任务就失败。
+- `build` 用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)装工具链、检出代码、取增量数据，三样同时开始。检出完就找旧产物、解析依赖、取依赖缓存，编 Rust 前用 `wait` 等前面的都做完。打包界面也是后台步骤，用 `nice` 降低优先级，组包前用 `wait-all` 等它。界面没改时那一步被跳过，`wait-all` 不等被跳过的步骤。`release` 在后台装 NSH、打包界面、生成发版说明、下载解开 Inno Setup，同时编主程序。等待时任一边失败，任务就失败。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的参数。
 
 ## 两个编译目标
@@ -120,13 +120,15 @@ Rust 有两份缓存：
 | 缓存 | 存什么 | 名字里有什么 | 用不上的时候 |
 |---|---|---|---|
 | `Swatinem/rust-cache` | 编好的依赖 | 环境变量、Rust 版本和 `Cargo.lock` 的摘要 | 依赖变了，没变的那些仍能用 |
-| `actions/cache` | 本仓库各个 crate 的增量数据 | `rustc -vV` 的摘要、`Cargo.lock` 的摘要、运行号 | 先找两段摘要都相同的，再退到只有 `rustc` 相同的。退到旧的时，依赖变了的 crate 从头编，其余照用。Rust 版本一变就整份用不上 |
+| `actions/cache` | 本仓库各个 crate 的增量数据 | `rustc -vV` 的摘要、`Cargo.lock` 的摘要、运行号 | 取 `rustc` 相同的最新一份，先找这个 PR 自己存的，再找目标分支和 main 的。`Cargo.lock` 不同时，依赖变了的 crate 从头编，其余照用。Rust 版本一变就整份用不上 |
 
-增量数据让 rustc 只重编改过和受影响的部分。它按源码内容比较，检出后文件时间变新不影响。从头编时开增量会变慢，但没取到依赖也相同的数据时，编完就存，所以总是开着。增量目录按 crate 名加编号命名，编号由包、依赖和 rustc 版本算出，换了编号的不会读到旧数据。旧目录 rustc 不删，`job_build` 编完删掉这次没用到的，免得越存越大。
+增量数据让 rustc 只重编改过和受影响的部分。它按源码内容比较，检出后文件时间变新不影响。取它不等检出，所以不管 `Cargo.lock` 是否相同，也不管这次要不要编 Rust：不编时白取一次，但不耽误别的。数据放在仓库外的 `~/incremental`，因为检出会清空仓库目录，`job_build` 用符号链接接进 `target`。从头编时开增量会变慢，但没取到依赖也相同的数据时，编完就存，所以总是开着。增量目录按 crate 名加编号命名，编号由包、依赖和 rustc 版本算出，换了编号的不会读到旧数据。旧目录 rustc 不删，`job_build` 编完删掉这次没用到的，免得越存越大。
 
 两份缓存都在传完产物后存，编译或组包失败就不存。依赖缓存同名就不重存。增量数据在 `dev` 和 main 上每次存一份新的，在 PR 和功能分支上只在没取到 `Cargo.lock` 也相同的那份时存。PR 存的只有它自己能取，所以同一个 PR 第二次编就快了；`dev` 和 main 存的，发往它们的 PR 都能取。仓库的缓存上限是 10 GB，满了先删最久没用的。`dev` 攒了不少改动后跑一次 `gh workflow run ci.yml --ref dev`，PR 编得更快。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，`build` 要一分多钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
 
 比两次运行的快慢，不要直接比总秒数：分到的机器快慢能差 1.6 倍。先用两份 `cargo-timing.html` 里同名、没改过的依赖算出机器差别，再比改过的部分。实测：102db22f 没有缓存，从头编，`build` 52 秒，其中 Rust 24 秒、等界面 15 秒（运行 52950288256，那时界面还在另一台机器上打包）。同样从头编，0c21dd22 是 68 秒，其中 Rust 41 秒（运行 52948317832），那台机器慢 1.36 倍。
+
+两份缓存都取到时，127a3bc3 的整个 `build` 任务用 24 秒，其中 Rust 7 秒（运行 52959428048）。那次网关源码没有改动，只改了一处测试，是最好的情况。真改到 `base` 会更慢，还没量过。
 
 ## 发布版的编法
 
