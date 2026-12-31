@@ -11,7 +11,7 @@ const files = (dir, pattern) => !existsSync(dir) ? [] : readdirSync(dir, { recur
   .filter((name) => pattern.test(name) && !/(^|[\\/])(\.nsh|target|node_modules)([\\/]|$)/.test(name))
   .map((name) => join(dir, name));
 
-// plugin.* 的中英文在 plugin.toml 里，运行时才登记，这里放过。
+// 打包不查类型和权限，全靠这里，所以错误一条不放。plugin.* 的中英文在 plugin.toml 里，运行时才登记，缺翻译的放过。
 const run = spawnSync("nsh", ["check", "--format", "json"], { cwd: ui, encoding: "utf8" });
 if (run.error) throw run.error;
 let report;
@@ -22,7 +22,8 @@ try {
 }
 for (const one of report.diagnostics) {
   const text = JSON.stringify(one);
-  if ((one.severity === "error" || text.includes("nsh-locale")) && !/\bplugin\./.test(one.message)) bad.push(text);
+  if (one.severity === "error" || text.includes("nsh-locale") && !/\bplugin\./.test(one.message)) bad.push(text);
+  else console.log(text);
 }
 
 const known = new Set();

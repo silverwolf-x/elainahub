@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, cpSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { readUiEntry } from "./ui-entry.mjs";
 
@@ -140,7 +139,7 @@ async function findSources() {
 
       const names = new Set();
       for await (const job of pages(`runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, "jobs")) {
-        if (["build", "ui"].includes(job.name) && job.conclusion === "success") {
+        if (job.name === "build" && job.conclusion === "success") {
           for (const step of job.steps) if (step.conclusion === "success") names.add(step.name);
         }
       }
@@ -173,29 +172,6 @@ async function findSources() {
   writeJson("dist/build-inputs.json", inputs);
   writeJson("dist/build-sources.json", sources);
   for (const name of components) output(`${name}_changed`, compile[name]);
-}
-
-// 等同一次运行里的 ui 任务传完产物，不等它收尾。产物由下一步下载。
-// 重跑时上一次的产物还在，所以只认这次任务开始之后建的。
-// 每轮最多 2 个请求。第一分钟每秒查一次，之后每 5 秒，15 分钟最多约 460 个。GITHUB_TOKEN 每仓库每小时限 1000 个。
-async function waitUi() {
-  const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt } = process.env;
-  const start = Date.now();
-  const passed = () => Date.now() - start;
-  for (; passed() < 15 * 60_000; await sleep(passed() < 60_000 ? 1_000 : 5_000)) {
-    for await (const job of pages(`runs/${id}/attempts/${attempt}/jobs?per_page=100`, "jobs")) {
-      if (job.name !== "ui") continue;
-      if (job.status === "completed") {
-        if (job.conclusion === "success") return;
-        throw new Error(`界面任务的结果是 ${job.conclusion}：${job.html_url}`);
-      }
-      if (job.status !== "in_progress") continue;
-      for await (const item of pages(`runs/${id}/artifacts?name=ui&per_page=100`, "artifacts")) {
-        if (Date.parse(item.created_at) >= Date.parse(job.started_at)) return;
-      }
-    }
-  }
-  throw new Error("等了 15 分钟，界面任务还没做完");
 }
 
 function validateContents(dir, manifest) {
@@ -350,7 +326,7 @@ async function assemble() {
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const action = { plan, find: findSources, wait: waitUi, assemble }[process.argv[2]];
-  if (!action) throw new Error("用法：node .github/scripts/artifacts.mjs <plan|find|wait|assemble>");
+  const action = { plan, find: findSources, assemble }[process.argv[2]];
+  if (!action) throw new Error("用法：node .github/scripts/artifacts.mjs <plan|find|assemble>");
   await action();
 }
