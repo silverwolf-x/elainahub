@@ -1,5 +1,5 @@
 //! 监听、鉴权、拆凭据和分派。
-#[path = "../plugins/agent-codex/src/client.rs"]
+#[path = "../plugins/codex-fidelity/src/client.rs"]
 mod codex_client;
 
 use std::convert::Infallible;
@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, watch};
 
 use base::config::{Config, Role};
 use base::forward::native::Api;
+use base::plugins::CodexFidelity;
 use base::reply::{Body, coded_reply, error_reply, json_reply, plugin_reply, reply};
 use base::said::Said;
 use base::store::{next_id, redact};
@@ -153,30 +154,30 @@ fn agent_of(headers: &HeaderMap, codex: bool) -> u8 {
     }
 }
 
-fn codex_rejection(config: &Config, protocol: Protocol, client: Option<(codex_client::Kind, Option<&str>)>) -> Option<Response<Body>> {
+fn codex_rejection(settings: &CodexFidelity, language: &str, protocol: Protocol, client: Option<(codex_client::Kind, Option<&str>)>) -> Option<Response<Body>> {
     use codex_client::Kind;
     let Some((kind, current)) = client else {
-        return config.require_codex_client.then(|| coded_reply(
-            protocol, StatusCode::FORBIDDEN, &Said::new("error.codex_client_required").text(&config.language),
+        return settings.require_codex_client.then(|| coded_reply(
+            protocol, StatusCode::FORBIDDEN, &Said::new("error.codex_client_required").text(language),
             Some("codex_client_required".into()),
         ));
     };
     let (client, minimum) = match kind {
-        Kind::Desktop => ("codex_desktop", &config.min_codex_desktop_version),
-        Kind::Cli => ("codex_cli", &config.min_codex_cli_version),
+        Kind::Desktop => ("codex_desktop", settings.min_desktop.as_ref()),
+        Kind::Cli => ("codex_cli", settings.min_cli.as_ref()),
         Kind::Remote => return None,
     };
-    let min_version = minimum.parse::<semver::Version>().ok()?;
+    let minimum = minimum?;
     let current_version = current.and_then(|version| version.parse::<semver::Version>().ok());
     let (code, message, current) = match current_version {
-        Some(version) if version.cmp_precedence(&min_version).is_lt() =>
+        Some(version) if version.cmp_precedence(minimum).is_lt() =>
             ("client_version_too_old", "error.client_version_too_old", current),
         Some(_) => return None,
         None => ("client_version_unavailable", "error.client_version_unavailable", None),
     };
     Some(json_reply(StatusCode::BAD_REQUEST, &json!({"error": {
-        "message": Said::new(message).text(&config.language), "type": "invalid_request_error", "param": null, "code": code,
-        "client": client, "current_version": current, "min_version": minimum,
+        "message": Said::new(message).text(language), "type": "invalid_request_error", "param": null, "code": code,
+        "client": client, "current_version": current, "min_version": minimum.to_string(),
     }})))
 }
 
@@ -279,10 +280,13 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, lo
     }
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let version = headers.get("version").map(|value| value.to_str().unwrap_or_default());
-    let codex = codex_client::identify(header("user-agent"), header("originator"), version);
+    let fidelity = snapshot.plugins.codex_fidelity();
+    let codex = fidelity.and_then(|_| codex_client::identify(header("user-agent"), header("originator"), version));
     let openai = matches!(protocol, Protocol::Responses | Protocol::Chat)
         && !matches!(native, Some(Api::Rerank | Api::Decisions | Api::SystemOne | Api::AiSdk));
-    if openai && let Some(response) = codex_rejection(&snapshot.config, protocol, codex) {
+    if openai && let Some(settings) = fidelity
+        && let Some(response) = codex_rejection(settings, &snapshot.config.language, protocol, codex)
+    {
         return response;
     }
     let agent = agent_of(&headers, codex.is_some());

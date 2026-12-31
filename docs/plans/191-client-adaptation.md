@@ -4,12 +4,11 @@
 
 ## 开关
 
-配置项放在 `[server]`，默认关，可在界面“设置 → 转发 → 官方请求适配”打开，也可通过 `config.toml` 或管理接口 `PATCH /api/config { "revision": 1, "set": { "/server/claude_adaptation": true } }` 打开（示例 revision 需换成 GET /api/state 返回的当前值）：
+设置在“插件 → Codex 客户端能力 → 设置”或 `config.toml` 的 `[feature.codex-fidelity]`。管理接口从 `GET /api/plugins` 读取状态和设置，`PATCH /api/config` 用 `/feature/codex-fidelity/<键>` 修改。旧 `[server]` 键不再读取，原先启用过的值可在新位置重新设置。原 Codex 识别插件改为 `codex-fidelity`，使用新插件 ID 启停。
 
-- `claude_adaptation`：Claude 登录账号发往官方 Claude 的生成请求。
-- `codex_adaptation`：Codex 登录账号发往官方 Codex 的生成请求。
-
-没有做成插件：响应里还原工具名需要改回给客户端的流，补 `?beta=true` 需要改地址，插件的 body/outbound 钩子都碰不到这两处；核心转发里的出站隐私过滤也是同样位置。没有新增界面控件，设置页暂时看不到这两个开关，只有配置文件和接口能改。
+- `claude_adaptation` 和 `codex_adaptation` 控制对应登录账号的出站适配，默认关。
+- `require_codex_client`、`min_codex_desktop_version`、`min_codex_cli_version` 控制入站版本门槛，默认关或留空。
+- 插件默认开启，控制 Codex 识别、模型目录、官方请求头顺序、归属头清理和正文兼容。关闭插件后仍执行基础出站隐私和账号隔离。复用内置与 DLL 共用的插件清单和设置校验；发送前改写、响应还原和账号标识派生由持有请求状态及密钥的网关执行。
 
 ## 生效条件
 

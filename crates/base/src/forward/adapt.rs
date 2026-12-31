@@ -10,7 +10,6 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::accounts::oauth;
-use crate::config::Config;
 use crate::forward::scan;
 use crate::secrets::{Secrets, hex};
 use crate::types::{AccountKind, Protocol, RequestState};
@@ -39,9 +38,9 @@ const CLAUDE_HEADERS: [(&str, &str); 11] = [
 
 /// 这次尝试要不要给 Claude 登录账号补 Claude Code 特征。O(1)。
 pub fn claude_applies(
-    config: &Config, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool,
+    enabled: bool, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool,
 ) -> bool {
-    config.claude_adaptation
+    enabled
         && generates
         && req.operation == operation::GENERATE
         && req.facts.compact.is_none()
@@ -417,9 +416,9 @@ pub(super) const CODEX_DESKTOP_DEVICE: &str = "oai-did";
 
 /// 这次尝试要不要给 Codex 登录账号补官方 Codex 客户端特征。O(1)。
 pub fn codex_applies(
-    config: &Config, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool,
+    enabled: bool, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool,
 ) -> bool {
-    config.codex_adaptation
+    enabled
         && generates
         && req.operation == operation::GENERATE
         && req.facts.compact.is_none()

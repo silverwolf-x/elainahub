@@ -400,6 +400,15 @@ pub fn safe_start() {
     SAFE.store(true, Relaxed);
 }
 
+/// 开启的 Codex 客户端能力。版本下限在配置快照建立时解析。
+pub struct CodexFidelity {
+    pub claude_adaptation: bool,
+    pub codex_adaptation: bool,
+    pub require_codex_client: bool,
+    pub min_desktop: Option<semver::Version>,
+    pub min_cli: Option<semver::Version>,
+}
+
 /// 一份配置快照里启用的插件。旧请求拿着旧的一份跑完。
 #[derive(Default)]
 pub struct Plugins {
@@ -420,6 +429,7 @@ pub struct Plugins {
     record: Vec<Arc<Instance>>,
     converters: Vec<(Protocol, Protocol, Arc<Instance>)>,
     keeps_body: bool,
+    codex_fidelity: Option<(Arc<Instance>, CodexFidelity)>,
 }
 
 /// 编号的低 10 位在低流量时总是 0，混进毫秒那一段才能 64 取 1。
@@ -593,6 +603,10 @@ impl Plugins {
     fn running(&self, id: &str) -> Result<Arc<Instance>, String> {
         let found = self.all.iter().find(|p| p.id() == id && !p.stopped());
         found.cloned().ok_or_else(|| coded(Said::new("error.plugin.not_running").with("id", id)))
+    }
+
+    pub fn codex_fidelity(&self) -> Option<&CodexFidelity> {
+        self.codex_fidelity.as_ref().filter(|(plugin, _)| !plugin.stopped()).map(|(_, settings)| settings)
     }
 
     /// 算花费的插件在不在运行。
@@ -1033,6 +1047,21 @@ impl Plugins {
 
     /// 按钩子分好数组。`all` 已按 `order` 排好。
     fn arrange(&mut self) {
+        self.codex_fidelity = self.running("codex-fidelity").ok().map(|plugin| {
+            let settings = {
+                let values = plugin.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let flag = |key: &str| values[key].as_bool().unwrap_or(false);
+                let version = |key: &str| values[key].as_str().and_then(|text| text.parse().ok());
+                CodexFidelity {
+                    claude_adaptation: flag("claude_adaptation"),
+                    codex_adaptation: flag("codex_adaptation"),
+                    require_codex_client: flag("require_codex_client"),
+                    min_desktop: version("min_codex_desktop_version"),
+                    min_cli: version("min_codex_cli_version"),
+                }
+            };
+            (plugin, settings)
+        });
         let using = |bit: u32| -> Vec<Arc<Instance>> {
             self.all.iter().filter(|p| p.vtable.hooks & bit != 0).cloned().collect()
         };

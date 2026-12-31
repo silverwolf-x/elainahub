@@ -43,7 +43,7 @@ export async function fileHashes(dir, include = () => true) {
 const json = (path) => JSON.parse(readFileSync(path, "utf8"));
 const writeJson = (path, value) => writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
 const text = (path) => readFileSync(path, "utf8").trim();
-const embeddedInstructions = "plugins/agent-codex/src/instructions.md";
+const embeddedInstructions = "plugins/codex-fidelity/src/instructions.md";
 const isCode = (path) => path === embeddedInstructions || (!path.startsWith("docs/") && !path.endsWith(".md"));
 const rustInput = (path) => /^(?:src|crates|sdk|plugins|tests|channels|\.cargo)\//.test(path) ||
   /^ui\/locales\/gateway\.[^/]+\.toml$/.test(path) ||

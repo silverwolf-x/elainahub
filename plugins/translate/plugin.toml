@@ -5,7 +5,7 @@ group = "route"
 icon = "sync"
 default = true
 name = { zh = "接口格式转换", en = "API format conversion" }
-about = { zh = "在渠道和客户端的接口格式不同时转换请求和回复。官方登录账号的出站改写见“设置 → 转发 → 官方请求适配”。", en = "Convert requests and replies between API formats. For outbound changes to official login requests, see Settings → Forwarding → Official request adaptation." }
+about = { zh = "在渠道和客户端的接口格式不同时转换请求和回复。官方登录账号的请求改写见“插件 → Codex 客户端能力 → 设置”。", en = "Convert requests and replies between API formats. For official login request rewriting, see Plugins → Codex client capabilities → Settings." }
 off = { zh = "渠道仅能服务相同接口格式的客户端", en = "A channel only serves clients using the same API format" }
 edits = true
 converts = [

@@ -42,8 +42,22 @@ impl Plugin for Codex {
     const HOOKS: u32 = hook::REQUEST;
     type Convert = ();
 
-    fn create(_host: Host, _settings: &str) -> Result<Self, String> {
-        Ok(Codex)
+    fn create(_host: Host, settings: &str) -> Result<Self, String> {
+        let plugin = Codex;
+        plugin.configure(settings)?;
+        Ok(plugin)
+    }
+
+    fn configure(&self, settings: &str) -> Result<(), String> {
+        let values: Json = serde_json::from_str(settings)
+            .map_err(|error| elaina_plugin::said!("settings_bad", detail = error.to_string()).to_string())?;
+        for key in ["min_codex_desktop_version", "min_codex_cli_version"] {
+            let text = values[key].as_str().unwrap_or_default();
+            if !text.is_empty() && text.parse::<semver::Version>().is_err() {
+                return Err(elaina_plugin::said!("invalid_minimum_version", field = key).to_string());
+            }
+        }
+        Ok(())
     }
 
     fn request(&self, view: &RequestView<'_>, out: &Out) -> Result<(), String> {

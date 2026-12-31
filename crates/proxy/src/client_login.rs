@@ -85,6 +85,7 @@ pub async fn catalogue(
     req: &RequestState,
     query: &str,
 ) -> Option<Catalogue> {
+    snapshot.plugins.codex_fidelity()?;
     let (channel, account) = snapshot.routes.codex_login(req)?;
     let fetching = fetch(app, channel, account, login, &req.headers, query);
     let found = tokio::time::timeout(CATALOGUE_WAIT, fetching).await;
@@ -119,7 +120,7 @@ async fn fetch(
     // 目录要接上网关的模型再给客户端，不能只拿到一个 304。
     headers.remove(IF_NONE_MATCH);
     login.apply(&mut headers);
-    let losses = privacy::upstream_headers(&mut headers, &prefix);
+    let losses = privacy::upstream_headers(&mut headers, &prefix, true);
     if !losses.is_empty() {
         log::debug!("登录目录移除的客户端元数据字段：{losses:?}");
     }

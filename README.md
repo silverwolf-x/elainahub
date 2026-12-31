@@ -49,7 +49,7 @@
 |---|---|---|---|---|
 | `translate` | 协议转换 | 在不同 API 格式之间转换，例如仅支持 Chat 的中转接入 Claude Code | 渠道仅能服务相同 API 格式的客户端 | 启用 |
 | `agent-claude-code` | Claude Code 识别 | 识别 Claude Code 请求并向其提供模型列表 | 无法识别 Claude Code，且不向其提供模型列表 | 启用 |
-| `agent-codex` | Codex 识别 | 识别 Codex 请求并向其提供模型列表 | 无法识别 Codex，且不向其提供模型列表 | 启用 |
+| `codex-fidelity` | Codex 客户端能力 | 识别 Codex、提供专用模型目录，配置入站版本门槛和官方请求适配 | 使用通用客户端行为 | 启用 |
 
 ### 计费与额度
 
