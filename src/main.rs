@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod shell;
+mod win;
 
 use elainahub::said::{self, Said};
 use elainahub::{Gateway, wide};
@@ -10,13 +11,11 @@ use std::io::Write;
 use std::os::windows::io::IntoRawHandle;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, mpsc};
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Console::{
-    ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE,
-    STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
+use win::{
+    ATTACH_PARENT_PROCESS, AttachConsole, BOOL, CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, HANDLE,
+    INVALID_HANDLE_VALUE, OutputDebugStringW, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
+    SetStdHandle,
 };
-use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
-use windows_sys::core::BOOL;
 
 struct Args {
     headless: bool,

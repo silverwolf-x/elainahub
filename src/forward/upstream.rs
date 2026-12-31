@@ -310,19 +310,29 @@ fn loopback(uri: &Uri) -> Option<(String, u16)> {
 /// Windows 被拒绝后还会重发 SYN，127.0.0.1 要约 2 秒才报错。本机不会丢包，不用重发。
 #[cfg(windows)]
 fn no_syn_retry(socket: &TcpSocket) -> io::Result<()> {
+    use std::ffi::c_void;
     use std::os::windows::io::AsRawSocket;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INITIAL_RTO, TCP_INITIAL_RTO_PARAMETERS, WSAIoctl};
 
-    // Rtt 全 1 是沿用系统值，0xfe 是 TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS。
-    let wanted = TCP_INITIAL_RTO_PARAMETERS { Rtt: u16::MAX, MaxSynRetransmissions: 0xfe };
+    const SIO_TCP_INITIAL_RTO: u32 = 0x9800_0011;
+    #[link(name = "ws2_32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            socket: usize, code: u32, input: *const c_void, input_size: u32, output: *mut c_void, output_size: u32,
+            returned: *mut u32, overlapped: *mut c_void, completion: *mut c_void,
+        ) -> i32;
+    }
+
+    // TCP_INITIAL_RTO_PARAMETERS：2 字节 Rtt，全 1 是沿用系统值；1 字节 MaxSynRetransmissions，
+    // 0xfe 是 TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS；1 字节对齐。
+    let wanted = [0xff_u8, 0xff, 0xfe, 0];
     let raw = socket.as_raw_socket() as usize;
     let input = (&raw const wanted).cast();
     let size = size_of_val(&wanted) as u32;
     let mut returned = 0;
     // SAFETY: 套接字在调用期间有效；输入指向上面的结构体，长度一致；同步调用，没有输出缓冲区。
     let done = unsafe {
-        WSAIoctl(raw, SIO_TCP_INITIAL_RTO, input, size, null_mut(), 0, &mut returned, null_mut(), None)
+        WSAIoctl(raw, SIO_TCP_INITIAL_RTO, input, size, null_mut(), 0, &mut returned, null_mut(), null_mut())
     };
     if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }

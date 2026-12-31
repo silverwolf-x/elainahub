@@ -2,6 +2,7 @@
 //!
 //! 文件是 `{名字: Secret}` 的 JSON，整体用 DPAPI 加密，换电脑或 Windows 账户就解不开。
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -12,10 +13,6 @@ use graviola::hashing::Sha256;
 use graviola::hashing::hmac::Hmac;
 use serde::Deserialize;
 use serde_json::Value;
-use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-};
 
 use crate::config::{disk, random_hex};
 use crate::notice::Notices;
@@ -426,9 +423,35 @@ pub(crate) fn hex(data: &[u8]) -> String {
     data.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)] as char, DIGITS[usize::from(b & 15)] as char]).collect()
 }
 
+/// DPAPI 收发的一段内存，CRYPT_INTEGER_BLOB。
+#[repr(C)]
+struct Blob {
+    size: u32,
+    data: *mut u8,
+}
+
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1;
+
+#[link(name = "crypt32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CryptProtectData(
+        input: *const Blob, about: *const u16, entropy: *const Blob, reserved: *const c_void, prompt: *const c_void,
+        flags: u32, output: *mut Blob,
+    ) -> i32;
+    fn CryptUnprotectData(
+        input: *const Blob, about: *mut *mut u16, entropy: *const Blob, reserved: *const c_void, prompt: *const c_void,
+        flags: u32, output: *mut Blob,
+    ) -> i32;
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+}
+
 fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, Said> {
-    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
-    let mut out = CRYPT_INTEGER_BLOB::default();
+    let input = Blob { size: data.len() as u32, data: data.as_ptr().cast_mut() };
+    let mut out = Blob { size: 0, data: null_mut() };
     // SAFETY: `input` borrows `data` for the call only; DPAPI does not write through it.
     let done = unsafe {
         if seal {
@@ -442,8 +465,8 @@ fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, Said> {
     }
     // SAFETY: on success DPAPI returns a LocalAlloc'd buffer of cbData bytes that we own.
     unsafe {
-        let copy = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        LocalFree(out.pbData.cast());
+        let copy = std::slice::from_raw_parts(out.data, out.size as usize).to_vec();
+        LocalFree(out.data.cast());
         Ok(copy)
     }
 }

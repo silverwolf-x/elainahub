@@ -19,8 +19,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
-#[cfg(feature = "translate")]
-use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};
 
 const SSE: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"model\":\"real-model-20250101\",\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n\
@@ -269,6 +267,15 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
 
 #[cfg(feature = "translate")]
 fn sha1(data: &[u8]) -> [u8; 20] {
+    #[link(name = "bcrypt", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn BCryptHash(
+            algorithm: usize, secret: *const u8, secret_size: u32, input: *const u8, input_size: u32, output: *mut u8,
+            output_size: u32,
+        ) -> i32;
+    }
+    /// 系统预留的 SHA-1 句柄，不用先打开算法。
+    const BCRYPT_SHA1_ALG_HANDLE: usize = 0x31;
     let mut out = [0u8; 20];
     let (input, size) = (data.as_ptr(), data.len() as u32);
     let status = unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, std::ptr::null(), 0, input, size, out.as_mut_ptr(), 20) };

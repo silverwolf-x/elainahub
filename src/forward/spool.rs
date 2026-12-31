@@ -32,7 +32,7 @@ pub(crate) async fn create() -> io::Result<tokio::fs::File> {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
             options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
         }
         #[cfg(unix)]

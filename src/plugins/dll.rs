@@ -1,6 +1,6 @@
 //! 外部插件文件：找出来、读清单、按哈希放副本、加载。
 //! 读清单时把文件当普通数据，用户点启用之前不执行里面的任何代码。
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,18 +11,24 @@ use std::time::SystemTime;
 
 use elaina_plugin::{ABI, ENTRY, EntryFn, MANIFEST_MAGIC, VTable};
 use graviola::hashing::{Hash, Sha256};
-use windows_sys::Win32::System::Diagnostics::Debug::{
-    SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
-};
-use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
 
 use super::coded;
 use super::manifest::Manifest;
 use crate::said::Said;
 use crate::secrets::hex;
 use crate::wide;
+
+const SEM_FAILCRITICALERRORS: u32 = 1;
+const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> Option<unsafe extern "system" fn() -> isize>;
+    fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
+}
 
 /// 比它大的不看，免得把别的大文件整个读进内存。
 const MAX_FILE: u64 = 64 * 1024 * 1024;

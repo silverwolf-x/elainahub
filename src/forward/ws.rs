@@ -28,7 +28,6 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, timeout};
-use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};
 
 use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
@@ -142,6 +141,15 @@ impl Inflate {
 
 /// 握手标准写死了 SHA-1，graviola 没有，用系统的。
 fn sha1(data: &[u8]) -> [u8; 20] {
+    #[link(name = "bcrypt", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn BCryptHash(
+            algorithm: usize, secret: *const u8, secret_size: u32, input: *const u8, input_size: u32, output: *mut u8,
+            output_size: u32,
+        ) -> i32;
+    }
+    /// 系统预留的 SHA-1 句柄，不用先打开算法。
+    const BCRYPT_SHA1_ALG_HANDLE: usize = 0x31;
     let mut out = [0u8; 20];
     let (input, size) = (data.as_ptr(), data.len() as u32);
     let status = unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, null(), 0, input, size, out.as_mut_ptr(), out.len() as u32) };
