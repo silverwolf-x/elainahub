@@ -643,7 +643,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // 两次尝试里一次缺价：请求是“费用不全”，填价后只补缺价的那次。
     let mut half = record(500, "by-hand", samples[0].0, &plugins);
     let second = half.tries.remove(0);
-    half.tries.push(Try { model_sent: "half-price".into(), status: 500, ..second.clone() });
+    half.tries.push(Try { model_sent: "half-price".into(), ..second.clone() });
     half.tries.push(Try { seq: 2, ..second });
     let half_id = half.req.id;
     store.submit(half);
