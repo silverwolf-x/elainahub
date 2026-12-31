@@ -30,8 +30,8 @@ use crate::forward::encoding::encoded;
 use crate::forward::multipart::Multipart;
 use crate::forward::native::{Api, SearchReply};
 use crate::forward::outgoing::{
-    HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, escaped, native_path, outgoing_headers,
-    provider_id, quirks, translate_headers, upstream_uri, wire_headers,
+    HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, escaped, native_path, official_http_order,
+    order_headers, outgoing_headers, provider_id, quirks, translate_headers, upstream_uri, wire_headers,
 };
 use crate::forward::privacy::{self, BodyCache, MessagesPrivacy};
 use crate::forward::references::{self, Bound, Kind};
@@ -1267,7 +1267,11 @@ impl Flow {
         }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
+        let header_order = (target == self.protocol).then(|| official_http_order(target, &prefix)).flatten();
         let request = upstream_uri(&url, why == REPLAY, &mut headers).map(|uri| {
+            if let Some(order) = header_order {
+                order_headers(&mut headers, order);
+            }
             let mut request = Request::new(body);
             *request.method_mut() = self.method.clone();
             *request.uri_mut() = uri;
@@ -1308,7 +1312,7 @@ impl Flow {
                 let sent = match if socket {
                     let (snapshot, own) = (self.snapshot.clone(), account.config());
                     let proxy = first_proxy(&own.proxy, &channel.proxy, &snapshot.config.proxy);
-                    self.socket(&client, account.id, proxy, &url, request, needs_socket, retry_by).await
+                    self.socket(&client, account.id, proxy, &url, request, header_order.is_some(), needs_socket, retry_by).await
                 } else {
                     Ok(Sent::Http(request))
                 } {
@@ -1351,6 +1355,7 @@ impl Flow {
         proxy: &str,
         url: &str,
         request: Request<SendBody>,
+        official_order: bool,
         needs_socket: bool,
         retry_by: Option<Instant>,
     ) -> Result<Sent, (Lost, Said)> {
@@ -1419,7 +1424,7 @@ impl Flow {
                         hand.headers_mut().remove(name);
                     }
                     let end = self.first_deadline().into_iter().chain(retry_by).min();
-                    let opened = before(end, ws::open(client, hand, &mut self.log.this().ws_head)).await;
+                    let opened = before(end, ws::open(client, hand, official_order, &mut self.log.this().ws_head)).await;
                     match opened.map_err(|_| (Lost::UnsentTimeout, Said::rule(17)))? {
                         Ok((headers, io)) => (headers, pool.opened(io)),
                         Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status())

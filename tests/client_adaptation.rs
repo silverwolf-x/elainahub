@@ -267,12 +267,17 @@ fn claude_adaptation() {
             ("user-agent", "third-party/1.0"),
             ("anthropic-beta", "custom-beta"),
             ("x-app", "mine"),
+            ("content-type", "application/json"),
+            ("x-custom", "first"),
+            ("x-custom", "second"),
         ],
         ask.to_string(),
     );
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
     let on = last(&seen);
     assert_eq!(on.path, "/claude/v1/messages?beta=true");
+    assert_header_order(&on, &["content-type", "x-app", "anthropic-beta", "authorization", "x-custom"]);
+    assert_eq!(values_of(&on, "x-custom"), ["first", "second"]);
     assert!(on.headers.contains("user-agent=claude-cli/2.1.358 (external, cli)"), "{}", on.headers);
     assert!(on.headers.contains("x-app=mine"), "客户端自己带的头要保留: {}", on.headers);
     assert!(on.headers.contains("anthropic-beta=claude-code-20250219"), "{}", on.headers);
@@ -359,6 +364,7 @@ fn claude_adaptation() {
     ], tools.to_string());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
     let sent = last(&seen);
+    assert_header_order(&sent, &["anthropic-beta", "content-type"]);
     assert_eq!(header_of(&sent, "anthropic-version"), Some("test-version"));
     assert_eq!(header_of(&sent, "x-stainless-lang"), Some("rust"));
     let betas = betas_of(&sent);
@@ -428,6 +434,7 @@ fn claude_adaptation() {
     api.admin(&gateway, "POST", "/api/upstreams", third_party);
     let ask_api = json!({"model": "api-model", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
     let mut third_headers = vec![("authorization", auth.as_str()), ("user-agent", "third-party/1.0")];
+    third_headers.extend([("x-app", "third-party"), ("content-type", "application/json")]);
     third_headers.extend(ATTRIBUTION);
     let (status, _) = api.send(
         "POST",
@@ -438,6 +445,7 @@ fn claude_adaptation() {
     assert_eq!(status, 200);
     let third = last(&seen);
     assert_eq!(third.path, "/third/v1/messages");
+    assert_header_order(&third, &["x-app", "content-type"]);
     for (name, value) in ATTRIBUTION {
         assert_eq!(header_of(&third, &name.to_ascii_lowercase()), Some(value));
     }
@@ -630,18 +638,21 @@ async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                     let (parts, body) = request.into_parts();
                     let body = body.collect().await.expect("body").to_bytes();
                     let path = parts.uri.path().to_owned();
+                    let headers: String = parts
+                        .headers
+                        .iter()
+                        .map(|(name, value)| format!("{}={}\n", name.as_str(), String::from_utf8_lossy(value.as_bytes())))
+                        .collect();
                     if parts.method != Method::POST || path != "/codex/v1/responses" {
+                        if parts.method == Method::GET && path == "/codex/v1/responses" {
+                            seen.lock().expect("lock").push(Seen { path: "websocket".into(), headers, ..Seen::default() });
+                        }
                         let mut response = Response::new(Full::new(Bytes::from_static(b"{}")));
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                         return Ok::<_, Infallible>(response);
                     }
                     let mut response = Response::new(Full::new(Bytes::from_static(CODEX_SSE.as_bytes())));
                     response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
-                    let headers: String = parts
-                        .headers
-                        .iter()
-                        .map(|(name, value)| format!("{}={}\n", name.as_str(), String::from_utf8_lossy(value.as_bytes())))
-                        .collect();
                     let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
                     seen.lock().expect("lock").push(Seen {
                         path: format!("{path}{query}"),
@@ -681,6 +692,14 @@ fn betas_of(seen: &Seen) -> Vec<&str> {
 
 fn header_of<'a>(seen: &'a Seen, name: &str) -> Option<&'a str> {
     seen.headers.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| *key == name).map(|(_, value)| value)
+}
+
+fn assert_header_order(seen: &Seen, expected: &[&str]) {
+    let names: Vec<_> = seen.headers.lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .filter(|name| expected.contains(name))
+        .collect();
+    assert_eq!(names, expected);
 }
 
 fn installation_of(seen: &Seen) -> String {
@@ -786,6 +805,7 @@ fn codex_adaptation() {
     let mut headers = vec![
         ("authorization", auth.as_str()),
         ("user-agent", "third-party/1.0"),
+        ("content-type", "application/json"),
         ("ah-trace-id", "conv-1"),
         ("session-id", "secret-client-session"),
         ("x-codex-installation-id", "client-header-install"),
@@ -796,6 +816,10 @@ fn codex_adaptation() {
     assert_eq!(status, 200);
     let on = last(&seen);
     assert_eq!(on.path, "/codex/v1/responses");
+    assert_header_order(&on, &[
+        "x-codex-beta-features", "x-codex-window-id", "x-codex-turn-metadata", "x-client-request-id",
+        "session-id", "thread-id", "content-type", "authorization", "originator", "user-agent",
+    ]);
     assert_eq!(header_of(&on, "user-agent"), Some("codex_exec/0.180.0 (Windows 10.0.26200; x86_64) vscode/1.151.1 (codex_exec; 0.180.0)"));
     assert_eq!(header_of(&on, "originator"), Some("codex_exec"));
     assert_eq!(header_of(&on, "version"), None);
@@ -874,6 +898,20 @@ fn codex_adaptation() {
 
     let total = seen.lock().expect("lock").len();
     assert!(total >= 4 && total <= 10, "{total}");
+
+    // 握手收到 404 时退回 HTTP，两次出站各自使用对应的顺序。
+    api.set(&gateway, &format!("/upstream/{first}/websocket"), &json!(true));
+    let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
+    assert_eq!(status, 200);
+    let history = seen.lock().expect("lock");
+    let [opening, http] = &history[history.len() - 2..] else { unreachable!() };
+    assert_eq!(opening.path, "websocket");
+    assert_header_order(opening, &[
+        "host", "connection", "upgrade", "sec-websocket-version", "sec-websocket-key",
+        "x-codex-beta-features", "x-client-request-id", "session-id", "thread-id",
+        "x-codex-window-id", "x-codex-turn-metadata", "originator", "user-agent", "authorization",
+    ]);
+    assert_header_order(http, &["x-codex-window-id", "session-id", "authorization", "user-agent"]);
 }
 
 #[test]

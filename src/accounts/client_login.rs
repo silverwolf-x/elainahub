@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::accounts::Account;
 use crate::config::Channel;
 use crate::forward::encoding::decode;
-use crate::forward::outgoing::outgoing_headers;
+use crate::forward::outgoing::{official_http_order, order_headers, outgoing_headers};
 use crate::forward::privacy;
 use crate::forward::upstream::explain;
 use crate::said::Said;
@@ -122,6 +122,9 @@ async fn fetch(
     let losses = privacy::upstream_headers(&mut headers, &prefix);
     if !losses.is_empty() {
         log::debug!("登录目录移除的客户端元数据字段：{losses:?}");
+    }
+    if let Some(order) = official_http_order(Protocol::Responses, &prefix) {
+        order_headers(&mut headers, order);
     }
     let mut request = Request::new(Bytes::new().into());
     *request.uri_mut() = uri;
