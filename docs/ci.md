@@ -10,13 +10,13 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 | 推功能分支或 dev、开 PR、往 PR 推送、转草稿 | 无 | 不建运行 |
 | 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，缓存名变了才存，不传产物 |
 | 手动，任何分支运行 `gh workflow run ci.yml --ref 分支名` | `build` | 编 Rust 和界面，上传一份 `build`。只有 dev 和 main 存缓存 |
-| 手动，带 `-f test_build=true` | `build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（留 7 天）。不存缓存，不发布 |
+| 手动，带 `-f test_build=true` | `build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（exe 和编译耗时报告 `cargo-timing.html`，留 7 天）。不用缓存，不发布 |
 | 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
 - 推送不代表写完，所以不触发编译。写完了跑 `node .github/scripts/land.mjs --build <PR 号>`，脚本把 PR 转草稿再转正式，触发一次。发往 dev 和 main 的 PR 一样。同一个 PR 又触发时，取消还没编完的旧运行。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。发往 main 的 PR 触发以后又有新提交，要再触发一次。
-- PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。界面用官方 `native-shell/setup-nsh` 安装 NSH，再打包网页和托盘面板，打包时设 `CARGO=none`。`build` 和 `release` 都用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)让装 NSH、打包界面和 Rust 同时进行，在 `wait-all` 汇合，任一边失败任务就失败。
+- PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。界面用官方 `native-shell/setup-nsh` 安装 NSH，再打包网页和托盘面板，打包时设 `CARGO=none`。`release` 还把生成发版说明、下载解开 Inno Setup 放在后台。`build` 和 `release` 都用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)让装 NSH、打包界面和 Rust 同时进行，在 `wait-all` 汇合，任一边失败任务就失败。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
 
 ## 编译和合进 dev
@@ -95,11 +95,11 @@ node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目�
 
 检出、工具链和依赖缓存用 `actions/checkout`、`dtolnay/rust-toolchain@stable` 和 `Swatinem/rust-cache`。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，NSH 不存缓存（避免挤掉 Rust 缓存），配套产物按组件输入键查找。
 
-缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR、标签和功能分支只读。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
+缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。标签和测试版不用缓存。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
 
 ## 发布版的编法
 
-写在 `check.sh` 的 `job_exe` 里：跨 crate 优化由 rust-lld 在链接时做。PR 的产物没有优化，不能用来测速。要测速就编测试版：`gh workflow run ci.yml --ref dev -f test_build=true`，下载 `test-build`。插件 DLL 按 `Cargo.toml` 的 `[profile.release]` 编（fat LTO）。
+发版没有缓存，按冷编设计：主程序和插件 DLL 都按 `Cargo.toml` 的 `[profile.release]` 编，`opt-level = 3`，`lto = "off"`，每份代码只优化一遍。命令在 `check.sh` 的 `job_exe` 和 `job_dll`。PR 的产物没有优化，不能用来测速。要测速就编测试版：`gh workflow run ci.yml --ref dev -f test_build=true`，下载 `test-build`。
 
 ## 安装包
 

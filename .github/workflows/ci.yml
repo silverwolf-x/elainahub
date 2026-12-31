@@ -131,12 +131,6 @@ jobs:
           mkdir -p dist/test-build
           cp target/x86_64-pc-windows-msvc/release/elainahub.exe target/cargo-timings/cargo-timing.html dist/test-build/
           stat -c '%n: %s 字节' dist/test-build/elainahub.exe
-      # 量插件 DLL 用了多少依赖产物。合并前删掉。
-      - name: Test build DLL
-        if: inputs.test_build
-        run: |
-          echo notify > dist/external.txt
-          bash .github/scripts/check.sh job_dll
       - uses: actions/upload-artifact@v7
         if: inputs.test_build
         with:

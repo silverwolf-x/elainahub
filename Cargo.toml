@@ -114,9 +114,5 @@ lto = "off"
 panic = "unwind"
 strip = true
 
-# 本仓库的库最大，代码生成在关键路径上，多分几个单元让 4 个核都有活。
-[profile.release.package.elainahub]
-codegen-units = 64
-
 [profile.dev]
 debug = "line-tables-only"
