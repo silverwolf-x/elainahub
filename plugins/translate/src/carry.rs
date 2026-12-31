@@ -37,6 +37,8 @@ pub struct Policy {
     pub plain: bool,
     pad_tools: bool,
     pad_all: bool,
+    /// 发往 DeepSeek 官方地址，由主程序按实际地址判断。它不认任何密文。
+    pub official: bool,
 }
 
 impl Policy {
@@ -45,10 +47,12 @@ impl Policy {
             return Self::default();
         }
         let pad_tools = !mistral && wanted(quirks, model);
+        let pad_all = pad_tools && model.to_ascii_lowercase().contains("deepseek");
         Self {
             plain: pad_tools || mistral && quirks.get("carry_reasoning").and_then(Node::as_bool) != Some(false),
             pad_tools,
-            pad_all: pad_tools && model.to_ascii_lowercase().contains("deepseek"),
+            pad_all,
+            official: pad_all && quirks.get("deepseek_official").and_then(Node::as_bool) == Some(true),
         }
     }
 

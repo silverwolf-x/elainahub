@@ -67,7 +67,7 @@ pub(crate) fn carries_reasoning(channel: &Channel, model: &str) -> bool {
 }
 
 /// 转换用的预设兼容规则及本次候选的联网搜索能力。O(规则数)。
-pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>, image_budget: usize) -> String {
+pub(crate) fn quirks(channel: &Channel, prefix: &str, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>, image_budget: usize) -> String {
     let id = provider_id(channel);
     let mut all = match discover::preset(id) {
         Some(preset) => {
@@ -81,6 +81,10 @@ pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web
     };
     all.insert("image_budget".into(), image_budget.into());
     all.insert("image_channel".into(), channel.id.into());
+    // 只看实际地址：`vendor` 认不出域名时按模型名猜，中转站也会得到 `deepseek`。
+    if prefix.parse::<Uri>().is_ok_and(|uri| uri.host().is_some_and(|host| discover::vendor(host, &[]) == "deepseek")) {
+        all.insert("deepseek_official".into(), true.into());
+    }
     if codex_login {
         all.insert("codex_login".into(), true.into());
     }

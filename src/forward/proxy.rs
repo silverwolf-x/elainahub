@@ -2362,7 +2362,7 @@ impl Flow {
                 let limit = [self.snapshot.config.max_body_mb, self.snapshot.config.max_total_body_mb]
                     .into_iter().filter(|&n| n != 0).min().map_or(u64::MAX, |n| u64::from(n) << 20);
                 let budget = limit.saturating_sub(body.len() as u64).min(32 << 20) as usize;
-                let quirks = quirks(channel, !self.uncached, forced.is_some(), web_search, budget);
+                let quirks = quirks(channel, prefix, !self.uncached, forced.is_some(), web_search, budget);
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body, about };

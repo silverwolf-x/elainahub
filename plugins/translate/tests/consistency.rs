@@ -1113,6 +1113,7 @@ fn carry_on_every_target(kit: &Kit) -> Check {
         (json!({"type": "reasoning", "summary": summary}), thought("想")),
         (json!({"type": "reasoning", "summary": [], "encrypted_content": "SEAL"}), thought(" ")),
         (json!({"type": "reasoning", "summary": summary, "encrypted_content": "elaina:anthropic:SEAL"}), thought(" ")),
+        (json!({"type": "reasoning", "summary": summary, "encrypted_content": "elaina:deepseek:SEAL"}), thought(" ")),
         (json!({"type": "reasoning", "content": [{"type": "reasoning_text", "text": ""}]}), thought(" ")),
         (thought("原文"), thought("原文")),
     ];
@@ -1127,12 +1128,14 @@ fn carry_on_every_target(kit: &Kit) -> Check {
     after.push(thought(" "));
     after.extend(step(9));
     let switched = |model: &str| json!({"model": model, "input": before}).to_string();
-    let official = kit.open_with(&json!({"vendor": "deepseek"}), (RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
+    let official = kit.open_with(&json!({"vendor": "deepseek", "deepseek_official": true}), (RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
     same!(official.sent["input"], json!(after));
-    // 中转站的密文可能是它自己的，留着；别的厂商一个字节都不动。
-    let relay = kit.open((RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
-    same!(relay.sent["input"][1], before[1]);
-    let clean = switched("gpt-5").replace("elaina:anthropic:", "");
+    // 中转站全是 DeepSeek 型号时 vendor 也是 deepseek。它的密文可能是自己的，带密文的那条不动；别的厂商一个字节都不动。
+    let relay = kit.open_with(&json!({"vendor": "deepseek"}), (RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
+    for at in [1, 7] {
+        same!(relay.sent["input"][at], before[at]);
+    }
+    let clean = switched("gpt-5").replace("elaina:anthropic:", "").replace("elaina:deepseek:", "");
     same!(kit.open((RESPONSES, RESPONSES), "gpt-5", false, &clean)?.raw, clean);
     let mut off: Value = serde_json::from_str(&marker).unwrap();
     off["reasoning"] = json!({"effort":"none"});
