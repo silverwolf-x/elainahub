@@ -155,6 +155,7 @@ fn attempt(owed: &Owed) -> ParsedTry {
         usage_state: owed.state,
         compacted: None,
         context: owed.context,
+        received: 0,
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
         stream_headers: HeaderList::new(),
@@ -262,14 +263,14 @@ pub struct Settled {
     pub failed: Option<DbError>,
 }
 
-/// 重算扫到哪了：先“费用不全”里有缺价尝试的，再“未定价”的，各按请求编号往后。
+/// 重算扫到哪了：先“部分”里有缺价尝试的，再“未定价”的，各按请求编号往后。
 pub type Cursor = (CostState, i64);
 pub const START: Cursor = (CostState::Partial, 0);
 
 /// 价格变了以后，把明细还在、缺价的请求按现价重算。已经算好的尝试不交给插件，金额不变；仍没价的原样留着。
-/// “未定价”里没有计价输入、填了价也算不了的，归到“费用不全”。返回下一块从哪取，`None` 是扫完了。
+/// “未定价”里没有计价输入、填了价也算不了的，归到“部分”。返回下一块从哪取，`None` 是扫完了。
 /// 一个请求一个事务：金额、尝试、小时汇总和分类一起改，中途退出后再扫不会重复算。
-/// 走分类索引和插件表主键，整轮 O(未定价请求数 + 费用不全请求数 × 尝试数)。
+/// 走分类索引和插件表主键，整轮 O(未定价请求数 + 部分请求数 × 尝试数)。
 /// 结果记进 `all`：中途遇到磁盘类错误返回 `Err` 时，已经提交的请求仍在里面。
 pub fn recost(db: &Db, plugins: &Arc<Plugins>, (state, after): Cursor, all: &mut Settled) -> Result<Option<Cursor>, DbError> {
     if !cost::made(db)? {

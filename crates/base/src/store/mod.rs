@@ -170,12 +170,14 @@ pub(crate) fn failed(status: u16, outcome: u8) -> bool {
 }
 
 /// 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的时间。不算的两个都是 0。
+/// 用量不全的不算：输出可能是估的。
 /// 口径和 `query` 的 `rated_join!` 是同一个，改一处要改另一处。Gemini 尝试没有结束原因的是后台 Interactions 任务，
 /// 创建请求很快返回、用量后来才补（见 `interaction.rs`），除出来是假高速。O(1)。
 fn rate(p: &Parsed) -> Generation {
     let rated = p.tries.last().filter(|t| {
         !failed(p.status, p.outcome)
             && operation::token_priced(p.operation)
+            && t.usage_state == UsageState::Complete
             && t.usage.output > 0
             && t.duration_ms > 0
             && !(t.protocol == Protocol::Gemini && t.facts.finish.is_none())
@@ -295,7 +297,7 @@ impl Queue {
         }
     }
 
-    /// 丢掉明细，用量并进内存里的小时汇总。
+    /// 丢掉明细，用量并进内存里的小时汇总。这里没有数据库，也不在写线程上，缺的用量不估。
     fn fold(&mut self, r: &RequestRecord, shared: &Shared) {
         shared.details_lost.fetch_add(1, Relaxed);
         let last = r.tries.last();

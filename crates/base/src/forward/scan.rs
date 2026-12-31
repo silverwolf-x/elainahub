@@ -78,6 +78,10 @@ const CAP: usize = 4096;
 /// 引用和隐私字段的键可能把每个字母都写成 \uNNNN。
 const LONGEST_KEY: usize = 6 * b"previous_response_id".len();
 const MAX_DEPTH: usize = 8;
+/// 看一个字符串是不是图片、文件或密文，只看开头这么多字节。
+const SNIFF: usize = 256;
+/// 比它长、开头又全是 base64 字符的字符串不当文字。
+const MAX_PLAIN: usize = 1024;
 
 /// 压缩请求里，最后一条用户消息或系统提示词的一段用它开头。只比开头：用户贴的日志里也可能有这句话。
 /// 出处见 `docs/design/notes/compaction-others.md` 和 magpie `internal/gateway/compacting.go`。
@@ -316,6 +320,13 @@ pub struct Scan {
     /// 最后一项是 `compaction_trigger`。
     trigger: bool,
     head: Vec<u8>,
+    /// 字符串值的字节数，见 `measure`。
+    text_bytes: u64,
+    /// 正在看的字符串值已经有多长。
+    run: usize,
+    /// 它的开头出现过 base64 以外的字符、开头不是 `data:`。
+    not_base64: bool,
+    not_data: bool,
 }
 
 fn push_capped(into: &mut Vec<u8>, bytes: &[u8]) {
@@ -369,6 +380,10 @@ impl Scan {
         self.messages_user
     }
 
+    pub fn text_bytes(&self) -> u64 {
+        self.text_bytes
+    }
+
     /// 出错表示这个请求不能转发，返回给人看的原因。JSON 有别的毛病时静静停下，交给上游去说。
     pub fn feed(&mut self, b: &[u8]) -> Result<(), &'static str> {
         push_capped(&mut self.head, b);
@@ -394,6 +409,9 @@ impl Scan {
                 At::KeyText | At::Text => {
                     let close = self.close_quote(b, i);
                     let end = close.unwrap_or(b.len());
+                    if self.at == At::Text {
+                        self.measure(&b[i..end], close.is_some());
+                    }
                     if self.at == At::Text && self.slot == Slot::Model {
                         self.text.extend_from_slice(&b[i..end]);
                     } else if self.at == At::KeyText || self.slot != Slot::Skip {
@@ -460,6 +478,27 @@ impl Scan {
         }
         self.offset += b.len();
         Ok(())
+    }
+
+    /// 累计一段字符串值的长度，照原文算，转义不解开。不关心的对象里分不清键和值，键也算进来。
+    /// 每个字符串至多看开头 `SNIFF` 字节，普通文字遇到第一个空格或标点就停。
+    fn measure(&mut self, part: &[u8], closed: bool) {
+        for (at, c) in (self.run..SNIFF).zip(part) {
+            // 有的客户端把 base64 里的 `/` 写成 `\/`，或者用 `\n` 折行。
+            self.not_base64 |= !c.is_ascii_alphanumeric() && !b"+/=-_\\".contains(c);
+            self.not_data |= b"data:".get(at).is_some_and(|want| want != c);
+            if self.not_base64 && self.not_data {
+                break;
+            }
+        }
+        self.run += part.len();
+        if closed {
+            let data = !self.not_data && self.run >= b"data:".len();
+            if !data && (self.not_base64 || self.run <= MAX_PLAIN) {
+                self.text_bytes += self.run as u64;
+            }
+            (self.run, self.not_base64, self.not_data) = (0, false, false);
+        }
     }
 
     fn close_quote(&mut self, b: &[u8], mut i: usize) -> Option<usize> {
@@ -661,6 +700,7 @@ impl Scan {
             session_known,
             prefix: if self.head.len() < CAP { 0 } else { secrets.fingerprint(&self.head) },
             compact: None,
+            text_bytes: self.text_bytes,
         }
     }
 

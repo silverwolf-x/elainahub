@@ -317,6 +317,10 @@ impl Log {
         if output.any() {
             this.timing.first_content_ms.get_or_insert(now);
         }
+        // 后台任务的用量查到结束时再补，不估。查询没有 `interaction`，也不算。
+        if this.interaction.as_ref().is_some_and(|report| !report.background) {
+            this.received = this.received.saturating_add(output.bytes);
+        }
         self.reached[0] |= output.any() || output.call;
         self.reached[1] |= output.text;
     }
@@ -352,6 +356,7 @@ impl Log {
     fn keep_stream(&mut self) {
         if let Some(tap) = self.tap.take() {
             self.this().timing.unknown_event = tap.unknown().map(Into::into);
+            self.this().received = tap.received();
             self.keep(tap.into_events());
         }
     }

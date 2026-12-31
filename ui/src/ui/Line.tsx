@@ -33,7 +33,7 @@ export function Mini(props: { icon: IconName; tip: string; text?: string; tone?:
 }
 
 /** sign 和 unit 是数字前后的小字。给了 press 整格就是一个按钮，hint 说点了去哪；note 里能点的小角标只算点它自己。 */
-export interface StatItem { key: string; label: string; icon: IconName; value: string; sign?: string; unit?: string; tip?: string; tone?: Tone; note?: JSX.Element; press?: () => void; hint?: string }
+export interface StatItem { key: string; label: string; icon: IconName; value: string; sign?: string; unit?: string; tip?: string; tone?: Tone; note?: JSX.Element; press?: () => void; hint?: string; spoken?: string }
 /** 小折线。画面 O(点数)。 */
 export function Spark(props: { values: number[] }) {
   const draw = (cx: CanvasRenderingContext2D, size: { width: number; height: number }) => {
@@ -93,7 +93,7 @@ export function Stats(props: { items: StatItem[]; columns: number; children?: JS
           const name = () => `${t("common.pair", { name: one().label, value: `${one().sign ?? ""}${one().value}${one().unit ?? ""}` })}\n${one().hint ?? ""}`.trim();
           const inside = () => (<>
             <View class="h-4 flex-row items-center gap-1.5"><Icon name={one().icon} size="sm" tone="muted" /><Text class="truncate min-w-0 flex-1 text-xs text-muted-foreground">{one().label}</Text></View>
-            <Text tooltip={tip(one().tip)} class={`truncate min-h-8 self-start text-2xl font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}>
+            <Text accessibilityLabel={one().spoken} tooltip={tip(one().tip)} class={`truncate min-h-8 self-start text-2xl font-semibold tabular-nums ${TEXT[one().tone ?? "default"]}`}>
               <If when={one().sign}><Text class="text-base font-normal text-muted-foreground">{one().sign}</Text></If>{one().value}<If when={one().unit}><Text class="text-base font-normal text-muted-foreground">{one().unit}</Text></If>
             </Text>
             <If when={props.items.some((item) => "note" in item)}><View class="min-h-4.5 flex-row flex-wrap items-center gap-x-2">{one().note}</View></If>

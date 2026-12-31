@@ -1089,6 +1089,7 @@ impl Flow {
             res_headers: HeaderMap::new(),
             events: Vec::new(),
             interaction: None,
+            received: 0,
             partial: false,
             losses: Vec::new(),
             upstream_ws: false,

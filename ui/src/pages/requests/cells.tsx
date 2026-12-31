@@ -4,7 +4,7 @@ import { inputOf, paceOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, createLayout, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, protocolTone, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
 import { guardSignals, type Kind, open, opened, query, toggle } from "./state";
-import { CostValue, costName, COST_FILTERS, filterOf } from "./Cost";
+import { CostValue, costName, filterOf } from "./Cost";
 
 export const speedOf = (row: Row) => paceOf(row);
 /** 单条请求的颜色。输出不到 100 Token 时等首字占了大头，不分快慢。 */
@@ -65,15 +65,14 @@ const Money = (props: { row: Row }) => {
   const value = () => <CostValue amount={props.row.cost_usd} state={state()} pending={props.row.cost_pending} />;
   const filter = () => filterOf(state());
   return <If when={!props.row.flying} else={<Amount kind="money" value={null} />}>
-    <If when={props.row.cost_usd === null && COST_FILTERS.includes(filter())} else={value()}>
-      <Tap label={only("cost_state", filter(), costName(filter()))} onPress={() => toggle("cost_state", filter())}>{value()}</Tap>
+    <If when={props.row.cost_usd === null && filter()} else={value()}>
+      <Tap label={only("cost_state", filter()!, costName(filter()!))} onPress={() => toggle("cost_state", filter()!)}>{value()}</Tap>
     </If>
   </If>;
 };
 export function CostNotes(props: { row: Row; card?: boolean; detail?: boolean }) {
-  const partial = () => !props.detail && !props.row.flying && (props.row.cost_state === "partial" || props.row.cost_state === "unclassified" && props.row.cost_usd !== null);
   const detail = () => open(props.row.id, "cost");
-  return <If when={props.row.cost_peak || props.row.cost_over || partial()}>
+  return <If when={props.row.cost_peak || props.row.cost_over}>
     <View class={`max-w-full min-w-0 flex-row items-center gap-1 ${props.detail ? "" : "justify-end"} ${props.card ? "flex-wrap" : "overflow-hidden"}`}>
       <If when={props.row.cost_peak}>
         <If when={props.detail} else={<Tap label={t("requests.cost_peak")} onPress={detail}><Pill text={t("models.peak")} tone="yellow" /></Tap>}><Pill text={t("models.peak")} tone="yellow" tip={t("requests.cost_peak")} /></If>
@@ -81,7 +80,6 @@ export function CostNotes(props: { row: Row; card?: boolean; detail?: boolean })
       <If when={props.row.cost_over}>{(over) =>
         <If when={props.detail} else={<Tap label={t("requests.cost_over", { n: T.contextK(over()) })} onPress={detail}><Pill text={`>${T.contextK(over())}`} tone="yellow" /></Tap>}><Pill text={`>${T.contextK(over())}`} tone="yellow" tip={t("requests.cost_over", { n: T.contextK(over()) })} /></If>
       }</If>
-      <If when={partial()}><Tap label={t("requests.see_partial")} onPress={detail}><Icon name="warn" size="sm" tone="muted" /></Tap></If>
     </View>
   </If>;
 }
@@ -224,7 +222,7 @@ export const columns: Column<Row>[] = [
     // 进行中的还没有用量，写收到了多少。
     cell: (row) => <If when={row().flying && row().bytes ? `${Math.ceil(row().bytes! / 1024)} KB` : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(size) => <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />}</If>,
     second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
-  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, get width() { return T.wide(92, 80); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: (row) => t(row.cost_state === "partial" ? "requests.see_partial" : "requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <CostNotes row={row()} /> },
+  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, get width() { return T.wide(92, 80); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <CostNotes row={row()} /> },
   { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, width: 76, align: "end", sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
     // 流式的没等到首字就失败了、还在进行的，仍写“–”。
     cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={2} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label size="xs" tone="muted" text={t("ui.sync")} /></If>,

@@ -59,9 +59,6 @@ impl CostState {
         Self::Ok, Self::Partial, Self::Unpriced, Self::Unknown, Self::Off, Self::Pending, Self::Unclassified,
     ];
 
-    /// 界面合成“费用不全”的几个状态。
-    pub const INCOMPLETE: [Self; 3] = [Self::Partial, Self::Unknown, Self::Unclassified];
-
     pub(super) fn from_code(code: i64) -> Self {
         Self::ALL.get(code as usize).copied().unwrap_or_default()
     }

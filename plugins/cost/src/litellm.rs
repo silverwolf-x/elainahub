@@ -1,5 +1,5 @@
 //! 把 LiteLLM 的公开价表换算成 `Table::parse` 读的形状。一次只读一个型号，用不到的字段不建。
-//! 只收各家官方的现役文本模型。换算不了的型号整个不要，`merge` 会沿用它的旧价并标出来。
+//! 只收各家官方的文本模型，已停用的也收：中转可能还在提供，停用日期写在 `about` 里。换算不了的型号整个不要，`merge` 会沿用它的旧价并标出来。
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -322,19 +322,17 @@ struct Found {
     about: Option<Json>,
 }
 
-/// 要收的型号。`today` 是 `2026-12-28`。
-fn pick(path: &str, raw: &Map<String, Json>, today: &str) -> Option<Found> {
+/// 要收的型号。
+fn pick(path: &str, raw: &Map<String, Json>) -> Option<Found> {
     let text = |field: &str| raw.get(field).and_then(Json::as_str).unwrap_or_default();
     let (_, vendor, _) = VENDORS.into_iter().find(|(provider, ..)| *provider == text("litellm_provider"))?;
     let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
     let starts = |marks: &[&str]| marks.iter().any(|mark| name.starts_with(mark));
     let hosted = VENDORS.into_iter().any(|(_, owner, marks)| owner != vendor && starts(marks));
-    let retires = text("deprecation_date");
     if hosted
         || !matches!(text("mode"), "chat" | "responses")
         || NOT_TEXT.iter().any(|mark| name.contains(mark))
         || FLASH_NAMES.contains(&name.as_str())
-        || (!retires.is_empty() && retires < today)
     {
         return None;
     }
@@ -373,11 +371,9 @@ impl<'de> Deserialize<'de> for Raw {
 }
 
 /// 整个文件。键是 `names::key`：只差标点的是同一个型号，只留一个，不然两个价会打架。
-struct File<'a> {
-    today: &'a str,
-}
+struct File;
 
-impl<'de> Visitor<'de> for File<'_> {
+impl<'de> Visitor<'de> for File {
     type Value = BTreeMap<String, Found>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -388,7 +384,7 @@ impl<'de> Visitor<'de> for File<'_> {
         let mut all: Self::Value = BTreeMap::new();
         while let Some(path) = map.next_key::<String>()? {
             let Raw(raw) = map.next_value()?;
-            let Some(new) = pick(&path, &raw, self.today) else { continue };
+            let Some(new) = pick(&path, &raw) else { continue };
             // 和文件里的先后无关：不带前缀的优先，再按名字。
             let rank = |one: &Found| (!one.plain, one.name.clone());
             let id = key(&new.name);
@@ -413,9 +409,9 @@ fn undated(id: &str) -> Option<&str> {
 }
 
 /// 换算整份。读不懂，或里面没有认识的型号，就整份不要。时间 O(字节数)，空间 O(收下的型号数)。
-pub fn convert(text: &str, today: &str, updated: &str) -> Result<String, Why> {
+pub fn convert(text: &str, updated: &str) -> Result<String, Why> {
     let mut from = serde_json::Deserializer::from_str(text);
-    let all = from.deserialize_map(File { today })?;
+    let all = from.deserialize_map(File)?;
     from.end()?;
     if all.is_empty() {
         return Err(why("prices_unknown", json!({})));
