@@ -247,7 +247,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 原厂登录渠道 | 按它的要求改写请求。Codex 的 `previous_response_id` 只能走原 WebSocket 连接。连接不可用时回 400 `previous_response_not_found` | 部分实测 | #145 验证原 HTTP 拒绝。新绑定路径为源码核对。forward/proxy.rs |
-| Codex Responses 正文 | 仅 Codex 渠道的 Responses 生成请求将输入项的 `system` 改成 `developer`，把两种 `web_search_preview` 别名写成 `web_search`，清除顶层、输入项及其直属 `content`、`output` 块的 `prompt_cache_breakpoint`。跨协议转换已有的搜索工具编码继续使用规范名称 | 源码核对，新增断言见 `tests/client_adaptation.rs` | #259，`forward/adapt.rs`、`translate/src/search.rs`，[CPR v3.71.0 正文兼容](https://github.com/zyycn/codex-proxy-rs/blob/v3.71.0/backend/crates/providers/openai/src/compat/request.rs) |
+| Codex Responses 正文 | 仅 Codex 渠道的 Responses 生成请求将输入项的 `system` 改成 `developer`，把两种 `web_search_preview` 别名写成 `web_search`，清除顶层、输入项及其直属 `content`、`output` 块的 `prompt_cache_breakpoint`。跨协议转换已有的搜索工具编码继续使用规范名称 | 源码核对，新增断言见 `tests/client_adaptation.rs` | #259，`crates/base/src/forward/adapt.rs`、`translate/src/search.rs`，[CPR v3.71.0 正文兼容](https://github.com/zyycn/codex-proxy-rs/blob/v3.71.0/backend/crates/providers/openai/src/compat/request.rs) |
 | 启动时自带的无编号内容 | 名单内的按用户文字传 | 只读过代码 | #144，responses.rs |
 | 只有原厂支持的压缩和引用 | 回错误说明原因 | 只读过代码 | plugin.toml 的提示语，responses.rs read |
 
