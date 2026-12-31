@@ -123,6 +123,11 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         .iter()
                         .map(|(name, value)| format!("{}={}\n", name.as_str(), String::from_utf8_lossy(value.as_bytes())))
                         .collect();
+                    // 刷新成功但没写 `expires_in`，到期时间就是不知道。
+                    if path == "/claude/token" && String::from_utf8_lossy(&body).contains("refresh-dated") {
+                        let reply = json!({"access_token": format!("sk-ant-oat01-{}", "d".repeat(95))}).to_string();
+                        return Ok::<_, Infallible>(Response::new(Split(Some(Bytes::from(reply)), None)));
+                    }
                     if parts.method != Method::POST || !matches!(&*path, "/claude/v1/messages" | "/relay/v1/messages") {
                         // 中转地址的探测，和发到任何地方的刷新令牌，都要能查到。
                         if path.starts_with("/relay") || headers.contains("sk-ant-ort") {
@@ -529,6 +534,22 @@ fn claude_adaptation() {
             assert_eq!(shown["email"], email);
         }
     }
+
+    // 能续期的账号不知道到期时间时，同一个访问令牌的文件写了时间也不换，否则刷新令牌就没了。
+    let mut renewable = json!({"account_uuid": "dated", "expired": "2099-01-01T00:00:00Z"});
+    let dated = login(&token("d"), renewable.clone());
+    renewable["refresh_token"] = json!("refresh-dated");
+    let import = format!("/api/upstreams/{first}/import");
+    let id = api.admin(&gateway, "POST", &import, login(&token("o"), renewable))["added"][0].clone();
+    let refresh_path = format!("/api/accounts/{id}/refresh");
+    api.admin(&gateway, "POST", &refresh_path, json!(null));
+    let shown = find(&id);
+    assert_eq!((&shown["key_tail"], &shown["token_expires_at_ms"]), (&json!("dddd"), &Value::Null));
+    let report = api.admin(&gateway, "POST", &import, dated);
+    assert_eq!(report["updated"], json!([id]), "{report}");
+    assert_eq!(find(&id)["token_expires_at_ms"], Value::Null);
+    // 刷新令牌还在，还能再刷新。
+    api.admin(&gateway, "POST", &refresh_path, json!(null));
 
     // 环境变量后来换成刷新令牌：转发、检测、查余额都不发出去。
     let leaked = || seen.lock().expect("lock").iter().filter(|one| one.headers.contains("sk-ant-ort")).count();
