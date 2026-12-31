@@ -836,3 +836,72 @@ fn codex_adaptation() {
     let total = seen.lock().expect("lock").len();
     assert!(total >= 4 && total <= 10, "{total}");
 }
+
+#[test]
+fn codex_client_version_gate() {
+    let api = Api { rt: Runtime::new().expect("runtime"), client: http_client() };
+    let dir = tmp().join(format!("codex-version-gate-{}", std::process::id()));
+    let gateway = Gateway::start(dir, Some("127.0.0.1:0".into())).expect("start");
+    let url = gateway.url();
+    let base = url.split_once("/#t=").expect("url").0;
+    let key = api.admin(&gateway, "GET", "/api/clients/default/key", json!(null));
+    let auth = format!("Bearer {}", key["key"].as_str().expect("client key"));
+    let models = |ua: &str, extra: &[(&str, &str)]| {
+        let mut headers = vec![("authorization", auth.as_str()), ("user-agent", ua)];
+        headers.extend_from_slice(extra);
+        api.send("GET", &format!("{base}/v1/models"), &headers, String::new())
+    };
+    let denied = |ua: &str, extra: &[(&str, &str)], expected: u16, code: &str| {
+        let (status, body) = models(ua, extra);
+        assert_eq!(status, expected, "{ua}: {}", String::from_utf8_lossy(&body));
+        let answer: Value = serde_json::from_slice(&body).expect("error");
+        assert_eq!(answer["error"]["code"], code);
+        answer
+    };
+
+    let defaults = api.admin(&gateway, "GET", "/api/state", json!(null));
+    assert_eq!(defaults["require_codex_client"], false);
+    assert_eq!(defaults["min_codex_desktop_version"], "");
+    assert_eq!(defaults["min_codex_cli_version"], "");
+    assert_eq!(models("third-party/1.0", &[]).0, 200);
+
+    api.set(&gateway, "/server/min_codex_cli_version", &json!("1.2.3+configured"));
+    api.set(&gateway, "/server/min_codex_desktop_version", &json!("26.1.0"));
+    assert_eq!(models("third-party/1.0", &[]).0, 200);
+    api.set(&gateway, "/server/require_codex_client", &json!(true));
+
+    denied("Codex DesktopFake/99.0.0", &[("originator", "codex-fake")], 403, "codex_client_required");
+    denied("Mozilla/5.0 (codex_exec/99.0.0)", &[], 403, "codex_client_required");
+    let old = denied("codex_cli_rs/1.2.3-rc.1", &[], 400, "client_version_too_old");
+    assert_eq!(old["error"]["client"], "codex_cli");
+    assert_eq!(old["error"]["current_version"], "1.2.3-rc.1");
+    assert_eq!(old["error"]["min_version"], "1.2.3+configured");
+    denied("codex_sdk_ts/01.2.3", &[], 400, "client_version_unavailable");
+    assert_eq!(models("CODEX-APP-SERVER-SDK/1.2.3+client", &[]).0, 200);
+
+    let desktop = "Codex Desktop/0.180.0 (Windows; x86_64) (Codex Desktop; 26.1.0)";
+    assert_eq!(models(desktop, &[]).0, 200);
+    assert_eq!(models(desktop, &[("version", "0.180.0")]).0, 200);
+    denied(desktop, &[("version", "26.0.0")], 400, "client_version_too_old");
+    denied("Codex Desktop/0.180.0", &[("version", "0.180.0")], 400, "client_version_unavailable");
+    assert_eq!(models("Codex Desktop/0.180.0 (codex_chatgpt_ios_remote; dev)", &[]).0, 200);
+    let tui = denied("Codex Desktop/0.180.0 (codex-tui; 0.180.0)", &[], 400, "client_version_too_old");
+    assert_eq!(tui["error"]["client"], "codex_cli");
+
+    let state = api.admin(&gateway, "GET", "/api/state", json!(null));
+    assert_eq!(state["require_codex_client"], true);
+    assert_eq!(state["min_codex_desktop_version"], "26.1.0");
+    assert_eq!(state["min_codex_cli_version"], "1.2.3+configured");
+    let (status, _) = api.try_admin(&gateway, "PATCH", "/api/config", json!({
+        "revision": state["revision"], "set": {"/server/min_codex_cli_version": "v1.2.3"},
+    }));
+    assert_eq!(status, 400);
+    assert_eq!(models("codex-cli/1.2.3", &[]).0, 200);
+
+    // 同一入口在握手前拒绝，且无需向上游发送请求。
+    let (status, _) = api.send("GET", &format!("{base}/v1/realtime"), &[
+        ("authorization", &auth), ("connection", "upgrade"), ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ], String::new());
+    assert_eq!(status, 403);
+}

@@ -32,6 +32,22 @@ use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
 use crate::forward::upstream::HttpClient;
 
+pub(crate) mod responses;
+
+pub(super) fn offers_upgrade(headers: &HeaderMap) -> bool {
+    headers.get(UPGRADE).is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && headers.get_all(CONNECTION).iter().filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(',')).any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+pub(super) fn client_key<'a>(headers: &HeaderMap, credentials: &'a HeaderMap, body: &Incoming) -> Option<&'a str> {
+    let keys = credentials.get_all("sec-websocket-key");
+    let mut keys = keys.iter();
+    let key = keys.next()?.to_str().ok()?;
+    (keys.next().is_none() && key.len() == 24 && STANDARD.decode(key).is_ok_and(|raw| raw.len() == 16)
+        && offers_upgrade(headers) && headers.get("sec-websocket-version").is_some_and(|v| v == "13")
+        && body.is_end_stream()).then_some(key)
+}
 pub(crate) const HANDSHAKE: Duration = Duration::from_secs(15);
 /// 上游限一条连接的寿命，提前关。
 const LIFETIME: Duration = Duration::from_secs(50 * 60);
@@ -140,9 +156,13 @@ impl Inflate {
 
 /// 101 回应里的 `sec-websocket-accept` 对不对。
 pub(crate) fn accepted(headers: &HeaderMap, key: &str) -> bool {
-    let text = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    let want = STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes()));
+    let want = accept_key(key);
     headers.get("sec-websocket-accept").is_some_and(|v| v.as_bytes() == want.as_bytes())
+}
+
+fn accept_key(key: &str) -> String {
+    let text = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes()))
 }
 
 /// 握手没成。

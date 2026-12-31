@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::StatusCode;
-use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
@@ -115,7 +115,7 @@ fn unreadable(error: &dyn std::error::Error) -> Said {
 }
 
 /// 给仍在上传的客户端留时间读到错误响应。时间 O(丢弃字节数)，额外空间 O(1)。
-fn drain(mut source: Incoming) {
+fn drain(mut source: impl HttpBody<Data = Bytes, Error: std::error::Error + Send> + Send + Unpin + 'static) {
     if source.is_end_stream() {
         return;
     }
@@ -166,7 +166,8 @@ pub(crate) struct Upload {
 
 impl Upload {
     pub(crate) async fn read(
-        mut source: Incoming, scan: Scan, multipart: Option<Multipart>,
+        mut source: impl HttpBody<Data = Bytes, Error: std::error::Error + Send> + Send + Unpin + 'static,
+        scan: Scan, multipart: Option<Multipart>,
         config: &crate::config::Config, left: &mut Option<Duration>,
     ) -> (Upload, Result<(), Unread>) {
         let mut upload = Upload { kept: Mutex::default(), size: 0, scan, form: None };
@@ -178,7 +179,9 @@ impl Upload {
     }
 
     async fn receive(
-        &mut self, source: &mut Incoming, multipart: Option<Multipart>,
+        &mut self,
+        source: &mut (impl HttpBody<Data = Bytes, Error: std::error::Error> + Unpin),
+        multipart: Option<Multipart>,
         config: &crate::config::Config, left: &mut Option<Duration>,
     ) -> Result<(), Unread> {
         let total = source.size_hint().exact();
