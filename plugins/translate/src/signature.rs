@@ -1,7 +1,8 @@
 //! 签名标记。推理签名只有出具它的厂商认，所以写给客户端时加上来源，读回来时只还给本厂。
 //!
 //! 写成 `elaina:厂商:签名`。Claude 的签名覆盖原文，写给 Responses 客户端时把原文一起封装：
-//! `elaina:厂商:["原文","签名"]`，整段是密文时只有一项。从不编造签名。
+//! `elaina:厂商:["原文","签名"]`，整段是密文时只有一项。上游没给签名时，写给 Claude 客户端的
+//! 思考块按设置补一个 `elaina:forged:` 假签名（由流种子算出，不给真实厂商），读回来当没签名。
 //! 标记的做法来自 pansy `proto/mod.rs:134-201`（MIT，提交 2c32011），封装的做法来自
 //! Switchyard `switchyard-translation/src/codecs/responses/mod.rs:85-103`（Apache-2.0，提交 718e0ef）。
 use std::collections::HashMap;
@@ -16,6 +17,45 @@ use crate::json::{self, Kind, Node};
 use crate::search;
 
 pub const TAG: &str = "elaina:";
+
+/// 伪造思考签名的厂商标记。值放在后面，读回来当没签名处理。
+pub const FORGED: &str = "forged";
+
+/// 上游没给签名时写给 Claude 客户端的伪造签名：48 个 Base64 字符，和 AxonHub 随机
+/// `base64(uuid)` 的签名一样只求格式像签名。值由流种子和序号算出来，不用随机数；
+/// 客户端只看非空，带不带这个值发的都不是真实厂商的签名。
+pub fn forged(seed: u64, index: u64) -> String {
+    let mut state = seed ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut bytes = [0u8; 36];
+    for chunk in bytes.chunks_mut(8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(48);
+    for group in bytes.chunks_exact(3) {
+        let bits = u32::from(group[0]) << 16 | u32::from(group[1]) << 8 | u32::from(group[2]);
+        out.push(ALPHABET[(bits >> 18 & 63) as usize] as char);
+        out.push(ALPHABET[(bits >> 12 & 63) as usize] as char);
+        out.push(ALPHABET[(bits >> 6 & 63) as usize] as char);
+        out.push(ALPHABET[(bits & 63) as usize] as char);
+    }
+    out
+}
+
+/// 签名值是不是我们的“没签名”标记：`elaina:carry:` 或伪造签名 `elaina:forged:...`。
+fn unsigned(sealed: &str) -> bool {
+    sealed.strip_prefix(TAG).is_some_and(|rest| rest == "carry:" || rest.starts_with("forged:"))
+}
+
+/// 签名缺省、空的，或者是我们自己标的无签名。
+fn unsigned_seal(seal: Option<&str>) -> bool {
+    seal.is_none_or(|seal| seal.is_empty() || unsigned(seal))
+}
 
 /// 没有说明是哪家时，按协议认。
 pub fn vendor_of(protocol: u8) -> &'static str {
@@ -102,6 +142,10 @@ pub fn read<'a>(text: Text<'a>, sealed: Text<'a>, own: &'static str) -> Thinking
         return Thinking { text, seal: Some(seal(own, sealed)) };
     };
     let Some((vendor, value)) = tagged.split_once(':') else { return unreadable(text) };
+    if vendor == FORGED {
+        // 我们伪造的签名，当没签名用，也绝不发还给真实厂商。
+        return Thinking { text, seal: Some(seal(carry::VENDOR, "".into())) };
+    }
     let from = sealed.len() - value.len();
     let vendor = vendor.to_owned();
     if !value.starts_with('[') {
@@ -283,8 +327,7 @@ fn reasoning_item(item: &Node<'_>, vendor: &str, history: carry::Policy) -> Clea
     }
     // 我们自己标的无签名推理：去掉标记留着文字。别家标过的推理照旧整条去掉。
     let sealed = item.str("encrypted_content").unwrap_or_default();
-    let carried = history.plain
-        && sealed.strip_prefix(TAG).and_then(|rest| rest.strip_suffix(':')).is_some_and(|vendor| vendor == carry::VENDOR);
+    let carried = history.plain && unsigned(sealed);
     // 官方地址不认密文时，没标记的也是换渠道前别家留下的。中转站的密文可能是它自己的，不动。
     let foreign = history.unsealed && !sealed.is_empty() && !sealed.starts_with(TAG);
     if carried || foreign || history.content && sealed.is_empty() {
@@ -389,7 +432,7 @@ fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &m
     json::list(&mut text, |l| {
         for block in blocks {
             let cleaned = match block.str("type").unwrap_or_default() {
-                "thinking" if history.plain && matches!(block.str("signature"), None | Some("" | "elaina:carry:")) => {
+                "thinking" if history.plain && unsigned_seal(block.str("signature")) => {
                     let mut new = String::new();
                     json::object(&mut new, |o| {
                         o.str("type", "thinking");

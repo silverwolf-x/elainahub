@@ -9,7 +9,7 @@
 - `claude_adaptation`：Claude 登录账号发往官方 Claude 的生成请求。
 - `codex_adaptation`：Codex 登录账号发往官方 Codex 的生成请求。
 
-没有做成插件：响应里还原工具名需要改回给客户端的流，补 `?beta=true` 需要改地址，插件的 body/outbound 钩子都碰不到这两处；核心转发里的出站隐私过滤也是同样位置。没有新增界面控件，设置页暂时看不到这两个开关，只有配置文件和接口能改。
+没有做成插件：响应里还原工具名需要改回给客户端的流，补 `?beta=true` 需要改地址，插件的 body/outbound 钩子都碰不到这两处；核心转发里的出站隐私过滤也是同样位置。界面在“设置 → 转发 → 官方请求适配”有这两个开关（`ui/src/pages/Settings.tsx`、`ui/src/pages/settings/api.ts`、`ui/locales/app.{zh,en}.toml`），管理接口 `PATCH /api/config` 和 `config.toml` 同样可改。后续把这些能力收进默认可插拔插件时，开关、默认值和分组（例如一组“官方请求适配”，含 `claude_adaptation`、`codex_adaptation` 和计费行）一起迁过去；本 PR 先留在 `[server]`。
 
 ## 生效条件
 
@@ -25,11 +25,11 @@
 常量与做法主要学 AxonHub `llm/transformer/anthropic/claudecode`，条件参考 #191 对照表：sub2api 只对「登录账号 + 非 Claude Code 客户端」做，我们相同。
 
 - 请求头：`User-Agent` 换成 `claude-cli/2.1.358 (external, cli)`；`Anthropic-Version`、`Anthropic-Dangerous-Direct-Browser-Access`、`X-App`、`X-Stainless-*` 缺才补，客户端有的以客户端为准；`Anthropic-Beta` 把官方列表和客户端已有的 beta 合并去重，不覆盖。
-- 正文 `system`：最前面加固定块 `You are Claude Code, Anthropic's official CLI for Claude.` 并标 `cache_control: ephemeral`。第一块已经是这句就不重复加。正文里已有 4 个 `cache_control` 时不带缓存标记，免得超过 Claude 的上限。
+- 正文 `system`：最前面是计费行（见下一节“计费行”），紧跟固定块 `You are Claude Code, Anthropic's official CLI for Claude.` 并标 `cache_control: ephemeral`。已有身份句就不重复加，保留原位置。正文里已有 4 个 `cache_control` 时不带缓存标记，免得超过 Claude 的上限。
 - `metadata.user_id`：按账号生成新版 JSON 写法（`device_id` 64 位十六进制、`account_uuid`、`session_id`）。设备号和账号号由本机密钥加账号编号派生，重启不变、换账号就变；会话号优先沿用客户端 `metadata.user_id` 里的会话编号，其次用会话头，同样按账号隔离。客户端原来的值不再发送。
 - 工具名：按尝试为非服务端工具加 `proxy_`，保留原生前缀，冲突或超长时用唯一短名。声明、指定工具、历史调用共用映射；在 Messages 整包或完整 SSE 事件转协议前，只还原映射命中的 `tool_use.name`。
 - 地址：补 `?beta=true`，已有的不重复。
-- 计费标记：现有出站隐私规则本来就对官方 Claude 登录账号保留计费行，这里不改。
+- 计费行：官方 Claude 登录账号（`AccountKind::Claude` 和 `ClientLogin`）发往官方 Claude 地址的 Messages 生成请求，出站隐私保留计费行（`privacy::keeps_billing`），由 `send_body` 按最终正文封签。适配时把 `system` 最前的计费行重写成 `x-anthropic-billing-header: cc_version=2.1.358.<指纹>; cc_entrypoint=cli; cch=00000;`：指纹照首条用户消息的 UTF-16 码元 4、7、20（不够补 `0`）加盐 `59cf53e54c78` 和版本做 SHA-256 取前 3 位十六进制；已有计费行只改这一行，同一段其余文字保留。最后对整份正文（模型名已换好）算 XXH64（种子 `0x6e52736ac806831e`，取低 20 位）写 5 位小写十六进制，原地替换 `cch=00000;`。真实官方客户端透传只封占位，不改版本和来源；正文没有占位就不动。第三方渠道和 API 密钥账号照旧删掉计费行（`privacy::MessagesPrivacy`）。参考 sub2api（LGPL-3.0，只参考算法和常量后独立重写，xxh64 用本仓库 `zstd.rs` 校验和那套实现加种子），见 PROTOCOLS.md 第 2 节。`fake_signature` 在 translate 插件里，默认开，界面在“插件 → 接口格式转换 → 设置”；上游没给签名时写给 Messages 客户端的 `elaina:forged:<48 位 Base64>` 由流种子和序号确定性算出，读回来当没签名，绝不发给真实厂商（参考 AxonHub `generateSignature`，加了标记并去掉随机性）。
 
 ## Codex（`src/forward/adapt.rs`）
 
@@ -55,4 +55,4 @@ AGENTS.md 的出站隐私仍然先执行：客户端的 `x-codex-turn-metadata`�
 - 版本号写死在常量里（Claude `2.1.358`、Codex `0.180.0`），后续跟官方版本要手动改（#191 提到的持续跟版本不在这一版）。
 - 工具名只改工具声明和 `tool_choice`，历史里已有的 `tool_use.name` 不改，和 AxonHub 一致；Codex 的 `client_metadata` 只同步 `originator`，不补别的字段。
 - 流式响应按字节模式还原，只在适配过工具名时启用；请求不加适配就零额外开销。
-- 未验证：没有在真实 Claude、Codex 登录账号上验证上游是否因此接受请求，没测缓存命中变化；本机不编 Rust，代码只做过静态检查，`tests/client_adaptation.rs` 没在本机跑过。
+- 未验证：没有在真实 Claude、Codex 登录账号上验证上游是否因此接受请求，没测缓存命中变化；本机不编 Rust，代码只做过静态检查，`tests/client_adaptation.rs` 没在本机跑过。计费行的盐值、xxh64 种子和取位照 sub2api 记录的真实 CLI 抓包；sub2api#3358 记新版 CLI 已不发 cch，与 issue 里的抓包有出入。真实 Claude Code 2.1.358 是否发 `cch=00000` 占位、官方是否校验 `cch` 和思考签名没测到，也没在真实 Claude 客户端上验证伪造签名是否让思考块被接受。

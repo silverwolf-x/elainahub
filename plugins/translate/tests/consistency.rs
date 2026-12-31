@@ -1239,7 +1239,9 @@ fn custom_tool_round_trip(kit: &Kit) -> Check {
 /// 18. 别家的签名谁也收不到，连同我们自己的标记。
 fn foreign_seal_is_dropped(kit: &Kit) -> Check {
     let tool = json!({"type": "tool_use", "id": "t1", "name": "run", "input": {}});
-    for seal in ["elaina:gemini:SEAL", "elaina:carry:", "elaina:", "elaina:x", "elaina:nobody:[1"] {
+    for seal in [
+        "elaina:gemini:SEAL", "elaina:carry:", "elaina:forged:AAAA", "elaina:", "elaina:x", "elaina:nobody:[1",
+    ] {
         let content = [json!({"type": "thinking", "thinking": "想", "signature": seal}), tool.clone()];
         for upstream in [CHAT, RESPONSES, MESSAGES] {
             let turn = kit.open((MESSAGES, upstream), "claude-opus-5", true, &next_turn(&content))?;
@@ -1648,10 +1650,55 @@ fn mistral_channel(kit: &Kit) -> Check {
     Ok(())
 }
 
+/// 23. 上游没给签名的思考写给 Claude 客户端时补伪造签名，下一轮仍当没签名放回去，也不发给真实厂商。
+fn forged_thinking_signature(kit: &Kit) -> Check {
+    if kit.settings["signature"] == false {
+        return Ok(());
+    }
+    let script = [
+        chunk(&json!({"reasoning_content": "想"})),
+        chunk(&json!({"content": "答"})),
+        chat_end("stop"),
+    ];
+    let mut turn = kit.open((MESSAGES, CHAT), "m", true, &ask(MESSAGES))?;
+    let content = blocks(&turn.play(&script)?);
+    let signature = content[0]["signature"].as_str().unwrap_or_default().to_owned();
+    holds!(signature.starts_with("elaina:forged:"), "{signature}");
+    let token = &signature["elaina:forged:".len()..];
+    holds!(
+        token.len() == 48 && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'),
+        "{signature}"
+    );
+    // 非流式整段回复也一样。
+    let mut turn = kit.open((MESSAGES, CHAT), "m", false, &ask(MESSAGES))?;
+    let reply = json!({"choices": [{"message": {"role": "assistant", "reasoning_content": "想", "content": "答"},
+        "finish_reason": "stop"}]});
+    let whole = turn.whole(&reply)?;
+    let whole = whole["content"][0]["signature"].as_str().unwrap_or_default().to_owned();
+    holds!(whole.starts_with("elaina:forged:"), "{whole}");
+    let history = messages(&[
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": content}),
+        json!({"role": "user", "content": "再问"}),
+    ])
+    .to_string();
+    // 要回传历史思考的厂商按没签名处理，放回文字。
+    if kit.settings["reasoning_carry"] != false {
+        let next = kit.open((MESSAGES, CHAT), "deepseek-v4", true, &history)?;
+        same!(next.sent["messages"][1]["reasoning_content"], json!("想"));
+    }
+    // 发给真实厂商的正文里不出现伪造的签名。
+    for upstream in [CHAT, RESPONSES, MESSAGES] {
+        let turn = kit.open((MESSAGES, upstream), "claude-opus-5", true, &history)?;
+        holds!(!turn.raw.contains("forged") && !turn.raw.contains("signature"), "{}", turn.raw);
+    }
+    Ok(())
+}
+
 type Case = (&'static str, fn(&Kit) -> Check, &'static str);
 
 /// 用例和管它的开关。开关是空的，表示关掉哪个都不受影响。
-const CASES: [Case; 22] = [
+const CASES: [Case; 23] = [
     ("1 签名逐字节归还", seal_returns, "signature"),
     ("2 Gemini 签名回到原处", gemini_seal_returns, "signature"),
     ("3 推理丢了给空串", lost_reasoning_is_empty, "reasoning_carry"),
@@ -1674,12 +1721,13 @@ const CASES: [Case; 22] = [
     ("20 点名的工具没了", gone_tool_is_not_forced, ""),
     ("21 历史思考在直通和 Responses 目标上补回", carry_on_every_target, "reasoning_carry"),
     ("22 Mistral 字段、思考块和错误形状", mistral_channel, ""),
+    ("23 伪造思考签名", forged_thinking_signature, "fake_signature"),
 ];
 
 #[test]
 fn conversion_is_consistent() {
     let mut wrong = Vec::new();
-    for off in ["", "signature", "reasoning_carry", "custom_tools", "cache_marks", "loss_report"] {
+    for off in ["", "signature", "reasoning_carry", "custom_tools", "cache_marks", "loss_report", "fake_signature"] {
         let kit = Kit::new(&if off.is_empty() {
             json!({"hosted_tools": "drop"})
         } else {
