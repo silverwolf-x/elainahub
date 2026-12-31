@@ -8,8 +8,8 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 |---|---|---|
 | 发往 dev 或 main 的 PR 转正式（`land.mjs` 发起） | `build`、`plan`，改了界面再加 `ui` | 只改了文档就失败。按组件输入分流，上传一份 `build`，保留 7 天 |
 | 推功能分支或 dev、开 PR、往 PR 推送、转草稿 | 无 | 不建运行 |
-| 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，缓存名变了才存，不传产物 |
-| 手动，任何分支运行 `gh workflow run ci.yml --ref 分支名` | `build`、`plan`、`ui` | 编 Rust 和界面，上传一份 `build`。只有 dev 和 main 存缓存 |
+| 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，存缓存，不传产物 |
+| 手动，任何分支运行 `gh workflow run ci.yml --ref 分支名` | `build`、`plan`、`ui` | 编 Rust 和界面，上传一份 `build`，存缓存 |
 | 手动，带 `-f test_build=true` | `test_build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（留 7 天）。不用缓存，不发布 |
 | 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
 
@@ -56,7 +56,7 @@ node .github/scripts/land.mjs <PR 号>@<审过的提交>… [--dry-run]
 
 ## 配套产物
 
-`build` 包含主程序、测试程序、`tests.json`、测试用的 `sample.dll`、每个 crate 的编译耗时报告 `cargo-timing.html`、`ui/`、`tray/` 和 `manifest.json`。清单记录检出提交和 PR head、输入键、管理 API 方法和 DTO 的源码摘要、SDK ABI，以及每个组件实际用的工具链和依赖解析记录。Rust 附上编译时的 `Cargo.lock`，界面记录 NSH 版本和已安装组件。除清单自身外，每个文件都有 SHA-256。编译失败时不传产物，日志里印出最慢的 20 个编译单元。产物里的程序去掉了符号表，调用栈里没有函数名，panic 的文件和行号还在。组包和本机验收还检查 `ui/index.html` 及其 `nsh-app` 数据引用的本地资源，包括首屏生成的 HTML 和样式压缩副本。
+`build` 包含主程序、测试程序、`tests.json`、测试用的 `sample.dll`、每个 crate 的编译耗时报告 `cargo-timing.html`、`ui/`、`tray/` 和 `manifest.json`。清单记录检出提交和 PR head、输入键、管理 API 方法和 DTO 的源码摘要、SDK ABI，以及每个组件实际用的工具链和依赖解析记录。Rust 附上编译时的 `Cargo.lock`，界面记录 NSH 版本和已安装组件。除清单自身外，每个文件都有 SHA-256。日志里总会印出最慢的 20 个编译单元，编译失败、没有产物时也能看。产物里的程序去掉了符号表，调用栈里没有函数名，panic 的文件和行号还在。组包和本机验收还检查 `ui/index.html` 及其 `nsh-app` 数据引用的本地资源，包括首屏生成的 HTML 和样式压缩副本。
 
 输入未变时，从最近 7 天内同仓成功编出该组件的 CI 运行取回整份源产物。GitHub 下载动作按产物 ID 下载并校验归档摘要。组包器重算输入键，核对来源 ABI 和复用文件的摘要。找不到可复用的产物就在本次运行里现编这个组件，日志里写明；输入匹配但产物缺失或过期的运行记一行日志后跳过。查询失败、摘要无效、下载或校验失败仍然终止组包。每个复用组件保留原工具链、运行、尝试次数及源产物 ID。本次新编的组件记录本次运行和尝试次数，产物 ID 在上传后由 GitHub 分配。
 
@@ -118,9 +118,9 @@ Rust 有两份缓存：
 | `Swatinem/rust-cache` | 编好的依赖 | 环境变量、Rust 版本和 `Cargo.lock` 的摘要 | 依赖变了，没变的那些仍能用 |
 | `actions/cache` | 本仓库各个 crate 的增量数据 | `rustc -vV` 和 `Cargo.lock` 的摘要、运行号 | 依赖或 Rust 版本一变就整份用不上，本仓库的代码从头编 |
 
-增量数据让 rustc 只重编改过和受影响的部分。它按源码内容比较，检出后文件时间变新不影响。从头编时开增量会变慢，所以只在取到旧数据、或这次要存时才开。
+增量数据让 rustc 只重编改过和受影响的部分。它按源码内容比较，检出后文件时间变新不影响。从头编时开增量会变慢，但没取到旧数据的那次编完就存，所以总是开着。
 
-两份缓存都只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。依赖缓存同名就不重存，增量数据每次都存一份新的，PR 取最近的一份。`dev` 攒了不少改动后跑一次 `gh workflow run ci.yml --ref dev`，PR 编得更快。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，`build` 要一分多钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
+两份缓存都在传完产物后存，编译或组包失败就不存。依赖缓存同名就不重存。增量数据在 `dev` 和 main 上每次存一份新的，在 PR 和功能分支上只在没取到时存。PR 存的只有它自己能取，所以同一个 PR 第二次编就快了；`dev` 和 main 存的，发往它们的 PR 都能取。仓库的缓存上限是 10 GB，满了先删最久没用的。`dev` 攒了不少改动后跑一次 `gh workflow run ci.yml --ref dev`，PR 编得更快。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，`build` 要一分多钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
 
 比两次运行的快慢，不要直接比总秒数：分到的机器快慢能差 1.6 倍。先用两份 `cargo-timing.html` 里同名、没改过的依赖算出机器差别，再比改过的部分。实测：102db22f 没有缓存，从头编，`build` 52 秒，其中 Rust 24 秒、等 `ui` 15 秒（运行 52950288256）。同样从头编，0c21dd22 是 68 秒，其中 Rust 41 秒（运行 52948317832），那台机器慢 1.36 倍。
 

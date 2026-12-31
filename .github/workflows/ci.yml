@@ -48,7 +48,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_DEV_DEBUG: "0"
-      SAVE_CACHE: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) }}
       # 编译警告判为失败。不用 RUSTFLAGS，它会盖掉 .cargo/config.toml。
       CARGO_BUILD_WARNINGS: deny
       # PR 分支的提交，别的事件里为空。版本号带的是它，见 check.sh 的 version。
@@ -121,12 +120,12 @@ jobs:
           echo "key=gnullvm-incremental-$({ rustc -vV; cat Cargo.lock; } | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       # 这份只缓存依赖。本仓库的 crate 靠下面的增量数据。
       # shared-key 是缓存名和回退名的开头。依赖或目标平台整批换过才改，旧缓存就不会再被取回。
+      # 跑到最后才存，编译失败不存；取到同名的就跳过。PR 存的只有它自己能取。
       # release 不用：里面只有调试版的依赖。
       - if: steps.sources.outputs.rust_changed != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: gnullvm
-          save-if: ${{ env.SAVE_CACHE }}
       # 本仓库 crate 的增量数据，rustc 按源码内容判断哪些能复用，和文件时间无关。
       # rust-cache 存之前会删掉它，取到旧的依赖缓存时也会删，所以单独存取，并且放在 rust-cache 后面。
       - name: Restore incremental data
@@ -139,18 +138,12 @@ jobs:
           restore-keys: ${{ steps.lock.outputs.key }}-
       # 等工具链装完。
       - wait-all:
-      # 从头编时开增量会变慢，所以取到了旧数据、或这次要存，才开。rust-cache 会把 CARGO_INCREMENTAL 设成 0，要在这一步盖回来。
+      # 没取到旧的增量数据，编完就会存一份，所以总是开增量。rust-cache 会把 CARGO_INCREMENTAL 设成 0，要在这一步盖回来。
       - name: Build rust ${{ steps.inputs.outputs.rust_key }}
         if: steps.sources.outputs.rust_changed != 'false'
         env:
-          CARGO_INCREMENTAL: ${{ (steps.incremental.outputs.cache-matched-key != '' || env.SAVE_CACHE == 'true') && '1' || '0' }}
+          CARGO_INCREMENTAL: "1"
         run: bash .github/scripts/check.sh job_build
-      - name: Save incremental data
-        if: steps.sources.outputs.rust_changed != 'false' && env.SAVE_CACHE == 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: target/x86_64-pc-windows-gnullvm/debug/incremental
-          key: ${{ steps.lock.outputs.key }}-${{ github.run_id }}
       # 界面有改动时才等 ui 任务。它失败，这里也失败。
       - name: Wait for ui
         if: steps.sources.outputs.ui_changed == 'true'
@@ -176,6 +169,15 @@ jobs:
           include-hidden-files: true
           overwrite: true
           if-no-files-found: error
+      # 产物传完再存，编译或组包失败就不存。dev 和 main 每次都存，别处只在没取到时存，同一个 PR 第二次编就能用上。
+      - name: Save incremental data
+        if: >-
+          steps.sources.outputs.rust_changed != 'false' &&
+          (steps.incremental.outputs.cache-matched-key == '' || contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref))
+        uses: actions/cache/save@v6
+        with:
+          path: target/x86_64-pc-windows-gnullvm/debug/incremental
+          key: ${{ steps.lock.outputs.key }}-${{ github.run_id }}
 
   # 和 build 同时开始，只判断界面要不要编，好让只改 Rust 的 PR 不等 Windows。
   plan:
@@ -206,7 +208,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      # 和检出同时做，各要 8 秒，它不用仓库里的文件。
+      # 和检出同时做，它不用仓库里的文件。
       # 官方的安装动作：取最新正式版，校验 sha256。
       # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
       # 不存 NSH 缓存：每个 PR 一份约 200 MB，会把 Rust 缓存挤掉。
