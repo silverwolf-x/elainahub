@@ -4,7 +4,7 @@ name: ci
 on:
   # 开 PR 和推送都不建运行。转正式就是“现在要编”，由 land.mjs 发起，编一次。
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, "release/**"]
     types: [ready_for_review]
   push:
     branches: [main]
@@ -223,7 +223,7 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
-  # 打标签时从头编发布版，建成草稿。本机测过便携版再公开。
+  # 打标签时从头编发布版。正式版建成草稿，本机测过便携版再公开；beta 传完附件直接公开为预发布版。见 docs/agents/release.md。
   # 不能并进 build：任务的权限不能按事件变，并了 PR 也会拿到 contents: write。
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -247,15 +247,14 @@ jobs:
         background: true
       - *toolchain
       - *lock
-      - name: The tag matches Cargo.toml
+      - name: Check the tag
         id: version
         run: |
           set -euo pipefail
           mkdir -p dist
           cargo metadata --no-deps --format-version 1 > dist/metadata.json
           version=$(jq -er '.packages[] | select(.name == "elainahub") | .version' dist/metadata.json | tr -d '\r')
-          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::标签是 $GITHUB_REF_NAME，Cargo.toml 里是 $version"; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          bash .github/scripts/check.sh job_tag "$version" >> "$GITHUB_OUTPUT"
           # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
           jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
             tr -d '\r' > dist/external.txt
@@ -269,7 +268,8 @@ jobs:
         with:
           version: latest
           config: .github/cliff.toml
-          args: --current
+          # 正式版的说明跳过 beta，从上一个正式版列起；beta 从上一个标签（含 beta）列起。
+          args: --current --use-branch-tags ${{ steps.version.outputs.prerelease == 'false' && '--tag-pattern ^v[0-9]+\.[0-9]+\.[0-9]+$' || '' }}
         env:
           OUTPUT: dist/notes.md
         background: true
@@ -306,11 +306,22 @@ jobs:
           cat dist/portable.log dist/installer.log
           if [ -n "$failed" ]; then echo "::error::打包失败：$failed"; exit 1; fi
           if grep -E '^\s*Warning' dist/installer.log; then echo "::error::Inno Setup 有警告"; exit 1; fi
+      - name: Mark the prerelease
+        if: steps.version.outputs.prerelease == 'true'
+        run: sed -i '1i > 这是预发布版，只通过了编译，没在本机测过。\n' dist/notes.md
+      # 一律先建草稿：softprops 建非草稿的预发布版时是先公开再传附件。
       - uses: softprops/action-gh-release@v3
         with:
           draft: true
+          prerelease: ${{ steps.version.outputs.prerelease }}
           body_path: dist/notes.md
           files: |
             dist/elainahub-portable-x64.zip
             dist/elainahub-setup-x64.exe
           fail_on_unmatched_files: true
+      # 到这里附件已经传完。
+      - name: Publish the prerelease
+        if: steps.version.outputs.prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

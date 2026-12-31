@@ -1,11 +1,11 @@
 # 编译命令，由 ci.yml 调用：check.sh job_名字。工具链和依赖缓存由公用动作管。
 set -euo pipefail
 
-# 版本号只在这里算，规则见 docs/ci.md。参数是要编的提交。
+# 版本号只在这里算，规则见 docs/agents/release.md。参数是要编的提交。
 # 基础版本取工作区的 Cargo.toml：和最近的标签相同就补丁号加一。
 version() {
   local desc rest hash count tag cargo
-  desc=$(git describe --tags --long --abbrev=7 --match 'v*' "$1") ||
+  desc=$(git describe --tags --long --abbrev=7 --match 'v*' --exclude '*-*' "$1") ||
     { echo "::error::从 $1 往前找不到 v* 标签，算不出版本号。检出要带完整历史和标签" >&2; return 1; }
   hash=${desc##*-g} rest=${desc%-g*}
   count=${rest##*-} tag=${rest%-*}
@@ -22,9 +22,21 @@ version() {
 
 # build.rs 读 ELAINA_VERSION。PR 检出的是临时合并提交，HEAD_SHA 是分支自己的提交。
 export_version() {
-  ELAINA_VERSION=$(version "${HEAD_SHA:-HEAD}")
+  # 标签构建直接用标签名，beta 的后缀才带得进程序。
+  if [ "${GITHUB_REF_TYPE:-}" = tag ]; then ELAINA_VERSION=${GITHUB_REF_NAME#v}; else ELAINA_VERSION=$(version "${HEAD_SHA:-HEAD}"); fi
   export ELAINA_VERSION
   echo "版本 $ELAINA_VERSION"
+}
+
+# 发版标签的检查。参数是 Cargo.toml 的版本；通过就打印给 GITHUB_OUTPUT 的两行。
+job_tag() {
+  local tag=${GITHUB_REF_NAME#v} branch=main pre=false
+  if [[ $tag =~ ^(.*)-beta\.[1-9][0-9]*$ ]]; then tag=${BASH_REMATCH[1]} branch=dev pre=true; fi
+  [[ $GITHUB_REF_NAME == v* && $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $tag == "$1" ]] ||
+    { echo "::error::标签是 $GITHUB_REF_NAME，Cargo.toml 里是 $1。只认 v$1 和 v$1-beta.N" >&2; return 1; }
+  git merge-base --is-ancestor HEAD "origin/$branch" ||
+    { echo "::error::$GITHUB_REF_NAME 的提交不在 origin/$branch 里" >&2; return 1; }
+  printf 'version=%s\nprerelease=%s\n' "${GITHUB_REF_NAME#v}" "$pre"
 }
 
 # tests/ 编成一个测试程序（见 tests/main.rs），主库只编一遍。
