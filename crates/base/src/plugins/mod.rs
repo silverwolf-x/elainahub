@@ -846,13 +846,17 @@ impl Plugins {
     }
 
     pub fn wire_key(&self, req: &RequestState, account: u32, secrets: &Secrets) -> [u8; 32] {
-        let session = crate::forward::scan::session_header(&req.headers).map(|id| secrets.fingerprint(id))
-            .or_else(|| req.facts.session_known.then_some(req.facts.session));
+        let session = crate::forward::scan::cache_session(req).map(|id| secrets.fingerprint(id.as_ref()));
         let seed = serde_json::to_vec(&("wire", account, req.client.as_ref(), session)).expect("scope tuple");
         secrets.derive(&seed)
     }
 
     pub fn wire(&self, headers: &mut HeaderMap, raw: &[u8], scope_key: [u8; 32]) -> Result<Option<Bytes>, Said> {
+        self.wire_attempt(headers, raw, scope_key, &mut None)
+    }
+
+    pub fn wire_attempt(&self, headers: &mut HeaderMap, raw: &[u8], scope_key: [u8; 32],
+        restore: &mut Option<crate::forward::adapt::Restore>) -> Result<Option<Bytes>, Said> {
         let mut edited: Option<Bytes> = None;
         for plugin in &self.wire {
             if plugin.stopped() {
@@ -872,6 +876,7 @@ impl Plugins {
                             || matches!(name.as_str(), "chatgpt-account-id" | "host" | "content-length" | "connection" | "upgrade") =>
                         return Err(failure(plugin, &coded(Said::new("error.plugin.header_forbidden").with("name", name.as_str())))),
                     Op::DenyBody(name) => return Err(failure(plugin, &name)),
+                    Op::RestorePath(alias, original) => { restore.get_or_insert_with(Default::default).path(alias, original); }
                     Op::Bytes(bytes, _) => edited = Some(bytes),
                     Op::RemoveHeader(name) => { headers.remove(name); }
                     Op::SetHeader(name, value) => { headers.insert(name, value); }

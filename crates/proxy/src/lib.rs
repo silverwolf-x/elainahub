@@ -2442,7 +2442,7 @@ impl Flow {
             if plugins.wire_enabled() {
                 let account = self.log.this().account_id;
                 let key = plugins.wire_key(&self.log.record().req, account, &self.engine.app.secrets);
-                plugins.wire(headers, &[], key).map_err(|why| Unsendable::Reject(StatusCode::FORBIDDEN, why))?;
+                plugins.wire_attempt(headers, &[], key, &mut self.restore_tools).map_err(|why| Unsendable::Reject(StatusCode::FORBIDDEN, why))?;
             }
             let name = renamed.as_ref().map(|(_, range)| (range, Bytes::copy_from_slice(model.as_bytes())));
             return Ok((self.log.record().req.path.clone(), self.upload.body(name), Pipe::Direct));
@@ -2736,7 +2736,7 @@ impl Flow {
             let body = if plugins.wire_enabled() {
                 let account = self.log.this().account_id;
                 let scope = plugins.wire_key(&self.log.record().req, account, &self.engine.app.secrets);
-                plugins.wire(headers, &body, scope).map_err(|why| Unsendable::Reject(StatusCode::FORBIDDEN, why))?.unwrap_or(body)
+                plugins.wire_attempt(headers, &body, scope, &mut self.restore_tools).map_err(|why| Unsendable::Reject(StatusCode::FORBIDDEN, why))?.unwrap_or(body)
             } else { body };
             return Ok(if billing { adapt::claude_billing(&body).unwrap_or(body) } else { body }.into());
         }

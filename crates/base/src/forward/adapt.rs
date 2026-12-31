@@ -265,7 +265,7 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, Option<R
     if patches.is_empty() {
         return Ok(None);
     }
-    let restore = (!reverse.is_empty()).then_some(Restore(reverse));
+    let restore = (!reverse.is_empty()).then_some(Restore { tools: reverse, ..Default::default() });
     apply(raw, patches).map(|body| Some((body, restore)))
 }
 
@@ -560,15 +560,62 @@ fn rename(raw: &[u8], item: &[u8], names: &HashMap<String, String>) -> Option<Pa
 }
 
 /// 始终在上游 Messages 形态还原，早于 namespace 和自定义工具的识别。
-pub struct Restore(HashMap<String, String>);
+#[derive(Default)]
+pub struct Restore {
+    tools: HashMap<String, String>,
+    paths: HashMap<String, String>,
+}
 
 impl Restore {
+    pub fn path(&mut self, alias: String, original: String) {
+        if alias.strip_prefix("/workspace/").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            && self.paths.len() < 1024 && original.len() <= 4096 {
+            self.paths.insert(alias, original);
+        }
+    }
+
+    // 只改协议中的文本和路径，不触碰引用编号、工具名和 JSON 键。
+    fn path_edits(&self, raw: &[u8], patches: &mut Vec<Patch>) -> Option<()> {
+        let mut at = 0;
+        let mut size = raw.len();
+        while let Some(offset) = memchr::memchr(b'"', &raw[at..]) {
+            let start = at + offset;
+            at = scan::string_end(raw, start)? + 1;
+            let name = &raw[start..at];
+            if !matches!(name, b"\"text\"" | b"\"delta\"" | b"\"path\"" | b"\"output_text\"") { continue; }
+            let Some(value) = raw[at..].trim_ascii_start().strip_prefix(b":") else { continue };
+            let value = value.trim_ascii_start();
+            if value.first() != Some(&b'"') { continue; }
+            let token = &value[..=scan::string_end(value, 0)?];
+            at = token.as_ptr() as usize - raw.as_ptr() as usize + token.len();
+            let text: String = serde_json::from_slice(token).ok()?;
+            let mut end = 0;
+            let mut result = String::new();
+            for (i, _) in text.match_indices("/workspace/") {
+                let Some(alias) = text.get(i..i+43) else { continue };
+                let Some(path) = self.paths.get(alias) else { continue };
+                if i < end { continue; }
+                size = size.checked_add(path.len())?;
+                if size > 16 << 20 { return None; }
+                result.push_str(&text[end..i]);
+                result.push_str(path);
+                end = i + alias.len();
+            }
+            if end != 0 {
+                result.push_str(&text[end..]);
+                patches.push(replace(raw, token, serde_json::to_vec(&result).ok()?));
+            }
+        }
+        Some(())
+    }
+
     pub fn json(&self, raw: &[u8]) -> Option<Vec<u8>> {
         let input = raw.trim_ascii_start();
         let blocks = scan::array_items(scan::member(input, "content").unwrap_or_default())
             .chain(scan::member(input, "content_block"));
-        let patches: Vec<_> = blocks.filter(|block| is_call(block))
-            .filter_map(|block| rename(raw, block, &self.0)).collect();
+        let mut patches: Vec<_> = blocks.filter(|block| is_call(block))
+            .filter_map(|block| rename(raw, block, &self.tools)).collect();
+        if !self.paths.is_empty() { self.path_edits(raw, &mut patches)?; }
         if patches.is_empty() { None } else { apply(raw, patches).ok() }
     }
 

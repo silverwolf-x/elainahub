@@ -19,7 +19,7 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
 }
 
 /// `open` 指向开引号，返回闭引号下标。
-fn string_end(b: &[u8], open: usize) -> Option<usize> {
+pub(super) fn string_end(b: &[u8], open: usize) -> Option<usize> {
     let mut i = open + 1;
     loop {
         i += memchr2(b'"', b'\\', b.get(i..)?)?;

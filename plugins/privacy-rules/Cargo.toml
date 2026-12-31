@@ -16,5 +16,6 @@ dll = []
 elaina-plugin.workspace = true
 graviola.workspace = true
 regex-lite = "0.1"
+roxmltree = { version = "0.20", default-features = false, features = ["positions"] }
 serde.workspace = true
 serde_json.workspace = true

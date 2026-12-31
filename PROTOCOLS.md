@@ -260,6 +260,9 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 原厂登录渠道 | 按它的要求改写请求。Codex 的 `previous_response_id` 只能走原 WebSocket 连接。连接不可用时回 400 `previous_response_not_found` | 部分实测 | #145 验证原 HTTP 拒绝。新绑定路径为源码核对。forward/proxy.rs |
+| 出站隐私规则 | Desktop Git 载体按字段编辑；会话与缓存键按账号、客户端和公开会话种子分用途派生，仅改已有字段。项目路径映射限本次发送，最多 1024 项，原值每项最多 4096 字节 | 源码核对，账号隔离和请求隔离断言未运行 | #259，[载体与配置](docs/plans/259-privacy-carriers.md) |
+| 响应路径恢复 | 成功 HTTP 响应在协议转换前还原 text、delta、path 和 output_text 中的完整项目别名。SSE 按事件处理，拆在不同 delta 的别名保持匿名。Realtime WebSocket 仅执行出站规则，没有路径恢复 | 源码核对，完整别名与跨事件切分断言未运行 | #259，forward/adapt.rs、forward/relay.rs、proxy/src/session.rs |
+| 外部插件 ABI | SDK ABI 10 新增 RESTORE_PATH。宿主检查清单版本、入口 ABI 和函数表大小；旧版外部 DLL 须用新 SDK 重编 | 源码核对，DLL 重编与加载未实测 | #259，sdk/src/lib.rs、sdk/src/shell.rs、plugins/dll.rs |
 | Guardian 审核 | 默认开启的 `codex-guardian` 识别 Responses HTTP 或每条入站 WebSocket 帧；冲突、畸形或跨来源拼接的身份作普通请求。发往 Codex 时 reviewer、classifier 分别写审核头，housekeeper 不写头，三者都删除路由提示。普通请求按出站模型和 service_tier 重建提示。仅同步 reviewer 移除 service_tier；默认改用 codex-auto-review，设置 replace_review_model 可关。上游 WS 按角色头和路由提示区分连接。未做父响应路由缓存 | 假上游断言见 tests/client_adaptation.rs；真实账号未测 | #259 P5，[设计与 CPR 对照](docs/plans/259-guardian.md) |
 | Codex Responses 正文 | `codex-fidelity` 开启时，仅 Codex 渠道的 Responses 生成请求将输入项的 `system` 改成 `developer`，把两种 `web_search_preview` 别名写成 `web_search`，清除顶层、输入项及其直属 `content`、`output` 块的 `prompt_cache_breakpoint`。跨协议转换已有的搜索工具编码继续使用规范名称 | 源码核对，新增断言见 `tests/client_adaptation.rs` | #259，`crates/base/src/forward/adapt.rs`、`translate/src/search.rs`，[CPR v3.71.0 正文兼容](https://github.com/zyycn/codex-proxy-rs/blob/v3.71.0/backend/crates/providers/openai/src/compat/request.rs) |
 | 启动时自带的无编号内容 | 名单内的按用户文字传 | 只读过代码 | #144，responses.rs |

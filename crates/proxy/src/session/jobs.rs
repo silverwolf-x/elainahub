@@ -326,7 +326,8 @@ pub async fn forward(
     let sent = log.this().model_sent.clone();
     let renamed = (creating && (model != Some(sent.as_str())
         || video && !form && create.model.is_none())).then_some((field, sent.as_str()));
-    let body = match payload.send(renamed, &mut log, |raw| snapshot.plugins.wire(request.headers_mut(), raw, wire_key)) {
+    let mut restore = None;
+    let body = match payload.send(renamed, &mut log, |raw| snapshot.plugins.wire_attempt(request.headers_mut(), raw, wire_key, &mut restore)) {
         Ok(send) => send,
         Err(error) => return reject(log, StatusCode::BAD_REQUEST, error),
     };
@@ -416,6 +417,7 @@ pub async fn forward(
                 return bind_failed(log, &id, error, &client, cancel_uri, &mut stop).await;
             }
             head.headers.remove(CONTENT_LENGTH);
+            let bytes = restore.as_ref().and_then(|r| r.json(&bytes)).map(Bytes::from).unwrap_or(bytes);
             return complete(log, head, bytes);
         }
         if querying && !empty {
@@ -437,6 +439,7 @@ pub async fn forward(
                 backfill(query);
             }
             head.headers.remove(CONTENT_LENGTH);
+            let bytes = restore.as_ref().and_then(|r| r.json(&bytes)).map(Bytes::from).unwrap_or(bytes);
             return complete(log, head, bytes);
         }
         if empty {
@@ -448,7 +451,9 @@ pub async fn forward(
         log.record().req.stream = true;
         log.this().transport = Transport::Sse;
     }
+    if restore.is_some() { head.headers.remove(CONTENT_LENGTH); }
     let mut answer = Answer::new(head, body, Pipe::Direct);
+    answer.restore = restore;
     answer.sse = sse;
     answer.interactions = sse.then(|| Box::new(Events::new(query)));
     answer.interaction_body = (creating && !video && !sse).then(Default::default);
