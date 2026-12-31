@@ -142,10 +142,11 @@ pub struct RequestView {
     pub stream: bool,
     pub aborted: bool,
     pub gw_us: u32,
-    /// 首字用了多久。没等到内容、或不是流式的为空。
+    /// 从收到请求到首个有效内容交给客户端，含选路、重试和转换。没交出内容、或不是流式的为空。
     pub ttft_ms: Option<u32>,
     #[serde(flatten)]
     pub generation: Generation,
+    /// 从收到请求到交出最后一段响应，或失败、取消。
     pub duration_ms: u32,
     pub usage: Usage,
     /// 一句 `Said`，没有错误时是空串。
@@ -890,7 +891,13 @@ pub struct RequestRecord {
     /// 返回给客户端的状态码。0 表示客户端在收到响应前断开。
     pub status: u16,
     pub gw_us: u32,
+    /// 从收到请求到上游说完，或整段响应准备好。额度归档和插件用它。
     pub duration_ms: u32,
+    /// 从收到请求到交出最后一段响应，或失败、取消。
+    pub total_ms: u32,
+    /// 首个有效内容和首段正文交给客户端的时间。上游那边的时间在每次尝试的 `timing` 里。
+    pub ttft_ms: Option<u32>,
+    pub first_text_ms: Option<u32>,
     /// 发给客户端的头。
     pub res_headers: HeaderMap,
     pub early_headers: bool,
@@ -923,6 +930,9 @@ impl RequestRecord {
             status: 0,
             gw_us: 0,
             duration_ms: 0,
+            total_ms: 0,
+            ttft_ms: None,
+            first_text_ms: None,
             res_headers: HeaderMap::new(),
             early_headers: false,
             tries: Vec::new(),
@@ -1077,10 +1087,11 @@ pub struct RequestTotals {
     pub compactions: u64,
     /// 压缩花的钱。边答边压的算整个请求的。什么时候为空同 `cost_usd`。
     pub compaction_cost_usd: Option<f64>,
-    /// 给和、次数，不给平均：界面还要把正在来的请求合进去。
+    /// 给和、次数，不给平均：界面还要把正在来的请求合进去。首字和总耗时只算成功的。
     pub ttft_sum_ms: u64,
     pub ttft_n: u64,
     pub duration_sum_ms: u64,
+    pub duration_n: u64,
     pub gen_ms: u64,
     pub gen_tokens: u64,
     /// 最早和最晚一条的开始时间。
@@ -1095,6 +1106,8 @@ pub struct RequestTotals {
 pub struct RequestDetail {
     #[serde(flatten)]
     pub view: RequestView,
+    /// 从收到请求到首段正文交给客户端。没有正文和旧记录为空。
+    pub first_text_ms: Option<u32>,
     /// 客户端发来的头。
     pub req_headers: Vec<(String, String)>,
     /// 网关发给客户端的头。
@@ -1186,7 +1199,8 @@ pub struct UsageRow {
     /// 没成功的次数。
     pub errors: u64,
     pub usage: Usage,
-    /// 首字毫秒数的和、有首字的次数。只算流式的。给和、次数，几行才能合成一个平均。
+    /// 首字毫秒数的和、有首字的次数，只算成功的。按渠道和账号分时是上游首字，从发送算；其余是请求首字。
+    /// 给和、次数，几行才能合成一个平均。
     pub ttft_sum_ms: u64,
     pub ttft_n: u64,
     /// 首字之后的毫秒数，和这段时间里输出的 token。

@@ -191,7 +191,8 @@ export type CostState = "ok" | "partial" | "unpriced" | "unknown" | "off" | "pen
 export type CostCounts = Partial<Record<CostState, number>>;
 export interface Totals {
   count: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
-  ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; first_ms: number | null; last_ms: number | null;
+  /** 首字和总耗时各自只加成功且有数据的，次数分开给。 */
+  ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; duration_n: number; first_ms: number | null; last_ms: number | null;
   gen_ms: number; gen_tokens: number;
   account_changes: number; compactions: number; compaction_cost_usd: number | null;
 }
@@ -229,7 +230,8 @@ export interface Bill {
   pending?: boolean;
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
-export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean }
+/** first_text_ms 是首段正文交给客户端的时间，没有正文和旧记录是 null。 */
+export interface Detail extends Row { first_text_ms: number | null; req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean }
 
 /** 能排序的列。 */
 export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
@@ -564,6 +566,7 @@ export interface UsageRow {
   /** 分钟或小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
   requests: number; errors: number; usage: Usage;
+  /** 按渠道和账号分时是上游首字，其余是请求首字。 */
   ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number; cost_usd: number | null;
   cost_counts: CostCounts; cost_listed: CostCounts;
 }

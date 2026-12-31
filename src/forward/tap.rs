@@ -242,11 +242,13 @@ enum Keep {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Output {
-    text: bool,
+pub(super) struct Output {
+    pub(super) text: bool,
     reasoning: bool,
     tool: bool,
     media: bool,
+    /// 有名称和调用标识的工具调用，参数可以是空的。只用来算请求首字，不影响判定、计费和速率。
+    pub(super) call: bool,
 }
 
 impl Output {
@@ -254,15 +256,16 @@ impl Output {
         self.text || self.tool || self.media
     }
 
-    fn any(self) -> bool {
+    pub(super) fn any(self) -> bool {
         self.reasoning || self.answer()
     }
 
-    fn merge(&mut self, other: Self) {
+    pub(super) fn merge(&mut self, other: Self) {
         self.text |= other.text;
         self.reasoning |= other.reasoning;
         self.tool |= other.tool;
         self.media |= other.media;
+        self.call |= other.call;
     }
 }
 
@@ -271,6 +274,7 @@ pub(crate) struct Progress {
     pub(crate) blocks: u8,
     pub(crate) answers: u8,
     pub(crate) text: bool,
+    pub(crate) call: bool,
     pub(crate) uncertain: bool,
     pub(crate) hidden: bool,
 }
@@ -286,7 +290,7 @@ struct Look {
 }
 
 const QUIET: Look = Look {
-    output: Output { text: false, reasoning: false, tool: false, media: false },
+    output: Output { text: false, reasoning: false, tool: false, media: false, call: false },
     finished: false,
     ended: false,
     failed: false,
@@ -307,6 +311,11 @@ fn has(data: &[u8], text: &str) -> bool {
 fn text_of<'a>(object: &'a [u8], key: &str) -> &'a [u8] {
     let quoted = member(object, key).unwrap_or_default();
     quoted.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")).unwrap_or_default()
+}
+
+/// 这几个键都有非空的字符串。
+fn named(item: &[u8], keys: [&str; 2]) -> bool {
+    keys.iter().all(|key| !text_of(item, key).is_empty())
 }
 
 pub(super) fn type_of<'a>(name: &'a [u8], data: &'a [u8]) -> &'a [u8] {
@@ -355,7 +364,8 @@ fn messages(kind: &[u8], data: &[u8]) -> Look {
                     Output { reasoning: any_filled(block, &[b"\"thinking\"", b"\"data\""]), ..Output::default() }
                 }
                 b"tool_use" | b"server_tool_use" | b"input_json_delta" => {
-                    Output { tool: any_filled(block, &[b"\"input\"", b"\"partial_json\""]), ..Output::default() }
+                    let tool = any_filled(block, &[b"\"input\"", b"\"partial_json\""]);
+                    Output { tool, call: named(block, ["id", "name"]), ..Output::default() }
                 }
                 _ => Output::default(),
             };
@@ -385,7 +395,8 @@ fn response_item(item: &[u8]) -> Output {
             Output { reasoning: any_filled(item, &[b"\"text\"", b"\"encrypted_content\""]), ..Output::default() }
         }
         b"function_call" | b"custom_tool_call" => {
-            Output { tool: any_filled(item, &[b"\"arguments\"", b"\"input\""]), ..Output::default() }
+            let tool = any_filled(item, &[b"\"arguments\"", b"\"input\""]);
+            Output { tool, call: named(item, ["call_id", "name"]), ..Output::default() }
         }
         b"image_generation_call" | b"compaction" | b"compaction_summary" | b"context_compaction" => {
             Output { media: any_filled(item, &[b"\"result\"", b"\"encrypted_content\""]), ..Output::default() }
@@ -491,6 +502,10 @@ fn chat(data: &[u8], first: bool, completion: bool) -> Look {
             reasoning: any_filled(delta, &[b"\"reasoning_content\"", b"\"reasoning\"", b"\"reasoning_details\""]),
             tool: any_filled(delta, &[b"\"arguments\""]),
             media: any_filled(delta, &[b"\"audio\"", b"\"images\""]),
+            call: array_items(member(delta, "tool_calls").unwrap_or_default()).any(|call| {
+                let tool = member(call, "function").or_else(|| member(call, "custom")).unwrap_or_default();
+                !text_of(call, "id").is_empty() && !text_of(tool, "name").is_empty()
+            }),
         });
     }
     let keep = if first || finished { Keep::Yes } else { Keep::Usage };
@@ -514,6 +529,21 @@ fn media(api: Api, kind: &[u8], data: &[u8]) -> Look {
     Look { output, finished: ended, ended, keep: Keep::Usage, ..QUIET }
 }
 
+/// 网关写给 AI SDK 客户端的事件。
+fn ai_sdk(kind: &[u8], data: &[u8]) -> Look {
+    let delta = || any_filled(data, &[b"\"delta\"", b"\"inputTextDelta\""]);
+    let output = match kind {
+        b"text-delta" => Output { text: delta(), ..Output::default() },
+        b"reasoning-delta" => Output { reasoning: delta(), ..Output::default() },
+        b"tool-input-delta" => Output { tool: delta(), ..Output::default() },
+        b"tool-input-start" => Output { call: named(data, ["toolCallId", "toolName"]), ..Output::default() },
+        b"tool-input-available" => Output { tool: true, ..Output::default() },
+        b"file" => Output { media: true, ..Output::default() },
+        _ => return QUIET,
+    };
+    Look { output, ..QUIET }
+}
+
 fn gemini(data: &[u8], first: bool) -> Look {
     if is_error(data) {
         return Look { failed: true, ..QUIET };
@@ -530,12 +560,30 @@ fn gemini(data: &[u8], first: bool) -> Look {
                 reasoning: text && thought,
                 tool: any_filled(part, &[b"\"functionCall\"", b"\"executableCode\"", b"\"codeExecutionResult\""]),
                 media: any_filled(part, &[b"\"inlineData\""]),
+                call: false,
             });
         }
     }
     let finished = any_filled(data, &[b"\"finishReason\"", b"\"blockReason\""]);
     let keep = if first || finished { Keep::Yes } else { Keep::Usage };
     Look { output, finished, blocked: finished && moderated(Protocol::Gemini, data), keep, ..QUIET }
+}
+
+/// Interactions 的 `step.start` 和 `step.delta`。空增量、签名和引用标注都不算内容，认不出的也不算。
+pub(super) fn interaction(data: &[u8]) -> Output {
+    let Some(delta) = member(data, "delta") else {
+        // 步骤开头可能是客户端自己的输入，只认工具调用。
+        return Output { call: member(data, "step").is_some_and(|step| named(step, ["id", "name"])), ..Output::default() };
+    };
+    let text = any_filled(delta, &[b"\"text\""]);
+    let answer = text_of(delta, "type") == b"text";
+    Output {
+        text: text && answer,
+        reasoning: text && !answer,
+        tool: any_filled(delta, &[b"\"arguments\"", b"\"result\""]),
+        media: any_filled(delta, &[b"\"data\"", b"\"uri\""]),
+        call: named(delta, ["id", "name"]),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -554,6 +602,8 @@ struct Watch {
     created: bool,
     protocol: Protocol,
     api: Option<Api>,
+    /// 看的是网关写给客户端的流。
+    outgoing: bool,
     events: usize,
     bytes: usize,
     content: bool,
@@ -613,6 +663,7 @@ impl Watch {
                 };
                 responses(kind, event.data, hold)
             }
+            Protocol::Chat if self.outgoing && self.api == Some(Api::AiSdk) => ai_sdk(kind, event.data),
             Protocol::Chat if event.name == b"error" => Look { failed: true, ..QUIET },
             Protocol::Chat if matches!(kind, b"ping" | b"keepalive") => QUIET,
             Protocol::Chat => match self.api {
@@ -634,6 +685,7 @@ impl Watch {
             Protocol::Responses => look.output.reasoning && has(event.data, "\"encrypted_content\""),
             _ => false,
         };
+        self.progress.call |= !self.ended && look.output.call;
         if !self.ended && look.output.any() {
             self.content = true;
             self.progress.blocks = (self.progress.blocks + 1).min(2);
@@ -806,6 +858,7 @@ impl Tap {
                 created: false,
                 protocol,
                 api,
+                outgoing: false,
                 events: 0,
                 bytes: 0,
                 content: false,
@@ -824,6 +877,13 @@ impl Tap {
                 invalid_terminal: false,
             },
         }
+    }
+
+    /// 看转换后写给客户端的流，只为找首个有效内容和首段正文。
+    pub(super) fn outgoing(protocol: Protocol, api: Option<Api>) -> Tap {
+        let mut tap = Tap::for_api(protocol, api);
+        tap.watch.outgoing = true;
+        tap
     }
 
     pub(crate) fn gemini_array() -> Tap {

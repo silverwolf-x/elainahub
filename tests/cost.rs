@@ -833,6 +833,8 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         "step_usage":{"total_input_tokens":9999,"total_output_tokens":99}}));
     let delta = sse("step.delta", json!({"delta":{"type":"text","text":"hi"},
         "metadata":{"total_usage":{"total_input_tokens":1000,"total_output_tokens":9,"total_thought_tokens":1}}}));
+    let blank = delta.replace("\"hi\"", "\"\"");
+    let call = sse("step.start", json!({"index":0,"step":{"type":"function_call","id":"call-1","name":"now","arguments":{}}}));
     let completed = sse("interaction.completed", json!({"event_type":"interaction.completed", "interaction":{
         "id":"i-complete", "status":"requires_action", "steps":[{"type":"model_output","text":"x".repeat(300_000)}], "usage":usage}}));
     let canceled = sse("interaction.cancelled", json!({"event_type":"interaction.cancelled", "interaction_id":"i-canceled", "usage":usage}));
@@ -846,6 +848,9 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         (true, true, format!("{}{status}{stop}{delta}{completed}", created("i-complete")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
         (true, true, format!("{}{status}{stop}", created("i-stop")), UsageState::Partial, CostState::Partial, (1200, 0, 4, 0), Some(3_660_000)),
         (true, true, format!("{}{status}{stop}{delta}", created("i-delta")), UsageState::Partial, CostState::Partial, (1000, 0, 10, 1), Some(3_150_000)),
+        // 空增量照样记用量和费用，只是没有首字。
+        (true, true, format!("{}{status}{stop}{blank}", created("i-blank")), UsageState::Partial, CostState::Partial, (1000, 0, 10, 1), Some(3_150_000)),
+        (true, true, format!("{}{call}{completed}", created("i-call")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
         (true, true, format!("{}{canceled}", created("i-canceled")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
         (false, true, background, UsageState::Missing, CostState::Unknown, (0, 0, 0, 0), None),
     ];
@@ -938,6 +943,9 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         assert_eq!(detail["usage"], json!({"input":input,"cache_read":cache_read,"cache_write":0,
             "cache_write_1h":0,"output":output,"reasoning":reasoning}));
         assert_eq!(detail["tries"][0]["usage_state"], json!(state));
+        // 文字和无参数的工具调用有首字，空增量、累计用量和结束事件没有。
+        let (text, call) = (reply.contains(&delta), reply.contains(&call));
+        assert_eq!((detail["ttft_ms"].is_number(), detail["first_text_ms"].is_number()), (text || call, text), "{detail}");
         assert_eq!((detail["cost_state"].clone(), detail["cost_usd"].as_f64().map(nano)), (json!(price), amount));
     }
     if !fixture_finished {

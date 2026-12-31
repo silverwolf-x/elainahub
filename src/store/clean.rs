@@ -152,6 +152,7 @@ fn delete_details(db: &Db, before: i64) -> Result<Option<(i64, i64)>, DbError> {
         tx.run("DELETE FROM attempt_timing WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM attempt_result WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM attempt WHERE request_id <= ?1", &[Value::Int(last)])?;
+        tx.run("DELETE FROM request_timing WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM request_info WHERE id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM request WHERE id <= ?1", &[Value::Int(last)])?;
         Ok(Some((last, tx.changes().into())))
