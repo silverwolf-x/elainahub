@@ -6,38 +6,18 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, accounts, state};
+use crate::channels::cloud::{self, Cloud};
 use crate::channels::discover::{self, Broken, Step, discover, normalize};
 use crate::config::{Channel, Found, private_url};
 use crate::forward::upstream::mask_proxy;
 use crate::said::Said;
 use crate::store::ledger::Payer;
-use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, ImportReport, Origin, Secret};
-use crate::{App, accounts::oauth, accounts::official_anthropic, accounts::spend, proxy_for};
-
-/// 页面上看到的型号和接口。登录账号的官方接口是写死的，检测不到，在这里补上；
-/// 没有密钥的渠道只有它，手写的别的接口用不了，不列。
-pub(super) fn shown(channel: &Channel) -> Discovery {
-    let mut discovery = channel.discovery.clone();
-    discovery.models = discover::listed_models(channel).to_vec();
-    let Some(protocol) = discover::login_protocol(channel) else { return discovery };
-    let Some(prefix) = oauth::official(AccountKind::ClientLogin, protocol) else { return discovery };
-    let keyed = channel.has_api_key();
-    discovery.endpoints.retain(|e| keyed && (e.protocol != protocol || e.status == Availability::Yes));
-    if discovery.endpoints.iter().all(|e| e.protocol != protocol) {
-        discovery.endpoints.push(Endpoint {
-            protocol,
-            status: Availability::Yes,
-            prefix: prefix.to_string(),
-            reason: Said::new("detect.login_fixed"),
-            manual: false,
-        });
-    }
-    discovery
-}
+use crate::types::{AccountKind, Discovery, Fault, ImportReport, Origin, Secret};
+use crate::{App, accounts::official_anthropic, accounts::spend, proxy_for};
 
 /// 探测用哪个账号的密钥：第一个启用的 API 密钥账号。
 pub(crate) fn usable_key(app: &App, channel: &Channel) -> Option<(u32, String)> {
-    let mut accounts: Vec<_> = channel.accounts.iter().filter(|a| a.enabled).collect();
+    let mut accounts: Vec<_> = channel.accounts.iter().filter(|a| a.enabled && a.kind == AccountKind::ApiKey).collect();
     accounts.sort_by_key(|a| a.priority);
     accounts.into_iter().find_map(|a| match app.secrets.resolve(&a.secret)? {
         Secret::ApiKey(key) => Some((a.id, key)),
@@ -69,6 +49,9 @@ pub(crate) async fn discover_channel(
     (account, key): (u32, &str),
     early: Option<&(dyn Fn(Step) + Send + Sync)>,
 ) -> Result<Found, Broken> {
+    if !cloud::can_probe(channel) {
+        return Err(Broken::fixed(Fault::Address, Said::new("detect.cloud_manual")));
+    }
     let config = app.config();
     let payer = Payer::of(app, Origin::Probe, channel, account);
     let proxy = proxy_for(&config, channel, "");
@@ -100,13 +83,22 @@ pub(super) struct Address {
 /// 新建渠道前先看看这个地址能做什么。
 pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
     let config = app.config();
-    let given = ask.key.map(|k| accounts::real_key(app, k.trim())).transpose().map_err(Failure::bad)?;
+    let given = ask.key.map(|k| accounts::checked(app, k.trim())).transpose().map_err(Failure::bad)?;
     let (base_url, found, proxy, private, payer) = match ask.id {
         Some(id) => {
             let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;
+            let mut base_url = ask.base_url.unwrap_or_else(|| channel.base_url.clone());
+            if let Some(kind) = Cloud::of(&channel.preset) {
+                base_url = kind.chat_prefix(&base_url).map_err(Failure::bad)?.0;
+                if base_url != channel.base_url {
+                    return Err(Failure::bad(Said::new("config.cloud_address_conflict")));
+                }
+                if !cloud::can_probe(channel) {
+                    return Err(Failure::bad(Said::new("detect.cloud_manual")));
+                }
+            }
             let found = given.map(|key| (0, key)).or_else(|| usable_key(app, channel));
             let payer = Payer::of(app, Origin::Probe, channel, found.as_ref().map_or(0, |(id, _)| *id));
-            let base_url = ask.base_url.unwrap_or_else(|| channel.base_url.clone());
             (base_url, found, proxy_for(&config, channel, &ask.proxy), channel.allow_private, payer)
         }
         None => {
@@ -129,8 +121,7 @@ pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
 /// 官方预设有哪几种登录方式。
 pub(super) fn logins(preset: &str) -> &'static [&'static str] {
     match preset {
-        "anthropic" => &["oauth", "api_key", "setup_token", "client"],
-        "openai" => &["oauth", "api_key", "client"],
+        "anthropic" | "openai" => &["oauth", "api_key", "client"],
         "codex" => &["oauth", "client"],
         _ => &["api_key"],
     }
@@ -138,20 +129,12 @@ pub(super) fn logins(preset: &str) -> &'static [&'static str] {
 
 /// 密钥和登录方式对不对得上。时间 O(文字长)。
 fn check_keys(login: &str, fields: &Map<String, Value>) -> Result<(), Failure> {
-    let keys = ["key", "keys"].iter().filter_map(|name| fields.get(*name)?.as_str()).collect::<Vec<_>>().join("\n");
-    let mut lines = keys.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
-    let needs_keys = matches!(login, "api_key" | "setup_token");
-    if needs_keys && lines.peek().is_none() {
+    let has_keys = ["key", "keys"].iter().filter_map(|name| fields.get(*name)?.as_str()).any(|s| !s.trim().is_empty());
+    if login == "api_key" && !has_keys {
         return Err(Failure::bad(Said::new("error.key_missing")));
     }
-    if !needs_keys && lines.peek().is_some() {
+    if login != "api_key" && has_keys {
         return Err(Failure::bad(Said::new("error.key_unneeded")));
-    }
-    if login == "setup_token" && lines.any(|line| !line.starts_with("sk-ant-oat")) {
-        return Err(Failure::bad(Said::new("error.setup_token_invalid")));
-    }
-    if login == "api_key" && lines.any(|line| line.starts_with("sk-ant-oat")) {
-        return Err(Failure::bad(Said::new("error.setup_token_given")));
     }
     Ok(())
 }
@@ -170,9 +153,14 @@ pub(super) async fn create(app: &Arc<App>, mut fields: Map<String, Value>) -> Ou
         return Err(Failure::bad(Said::new("error.login_unsupported").with("name", name)));
     }
     check_keys(&login, &fields)?;
+    let explicit_cloud_endpoint = Cloud::of(&id).is_some()
+        && fields.get("endpoints").and_then(Value::as_object)
+            .is_some_and(|ends| ends.values().any(|value| value.as_str().is_some_and(|url| url != "off")));
     fields.insert("channel".into(), id.as_str().into());
     fields.entry("name").or_insert_with(|| name.into());
-    fields.entry("base_url").or_insert_with(|| preset.base_url.as_str().into());
+    if !explicit_cloud_endpoint {
+        fields.entry("base_url").or_insert_with(|| preset.base_url.as_str().into());
+    }
     let mut made = add(app, fields)?;
     let channel =
         made["id"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| Failure::bad(Said::new("error.channel_unmade")))?;
@@ -224,9 +212,14 @@ fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
     if fields.contains_key("account") || fields.contains_key("id") {
         return Err(Failure::bad(Said::new("error.id_given")));
     }
+    let preset = text(fields.get("channel").cloned())?;
     if !base_url.is_empty() {
         // 没写名字就用主机名，和页面一样。地址写错由后面的配置检查说明。
-        if let Ok((tidied, host)) = normalize(&base_url) {
+        let address = match Cloud::of(&preset) {
+            Some(cloud) => Ok(cloud.chat_prefix(&base_url).map_err(Failure::bad)?),
+            None => normalize(&base_url),
+        };
+        if let Ok((tidied, host)) = address {
             base_url = tidied;
             let short = host.strip_prefix("api.").or_else(|| host.strip_prefix("www.")).unwrap_or(&host);
             fields.entry("name").or_insert_with(|| short.into());
@@ -237,7 +230,7 @@ fn add(app: &Arc<App>, mut fields: Map<String, Value>) -> Outcome {
             fields.insert("allow_private".into(), true.into());
         }
     }
-    let family = accounts::family(&text(fields.get("channel").cloned())?, &base_url);
+    let family = accounts::family(&preset, &base_url);
     let mut report = ImportReport::default();
     let id = app.update(None, |draft| {
         let id = draft.new_id();
@@ -266,7 +259,7 @@ pub(super) async fn spend(app: &App, id: u32) -> Outcome {
     Ok(json!(found))
 }
 
-/// 重新探测。失败时什么都不改。登录账号的接口是写死的，没有东西可探测。
+/// 重新探测。失败时保留旧端点，明确的密钥失效记在被测账号上。
 pub(super) async fn rediscover(app: &Arc<App>, id: u32) -> Outcome {
     let config = app.config();
     let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;

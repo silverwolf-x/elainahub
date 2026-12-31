@@ -10,6 +10,8 @@ use hyper::header::HeaderMap;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::KeyCheck;
+use crate::accounts::oauth::refuse_refresh;
 use crate::channels::discover::{PROBE_TIMEOUT, auth_headers, exchange};
 use crate::forward::upstream::HttpClient;
 use crate::now_ms;
@@ -152,6 +154,7 @@ fn new_api_rate(body: &Value) -> Result<f64, &'static str> {
 
 /// 先问读到余额的那种接口；认不出是哪种就两种都问。已知厂商和官方地址没有倍率接口。
 async fn rate(client: &HttpClient, base: &str, key: &str, host: &str, source: &str) -> Result<f64, Said> {
+    refuse_refresh(key)?;
     let mut why = Said::new("rate.unsupported");
     if official(host) || KINDS.iter().any(|k| k.host == host) {
         return Err(why);
@@ -175,7 +178,7 @@ async fn rate(client: &HttpClient, base: &str, key: &str, host: &str, source: &s
 }
 
 fn official(host: &str) -> bool {
-    matches!(host, "api.openai.com" | "api.anthropic.com")
+    matches!(host, "api.openai.com" | "api.anthropic.com") || crate::channels::cloud::Cloud::of_host(host).is_some()
 }
 
 fn low(found: &Balance) -> bool {
@@ -227,23 +230,27 @@ pub(crate) fn wallet(left: f64, used: Option<f64>) -> Balance {
 }
 
 /// `base` 是不带 `/v1` 的站点地址。`last` 是上次成功的接口。倍率跟余额一起读，一个读不到不影响另一个。
-pub async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> Balance {
+pub(crate) async fn read(client: &HttpClient, base: &str, key: &str, last: &str) -> (Balance, KeyCheck) {
     let host = host_of(base);
-    let found = left(client, base, key, last).await;
+    let (found, auth) = left(client, base, key, last).await;
     let source = if found.source.is_empty() { last } else { found.source };
-    match rate(client, base, key, host, source).await {
+    let found = match rate(client, base, key, host, source).await {
         Ok(rate) => Balance { rate: Some(rate), ..found },
         Err(why) => Balance { rate_why: Some(why), ..found },
-    }
+    };
+    (found, auth)
 }
 
 /// 只读余额，不查倍率。
-pub(crate) async fn left(client: &HttpClient, base: &str, key: &str, last: &str) -> Balance {
+pub(crate) async fn left(client: &HttpClient, base: &str, key: &str, last: &str) -> (Balance, KeyCheck) {
     let host = host_of(base);
     let checked_ms = now_ms();
     let failed = |error: Said| Balance { checked_ms, error: Some(error), ..Balance::default() };
+    if let Err(why) = refuse_refresh(key) {
+        return (failed(why), KeyCheck::Unknown);
+    }
     if official(host) {
-        return failed(Said::new("balance.official"));
+        return (failed(Said::new("balance.official")), KeyCheck::Unknown);
     }
     let mut kinds: Vec<&Kind> = KINDS.iter().filter(|k| k.host == host).collect();
     if kinds.is_empty() {
@@ -253,13 +260,22 @@ pub(crate) async fn left(client: &HttpClient, base: &str, key: &str, last: &str)
     let headers: HeaderMap = auth_headers(Protocol::Chat, key);
     // 报最有用的那个原因：密钥没权限、格式变了、网络不通，最后才是不支持。
     let mut worst = (0, Said::new("balance.unsupported"));
+    // 未知站点会试几个候选地址，单个管理接口拒绝访问不能证明密钥失效。
+    let mut denied = 0;
+    let mut rejected = false;
+    let candidates = kinds.len();
     for kind in kinds {
         let url = format!("{base}{}", kind.path);
         let (rank, why) = match exchange(client, Method::GET, &url, headers.clone(), Bytes::new(), PROBE_TIMEOUT, None)
             .await
         {
             Err(failure) => (1, Said::new("balance.unreachable").with("why", failure.message)),
-            Ok(reply) if matches!(reply.status, 401 | 403) => (3, Said::new("balance.denied").with("status", reply.status)),
+            Ok(reply) if crate::routing::rules::bad_key(reply.status, &reply.body) => {
+                denied += 1;
+                rejected |= reply.status != 401 || !kind.host.is_empty() || kind.id == last;
+                (4, Said::new("balance.denied").with("status", reply.status))
+            }
+            Ok(reply) if reply.status == 403 => (3, Said::new("balance.denied").with("status", reply.status)),
             // 404 和网页是没有这个接口；别的错照实说。
             Ok(reply) if matches!(reply.status, 404 | 405) || (reply.status < 400 && !reply.ok()) => continue,
             Ok(reply) if !reply.ok() => {
@@ -270,11 +286,11 @@ pub(crate) async fn left(client: &HttpClient, base: &str, key: &str, last: &str)
                     if kind.id == "new-api" {
                         match per_unit(client, base).await {
                             Ok(per) => found = rescale(found, per),
-                            Err(why) => return failed(why),
+                            Err(why) => return (failed(why), KeyCheck::Accepted),
                         }
                     }
                     let low = low(&found);
-                    return Balance { source: kind.id, checked_ms, low, ..found };
+                    return (Balance { source: kind.id, checked_ms, low, ..found }, KeyCheck::Accepted);
                 }
                 None => (2, Said::new("balance.unreadable").with("path", kind.path)),
             },
@@ -283,5 +299,6 @@ pub(crate) async fn left(client: &HttpClient, base: &str, key: &str, last: &str)
             worst = (rank, why);
         }
     }
-    failed(worst.1)
+    let auth = if rejected || (denied > 0 && denied == candidates) { KeyCheck::Rejected } else { KeyCheck::Unknown };
+    (failed(worst.1), auth)
 }

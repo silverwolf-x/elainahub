@@ -3,8 +3,9 @@
 use std::ffi::c_void;
 
 use elaina_plugin::{
-    ConvertView, Headers, Host, List, Out, RequestView, Str, This, VTable, Value as Cell, Visit, event, op, status,
+    About, ConvertView, Headers, Host, List, Out, RequestView, Str, This, VTable, Value as Cell, Visit, event, op, status,
 };
+use elaina_plugin::convert_flags::NO_REPLAY;
 use serde_json::{Value, json};
 
 const CHAT: u8 = 0;
@@ -34,17 +35,21 @@ macro_rules! holds {
 #[derive(Default)]
 struct Sink {
     bytes: Vec<u8>,
+    flags: u64,
     effort: Option<String>,
     losses: Vec<String>,
     error: String,
 }
 
-extern "C" fn put(ctx: *mut c_void, op: u32, _n: u64, a: Str<'_>, _b: Str<'_>) {
+extern "C" fn put(ctx: *mut c_void, op: u32, n: u64, a: Str<'_>, _b: Str<'_>) {
     // SAFETY: `ctx` 是 `out` 里的 `Sink`，调用期间有效。
     let sink = unsafe { &mut *ctx.cast::<Sink>() };
     let text = || a.text().unwrap_or_default().to_owned();
     match op {
-        op::BYTES => sink.bytes.extend(a.bytes().unwrap_or_default()),
+        op::BYTES => {
+            sink.flags |= n;
+            sink.bytes.extend(a.bytes().unwrap_or_default());
+        }
         op::LOSS => sink.losses.push(text()),
         op::EFFORT => sink.effort = Some(text()),
         op::ERROR => sink.error = text(),
@@ -60,17 +65,41 @@ extern "C" fn log(_: *const c_void, _: u8, _: Str<'_>) {}
 extern "C" fn query(_: *const c_void, _: Str<'_>, _: List<'_, Cell<'_>>, _: Out) -> u8 {
     status::FAILED
 }
-extern "C" fn no_header(_: *const c_void, _: Str<'_>) -> Str<'static> {
-    Str::NONE
+extern "C" fn image_header(_: *const c_void, name: Str<'_>) -> Str<'static> {
+    match name.text() {
+        Some("host") => "localhost".into(),
+        Some("x-elaina-image-base") => "https://gateway.test".into(),
+        Some("user-agent") => "codex/1".into(),
+        _ => Str::NONE,
+    }
 }
 extern "C" fn no_headers(_: *const c_void, _: Visit, _: *mut c_void) {}
 
 struct Kit {
+    settings: Value,
     table: &'static VTable,
     plugin: This,
+    about: About,
+    quirks: Value,
 }
 
 extern "C" fn channels(_: *const std::ffi::c_void, _: Out) {}
+const IMAGE: &str = "00001000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png";
+thread_local! {
+    static STORED: std::cell::RefCell<(String, String)> = Default::default();
+}
+extern "C" fn keep_image(_: *const c_void, url: Str<'_>, meta: Str<'_>, out: Out) {
+    STORED.with(|slot| *slot.borrow_mut() = (url.text().unwrap_or_default().into(), meta.text().unwrap_or_default().into()));
+    out.put(op::RESULT, 0, IMAGE.into(), Str::NONE);
+}
+extern "C" fn load_image(_: *const c_void, name: Str<'_>, out: Out) {
+    if name.text() == Some(IMAGE) {
+        STORED.with(|slot| {
+            let pair = slot.borrow();
+            out.put(op::RESULT, 0, pair.0.as_str().into(), pair.1.as_str().into());
+        });
+    }
+}
 
 struct Turn<'k> {
     kit: &'k Kit,
@@ -79,19 +108,24 @@ struct Turn<'k> {
     raw: String,
     sent: Value,
     losses: Vec<String>,
+    flags: u64,
 }
 
 impl Kit {
     fn new(settings: &Value) -> Kit {
         let table = translate::ENTRY.vtable;
-        let host = Host { ctx: std::ptr::null(), log, query, channels };
+        let host = Host { ctx: std::ptr::null(), log, query, channels, keep_image, load_image };
         let mut sink = Sink::default();
         let plugin = (table.create)(&host, settings.to_string().as_str().into(), &out(&mut sink));
         assert!(!plugin.is_null(), "{}", sink.error);
-        Kit { table, plugin }
+        Kit { settings: settings.clone(), table, plugin, about: About::default(), quirks: json!({}) }
     }
 
-    fn open(&self, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
+    fn open(&self, pair: (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
+        self.open_with(&self.quirks, pair, model, stream, body)
+    }
+
+    fn open_with(&self, quirks: &Value, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
         let request = RequestView {
             protocol: from,
             operation: 0,
@@ -106,18 +140,19 @@ impl Kit {
             top_p: f64::NAN,
             body_bytes: body.len() as u64,
             path: Str::NONE,
-            headers: Headers { ctx: std::ptr::null(), get: no_header, each: no_headers },
+            headers: Headers { ctx: std::ptr::null(), get: image_header, each: no_headers },
             models: List::new(&[]),
         };
+        let quirks = quirks.to_string();
         let view = ConvertView {
             from,
             to,
             stream: stream.into(),
             request: &request,
-            quirks: "{}".into(),
+            quirks: quirks.as_str().into(),
             model: model.into(),
             body: body.into(),
-            about: Default::default(),
+            about: self.about,
         };
         let mut sink = Sink::default();
         let state = self.table.convert_open.expect("convert_open")(self.plugin, &view, &out(&mut sink));
@@ -138,7 +173,7 @@ impl Kit {
                 return Err(format!("上报的推理强度与 {path} 不符"));
             }
         }
-        Ok(Turn { kit: self, state, raw, sent, losses: sink.losses })
+        Ok(Turn { kit: self, state, raw, sent, losses: sink.losses, flags: sink.flags })
     }
 }
 
@@ -295,6 +330,19 @@ fn claude(blocks: &[Value]) -> Vec<Value> {
                 json!({"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}),
                 vec![json!({"type": "input_json_delta", "partial_json": block["input"].to_string()})],
             ),
+            "server_tool_use" => {
+                let mut start = block.clone();
+                start["input"] = json!({});
+                let fragments = if block["input"] == json!({}) {
+                    Vec::new()
+                } else {
+                    let input = block["input"].to_string();
+                    let (head, tail) = input.split_at(input.floor_char_boundary(input.len() / 2));
+                    [head, tail].map(|text| json!({"type": "input_json_delta", "partial_json": text})).into()
+                };
+                (start, fragments)
+            }
+            "web_search_tool_result" => (block.clone(), Vec::new()),
             _ => (json!({"type": "text", "text": ""}), vec![json!({"type": "text_delta", "text": block["text"]})]),
         };
         events.push(json!({"type": "content_block_start", "index": index, "content_block": start}));
@@ -384,6 +432,19 @@ fn reasoning_names(kit: &Kit) -> Check {
         let mut turn = kit.open((MESSAGES, CHAT), "m", true, &ask(MESSAGES))?;
         let content = blocks(&turn.play(&[chunk(&delta), chunk(&json!({"content": "答"})), chat_end("stop")])?);
         same!((content.len(), &content[0]["thinking"], &content[1]["text"]), (2, &json!("想"), &json!("答")));
+    }
+    let off = json!({"input": "hi", "reasoning": {"effort": "none"}}).to_string();
+    for upstream in [CHAT, MESSAGES] {
+        let turn = kit.open((RESPONSES, upstream), "MiniMax-M3", false, &off)?;
+        same!(turn.sent["thinking"], json!({"type": "disabled"}));
+        for model in ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"] {
+            let turn = kit.open((RESPONSES, upstream), model, false, &off)?;
+            holds!(
+                turn.sent.get("thinking").is_none() && turn.sent.get("reasoning_effort").is_none()
+                    && turn.sent.pointer("/output_config/effort").is_none(),
+                "强制思考的型号不能发送关闭字段"
+            );
+        }
     }
     Ok(())
 }
@@ -563,7 +624,7 @@ fn event_grammar(kit: &Kit) -> Check {
     Ok(())
 }
 
-/// 12. 结尾的快照等于增量累加的结果。
+/// 12. 结尾快照保留增量。完整回复保留正文与拒答的区别。
 fn snapshot_is_complete(kit: &Kit) -> Check {
     let mut turn = kit.open((RESPONSES, CHAT), "m", true, &ask(RESPONSES))?;
     let seen = turn.play(&[
@@ -581,6 +642,193 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(output[1]["content"][0]["text"], deltas("response.output_text.delta"));
     same!(output[2]["arguments"], deltas("response.function_call_arguments.delta"));
     same!(output[2]["arguments"], json!("{\"n\":1}"));
+
+    let added = json!({"type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "function_call", "name": "run", "call_id": "c", "id": "fc_1"}});
+    let delta = json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1",
+        "delta": "{\"字\":"});
+    let done = |arguments: &str| json!({"type": "response.function_call_arguments.done", "output_index": 0,
+        "arguments": arguments});
+    let args = "{\"字\":1}";
+    let completed = json!({"type": "response.completed", "response": {"output": [
+        {"type": "function_call", "name": "run", "call_id": "c", "arguments": args}
+    ]}});
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[added.clone(), delta.clone(), done(args), completed])?;
+    same!(texts(&seen, "content_block_delta", "/delta/partial_json"), args);
+    for wrong in ["", "{\"另\":1}", "{\"𠮷\":1}"] {
+        let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+        turn.sse(&added)?;
+        turn.sse(&delta)?;
+        holds!(turn.sse(&done(wrong)).is_err(), "参数快照应拒绝错配：{wrong}");
+    }
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[
+        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "前"}),
+        json!({"type": "response.completed", "response": {"output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "前后"}, {"type": "output_text", "text": "末"}
+        ]}]}}),
+    ])?;
+    same!(texts(&seen, "content_block_delta", "/delta/text"), "前后末");
+
+    let search = |id: &str, input: Value| json!({"type": "server_tool_use", "id": id, "name": "web_search", "input": input});
+    let sources = json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_a", "content": [
+        {"type": "web_search_result", "title": "主页", "url": "https://example.test/page"},
+        {"type": "web_search_result", "title": "重复来源", "url": "https://example.test/page"},
+        {"type": "web_search_result", "title": "非网页来源", "url": "ftp://example.test/page"},
+    ]});
+    let searches = [
+        search("srvtoolu_a", json!({"query": "查询"})),
+        sources.clone(),
+        sources,
+        search("srvtoolu_b", json!({})),
+        json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_b",
+            "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}}),
+        search("srvtoolu_c", json!({"query": "稍后查询"})),
+    ];
+    let search_kit = Kit::new(&json!({}));
+    let mut stream = search_kit.open((RESPONSES, MESSAGES), "m", true, &ask(RESPONSES))?;
+    let events = stream.play(&claude(&searches))?;
+    let snapshot = &events.last().ok_or("没有搜索快照")?["response"]["output"];
+    let mut complete = search_kit.open((RESPONSES, MESSAGES), "m", false, &ask(RESPONSES))?;
+    let reply = complete.whole(&json!({"id": "msg_1", "model": "m", "content": searches, "stop_reason": "end_turn"}))?;
+    let calls = |output: &Value| {
+        output.as_array().map(|items| items.iter().map(|item| {
+            json!({"type": item["type"], "status": item["status"], "action": item["action"]})
+        }).collect::<Vec<_>>())
+    };
+    same!(calls(snapshot), calls(&reply["output"]));
+    same!(calls(snapshot), Some(vec![
+        json!({"type": "web_search_call", "status": "completed",
+            "action": {"type": "search", "query": "查询", "sources": [{"type": "url", "url": "https://example.test/page"}]}}),
+        json!({"type": "web_search_call", "status": "failed", "action": {"type": "search", "sources": []}}),
+        json!({"type": "web_search_call", "status": "incomplete", "action": {"type": "search", "query": "稍后查询", "sources": []}}),
+    ]));
+    same!(events.iter().filter(|event| event["type"] == "response.web_search_call.completed").count(), 1);
+    let action_type = json!("search");
+    same!(events.iter().filter(|event| event["type"] == "response.output_item.added")
+        .map(|event| &event["item"]["action"]["type"]).collect::<Vec<_>>(), [&action_type; 3]);
+    same!(complete.losses, [
+        "response.web_search_tool_result.content[].url",
+        "response.web_search_tool_result.content.error_code.max_uses_exceeded",
+        "response.server_tool_use.result",
+    ]);
+    same!(stream.losses, complete.losses);
+    let history = json!({"input": [
+        snapshot[1], snapshot[2], {"role": "user", "content": "接着回答"}
+    ]}).to_string();
+    let turn = kit.open((RESPONSES, MESSAGES), "m", false, &history)?;
+    holds!(turn.sent.get("tools").is_none(), "{}", turn.raw);
+    holds!(turn.raw.contains("[Web search failed]") && turn.raw.contains("[Web search incomplete: 稍后查询]"), "{}", turn.raw);
+    let turn = kit.open((RESPONSES, RESPONSES), "m", false, &history)?;
+    same!(turn.sent["input"][1]["role"], "assistant");
+
+    let whole = json!({"status": "completed", "error": null, "output": [
+        {"type": "message", "content": [{"type": "output_text", "text": "前言"},
+            {"type": "refusal", "refusal": "无法回答"}]}
+    ]});
+    let mut turn = kit.open((CHAT, RESPONSES), "m", false, &ask(CHAT))?;
+    let answer = turn.whole(&whole)?;
+    same!(answer["choices"][0]["message"]["content"], json!("前言"));
+    same!(answer["choices"][0]["message"]["refusal"], json!("无法回答"));
+    same!(answer["choices"][0]["finish_reason"], json!("stop"));
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", false, &ask(MESSAGES))?;
+    let answer = turn.whole(&whole)?;
+    same!(answer["content"], json!([{"type": "text", "text": "前言"}]));
+    same!(answer["stop_reason"], json!("refusal"));
+    same!(answer["stop_details"], json!({"type": "refusal", "explanation": "无法回答"}));
+    let mut turn = kit.open((RESPONSES, CHAT), "m", false, &ask(RESPONSES))?;
+    let answer = turn.whole(&json!({"choices": [
+        {"message": {"content": null, "refusal": "无法回答"}, "finish_reason": "stop"}
+    ]}))?;
+    same!(answer["status"], json!("completed"));
+    same!(answer["output"][0]["content"], json!([{"type": "refusal", "refusal": "无法回答"}]));
+    let mut turn = kit.open((GEMINI, MESSAGES), "m", false, &ask(GEMINI))?;
+    let answer = turn.whole(&json!({"content": [], "stop_reason": "refusal",
+        "stop_details": {"type": "refusal", "explanation": "无法回答"}}))?;
+    same!(answer["candidates"][0]["content"]["parts"], json!([]));
+    same!(answer["candidates"][0]["finishReason"], json!("SAFETY"));
+    same!(answer["candidates"][0]["finishMessage"], json!("无法回答"));
+    let mut turn = kit.open((CHAT, GEMINI), "m", false, &ask(CHAT))?;
+    let answer = turn.whole(&json!({"candidates": [{"finishReason": "SAFETY", "finishMessage": "无法回答"}]}))?;
+    same!(answer["choices"][0]["finish_reason"], json!("content_filter"));
+    same!(answer["choices"][0]["message"], json!({"role": "assistant", "content": null, "refusal": "无法回答"}));
+    let mut turn = kit.open((CHAT, RESPONSES), "m", false, &ask(CHAT))?;
+    holds!(turn.whole(&json!({"status": "failed", "error": null, "output": []})).is_err(), "失败状态必须报错");
+
+    let mut ask_chat: Value = serde_json::from_str(&ask(CHAT)).map_err(|e| e.to_string())?;
+    ask_chat["logprobs"] = json!(true);
+    ask_chat["top_logprobs"] = json!(1);
+    let ask_chat = ask_chat.to_string();
+    let mut turn = kit.open((CHAT, RESPONSES), "m", false, &ask_chat)?;
+    same!(turn.sent["top_logprobs"], json!(1));
+    same!(turn.sent["include"], json!(["message.output_text.logprobs"]));
+    let tokens = json!([{"token": "A", "logprob": -0.2, "bytes": [65],
+        "top_logprobs": [{"token": "B", "logprob": -1.7, "bytes": [66]}]}]);
+    let answer = turn.whole(&json!({"status": "completed", "output": [
+        {"type": "message", "content": [{"type": "output_text", "text": "A", "logprobs": tokens}]}
+    ]}))?;
+    same!(answer["choices"][0]["logprobs"]["content"], tokens);
+    holds!(kit.open((CHAT, RESPONSES), "m", true, &ask_chat).is_err(), "流式 logprobs 必须拒绝");
+    holds!(kit.open((CHAT, MESSAGES), "m", false, &ask_chat).is_err(), "Messages 转换必须拒绝 logprobs");
+
+    let ask_responses = json!({"input": "hi", "top_logprobs": 1, "include": ["message.output_text.logprobs"]}).to_string();
+    let mut turn = kit.open((RESPONSES, CHAT), "m", false, &ask_responses)?;
+    same!(turn.sent["logprobs"], json!(true));
+    same!(turn.sent["top_logprobs"], json!(1));
+    let whole = json!({"choices": [{"message": {"content": "A"}, "finish_reason": "stop",
+        "logprobs": {"content": tokens, "refusal": null}}]});
+    let answer = turn.whole(&whole)?;
+    same!(answer["output"][0]["content"][0]["logprobs"], tokens);
+    let mut turn = kit.open((RESPONSES, CHAT), "m", false, &ask_responses)?;
+    let mut missing = whole;
+    missing["choices"][0]["logprobs"]["content"][0]["bytes"] = Value::Null;
+    holds!(turn.whole(&missing).is_err(), "Responses 要求字节，缺值必须报错");
+
+    let chat_history = json!({"messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": null, "refusal": "无法回答"},
+        {"role": "user", "content": "then?"}
+    ]}).to_string();
+    let turn = kit.open((CHAT, RESPONSES), "m", false, &chat_history)?;
+    same!(turn.sent["input"][1]["content"], json!([{"type": "refusal", "refusal": "无法回答"}]));
+    let response_history = json!({"input": turn.sent["input"]}).to_string();
+    let turn = kit.open((RESPONSES, CHAT), "m", false, &response_history)?;
+    same!(turn.sent["messages"][1]["refusal"], json!("无法回答"));
+    same!(turn.sent["messages"][1]["content"], json!(""));
+    holds!(kit.open((CHAT, GEMINI), "m", false, &chat_history).is_err(), "目标必须能表达历史拒答");
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jFz0AAAAASUVORK5CYII=";
+    let whole = json!({"output": [{"type":"image_generation_call","status":"completed","result":png}]});
+    let mut turn = kit.open((GEMINI, RESPONSES), "m", false, &ask(GEMINI))?;
+    let answer = turn.whole(&whole)?;
+    same!(answer["candidates"][0]["content"]["parts"][0]["inlineData"], json!({"mimeType":"image/png","data":png}));
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", false, &ask(MESSAGES))?;
+    let answer = turn.whole(&whole)?;
+    let link = format!("https://gateway.test/images/{IMAGE}");
+    same!(answer["content"][0]["text"].as_str().unwrap_or_default().trim(), link.as_str());
+    let history = |url: &str| messages(&[
+        json!({"role":"user", "content":"draw"}),
+        json!({"role":"assistant", "content":[{"type":"text","text":url},{"type":"text","text":url}]}),
+        json!({"role":"user", "content":"again"}),
+    ]).to_string();
+    let next = kit.open((MESSAGES, GEMINI), "m", false, &history(&link))?;
+    same!(next.raw.matches(png).count(), 1);
+    let expired = kit.open((MESSAGES, GEMINI), "m", false, &history(&link.replace("aaaa", "bbbb")))?;
+    holds!(expired.raw.contains("图片已过期") && expired.raw.contains("again"), "{}", expired.raw);
+    let foreign = kit.open((MESSAGES, GEMINI), "m", false, &history(&link.replace("gateway", "foreign")))?;
+    holds!(foreign.raw.contains("foreign.test") && !foreign.raw.contains(png), "{}", foreign.raw);
+    let mut codex = kit.open((RESPONSES, GEMINI), "m", false, &ask(RESPONSES))?;
+    let picture = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+        {"inlineData":{"mimeType":"image/png","data":png}}
+    ]}}]});
+    let answer = codex.whole(&picture)?;
+    holds!(answer.to_string().contains(&link), "{answer}");
+    let mut turn = kit.open((CHAT, GEMINI), "m", false, &ask(CHAT))?;
+    let whole = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+        {"fileData":{"mimeType":"image/png","fileUri":"https://example.test/image.png"}}
+    ]}}]});
+    let answer = turn.whole(&whole)?;
+    same!(answer["choices"][0]["message"]["images"][0]["image_url"]["url"], json!("https://example.test/image.png"));
     Ok(())
 }
 
@@ -615,6 +863,14 @@ fn cut_is_an_error(kit: &Kit) -> Check {
             }
         }
     }
+    let mut turn = kit.open((CHAT, MESSAGES), "m", true, &ask(CHAT))?;
+    turn.sse(&json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}))?;
+    let end = turn.event(event::END, "", "")?;
+    holds!(end.contains("error") && !end.contains("[DONE]"), "缺少 message_stop：{end}");
+    let mut turn = kit.open((MESSAGES, RESPONSES), "m", true, &ask(MESSAGES))?;
+    turn.event(event::SSE, "", "[DONE]")?;
+    let end = turn.event(event::END, "", "")?;
+    holds!(end.contains("error") && !end.contains("message_stop"), "缺少 response.completed：{end}");
     Ok(())
 }
 
@@ -643,6 +899,24 @@ fn usage_is_right(kit: &Kit) -> Check {
         same!((&end["input_tokens"], &end["total_tokens"]), (&json!(100), &json!(120)));
         same!(end["input_tokens_details"]["cached_tokens"], json!(60));
     }
+    let mut turn = kit.open((CHAT, GEMINI), "m", false, &ask(CHAT))?;
+    let mut whole = json!({
+        "candidates": [{"finishReason":"STOP","content":{"parts":[{"text":"hi"}]}}],
+        "usageMetadata": {"promptTokenCount":12,"candidatesTokenCount":5,"cachedContentTokenCount":3,"thoughtsTokenCount":2,
+            "promptTokensDetails":[{"modality":"TEXT","tokenCount":8},{"modality":"IMAGE","tokenCount":4}],
+            "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":5},{"modality":"AUDIO","tokenCount":0}]}
+    });
+    let chat = turn.whole(&whole)?;
+    same!(chat["usage"]["prompt_tokens_details"], json!({"cached_tokens":3,"text_tokens":8,"image_tokens":4}));
+    same!(chat["usage"]["completion_tokens_details"], json!({"reasoning_tokens":2,"text_tokens":5,"audio_tokens":0}));
+    same!(chat["usage"]["total_tokens"], json!(19));
+    let mut turn = kit.open((GEMINI, CHAT), "m", false, &ask(GEMINI))?;
+    let gemini = turn.whole(&chat)?;
+    same!(gemini["usageMetadata"]["promptTokensDetails"], whole["usageMetadata"]["promptTokensDetails"]);
+    same!(gemini["usageMetadata"]["candidatesTokensDetails"], whole["usageMetadata"]["candidatesTokensDetails"]);
+    let mut turn = kit.open((CHAT, GEMINI), "m", false, &ask(CHAT))?;
+    whole["usageMetadata"]["candidatesTokensDetails"][0]["tokenCount"] = json!(6);
+    holds!(turn.whole(&whole).is_err(), "分类用量超过原厂总量必须报错");
     Ok(())
 }
 
@@ -672,7 +946,7 @@ fn losses_are_told(kit: &Kit) -> Check {
     });
     let mut turn = kit.open((MESSAGES, CHAT), "m", false, &body.to_string())?;
     turn.losses.sort();
-    same!(turn.losses, ["tool_choice", "tools[].computer_20250124", "tools[].web_search_20250305"]);
+    same!(turn.losses, ["tool_choice", "tools[].computer_20250124"]);
     same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
     same!(turn.sent["tools"][0]["function"]["name"], json!("run"));
     same!(turn.sent["tool_choice"], json!("auto"));
@@ -683,6 +957,32 @@ fn losses_are_told(kit: &Kit) -> Check {
     let turn = kit.open((MESSAGES, MESSAGES), "b", false, raw)?;
     same!(turn.raw, raw.replace("\"a\"", "\"b\""));
     same!(turn.losses, Vec::<String>::new());
+    let mut audio = json!({"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/mpeg","data":"SUQz"}}]}]});
+    let turn = kit.open((GEMINI, CHAT), "m", false, &audio.to_string())?;
+    same!(turn.sent["messages"][0]["content"][0]["input_audio"], json!({"format":"mp3","data":"SUQz"}));
+    audio["contents"][0]["parts"][0]["inlineData"]["mimeType"] = json!("audio/flac");
+    holds!(kit.open((GEMINI, CHAT), "m", false, &audio.to_string()).is_err(), "Chat 不支持 FLAC");
+    let audio = json!({"messages":[{"role":"user","content":"hi"}],"modalities":["text","audio"],
+        "audio":{"format":"wav","voice":"alloy"}}).to_string();
+    holds!(kit.open((CHAT, GEMINI), "m", false, &audio).is_err(), "跨协议请求不得静默关闭音频输出");
+    let mut turn = kit.open((GEMINI, CHAT), "m", false, &ask(GEMINI))?;
+    let audio = json!({"choices":[{"message":{"audio":{"id":"audio_1","expires_at":100,"data":"UklGRg==","transcript":"hi"}},
+        "finish_reason":"stop"}]});
+    holds!(turn.whole(&audio).is_err(), "无法保留音频转写时必须明确报错");
+    let strict = Kit::new(&json!({"strict": true, "loss_report": false}));
+    let body = json!({"messages": [{"role": "user", "content": "hi"}], "seed": 7});
+    holds!(
+        strict.open((CHAT, RESPONSES), "m", false, &body.to_string()).err().is_some_and(|error| error.contains("seed")),
+        "关闭报告后严格转换仍须拒绝有损请求"
+    );
+    let mut turn = strict.open((CHAT, RESPONSES), "m", false, &ask(CHAT))?;
+    let answer = json!({"status": "completed", "output": [{"type": "message", "content": [
+        {"type": "output_text", "text": "hi", "annotations": [{"type": "file_citation", "file_id": "file_1"}]}
+    ]}]});
+    holds!(
+        turn.whole(&answer).err().is_some_and(|error| error.contains("response.output[].content[].annotations")),
+        "严格转换须拒绝有损回复"
+    );
     Ok(())
 }
 
@@ -703,6 +1003,110 @@ fn reasoning_comes_back(kit: &Kit) -> Check {
     let body = json!({"model": "a", "input": seen.last().ok_or("没有事件")?["response"]["output"]});
     let next = kit.open((RESPONSES, CHAT), "kimi-k3", true, &body.to_string())?;
     same!(next.sent["messages"][0]["reasoning_content"], json!("想\n好了"));
+    Ok(())
+}
+
+/// 21. 历史思考在直通和 Responses 目标上都按目标厂商的要求补。没有签名的文字转成摘要，不丢弃。
+fn carry_on_every_target(kit: &Kit) -> Check {
+    // Chat 直通：DeepSeek 每条助手消息都补 reasoning_content，原来的文字留着。
+    let body = json!({"model": "deepseek-v4", "messages": [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "content": "答"},
+        {"role": "assistant", "content": null, "reasoning_content": "想", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "好"},
+    ]})
+    .to_string();
+    let turn = kit.open((CHAT, CHAT), "deepseek-v4", false, &body)?;
+    same!(turn.sent["messages"][1]["reasoning_content"], json!(""));
+    same!(turn.sent["messages"][2]["reasoning_content"], json!("想"));
+    // 明确关掉思考就不补。
+    let off = json!({"model": "deepseek-v4", "reasoning_effort": "none", "messages": [
+        {"role": "user", "content": "问"}, {"role": "assistant", "content": "答"}]})
+    .to_string();
+    holds!(
+        kit.open((CHAT, CHAT), "deepseek-v4", false, &off)?.sent["messages"][1].get("reasoning_content").is_none(),
+        "关掉思考不能补"
+    );
+    // Kimi 只补带工具调用的回复，普通回复原样发。不要的型号整个正文原样发。
+    let kimi = json!({"model": "kimi-k3", "messages": [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "content": "答"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+    ]})
+    .to_string();
+    let turn = kit.open((CHAT, CHAT), "kimi-k3", false, &kimi)?;
+    holds!(turn.sent["messages"][1].get("reasoning_content").is_none(), "{}", turn.raw);
+    same!(turn.sent["messages"][2]["reasoning_content"], json!(""));
+    let plain = json!({"model": "gpt-5", "messages": [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+    ]})
+    .to_string();
+    let turn = kit.open((CHAT, CHAT), "gpt-5", false, &plain)?;
+    same!(turn.raw.as_str(), plain.as_str());
+
+    let call = json!({"type":"tool_use","id":"c1","name":"run","input":{}});
+    let calls = next_turn(std::slice::from_ref(&call));
+    for model in ["deepseek-v4", "kimi-k3", "glm-5", "MiMo-V2", "MiniMax-M3"] {
+        let direct = kit.open((CHAT, CHAT), model, false, &plain)?;
+        same!(direct.sent["messages"][1]["reasoning_content"], json!(""));
+        let direct = kit.open((MESSAGES, MESSAGES), model, true, &calls)?;
+        same!(direct.sent["messages"][1]["content"][0], json!({"type":"thinking","thinking":""}));
+        let converted = kit.open((CHAT, MESSAGES), model, false, &plain)?;
+        same!(converted.sent["messages"][1]["content"][0], json!({"type":"thinking","thinking":""}));
+        let converted = kit.open((CHAT, RESPONSES), model, false, &plain)?;
+        same!(converted.sent["input"][1], json!({"type":"reasoning","summary":[]}));
+        let mut muted: Value = serde_json::from_str(&calls).unwrap();
+        muted["thinking"] = json!({"type":"disabled"});
+        let turn = kit.open((MESSAGES, CHAT), model, true, &muted.to_string())?;
+        holds!(!turn.raw.contains("reasoning_content"), "{}", turn.raw);
+        let turn = kit.open((MESSAGES, RESPONSES), model, true, &muted.to_string())?;
+        holds!(!turn.raw.contains("summary_text") && !turn.raw.contains(r#""type":"reasoning""#), "{}", turn.raw);
+        for seal in ["elaina:carry:", "elaina:gemini:secret"] {
+            let input = next_turn(&[json!({"type":"thinking","thinking":"original","signature":seal}),call.clone()]);
+            for target in [CHAT, MESSAGES, RESPONSES] {
+                let turn = kit.open((MESSAGES, target), model, true, &input)?;
+                same!(turn.raw.contains("original"), seal == "elaina:carry:");
+                holds!(!turn.raw.contains("secret"), "{}", turn.raw);
+            }
+        }
+    }
+
+    // 转到 Responses：没有签名的历史思考按摘要发过去，不加密文。
+    let history = json!({"model": "deepseek-v4", "messages": [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "reasoning_content": "想", "content": "答"},
+        {"role": "user", "content": "再问"},
+    ]})
+    .to_string();
+    let sent = kit.open((CHAT, RESPONSES), "deepseek-v4", false, &history)?.sent.clone();
+    same!(sent["input"][1], json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "想"}]}));
+    let turn = kit.open((CHAT, RESPONSES), "gpt-5.6", false, &history)?;
+    holds!(
+        turn.sent["input"].as_array().is_some_and(|items| items.iter().all(|item| item["type"] != "reasoning")),
+        "{}",
+        turn.raw
+    );
+
+    // Responses 直通：我们标的无签名推理去掉标记，摘要留着。
+    let marker = json!({"model": "deepseek-v4", "input": [
+        {"role": "user", "content": "问"},
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "想"}], "encrypted_content": "elaina:carry:"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "答"}]},
+    ]})
+    .to_string();
+    let sent = kit.open((RESPONSES, RESPONSES), "deepseek-v4", false, &marker)?.sent.clone();
+    same!(sent["input"][1]["summary"][0]["text"], json!("想"));
+    holds!(sent["input"][1].get("encrypted_content").is_none(), "{}", sent);
+    let mut off: Value = serde_json::from_str(&marker).unwrap();
+    off["reasoning"] = json!({"effort":"none"});
+    for (model, input) in [("gpt-5", marker), ("deepseek-v4", off.to_string())] {
+        let turn = kit.open((RESPONSES, RESPONSES), model, false, &input)?;
+        holds!(!turn.raw.contains("想") && !turn.raw.contains("elaina:carry:"), "{}", turn.raw);
+    }
     Ok(())
 }
 
@@ -922,6 +1326,105 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
     let error = kit.open((RESPONSES, CHAT), "m", false, &body.to_string()).err();
     same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
+    // 可选的搜索搜不了就去掉，告诉模型，请求照发。必须搜索的才报错。
+    let mut only = json!({"input": "hi", "tools": [{"type": "web_search"}], "max_tool_calls": 2});
+    for upstream in [CHAT, MESSAGES, GEMINI] {
+        only["tool_choice"] = json!("auto");
+        let turn = kit.open((RESPONSES, upstream), "m", false, &only.to_string())?;
+        let left = ["tools", "tool_choice", "toolConfig", "max_tool_calls"].map(|k| turn.sent.get(k).is_some());
+        same!(left, [false; 4]);
+        holds!(turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
+        only["tool_choice"] = json!("required");
+        holds!(kit.open((RESPONSES, upstream), "m", false, &only.to_string()).is_err(), "{upstream}");
+    }
+    let body = json!({"messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": "2"}]});
+    let error = kit.open((MESSAGES, RESPONSES), "m", false, &body.to_string()).err();
+    same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
+    let mut mixed = json!({
+        "input": "hi",
+        "tools": [{"type": "function", "name": "run", "parameters": {"type": "object"}}, {"type": "web_search"}],
+        "include": ["web_search_call.action.sources"],
+    });
+    let mut enabled = Kit::new(&json!({"hosted_tools": "drop", "claude_search": true}));
+    let target = (RESPONSES, MESSAGES);
+    let support = json!({"web_search": {"supported": true, "source": "config", "max_uses": true}});
+    let mut unpaid = Kit::new(&json!({"hosted_tools": "drop"}));
+    unpaid.quirks = support.clone();
+    let mut denied = Kit::new(&json!({"claude_search": true}));
+    denied.quirks = json!({"web_search": {"supported": false, "source": "models", "max_uses": true}});
+    // 能力未知、没有许可、明确不支持，都只去掉搜索。
+    for one in [&enabled, &unpaid, &denied] {
+        let turn = one.open(target, "m", false, &mixed.to_string())?;
+        same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+        same!(turn.sent["tools"][0]["name"], json!("run"));
+        same!(turn.sent["tool_choice"]["type"], json!("auto"));
+        same!(turn.losses, ["tools[].web_search"]);
+        same!(turn.flags & NO_REPLAY, 0);
+    }
+    enabled.about.can = 1 << 10;
+    {
+        let turn = enabled.open(target, "m", false, &mixed.to_string())?;
+        same!(turn.sent["tools"][1]["type"], json!("web_search_20250305"));
+    }
+    enabled.about.can = 0;
+    enabled.quirks = support;
+    let turn = enabled.open(target, "m", false, &mixed.to_string())?;
+    same!(turn.sent["tools"][0]["name"], json!("run"));
+    same!(turn.sent["tools"][1], json!({"type": "web_search_20250305", "name": "web_search"}));
+    same!(turn.sent["tool_choice"]["type"], json!("auto"));
+    same!(turn.losses, Vec::<String>::new());
+    same!(turn.flags & NO_REPLAY, NO_REPLAY);
+    let direct = unpaid.open((RESPONSES, RESPONSES), "m", false, &mixed.to_string())?;
+    same!(direct.sent["tools"], mixed["tools"]);
+    same!(direct.flags & NO_REPLAY, 0);
+
+    mixed["tool_choice"] = json!({"type": "web_search"});
+    same!(unpaid.open(target, "m", false, &mixed.to_string()).err(),
+        Some(elaina_plugin::said!("search_off_messages").to_string()));
+    same!(denied.open(target, "m", false, &mixed.to_string()).err(),
+        Some(elaina_plugin::said!("search_denied", source = "models").to_string()));
+    // 许可开了、能力未知，必须搜索的照发，次数上限也带上。
+    denied.quirks = json!({});
+    mixed["max_tool_calls"] = json!(2);
+    for one in [&enabled, &denied] {
+        let turn = one.open(target, "m", false, &mixed.to_string())?;
+        same!(turn.sent["tool_choice"], json!({"type": "tool", "name": "web_search"}));
+        same!(turn.sent["tools"][1]["max_uses"], json!(2));
+        same!(turn.flags & NO_REPLAY, NO_REPLAY);
+    }
+    mixed.as_object_mut().expect("object").remove("max_tool_calls");
+    mixed["tools"][1]["external_web_access"] = json!(false);
+    same!(enabled.open(target, "m", false, &mixed.to_string()).err(),
+        Some(elaina_plugin::said!("search_limits").to_string()));
+    mixed["tools"][1] = json!({"type": "web_search"});
+
+    for choice in [json!("none"), json!({"type": "allowed_tools", "mode": "auto",
+        "tools": [{"type": "function", "name": "run"}]})] {
+        mixed["tool_choice"] = choice;
+        let turn = unpaid.open(target, "m", false, &mixed.to_string())?;
+        same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+        same!(turn.losses, Vec::<String>::new());
+        same!(turn.flags & NO_REPLAY, 0);
+    }
+    mixed["tools"][0]["name"] = json!("web_search");
+    mixed["tool_choice"] = json!({"type": "function", "name": "web_search"});
+    let turn = unpaid.open(target, "m", false, &mixed.to_string())?;
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    holds!(turn.sent["tools"][0].get("input_schema").is_some(), "{}", turn.raw);
+
+    let mut undeclared = json!({"input": "hi", "tools": [{"type": "function", "name": "run"}]});
+    let turn = enabled.open(target, "m", false, &undeclared.to_string())?;
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    same!(turn.losses, Vec::<String>::new());
+    undeclared["input"] = json!([
+        {"type": "message", "role": "user", "content": "hi"},
+        {"type": "additional_tools", "tools": [{"type": "web_search"}]},
+    ]);
+    same!(enabled.open(target, "m", false, &undeclared.to_string())?.sent["tools"].as_array().map(Vec::len), Some(1));
+    undeclared["tool_choice"] = json!({"type": "web_search"});
+    same!(enabled.open(target, "m", false, &undeclared.to_string()).err(),
+        Some(elaina_plugin::said!("search_not_declared").to_string()));
     // 分了组的工具，点名时没写组。
     let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "function", "name": "add"},
         "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});
@@ -930,10 +1433,161 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     Ok(())
 }
 
+/// 22. Mistral：请求字段清理、思考块、停止原因、工具编号和 FastAPI 错误形状。
+fn mistral_channel(kit: &Kit) -> Check {
+    let quirks = json!({"vendor": "mistral", "stream_options": false});
+    let mistral = |pair, model: &str, stream, body: &str| kit.open_with(&quirks, pair, model, stream, body);
+    let carry = kit.settings["reasoning_carry"] != false;
+    let report = kit.settings["loss_report"] != false;
+
+    // 同协议：改名、删不认的键、贪心采样补 top_p，metadata 只留非空字符串。
+    let body = json!({
+        "model": "m",
+        "messages": [
+            {"role": "developer", "content": "rules", "name": "dev"},
+            {"role": "user", "content": "hi", "name": "u"},
+            {"role": "tool", "tool_call_id": "c1", "name": "lookup", "content": "ok"},
+            {"role": "assistant", "content": "plain", "reasoning_content": "from text"},
+        ],
+        "user": "u1",
+        "store": true,
+        "seed": 7,
+        "max_completion_tokens": 32,
+        "temperature": 0,
+        "top_p": 0.9,
+        "service_tier": "flex",
+        "stream_options": {"include_usage": true},
+        "metadata": {"empty": "", "num": 1, "keep": "v"},
+    });
+    let turn = mistral((CHAT, CHAT), "m", true, &body.to_string())?;
+    for gone in ["user", "store", "seed", "max_completion_tokens", "service_tier", "stream_options"] {
+        holds!(turn.sent.get(gone).is_none(), "{gone} 还在：{}", turn.raw);
+    }
+    same!(turn.sent["max_tokens"], json!(32));
+    same!(turn.sent["random_seed"], json!(7));
+    same!(turn.sent["temperature"], json!(0));
+    same!(turn.sent["top_p"], json!(1));
+    same!(turn.sent["metadata"], json!({"keep": "v"}));
+    same!(turn.sent["messages"][0]["role"], json!("system"));
+    holds!(turn.sent["messages"][0].get("name").is_none(), "developer 消息不带 name");
+    holds!(turn.sent["messages"][1].get("name").is_none(), "user 消息不带 name");
+    same!(turn.sent["messages"][2]["name"], json!("lookup"));
+    let same_expected = json!([
+        {"type": "thinking", "closed": true, "thinking": [{"type": "text", "text": "from text"}]},
+        {"type": "text", "text": "plain"},
+    ]);
+    same!(turn.sent["messages"][3]["content"], if carry { same_expected } else { json!("plain") });
+    holds!(turn.sent["messages"][3].get("reasoning_content").is_none(), "不带 reasoning_content");
+
+    // 跨协议：developer 改 system，user 记入损失，贪心采样补 top_p，不发 service_tier。
+    let body = json!({
+        "model": "magistral-small-latest",
+        "max_tokens": 64,
+        "temperature": 0,
+        "top_p": 0.9,
+        "service_tier": "flex",
+        "metadata": {"user_id": "u1"},
+        "messages": [
+            {"role": "developer", "content": "rules"},
+            {"role": "user", "content": "hi"},
+        ],
+    });
+    let turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &body.to_string())?;
+    same!(turn.sent["messages"][0]["role"], json!("system"));
+    same!(turn.sent["max_tokens"], json!(64));
+    same!(turn.sent["temperature"], json!(0));
+    same!(turn.sent["top_p"], json!(1));
+    for gone in ["user", "service_tier", "metadata"] {
+        holds!(turn.sent.get(gone).is_none(), "{gone} 还在：{}", turn.raw);
+    }
+    for lost in ["metadata.user_id", "service_tier"] {
+        same!(turn.losses.iter().any(|path| path.as_str() == lost), report);
+    }
+
+    // 上游的思考块几种写法都认，model_length 是截断。
+    let mut turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[
+        chunk(&json!({"content": [
+            {"type": "thinking", "thinking": ["raw ", {"text": "step"}, {"type": "text", "text": " typed"}]},
+            {"type": "text", "text": "答"},
+        ]})),
+        chat_end("model_length"),
+    ])?;
+    let content = blocks(&seen);
+    same!(content.len(), 2);
+    same!(content[0]["thinking"], json!("raw step typed"));
+    same!(content[1]["text"], json!("答"));
+    let end = seen.iter().find(|e| e["type"] == "message_delta").ok_or("没有 message_delta")?;
+    same!(end["delta"]["stop_reason"], json!("max_tokens"));
+
+    // 上一轮的思考块写回 Mistral 时换成 thinking 块，不写 reasoning_content。
+    let body = json!({
+        "model": "magistral-small-latest",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": "再答"},
+        ],
+    });
+    let next = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &body.to_string())?;
+    let round_expected = json!([
+        {"type": "thinking", "closed": true, "thinking": [{"type": "text", "text": "raw step typed"}]},
+        {"type": "text", "text": "答"},
+    ]);
+    same!(next.sent["messages"][1]["content"], if carry { round_expected } else { json!("答") });
+    holds!(next.sent["messages"][1].get("reasoning_content").is_none(), "不带 reasoning_content");
+
+    if !carry {
+        same!(next.losses.iter().any(|path| path == "messages[].content[].thinking"), report);
+    }
+    let mut normal = mistral((MESSAGES, CHAT), "magistral-small-latest", false, &ask(MESSAGES))?;
+    let answer = normal.whole(&json!({"detail":"note", "choices":[{"finish_reason":"stop",
+        "message":{"role":"assistant","content":"valid"}}]}))?;
+    same!(answer["content"][0]["text"], json!("valid"));
+
+    // 工具调用编号字符串 "null" 当缺失，两个调用各自生成编号不撞号。
+    let mut turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
+    let seen = turn.play(&[
+        chunk(&json!({"tool_calls": [{"index": 0, "id": "null", "type": "function",
+            "function": {"name": "run", "arguments": "{}"}}]})),
+        chunk(&json!({"tool_calls": [{"index": 1, "id": "null", "type": "function",
+            "function": {"name": "run", "arguments": "{}"}}]})),
+        chat_end("tool_calls"),
+    ])?;
+    let ids: Vec<String> = blocks(&seen).iter().filter_map(|block| block["id"].as_str().map(str::to_owned)).collect();
+    same!(ids.len(), 2);
+    holds!(ids.iter().all(|id| id.as_str() != "null") && ids[0] != ids[1], "{ids:?}");
+
+    // Mistral 和 FastAPI 的错误形状都要把原因带到客户端。
+    for (frame, why) in [
+        (
+            json!({"object": "error", "type": "billing_vibe_budget_exhausted", "message": "Vibe budget exhausted.", "code": "2304"}),
+            "Vibe budget exhausted.",
+        ),
+        (
+            json!({"object": "error", "message": {"detail": [
+                {"type": "extra_forbidden", "msg": "Extra inputs are not permitted"}
+            ], "type": "validation_error", "code": "extra_forbidden"}}),
+            "Extra inputs are not permitted",
+        ),
+        (json!({"detail": "Invalid API Key"}), "Invalid API Key"),
+        (json!({"detail": [{"type": "value_error", "msg": "unknown model"}]}), "unknown model"),
+    ] {
+        let mut turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
+        let text = turn.event(event::SSE, "", &frame.to_string())?;
+        holds!(text.contains(why), "{why} 没传给客户端：{text}");
+    }
+    let mut turn = mistral((MESSAGES, CHAT), "magistral-small-latest", true, &ask(MESSAGES))?;
+    let text = turn.event(event::SSE, "error", &json!({"message": "stray event"}).to_string())?;
+    holds!(text.contains("stray event"), "名为 error 的事件要报原因：{text}");
+    Ok(())
+}
+
 type Case = (&'static str, fn(&Kit) -> Check, &'static str);
 
 /// 用例和管它的开关。开关是空的，表示关掉哪个都不受影响。
-const CASES: [Case; 20] = [
+const CASES: [Case; 22] = [
     ("1 签名逐字节归还", seal_returns, "signature"),
     ("2 Gemini 签名回到原处", gemini_seal_returns, "signature"),
     ("3 推理丢了给空串", lost_reasoning_is_empty, "reasoning_carry"),
@@ -954,6 +1608,8 @@ const CASES: [Case; 20] = [
     ("18 跨厂商签名", foreign_seal_is_dropped, ""),
     ("19 客户端执行的工具往返", client_tools_round_trip, "custom_tools"),
     ("20 点名的工具没了", gone_tool_is_not_forced, ""),
+    ("21 历史思考在直通和 Responses 目标上补回", carry_on_every_target, "reasoning_carry"),
+    ("22 Mistral 字段、思考块和错误形状", mistral_channel, ""),
 ];
 
 #[test]

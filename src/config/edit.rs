@@ -165,6 +165,38 @@ impl Draft {
         }
     }
 
+    /// 把一个账号连同编号挪到另一个渠道，统计和名字跟着编号走。时间 O(渠道数 + 账号数)。
+    pub(crate) fn move_account(&mut self, from: u32, to: u32, account: u32) -> Result<(), EditError> {
+        let missing = || EditError::Missing(Said::new("error.account_missing"));
+        let all = entries(self.doc.as_table_mut(), "upstream")?;
+        let at = |all: &ArrayOfTables, id| all.iter().position(|table| number(table) == Some(id));
+        let (from, to) = (at(all, from).ok_or_else(missing)?, at(all, to).ok_or_else(missing)?);
+        let list = entries(all.get_mut(from).ok_or_else(missing)?, "account")?;
+        let found = at(list, account).ok_or_else(missing)?;
+        let mut moved = list.get(found).cloned().ok_or_else(missing)?;
+        list.remove(found);
+        unplace(&mut moved);
+        entries(all.get_mut(to).ok_or_else(missing)?, "account")?.push(moved);
+        Ok(())
+    }
+
+    /// 照 `from` 的设置建一个没有账号的渠道，紧跟在它后面。时间 O(渠道数)。
+    pub(crate) fn split_channel(&mut self, from: u32, name: &str) -> Result<u32, EditError> {
+        let (id, name) = (self.new_id(), self.free_name(name));
+        let all = entries(self.doc.as_table_mut(), "upstream")?;
+        let mut tables: Vec<Table> = std::mem::take(all).into_iter().collect();
+        let at = tables.iter().position(|table| number(table) == Some(from));
+        let at = at.ok_or_else(|| EditError::Missing(Said::new("error.channel_missing")))?;
+        let mut copy = tables[at].clone();
+        copy.remove("account");
+        put(&mut copy, "id", &id.into())?;
+        put(&mut copy, "name", &name.into())?;
+        tables.insert(at + 1, copy);
+        tables.iter_mut().for_each(unplace);
+        *all = tables.into_iter().collect();
+        Ok(id)
+    }
+
     /// 改之前还有模型指着的渠道不能删，说出是哪些。时间 O(模型数 × 目标数)。
     fn unused(&self, id: &str) -> Result<(), EditError> {
         let Some(channel) = id.parse().ok().and_then(|id| self.now.channel(id)) else { return Ok(()) };
@@ -318,15 +350,42 @@ impl Draft {
         if !self.doc.contains_key("site") {
             return Ok(());
         }
-        let (mut channels, mut accounts) = (BTreeSet::new(), BTreeSet::new());
+        let (mut channels, mut accounts, mut off) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let closed = |table: &dyn TableLike| table.get("enabled").and_then(Item::as_bool) == Some(false);
         for upstream in rows(self.doc.as_table_mut(), "upstream") {
-            channels.extend(upstream.get("id").and_then(id_of));
-            accounts.extend(rows(upstream, "account").iter().filter_map(|account| id_of(account.get("id")?)));
+            let id = upstream.get("id").and_then(id_of);
+            channels.extend(id);
+            off.extend(id.filter(|_| closed(upstream)));
+            for account in rows(upstream, "account") {
+                let id = account.get("id").and_then(id_of);
+                accounts.extend(id);
+                off.extend(id.filter(|_| closed(account)));
+            }
         }
         let mut spent = BTreeSet::new();
         for site in rows(self.doc.as_table_mut(), "site") {
             keep_only(site, "groups", |_, id| id_of(id).is_some_and(|id| channels.contains(&id)));
+            // 账号删掉了的密钥记成不要的，同步不再加回来。
+            let dropped = site.get("keys").and_then(Item::as_table_like).into_iter().flat_map(|all| all.iter());
+            let dropped: Vec<i64> = dropped
+                .filter(|(_, id)| !id_of(id).is_some_and(|id| accounts.contains(&id)))
+                .filter_map(|(token, _)| token.parse().ok())
+                .collect();
+            if !dropped.is_empty() && !site.contains_key("skipped") {
+                site.insert("skipped", Item::Value(Value::Array(Array::new())));
+            }
+            if let Some(skipped) = site.get_mut("skipped").and_then(Item::as_array_mut) {
+                for token in dropped {
+                    if !skipped.iter().any(|one| one.as_integer() == Some(token)) {
+                        skipped.push(token);
+                    }
+                }
+            }
             keep_only(site, "keys", |_, id| id_of(id).is_some_and(|id| accounts.contains(&id)));
+            // 同步停用的记录只留现在还关着的：用户自己打开过就不算了。
+            if let Some(stopped) = site.get_mut("stopped").and_then(Item::as_array_mut) {
+                stopped.retain(|one| one.as_integer().and_then(|id| u32::try_from(id).ok()).is_some_and(|id| off.contains(&id)));
+            }
             let groups = site.get("groups").and_then(Item::as_table_like).into_iter().flat_map(|all| all.iter());
             let groups: BTreeSet<String> = groups.map(|(name, _)| name.to_owned()).collect();
             keep_only(site, "ratios", |name, _| groups.contains(name));

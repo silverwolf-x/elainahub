@@ -13,7 +13,7 @@ use crate::ir::{
 use crate::json::{self, Kind, List, Node, Object, sse};
 use crate::names::Name;
 use crate::search::{self, Search};
-use crate::{Context, cache_marks, chat, custom_tools, models, signature};
+use crate::{Context, cache_marks, carry, chat, custom_tools, models, signature};
 
 /// Claude Code 放在 system 开头的计费标记，每个请求都变，会让别家的前缀缓存失效。
 const BILLING: &str = "x-anthropic-billing-header:";
@@ -102,19 +102,31 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         push(&mut request.messages, role, parts);
     }
     for tool in body.list("tools") {
-        if tool.str("type").is_some_and(|kind| search::CLAUDE.contains(&kind)) {
-            let Some(mut fields) = tool.into_fields() else { continue };
-            let kind = fields.text("type").unwrap_or_default();
-            Search::read(&mut request, kind, fields, &mut context.losses)?;
-        } else {
-            request.tools.extend(read_tool(tool, context)?);
+        match tool.str("type") {
+            Some(kind) if search::CLAUDE.contains(&kind) => {
+                let Some(mut fields) = tool.into_fields() else { continue };
+                fields.skip(&["type"]);
+                Search::read(&mut request, fields, &mut context.losses)?;
+            }
+            Some(kind) if kind == "web_search" || kind.starts_with("web_search_") => {
+                return Err(elaina_plugin::said!("search_version", kind = kind).to_string());
+            }
+            _ => request.tools.extend(read_tool(tool, context)?),
         }
     }
     if let Some(mut choice) = body.fields("tool_choice") {
         request.tool_choice = match choice.text("type").as_deref() {
             Some("any") => Some(Choice::Required),
             Some("none") => Some(Choice::None),
-            Some("tool") => choice.text("name").map(Choice::Tool),
+            Some("tool") => choice.text("name").map(|name| {
+                if (name == "web_search" || request.search.as_ref().is_some_and(|search| search.name == name))
+                    && !request.tools.iter().any(|tool| tool.name == name)
+                {
+                    Choice::Search
+                } else {
+                    Choice::Tool(name)
+                }
+            }),
             Some("auto") => Some(Choice::Auto),
             _ => {
                 context.lose(Field::Choice);
@@ -317,6 +329,10 @@ fn write_text(list: &mut List<'_>, block: &Block<'_>) {
 
 /// base64 解成 UTF-8 文字，不是的给 `None`。时间和空间 O(长度)。
 pub(crate) fn decoded(data: &str) -> Option<String> {
+    String::from_utf8(decoded_bytes(data)?).ok()
+}
+
+pub(crate) fn decoded_bytes(data: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() / 4 * 3);
     let (mut bits, mut have) = (0u32, 0u32);
     let mut padding = 0;
@@ -349,12 +365,12 @@ pub(crate) fn decoded(data: &str) -> Option<String> {
     if have == 6 || bits & ((1 << have) - 1) != 0 || padding != 0 && padding * 2 != have {
         return None;
     }
-    String::from_utf8(out).ok()
+    Some(out)
 }
 
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
-        Part::Missing(_) => unreachable!("fit_media"),
+        Part::Missing(_) | Part::Refusal(_) => unreachable!("fit_media"),
         Part::Text(block) => write_text(list, block),
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
@@ -383,6 +399,10 @@ fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
                 o.str("type", "thinking");
                 o.str("thinking", &thinking.text);
                 o.str("signature", &seal.value);
+            }),
+            None if context.history.plain && carry::plain(thinking) => list.object(|o| {
+                o.str("type", "thinking");
+                o.str("thinking", &thinking.text);
             }),
             None => context.lose(Field::Thinking),
         },
@@ -438,6 +458,7 @@ const FAST_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-m
 
 pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String) {
     let version = models::claude(context.model);
+    let minimax = models::minimax_can_disable(context.model_lower);
     let adaptive = context.adaptive();
     let modern = version.is_some_and(|v| v >= (4, 7));
     // 客户端没给上限：渠道写了的优先，再是价表里这个模型的，最后是插件设置。
@@ -449,11 +470,11 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     // 反过来也换。只给不用 beta 头就支持快速模式的型号写：别的型号会报错，网关也不补头。
     let fast = matches!(request.tier.as_deref(), Some("priority" | "fast"))
         && FAST_MODELS.iter().any(|name| context.model.contains(name));
-    let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_)))
+    let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_) | Choice::Search))
         && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());
     let too_small = request.max_tokens.is_some_and(|limit| limit <= MIN_BUDGET);
-    if thinks.is_some() && !adaptive && (too_small || forced || bare_tools(request, context)) {
+    if thinks.is_some() && !adaptive && (too_small || forced || !context.history.plain && bare_tools(request, context)) {
         // 旧款不许同时强制工具，也要求带工具的那一轮以自己签名的推理开头。
         thinks = None;
         context.lose(Field::Reasoning);
@@ -489,6 +510,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     None | Some(Choice::Auto) => o.str("type", "auto"),
                     Some(Choice::None) => o.str("type", "none"),
                     Some(Choice::Required) => o.str("type", "any"),
+                    Some(Choice::Search) => {
+                        o.str("type", "tool");
+                        o.str("name", "web_search");
+                    }
                     Some(Choice::Tool(name)) => {
                         o.str("type", "tool");
                         o.str("name", name);
@@ -502,16 +527,15 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         if !request.system.is_empty() {
             o.list("system", |l| request.system.iter().for_each(|b| write_text(l, b)));
         }
-        // DeepSeek 开着思考时，历史助手消息要有 thinking 块；客户端没带回来的补空块。
-        let pad = context.model_lower.contains("deepseek")
-            && !request.reasoning.is_some_and(|r| r.off());
         o.list("messages", |l| {
             for message in &request.messages {
                 let mut blocks = String::new();
                 json::list(&mut blocks, |l| message.parts.iter().for_each(|p| write_part(l, p, context)));
                 let thought = |p: &Part<'_>| {
-                    matches!(p, Part::Thinking(t) if context.settings.signature && t.own(&context.vendor).is_some())
+                    matches!(p, Part::Thinking(t) if context.settings.signature && t.own(&context.vendor).is_some()
+                        || context.history.plain && carry::plain(t))
                 };
+                let pad = context.history.pad(message.parts.iter().any(|p| matches!(p, Part::Call(_))));
                 if pad && message.role == Role::Assistant && blocks != "[]" && !message.parts.iter().any(thought) {
                     blocks.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
                 }
@@ -564,6 +588,13 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     o.str("type", "enabled");
                     o.put("budget_tokens", budget);
                 });
+            }
+            None if off && minimax.is_some() => {
+                if minimax == Some(true) && context.about.thinks != about::ALWAYS_THINKING {
+                    o.object("thinking", |o| o.str("type", "disabled"));
+                } else {
+                    context.lose(Field::Reasoning);
+                }
             }
             // 5 代起多数型号关不掉推理，只能用最低一档。
             None if off && context.about.wire & about::BETWEEN_TOOLS != 0 => {
@@ -694,6 +725,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         cache_read,
         cache_write,
         reasoning: node.at(&["output_tokens_details", "thinking_tokens"]).and_then(Node::as_u64).unwrap_or(0),
+        ..Usage::default()
     }
 }
 
@@ -756,7 +788,7 @@ fn cite(citation: &Node<'_>, flow: &mut Flow) {
 impl Upstream {
     fn block(&mut self, index: u64, block: &Node<'_>, flow: &mut Flow) {
         match block.str("type").unwrap_or_default() {
-            "server_tool_use" if block.str("name") == Some("web_search") => self.searches.start(index, block),
+            "server_tool_use" if block.str("name") == Some("web_search") => self.searches.start(index, block, flow),
             "web_search_tool_result" => self.searches.result(block, flow),
             "tool_use" => {
                 self.tools.push(index);
@@ -835,7 +867,10 @@ impl Reader for Upstream {
                     stop_at(reason, flow);
                 }
             }
-            "message_stop" => flow.finish(),
+            "message_stop" => {
+                self.done(flow);
+                flow.finish();
+            }
             "error" => {
                 flow.code_from(data);
                 flow.fail(message_of(data));
@@ -861,9 +896,23 @@ impl Reader for Upstream {
         if let Some(usage) = data.get("usage") {
             flow.usage.merge(usage_of(usage));
         }
-        stop_at(data.str("stop_reason").unwrap_or_default(), flow);
+        let stop = data.str("stop_reason").unwrap_or_default();
+        if stop == "refusal" && let Some(details) = data.get("stop_details") {
+            if let Some(text) = details.str("explanation") {
+                flow.refusal(text);
+            }
+            if details.str("category").is_some() {
+                flow.losses.add("response.stop_details.category");
+            }
+        }
+        stop_at(stop, flow);
+        self.done(flow);
         flow.finish();
         Ok(())
+    }
+
+    fn done(&mut self, flow: &mut Flow) {
+        self.searches.finish(flow);
     }
 }
 
@@ -935,6 +984,13 @@ impl Write for Client {
                 write_usage(o, &Usage::default());
             });
         });
+    }
+
+    /// 链接单独一个正文块，见 `images`。
+    fn image(&mut self, link: &str, out: &mut String) {
+        self.close(out);
+        self.text(link, out);
+        self.close(out);
     }
 
     fn text(&mut self, text: &str, out: &mut String) {
@@ -1050,11 +1106,15 @@ fn head(o: &mut Object<'_>, id: &str, model: &str) {
 
 /// 写给 Messages 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
+    let refusal = answer.refusal();
     json::object(out, |o| {
         let id = if answer.id.starts_with("msg_") { answer.id.clone() } else { ids.next("msg_") };
         head(o, &id, &answer.model);
         o.list("content", |l| {
             for piece in &answer.pieces {
+                if let Piece::Refusal(_) = piece {
+                    continue;
+                }
                 if let Piece::Search(found) = piece {
                     l.object(|o| {
                         search::use_head(o, found);
@@ -1075,8 +1135,12 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                             });
                         }
                     }
-                    // `Flow::image` 不把图交给 Messages，记在丢失报告里。
-                    Piece::Image(_) | Piece::Search(_) => {}
+                    // 图已经变成链接文字，单独一块：下一轮靠整块认出它。
+                    Piece::Image(link) => {
+                        o.str("type", "text");
+                        o.str("text", link);
+                    }
+                    Piece::Search(_) | Piece::Refusal(_) => {}
                     Piece::Thinking { text, seal } => {
                         o.str("type", "thinking");
                         o.str("thinking", text);
@@ -1091,7 +1155,14 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 });
             }
         });
-        o.str("stop_reason", stop_text(answer.stop));
+        let stop = if refusal.is_some() { Stop::Refusal } else { answer.stop };
+        o.str("stop_reason", stop_text(stop));
+        if let Some(refusal) = &refusal {
+            o.object("stop_details", |o| {
+                o.str("type", "refusal");
+                o.str("explanation", refusal);
+            });
+        }
         o.raw("stop_sequence", "null");
         write_usage(o, &answer.usage);
     });

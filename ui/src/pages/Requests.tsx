@@ -1,25 +1,27 @@
 import { t } from "nsh/i18n";
-import { cleanup, computed, effect, type JSX, signal, untracked, View, windowSize } from "nsh";
-import { firstOf, getState, getValues, inputOf, listen, online, rateOf } from "../api";
+import { batch, cleanup, computed, effect, type JSX, signal, untracked, View, windowSize } from "nsh";
+import { firstOf, getState, getValues, inputOf, listen, online, paceOf, rateOf } from "../api";
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
-import { Button, ColumnPicker, complain, createLayout, DataTable, Empty, FilterTag, IconButton, Label, Mini, type Option, Pager, Popup, RangePicker, SearchField, Segmented, Select, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
-import { Cached, card, columns, protocolName, RESULT, short } from "./requests/cells";
+import { Button, ColumnPicker, complain, DataTable, Empty, FilterTag, IconButton, Label, Mini, Offset, type Option, Pager, Popup, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, Shown, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
+import { Cached, card, columns, layout, RESULT, short } from "./requests/cells";
+import { CostBreakdown, COST_FILTERS, costName } from "./requests/Cost";
 import { Detail } from "./requests/Detail";
-import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, KINDS, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, top, totals, turnTo, waiting } from "./requests/state";
+import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, refreshCosts, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, topRevision, totals, totalsProblem, turnTo, waiting } from "./requests/state";
 
 const narrow = () => windowSize().width < 760;
-const layout = createLayout("requests");
-const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get unpriced() { return t("common.price"); }, get session() { return t("requests.session"); } };
-/** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。没有按钮的条件筛上后显示成标签。 */
-const PICKS = ["channel", "model", "account", "result", "protocol", "transport", "effort", "key", "client"] as const;
-const TAGS = ["class", "unpriced", "session"] as const;
+const NAMES: Record<Kind, string> = { get model() { return t("common.model"); }, get channel() { return t("common.channel"); }, get account() { return t("common.account"); }, get client() { return t("requests.client"); }, get effort() { return t("requests.effort"); }, get protocol() { return t("common.api"); }, get transport() { return t("requests.transport"); }, get status() { return t("requests.status"); }, get result() { return t("requests.result"); }, get class() { return t("requests.class"); }, get key() { return t("common.key"); }, get cost_state() { return t("common.cost"); }, get session() { return t("requests.session"); } };
+/** 筛选栏里的按钮，按这个顺序排。result 那个按钮叫“状态”，结果和状态码都在里面。 */
+const PICKS = ["channel", "model", "account", "result", "class", "protocol", "transport", "effort", "key", "client", "cost_state"] as const;
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", get text() { return t("requests.unset"); } }],
-  protocol: (["chat", "responses", "messages", "gemini"] as const).map((value) => ({ value, text: protocolName(value) })),
-  class: [{ value: "compaction", get text() { return t("requests.compaction"); } }],
-  unpriced: [{ value: "1", get text() { return t("common.unpriced"); } }],
+  protocol: PROTOCOLS.map((value) => ({ value, text: protocolPill(value).text })),
+  class: [
+    { value: "compaction", get text() { return t("requests.compaction"); } },
+    { value: "subagent", get text() { return t("requests.subagent"); } },
+  ],
+  cost_state: COST_FILTERS.map((value) => ({ value, get text() { return costName(value); } })),
   transport: (["ws", "stream", "sync"] as const).map((value) => ({ value, get text() { return transportPill(value).text; } })),
   status: ["200", "400", "401", "402", "403", "404", "408", "429", "500", "502", "503", "504", "529"].map((value) => ({ value, text: value })),
   result: [{ value: "ok", get text() { return t("requests.ok"); } }, { value: "error", get text() { return t("requests.not_ok"); } }, ...(["empty", "canceled", "incomplete"] as const).map((value) => ({ value, get text() { return RESULT[value].text; } }))],
@@ -77,26 +79,28 @@ function Tally() {
   const usage = () => totals()?.usage;
   const rate = () => { const one = usage(); return one ? rateOf(one) : null; };
   const first = () => { const now = totals(); return now && firstOf(now); };
+  const speed = () => { const now = totals(); return now && paceOf(now); };
   const tokens = (n: number | undefined) => (n === undefined ? null : T.tokens(n));
   const compactions = () => [t("requests.compactions", { n: totals()?.compactions ?? 0 }), totals()?.compaction_cost_usd == null ? "" : T.money(totals()!.compaction_cost_usd!)].join(" ").trim();
   return (
     <View role="group" accessibilityLabel={t("requests.filtered_sum")} class="flex-row flex-wrap items-center gap-x-5">
       <Label size="xs" strong text={t("requests.filtered_sum")} />
+      <If when={totalsProblem()}>{(error) => <StateMark icon="warn" tone="yellow" text={t(totals() ? "requests.totals_stale" : "requests.totals_failed")} tip={error()} />}</If>
       <Figure name={t("nav.requests")} value={totals() && T.count(totals()!.count)}>
         <If when={totals()?.failed}>{(n) => <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(n())} tip={t("common.failed_n", { n: n() })} /></Tap>}</If>
       </Figure>
-      <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.list_price")}>
-        <If when={totals()?.cost_unknown}>{(n) => <Tap label={t("requests.only_unpriced")} onPress={() => toggle("unpriced", "1")}><Mini icon="warn" tone="yellow" text={T.count(n())} tip={t("common.unpriced_n", { n: n() })} /></Tap>}</If>
-        <If when={totals()?.cost_partial}>{(n) => <Mini icon="warn" tone="yellow" text={`≈${T.count(n())}`} tip={`${t("requests.partial_n", { n: n() })}\n${t("requests.bill_partial")}`} />}</If>
+      <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.cost_note")}>
         <If when={totals()?.compactions}>{(n) => <Tap label={`${compactions()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={compactions()} /></Tap>}</If>
       </Figure>
+      <CostBreakdown counts={totals()?.cost_counts ?? {}} onPick={(state) => toggle("cost_state", state)} />
       <Figure name={t("common.input")} value={tokens(usage() && inputOf(usage()!))}>
         <If when={usage()?.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={usage()?.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If>
       </Figure>
       <Figure name={t("common.output")} value={tokens(usage()?.output)}><If when={usage()?.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Figure>
       <Figure name={t("common.cache_rate")} value={rate() === null ? null : T.percent(rate()!, 1)} tone={T.level.cache(rate())} tip={T.bands("cache")} />
-      <Figure name={t("common.ttft")} value={first() == null ? null : T.duration(first()!)} tone={T.level.first(first())} tip={T.bands("first")} />
-      <Figure name={t("requests.avg_time")} value={totals()?.count ? T.duration(totals()!.duration_sum_ms / totals()!.count) : null} />
+      <Figure name={t("common.ttft")} value={first() == null ? null : T.duration(first()!)} tone={T.level.first(first())} tip={`${T.bands("first")}\n${t("requests.success_only")}`} />
+      <Figure name={t("requests.speed")} value={speed() == null ? null : T.speed(speed()!)} tip={t("requests.speed_window")} />
+      <Figure name={t("requests.avg_time")} value={totals()?.duration_n ? T.duration(totals()!.duration_sum_ms / totals()!.duration_n) : null} tip={`${t("requests.total_note")}\n${t("requests.success_only")}`} />
     </View>
   );
 }
@@ -137,7 +141,7 @@ function Filters() {
             <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
           </Popup>
         </If>
-        <Chosen kinds={TAGS} />
+        <Chosen kinds={narrow() || !options("class").some((option) => option.value === query().class) ? ["class", "session"] : ["session"]} />
         <Clear />
       </View>
       <View class="h-8 shrink-0 flex-row items-center gap-2">
@@ -163,22 +167,44 @@ const Foot = () => (
 );
 
 export function Requests() {
-  const offset = signal(0);
+  const kept = Offset();
+  // 被别的页盖住时地址不是这一页的：不取数，也不记滚到哪。露出来再取一次，滚回原处。
+  const front = Shown();
+  const restoring = signal(true);
+  const jump = computed(() => front() && restoring() && !busy() && phase() === "ready"
+    ? { to: kept.from, done: () => restoring.set(false) }
+    : undefined);
   void learnOptions();
   // 地址里带编号（托盘面板点过来的）就打开那一条；关掉或换了一条，编号也从地址里去掉。
-  const linked = computed(() => Number(route().args[0]) || 0);
+  const linked = computed(() => (front() && Number(route().args[0])) || 0);
   effect(() => { const id = linked(); if (id) untracked(() => open(id)); });
   effect(() => { const id = opened()?.id; untracked(() => { if (linked() && linked() !== id) setQuery(query(), "replace", []); }); });
-  effect(() => { void query(); size(); untracked(() => void reload()); });
-  effect(() => { filtered(); untracked(() => void sum()); });
   effect(() => {
-    const hold = newest() && at() === 1 && (!auto() || inside() || offset() > 8 || !!opened());
+    if (!front()) return;
+    void query();
+    size();
+    untracked(() => batch(() => { restoring.set(true); void reload(); }));
+  });
+  effect(() => { if (!front()) return; filtered(); untracked(() => void sum()); });
+  let lastTop = untracked(topRevision);
+  effect(() => {
+    const next = topRevision();
+    if (next === lastTop) return;
+    lastTop = next;
+    if (untracked(front)) batch(() => { kept.save(0); restoring.set(true); });
+  });
+  effect(() => {
+    if (!front()) return;
+    restoring(); // 取数后恢复位置时，按当前行重新决定要不要钉住。
+    const hold = newest() && at() === 1 && (!auto() || inside() || kept.from() > 8 || !!opened());
     untracked(() => mark.set(hold ? mark() ?? merged()[0]?.id ?? null : null));
   });
   cleanup(() => inside.set(false));
   cleanup(listen((event) => {
+    if (!front()) return;
     if (event === "open" && phase() === "failed") { void reload(); void sum(); }
-    else if (event === "open" || event === "request" || event === "costs" || event === "totals") refresh();
+    else if (event === "costs") refreshCosts();
+    else if (event === "open" || event === "request" || event === "totals") refresh();
   }));
   return (
     <If when={phase() !== "failed"} else={<Empty icon="warn" title={t("requests.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => { void reload(); void sum(); }} /></Empty>}>
@@ -186,14 +212,15 @@ export function Requests() {
       <If when={tight() ? stretch() : ""}>{(text) => <Label size="xs" tone="muted" text={text()} />}</If>
       <Filters />
       <Tally />
+      <If when={problem()}>{(error) => <StateMark icon="warn" tone="yellow" text={t("requests.load_failed")} tip={error()} />}</If>
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
         <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>
-        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={offset.set} topKey={top()} empty={<Blank />} />
+        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={(y) => { if (front() && !restoring()) kept.save(y); }} jump={jump()} empty={<Blank />} />
         </View>
         <Foot />
       </View>
-      <Detail />
+      <If when={front()}><Detail /></If>
     </If>
   );
 }

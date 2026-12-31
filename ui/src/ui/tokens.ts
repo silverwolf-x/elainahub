@@ -1,4 +1,5 @@
 // 语义颜色和动效的唯一出处。颜色值在 theme.json，页面只写 tone，不写颜色。
+import { OffscreenCanvas } from "nsh";
 
 /** 颜色的意思。brand 是强调色，其余只表示状态和缓存档位。 */
 export type Tone =
@@ -24,6 +25,7 @@ export const PILL = {
   default: { box: "bg-secondary", text: "text-secondary-foreground" },
   anthropic: { box: "bg-anthropic-soft", text: "text-anthropic" },
   openai: { box: "bg-openai-soft", text: "text-openai" },
+  openaiStrong: { box: "bg-openai-strong-soft", text: "text-openai-strong" },
   google: { box: "bg-google-soft", text: "text-google" },
   effortLow: { box: "bg-effort-low-soft", text: "text-effort-low" },
   effortMedium: { box: "bg-effort-medium-soft", text: "text-effort-medium" },
@@ -38,9 +40,6 @@ export type PillTone = keyof typeof PILL;
 /** 尺寸表。每种东西只有这一份，控件里不另写高度、圆角、左右空。 */
 export const SIZE = {
   pill: "h-4.5 rounded-full px-1.75",
-  /** 药丸向外挂出的距离，等于它的左右空。 */
-  pillHangStart: "-ml-1.75",
-  pillHangEnd: "-mr-1.75",
   button: "h-8 rounded-(--radius) px-3 gap-1.5",
   buttonSmall: "h-6.5 rounded-md px-2.5 gap-1.5",
   iconButton: "size-8 rounded-(--radius)",
@@ -53,7 +52,16 @@ export const SIZE = {
 
 /** List 做的表里一列的宽度，和 DataTable 一个分法：width 是内容要多宽，多出来的按份数分，和宽度无关。表头和行都用它。给了 shrink 的列放不下时能缩。 */
 export const share = (width: number, grow = 1, shrink = 0) => ({ flexBasis: width, flexGrow: grow, flexShrink: shrink, minWidth: 0 });
-/** 估一段字多宽（NSH 没有给应用用的测量函数）：中日韩 14，其他 7.5。偏宽。 */
+const pen = new OffscreenCanvas(1, 1).getContext("2d");
+const widths = new Map<string, number>();
+/** 量一段字多宽，量过的记住。留 2 的余地。先用 Segoe UI，和页面一样：中文 Windows 的 system-ui 是微软雅黑，英文会量宽一成。 */
+export function widthOf(text: string, size: 12 | 14) {
+  const key = `${size} ${text}`;
+  let width = widths.get(key);
+  if (width === undefined) { pen.font = `${size}px "Segoe UI", system-ui`; widths.set(key, width = Math.ceil(pen.measureText(text).width) + 2); }
+  return width;
+}
+/** 粗估一段字多宽，列宽有余地的地方用：中日韩 14，其他 7.5。偏宽。 */
 export const textWidth = (text: string) => [...text].reduce((sum, one) => sum + (one.charCodeAt(0) > 0x2e7f ? 14 : 7.5), 0);
 
 /** 实心颜色，画进度条和小格。 */
@@ -65,8 +73,8 @@ export const SOLID: Record<"default" | "red" | "yellow" | "blue" | "green", stri
 export const WASH = "transition-colors duration-[120ms] ease-out";
 /** 按下：整个控件缩一点，减少动效时不缩。 */
 export const PRESS = "transition duration-[120ms] ease-out active:scale-[0.97] motion-reduce:active:scale-100";
-/** 条和柱跟着数字长短变：240 毫秒，减少动效时直接到位。 */
-export const GROW = "transition-[width,height] duration-[240ms] ease-in-out motion-reduce:transition-none";
+/** 横条跟着数字变：满宽的条往左平移，露出多少就是多长。宽和高 NSH 不做过渡。240 毫秒，减少动效时直接到位。 */
+export const GROW = "w-full transition-transform duration-[240ms] ease-in-out motion-reduce:transition-none";
 /** 键盘焦点圈，画在边框外。 */
 export const RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
 /** 分段控件里的一段。 */

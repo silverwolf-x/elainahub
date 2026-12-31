@@ -1,58 +1,23 @@
 import { t } from "nsh/i18n";
-import { cleanup, computed, signal, untracked, View, windowSize } from "nsh";
-import { importSite, getImporting, type Importing, lookSite, say, type Site, type SiteKey, type SiteSource, type Skipped, stopImport, type Synced, syncSite } from "../../api";
+import { cleanup, computed, effect, signal, untracked, View, windowSize } from "nsh";
+import { importSite, lookSite, say, type Site, type SiteKey, type SiteSource } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Bar, Brand, BrandLead, BrandRest, brandTitle, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, isBrand, Label, Mini, modelBrand, modelBrands, Pill, SearchField, Segmented, Tap, TextField, toast } from "../../ui";
-import { host, ratioText, siteKind } from "./cells";
+import { Amount, Brand, BrandLead, BrandRest, brandTitle, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, isBrand, Label, Mini, modelBrand, modelBrands, Pill, SearchField, Segmented, Tap, TextField } from "../../ui";
+import { host, siteKind } from "./cells";
+import { importing, Progress, reload, watch } from "./Importing";
 import { withScheme } from "./paste";
-import { accountById, busy, load, place, run, sites } from "./state";
+import { changed, filled, needsLogin, pasteKeys, SiteStep, tell, TokenFields } from "./SiteLogin";
+import { busy, load, place, run, sites } from "./state";
 
 const narrow = () => windowSize().width < 760;
 
-// ---- 放在页面外面：导入要好几分钟，离开再回来还接得上
-const importing = signal<Importing | null>(null);
-const stopping = signal(false);
 /** 列出来等着选的密钥。from 是导入时再用的：新站点是填的那些，导过的是编号，粘贴来的是那几行。 */
 const found = signal<{ from: SiteSource; kind: Site["kind"]; url: string; keys: SiteKey[]; keyless: number } | null>(null);
 const picked = signal<ReadonlySet<number>>(new Set<number>());
-/** 上次导入里没成的。 */
-const skipped = signal<Skipped[]>([]);
 export const choosing = () => !!found() && !importing();
 /** 还在导入站点那一页。走开了就不留列出来的密钥，里面可能有粘贴的明文。 */
 const here = () => { const now = place(); return now.at === "new" && now.preset === "site"; };
-
-const reload = async () => importing.set(await getImporting());
-let watching = false;
-/** 正在导入时每秒问一次到哪了，完了就重读渠道。 */
-async function watch() {
-  if (watching) return;
-  watching = true;
-  try {
-    while (importing()) {
-      await new Promise((done) => setTimeout(done, 1000));
-      await reload();
-    }
-    stopping.set(false);
-    await load();
-  } catch (error) {
-    complain(error);
-  } finally {
-    watching = false;
-  }
-}
-
-/** 原因一样的合成一条。O(条数)。 */
-function reasons(list: Skipped[]) {
-  const out = new Map<string, string[]>();
-  for (const one of list) { const text = say(one.why); const names = out.get(text); if (names) names.push(one.name); else out.set(text, [one.name]); }
-  return [...out];
-}
-const changed = (got: Synced) => [
-  got.ratios.length && t("channels.site_ratios", { list: T.list(got.ratios.map((one) => `${one.group} ${ratioText(one.from)} → ${ratioText(one.to)}`)) }),
-  got.groups.length && t("channels.site_groups_off", { names: T.list(got.groups) }),
-  got.accounts.length && t("channels.site_keys_off", { names: T.list(got.accounts.map((one) => `${one.channel} · ${T.accountName(accountById().get(one.id)?.account ?? one)}`)) }),
-].filter(Boolean).join("\n") || t("channels.site_same");
 
 /** 一行一把，重复的只留第一把。交给网关的就是这几行，它回的编号是第几行。O(字数)。 */
 function linesOf(text: string) {
@@ -66,68 +31,57 @@ const list = (key: string, from: SiteSource) => run(key, async () => {
   picked.set(new Set<number>());
   query.set("");
   tab.set("all");
-  skipped.set([]);
   found.set({ from, kind: got.kind, url: got.base_url, keys: got.keys, keyless: got.keyless });
 });
-/** 会加进哪个已有的渠道，和网关一样认：编号；粘贴来的看地址；登录来的再看账号。用访问令牌登录时不知道账号，只看地址。 */
+/** 会加进哪个已有的渠道，和网关一样认：编号；粘贴来的看地址；登录来的先看账号，没有就升级同地址粘贴来的。用访问令牌登录时不知道账号，只看地址。 */
 const target = computed(() => {
   const now = found();
   if (!now) return undefined;
   const { from, url } = now;
   if ("id" in from) return sites().find((one) => one.id === from.id);
-  return sites().find((one) => one.base_url === url && ("keys" in from ? !one.can_sync : one.can_sync && (!from.user || one.user === from.user)));
+  const here = sites().filter((one) => one.base_url === url);
+  return "keys" in from ? here[0] : here.find((one) => one.can_sync && (!from.user || one.user === from.user)) ?? here.find((one) => !one.can_sync);
 });
 const groupCount = (id: number | undefined) => Object.keys(sites().find((one) => one.id === id)?.groups ?? {}).length;
 const added = (groups: number, keys: number) => (groups ? t("channels.site_groups_n", { n: groups }) : t("channels.site_keys_n", { n: keys }));
 const bring = () => run("siteImport", async () => {
-  const { from } = found()!;
+  const { from, keys, url } = found()!;
   const old = new Map(sites().map((one) => [one.id, groupCount(one.id)]));
   const chosen = picked();
-  skipped.set([]);
   importing.set({ done: 0, total: chosen.size, failed: 0 });
   void watch();
   try {
     const got = await importSite("keys" in from ? { ...from, keys: from.keys.split("\n").filter((_, at) => chosen.has(at)).join("\n") } : { ...from, tokens: [...chosen] });
     found.set(null);
-    skipped.set(got.skipped);
     await load();
     const site = sites().find((one) => one.id === got.id);
     const was = site && old.get(site.id);
-    const said = [
-      !site || !got.added ? t("channels.site_imported", { n: got.added }) : was === undefined ? t("channels.site_made", { name: site.name, n: groupCount(site.id) }) : t("channels.site_grew", { what: added(groupCount(site.id) - was, got.added) }),
-      got.skipped.length ? t("channels.site_left", { n: got.skipped.length, why: reasons(got.skipped).map((one) => one[0]).join(" ") }) : "",
-    ].filter(Boolean).join("\n");
-    toast({ text: said, tone: got.added && !got.skipped.length ? "green" : "red" });
-    if (site && got.added && here()) go("channels", String(site.id));
+    const fresh = !!site && was === undefined;
+    if (site && (got.added || got.linked || fresh) && here()) go("channels", String(site.id));
+    const said = !site || !(got.added || fresh) ? t("channels.site_imported", { n: got.added }) : !got.added ? t("channels.site_bare", { name: site.name }) : fresh ? t("channels.site_made", { name: site.name, n: groupCount(site.id) }) : t("channels.site_grew", { what: added(groupCount(site.id) - was!, got.added) });
+    tell({ id: site?.id ?? 0, name: site?.name ?? host(url), url, logged: !!site?.can_sync }, got.linked ? [t("channels.site_signed", { name: site?.name ?? host(url) }), got.added && said, ...changed({ ...got, added: [] })].filter((one): one is string => !!one) : [said], got, got.added || got.linked ? "green" : "red", (name) => keys.find((one) => one.name === name)?.group ?? "");
   } finally {
     // 中途断开了，网关还在导：以它说的为准，选过的不再适用。
     try { await reload(); } finally { if (importing() || !here()) found.set(null); }
   }
 });
-export const sync = (id: number) => run(`site${id}`, async () => {
-  const got = await syncSite(id);
-  await load();
-  toast(changed(got));
-});
-
-/** 从粘贴来的站点点“添加分组”时，先填好的地址。 */
-const filled = signal("");
 /** 给一个站点添加分组：登录过的直接列出密钥来选，粘贴来的再粘贴一次。 */
 export function pick(site: Site) {
-  filled.set(site.can_sync ? "" : site.base_url);
+  if (!site.can_sync) return pasteKeys(site.base_url);
+  filled.set("");
   go("channels", "new", "site");
-  if (site.can_sync) void list(`look${site.id}`, { id: site.id });
+  void list(`look${site.id}`, { id: site.id });
 }
 /** 登录一个新站点，或者直接粘贴密钥。 */
 function SignIn() {
-  const start = untracked(filled);
-  filled.set("");
-  const url = signal(start);
-  const by = signal<"password" | "token" | "keys">(start ? "keys" : "password");
+  const url = signal("");
+  const by = signal<"password" | "token" | "keys">("password");
   const user = signal("");
   const secret = signal("");
   const userId = signal("");
   const token = () => by() === "token";
+  // 别处点了“粘贴密钥”，可能已经在这一页。
+  effect(() => { const to = filled(); if (to) untracked(() => { url.set(to); by.set("keys"); secret.set(""); filled.set(""); }); });
   const paste = () => by() === "keys";
   const ready = () => !!url().trim() && !!secret().trim() && (by() !== "password" || !!user().trim());
   const look = () => { if (ready()) void list("siteLook", paste() ? { base_url: withScheme(url()), keys: linesOf(secret()).join("\n") } : { base_url: withScheme(url()), user: token() ? "" : user().trim(), secret: secret().trim(), user_id: token() ? Number(userId()) || undefined : undefined }); };
@@ -139,32 +93,13 @@ function SignIn() {
       </View>
       <Field label={t("channels.url")}><TextField mono clearable label={t("channels.url")} placeholder="api.example.com" value={url()} onChange={url.set} onSubmit={look} /></Field>
       <Segmented label={t("channels.way")} value={by()} options={[{ value: "password", text: t("channels.site_password") }, { value: "token", text: t("channels.site_token") }, { value: "keys", text: t("channels.site_paste") }]} onChange={(value) => { by.set(value); secret.set(""); }} />
-      <If when={!paste()} else={<Field label={t("common.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("common.key")} placeholder="sk-…" value={secret()} onChange={secret.set} /></Field>}>
-        <If when={token()} else={<Field label={t("channels.site_user")}><TextField label={t("channels.site_user")} value={user()} onChange={user.set} onSubmit={look} /></Field>}>
-          <Field label={t("channels.site_user_id")} help={t("channels.site_user_id_help")}><TextField label={t("channels.site_user_id")} value={userId()} onChange={userId.set} onSubmit={look} /></Field>
+      <If when={!paste()} else={<><Label size="xs" tone="muted" wrap text={t("channels.site_paste_note")} /><Field label={t("common.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("common.key")} placeholder="sk-…" value={secret()} onChange={secret.set} /></Field></>}>
+        <If when={!token()} else={<TokenFields kind={null} userId={userId()} onUserId={userId.set} secret={secret()} onSecret={secret.set} onSubmit={look} />}>
+          <Field label={t("channels.site_user")}><TextField label={t("channels.site_user")} value={user()} onChange={user.set} onSubmit={look} /></Field>
+          <Field label={t("channels.site_password")}><TextField secret label={t("channels.site_password")} value={secret()} onChange={secret.set} onSubmit={look} /></Field>
         </If>
-        <Field label={t(token() ? "channels.site_token" : "channels.site_password")}><TextField secret label={t(token() ? "channels.site_token" : "channels.site_password")} value={secret()} onChange={secret.set} onSubmit={look} /></Field>
       </If>
       <View class="flex-row justify-end"><Button text={t("channels.site_list")} icon="next" variant="primary" busy={busy().siteLook} disabled={!ready()} onPress={look} /></View>
-    </Card>
-  );
-}
-
-function Progress(props: { now: Importing }) {
-  const now = () => props.now;
-  const halt = async () => { stopping.set(true); try { await stopImport(); } catch (error) { stopping.set(false); complain(error); } };
-  return (
-    <Card>
-      <View class="flex-row items-end gap-2">
-        <Label strong size="base" text={t("channels.site_running")} />
-        <Label tone="muted" grow text={now().total ? t("channels.site_progress", { done: now().done, total: now().total }) : ""} />
-        <If when={now().failed}><Label tone="red" text={t("common.failed_n", { n: now().failed })} /></If>
-      </View>
-      <View class="flex-row"><Bar label={t("channels.site_running")} tone="blue" value={now().total ? now().done / now().total : 0} /></View>
-      <View class="flex-row items-center gap-3">
-        <Label size="xs" tone="muted" wrap grow text={t("channels.site_stay")} />
-        <Button text={t(stopping() ? "channels.site_stopping" : "channels.site_stop")} disabled={stopping()} onPress={() => void halt()} />
-      </View>
     </Card>
   );
 }
@@ -174,18 +109,15 @@ export function SiteHome() {
   void reload().then(watch, complain);
   return (
     <View class="gap-3">
-      <If when={importing()} else={<SignIn />}>{(now) => <Progress now={now()} />}</If>
-      <If when={skipped().length}>
-        <Card title={t("channels.site_part")} flush><Each of={reasons(skipped())} key={(one) => one[0]}>{(one) => <View class="gap-0.5 border-t border-line px-4 py-2.5"><Label wrap tone="red" text={one()[0]} /><Label wrap size="xs" tone="muted" text={one()[1].join(", ")} /></View>}</Each></Card>
-      </If>
-      <If when={sites().some((one) => one.can_sync)}>
+      <If when={importing()} else={<SignIn />}>{(now) => <Card><Progress now={now()} title={t("channels.site_running")} note={t("channels.site_stay")} /></Card>}</If>
+      <If when={sites().length}>
         <Card title={t("channels.site_done")} flush>
-          <Each of={sites().filter((one) => one.can_sync)} key={(one) => one.id}>{(one) => (
+          <Each of={sites()} key={(one) => one.id}>{(one) => (
             <View class="gap-1.5 border-t border-line px-4 py-2.5">
               <View class="flex-row flex-wrap items-center gap-2">
-                <View class="min-w-40 flex-1 gap-0.5"><Label strong text={one().name} tip={one().base_url} /><Label size="xs" tone="muted" text={[siteKind(one().kind), one().user, t("channels.site_groups_n", { n: Object.keys(one().groups).length }), t("channels.site_keys_n", { n: one().keys })].filter(Boolean).join(" · ")} /></View>
-                <Button size="sm" icon="refresh" text={t("channels.site_sync")} tip={t("channels.site_sync_tip")} busy={busy()[`site${one().id}`]} disabled={!!importing()} onPress={() => sync(one().id)} />
-                <Button size="sm" icon="plus" text={t("channels.site_pick")} busy={busy()[`look${one().id}`]} disabled={!!importing()} onPress={() => void list(`look${one().id}`, { id: one().id })} />
+                <View class="min-w-40 flex-1 gap-0.5"><Label strong text={one().name} tip={one().base_url} /><Label size="xs" tone="muted" text={[siteKind(one().kind), one().user, t("channels.site_groups_n", { n: Object.keys(one().groups).length }), one().can_sync && t("channels.site_keys_n", { n: one().keys }), needsLogin(one()) && t(one().can_sync ? "channels.mark_expired" : "channels.not_signed")].filter(Boolean).join(" · ")} /></View>
+                <SiteStep site={one()} />
+                <Button size="sm" icon="plus" text={t(one().can_sync ? "channels.site_pick" : "channels.site_paste")} busy={busy()[`look${one().id}`]} disabled={!!importing()} onPress={() => pick(one())} />
               </View>
             </View>
           )}</Each>
@@ -213,8 +145,8 @@ const matching = computed(() => { const text = query().trim().toLowerCase(); ret
 const shown = computed(() => matching().filter((one) => tab() === "all" || (tab() === "free" ? free(one) : picked().has(one.id))));
 const selectable = computed(() => shown().filter(free));
 const flip = (one: SiteKey) => { if (free(one)) picked.update((all) => { const next = new Set(all); if (!next.delete(one.id)) next.add(one.id); return next; }); };
-/** 会建出几个分组：同一分组一个；粘贴来的没有分组，模型一样的一个。渠道里已经有的不算。 */
-const groups = computed(() => { const have = target()?.groups ?? {}; return new Set(keys().filter((one) => picked().has(one.id) && !(one.group && one.group in have)).map((one) => one.group || one.models.join())).size; });
+/** 会建出几个分组：同一分组一个；粘贴来的没有分组，模型一样的一个。渠道里已经有的不算；粘贴到登录过的站点时，进哪个分组由网关对，也不算。 */
+const groups = computed(() => { const have = target()?.groups ?? {}; if (!found()?.kind && target()?.can_sync) return 0; return new Set(keys().filter((one) => picked().has(one.id) && !(one.group && one.group in have)).map((one) => one.group || one.models.join())).size; });
 
 const box = (row: () => Row) => <Checkbox focusable={false} disabled={!free(row())} label={t("common.select_name", { name: row().title })} on={picked().has(row().id)} onChange={() => flip(row())} />;
 const Name = (props: { row: Row }) => <View class="min-w-0 max-w-full flex-row items-center gap-2"><BrandLead names={props.row.brands} /><Label strong tone={free(props.row) ? "default" : "muted"} text={props.row.title} tip={props.row.title} /><BrandRest names={props.row.brands} /></View>;

@@ -2,7 +2,7 @@ import { effect, openUrl, Scroll, signal, Text, untracked, View, windowSize } fr
 import { Button as Base } from "nsh/base";
 import { availableLocales, t } from "nsh/i18n";
 import { call, say, useLanguage } from "../api";
-import { go, route } from "../shell/routes";
+import { go } from "../shell/routes";
 import * as T from "../text";
 import { Button, Card, complain, Confirm, CopyButton, EditField, Empty, Icon, type IconName, Page, Segmented, Select } from "../ui";
 import { RING, WASH } from "../ui/tokens";
@@ -66,10 +66,18 @@ const Forward = () => (
     </Card>
     <Card title={t("settings.failing")} flush>
       <Amounts path="/server/max_tries" value={state()!.max_tries} title={t("settings.max_tries")} note={t("settings.max_tries_note")} options={[0, 1, 2, 4, 10]} unit={unlimited((n) => t("settings.attempts_n", { n }))} />
+      <Amounts path="/server/max_same_channel_retries" value={state()!.max_same_channel_retries} title={t("settings.max_same_channel_retries")} note={t("settings.max_same_channel_retries_note")} options={[0, 1, 2, 3, 5, 10]} unit={orOff((n) => t("settings.attempts_n", { n }))} />
+      <Amounts path="/server/retry_delay_ms" value={state()!.retry_delay_ms} title={t("settings.retry_delay")} note={t("settings.retry_delay_note")} options={[0, 500, 1000, 5000, 15000, 30000]} unit={T.duration} />
       <Amounts path="/server/first_timeout" value={state()!.first_timeout} title={t("settings.first_timeout")} note={t("settings.first_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
       <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={timeouts.stream_timeout} unit={timeoutLabel} />
       <Flag path="/server/retry_empty" value={state()!.retry_empty} title={t("settings.retry_empty")} note={t("settings.retry_empty_note")} />
-      <Flag path="/server/replay_unknown" value={state()!.replay_unknown} title={t("settings.replay")} note={t("settings.replay_note")} />
+      <Flag path="/server/retry_search" value={state()!.retry_search} title={t("settings.retry_search")} note={t("settings.retry_search_note")} />
+    </Card>
+    <Card title={t("settings.stream_timing")} flush>
+      <Amounts path="/server/stream_header_after" value={state()!.stream_header_after} title={t("settings.stream_header_after")} note={t("settings.stream_header_after_note")} options={[0, 30, 60, 120, 300]} unit={timeoutLabel} />
+      <Amounts path="/server/stream_keepalive" value={state()!.stream_keepalive} title={t("settings.stream_keepalive")} note={t("settings.stream_keepalive_note")} options={[0, 15, 30, 60, 120]} unit={timeoutLabel} />
+      <Amounts path="/server/stream_preamble_idle" value={state()!.stream_preamble_idle} title={t("settings.stream_preamble_idle")} note={t("settings.stream_preamble_idle_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
+      <Amounts path="/server/stream_progress_timeout" value={state()!.stream_progress_timeout} title={t("settings.stream_progress_timeout")} note={t("settings.stream_progress_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
     </Card>
   </>
 );
@@ -142,7 +150,6 @@ function Updates() {
 
 function Advanced() {
   const now = () => state()!.headers;
-  const words = (): { value: "value" | "length"; text: string }[] => [{ value: "value", text: t("settings.header_value") }, { value: "length", text: t("settings.header_length") }];
   return (
     <>
       <Card flush>
@@ -152,9 +159,6 @@ function Advanced() {
       </Card>
       <Card title={t("settings.part_headers")} flush>
         <Flag path="/headers/enabled" value={now().enabled} title={t("settings.headers_on")} />
-        <Either path="/headers/unknown_response" value={now().unknown_response} title={t("settings.unknown_response")} options={words()} />
-        <Either path="/headers/unknown_request" value={now().unknown_request} title={t("settings.unknown_request")} options={words()} />
-        <Names path="/headers/record" value={now().record} title={t("settings.headers_record")} note={t("settings.headers_record_note")} />
       </Card>
     </>
   );
@@ -183,11 +187,12 @@ function Directory(props: { at: string; narrow: boolean }) {
   );
 }
 
-export function Settings() {
+/** part 是地址里写的那一节。 */
+export function Settings(props: { part?: string }) {
   const busyAsk = signal(false);
   effect(() => untracked(() => void load()));
   const confirm = async () => { busyAsk.set(true); await ask()?.run(); busyAsk.set(false); ask.set(null); };
-  const part = () => PARTS.find((one) => one.id === route().args[0]) ?? PARTS[0];
+  const part = () => PARTS.find((one) => one.id === props.part) ?? PARTS[0];
   const narrow = () => windowSize().width < 760;
   return (
     <If when={state()} else={<If when={problem()} else={<Empty icon="spin" title={t("settings.loading")} />}><Empty icon="warn" title={t("settings.load_failed")} text={problem()}><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={load} /></Empty></If>}>

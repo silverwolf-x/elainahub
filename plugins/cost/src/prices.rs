@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use elaina_plugin::clock;
+use elaina_plugin::{Tokens, clock};
 use serde_json::Value as Json;
 
 use crate::names::key;
@@ -12,6 +12,15 @@ use crate::table::{Rates, Row, Table, Tier};
 const WEEK: i64 = 7 * 1440;
 /// 1970-01-01 是星期四。周一零点算 0。
 const EPOCH_MINUTE: i64 = 3 * 1440;
+
+// DeepSeek 中国法定节假日全天按空闲价，只列周一到周五的放假日。
+// https://api-docs.deepseek.com/quick_start/pricing
+// https://www.gov.cn/zhengce/content/202611/content_7085101.htm
+// 每年国务院公布放假安排后，按升序补入下一年的日期。
+const DEEPSEEK_HOLIDAYS: &[i64] = &[
+    20270101, 20270205, 20270208, 20270209, 20270210, 20270211, 20270212, 20270405, 20270503, 20270504,
+    20270505, 20270609, 20270915, 20271001, 20271004, 20271005, 20271006, 20271007,
+];
 
 impl Row {
     fn open(&self, minute: i64) -> bool {
@@ -30,15 +39,15 @@ pub struct Terms {
     pub late: bool,
 }
 
-/// 先看生效时间，再看长上下文，再看档位，最后看低谷时段。O(档数)，档数至多十几。
-fn pick(rows: &[Row], Terms { tier, context, time_ms, .. }: Terms) -> Option<&Row> {
+/// 先看生效时间，再看长上下文，再看档位，最后看空闲时段。O(档数)，档数至多十几。
+fn pick(rows: &[Row], Terms { tier, context, time_ms, .. }: Terms, holiday: bool) -> Option<&Row> {
     // OpenAI 把 `priority` 改名叫 `fast`，新模型的响应里写 `fast`，价表还叫 `priority`。
     let renamed = tier == Tier::Fast && !rows.iter().any(|r| r.tier == Tier::Fast);
     let tier = if renamed { Tier::Priority } else { tier };
     let minute = (time_ms.div_euclid(60_000) + EPOCH_MINUTE).rem_euclid(WEEK);
     let since = rows.iter().map(|r| r.from_ms).filter(|from| *from <= time_ms).max()?;
     rows.iter()
-        .filter(|r| r.from_ms == since && (r.over == 0 || context > r.over) && r.open(minute))
+        .filter(|r| r.from_ms == since && (r.over == 0 || context > r.over) && (holiday || r.open(minute)))
         .filter(|r| r.tier == tier || r.tier == Tier::Standard)
         .max_by_key(|r| (r.over, r.tier == tier, !r.week.is_empty()))
 }
@@ -71,12 +80,13 @@ fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a [Row]> {
 #[derive(Default)]
 pub struct Manual {
     rates: HashMap<String, Rates>,
+    searches: HashMap<u32, u64>,
     /// 配置里的原样，给界面看。
     pub own: Json,
 }
 
 impl Manual {
-    pub fn parse(map: &Json) -> Result<Manual, String> {
+    pub fn parse(map: &Json, search: &Json) -> Result<Manual, String> {
         let mut all = HashMap::new();
         for (name, text) in map.as_object().into_iter().flatten() {
             let bad = || elaina_plugin::said!("price_bad", model = name).to_string();
@@ -92,7 +102,24 @@ impl Manual {
             let channel = name.split_once('/').and_then(|(id, model)| Some((id.parse::<u32>().ok()?, model)));
             all.insert(channel.map_or_else(|| key(name), |(id, model)| format!("{id}/{}", key(model))), rates);
         }
-        Ok(Manual { rates: all, own: map.clone() })
+        let mut searches = HashMap::new();
+        for (channel, usd) in search.as_object().into_iter().flatten() {
+            let bad = || elaina_plugin::said!("search_price_bad", channel = channel).to_string();
+            let id = if channel == "default" {
+                0
+            } else {
+                channel.parse::<u32>().ok().filter(|id| *id != 0).ok_or_else(bad)?
+            };
+            let amount = usd.as_f64().filter(|usd| (0.0..=1e6).contains(usd)).ok_or_else(bad)?;
+            if searches.insert(id, (amount * 1e9).round() as u64).is_some() {
+                return Err(bad());
+            }
+        }
+        Ok(Manual { rates: all, searches, own: map.clone() })
+    }
+
+    pub fn search(&self, channel: u32) -> Option<u64> {
+        self.searches.get(&channel).or_else(|| self.searches.get(&0)).copied()
     }
 
     /// 用户给这个写法单独定过价。
@@ -119,6 +146,7 @@ pub struct Price {
     pub rates: Rates,
     pub source: Arc<str>,
     pub note: String,
+    pub over: Option<u64>,
 }
 
 /// Unix 毫秒 → `2026-12-28`。
@@ -128,19 +156,24 @@ pub fn date(ms: i64) -> String {
 }
 
 /// 本机日期。
-fn today() -> String {
+pub(crate) fn today() -> String {
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     date(clock::local_ms(ms))
 }
 
 /// 时间 O(档数)。
-pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Terms) -> Option<Price> {
+pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Terms, tokens: &Tokens) -> Option<Price> {
     let model = key(model);
     if let Some(rates) = manual.find(channel, &model) {
         let note = if terms.late { format!("late own {}", today()) } else { String::new() };
-        return Some(Price { rates, source: "manual".into(), note });
+        return Some(Price { rates, source: "manual".into(), note, over: None });
     }
-    let row = pick(listed(table, &model)?, terms)?;
+    let rows = listed(table, &model)?;
+    // 高峰时段内，北京日期和 UTC 日期相同。
+    let holiday = model.starts_with("deepseek-") && DEEPSEEK_HOLIDAYS.binary_search(&clock::date(terms.time_ms)).is_ok();
+    let row = pick(rows, terms, holiday)?;
+    let amount = |r: &Row| crate::nano(crate::charge(tokens, &r.rates).0).0;
+    let cheaper = |other: &Row| amount(other) < amount(row);
     let mut note = Vec::new();
     if row.tier != Tier::Standard {
         // 写上游报的叫法：`fast` 借用 `priority` 价时仍写 `fast`。
@@ -148,14 +181,26 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
     } else if terms.tier != Tier::Standard {
         note.push(format!("no {} price", terms.tier.name()));
     }
+    let mut over = None;
     if row.over > 0 {
-        note.push(format!("> {}k", row.over / 1000));
+        note.push(if row.over.is_multiple_of(1000) {
+            format!("> {}k", row.over / 1000)
+        } else {
+            format!("> {}", row.over)
+        });
+        if pick(rows, Terms { context: 0, ..terms }, holiday).is_some_and(cheaper) {
+            over = Some(row.over);
+        }
     }
     if !row.week.is_empty() {
         note.push("off-peak".to_owned());
+    } else if rows.iter().any(|r| {
+        !r.week.is_empty() && r.from_ms == row.from_ms && r.tier == row.tier && r.over == row.over && cheaper(r)
+    }) {
+        note.push("peak".to_owned());
     }
     if terms.late {
         note.push(format!("late {}", table.updated));
     }
-    Some(Price { rates: row.rates, source: table.updated.clone(), note: note.join(", ") })
+    Some(Price { rates: row.rates, source: table.updated.clone(), note: note.join(", "), over })
 }

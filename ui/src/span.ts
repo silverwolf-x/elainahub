@@ -5,6 +5,7 @@ export type Range = "today" | "week" | "month" | "all";
 export const RANGES = [{ value: "today" as const, get text() { return t("common.today"); } }, { value: "week" as const, get text() { return t("common.week"); } }, { value: "month" as const, get text() { return t("common.month"); } }, { value: "all" as const, get text() { return t("common.all"); } }];
 const DAYS: Record<Range, number> = { today: 1, week: 7, month: 30, all: 0 };
 
+export const HOUR = 3600000;
 export const midnight = (at = Date.now()) => new Date(at).setHours(0, 0, 0, 0);
 /** 用日历加减，夏令时那天也落在零点。 */
 export const shift = (at: number, days: number) => { const day = new Date(at); day.setDate(day.getDate() + days); return day.getTime(); };

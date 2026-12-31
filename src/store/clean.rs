@@ -32,6 +32,7 @@ const BODIES: &str = "\"ft_bodies\"";
 #[derive(Clone, Copy)]
 enum Step {
     Start,
+    CostHistory,
     Headers,
     Details,
     Findings,
@@ -52,12 +53,13 @@ pub(super) struct Cleaner {
     forced: bool,
     trimming: bool,
     trimmed: bool,
+    removed_details: bool,
 }
 
 impl Cleaner {
     pub(super) fn new() -> Cleaner {
         let next = Instant::now() + FIRST;
-        Cleaner { next, last: None, step: None, forced: false, trimming: false, trimmed: false }
+        Cleaner { next, last: None, step: None, forced: false, trimming: false, trimmed: false, removed_details: false }
     }
 
     pub(super) fn is_due(&self, now: Instant) -> bool {
@@ -147,7 +149,10 @@ fn delete_details(db: &Db, before: i64) -> Result<Option<(i64, i64)>, DbError> {
     }
     db.transaction(|tx| {
         tx.run("DELETE FROM headers WHERE key < ?1", &[Value::Int(header_key(last + 1, 0))])?;
+        tx.run("DELETE FROM attempt_timing WHERE request_id <= ?1", &[Value::Int(last)])?;
+        tx.run("DELETE FROM attempt_result WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM attempt WHERE request_id <= ?1", &[Value::Int(last)])?;
+        tx.run("DELETE FROM request_timing WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM request_info WHERE id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM request WHERE id <= ?1", &[Value::Int(last)])?;
         Ok(Some((last, tx.changes().into())))
@@ -190,6 +195,9 @@ impl Writer {
         let next = self.run_step(db, step);
         self.cleaner.step = next.as_ref().ok().copied().flatten();
         if self.cleaner.step.is_none() {
+            if self.cleaner.removed_details {
+                let _ = self.shared.live.send(None);
+            }
             self.cleaner.done();
             self.shared.cleaning.store(false, Relaxed);
         }
@@ -205,19 +213,35 @@ impl Writer {
                 let go = paused.is_none();
                 lock(&self.shared.status).clean_paused = paused;
                 if go {
+                    // 图片删不掉只记一笔，别的照常清。
+                    if let Err(e) = crate::images::sweep(&self.shared.dir, &self.storage) {
+                        self.shared.write_errors.fetch_add(1, Relaxed);
+                        self.shared.note(Said::new("error.db.images").with("detail", e.to_string()));
+                    }
                     // 过期的冷却只在同一个账号再出事时才会被盖掉，删掉的账号就永远留着。
                     db.run("DELETE FROM health_state WHERE disabled = 0 AND until_ms <= ?1", &[Value::Int(now)])?;
-                    Step::Headers
+                    Step::CostHistory
                 } else {
                     Step::Trim
                 }
             }
+            Step::CostHistory => match super::cost::recover_history(db)? {
+                Some(true) => Step::CostHistory,
+                Some(false) => {
+                    let _ = self.shared.live.send(None);
+                    Step::Headers
+                }
+                None => Step::Headers,
+            },
             Step::Headers => {
                 let gone = delete_headers(db, header_key(id_at(before(self.headers.keep_days)), 0))?;
                 if gone == CHUNK { Step::Headers } else { Step::Details }
             }
             Step::Details => match delete_details(db, id_at(before(self.storage.detail_days)))? {
-                Some(_) => Step::Details,
+                Some(_) => {
+                    self.cleaner.removed_details = true;
+                    Step::Details
+                }
                 None => Step::Findings,
             },
             Step::Findings => {
@@ -250,8 +274,11 @@ impl Writer {
             Step::Unbilled => match self.plugins.as_ref().filter(|p| p.prices_running()).map(|p| owed::settle(db, p)) {
                 None => Step::Pairs,
                 Some(Ok(all)) => {
-                    self.report(all.errors);
+                    self.shared.report_plugins(all.errors);
                     if all.done > 0 {
+                        for account in all.accounts {
+                            self.shared.refresh_quota(db, account);
+                        }
                         // 发送失败只会是没有人订阅。
                         let _ = self.shared.live.send(None);
                     }
@@ -324,6 +351,7 @@ impl Writer {
             && let Some((last, n)) = delete_details(db, i64::MAX)?
         {
             gone[2] = n;
+            self.cleaner.removed_details = true;
             for table in tables.iter().filter(|t| *t != BODIES) {
                 db.run(&format!("DELETE FROM {table} WHERE time_ms <= ?1"), &[Value::Int(last >> 10)])?;
             }

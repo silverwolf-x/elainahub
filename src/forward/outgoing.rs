@@ -2,12 +2,14 @@
 use bytes::Bytes;
 use hyper::Uri;
 use hyper::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::accounts::oauth;
 use crate::channels::discover;
 use crate::config::Channel;
+use crate::forward::encoding;
 use crate::said::Said;
-use crate::types::Protocol;
+use crate::types::{AccountKind, Protocol, WebSearchSupport};
 
 pub(crate) const HOP_BY_HOP: [&str; 8] = [
     "connection",
@@ -19,31 +21,76 @@ pub(crate) const HOP_BY_HOP: [&str; 8] = [
     "transfer-encoding",
     "upgrade",
 ];
-const NOT_FORWARDED: [&str; 4] = ["host", "content-length", "accept-encoding", "expect"];
+const NOT_FORWARDED: [&str; 5] = ["x-elaina-image-base", "host", "content-length", "accept-encoding", "expect"];
 /// 属于签发它的那个账号，换了账号就不能带过去。
 pub(crate) const TURN_STATE: &str = "x-codex-turn-state";
 /// 换协议时不能带过去的头。
 const NATIVE_PREFIXES: [&str; 8] =
     ["anthropic-", "openai-", "x-openai-", "x-stainless-", "x-codex-", "x-claude-", "x-goog-", "content-type"];
 
-/// 转换插件要知道的渠道信息：预设里的怪癖，加上厂商名。通用预设说不出是哪家，就不写厂商。O(怪癖数)。
-pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool) -> String {
-    let id = if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset };
+/// `thinking.block_binding` 要配的头。
+/// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+pub(crate) const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// 官方 Claude 地址上会核对思考块前文的型号：Fable、Mythos 5.1 起，Opus、Sonnet、Haiku 5.5 起。
+pub(crate) fn binds_thinking(target: Protocol, prefix: &str, model: &str) -> bool {
+    if oauth::official(AccountKind::Claude, target).is_none_or(|url| &*url != prefix) {
+        return false;
+    }
+    let mut parts = model.strip_prefix("claude-").unwrap_or_default().split('-');
+    let minor = match parts.next() {
+        Some("fable" | "mythos") => 1,
+        Some("opus" | "sonnet" | "haiku") => 5,
+        _ => return false,
+    };
+    // 日期也是数字，超过两位的不算版本。
+    let mut number = || parts.next().filter(|n| n.len() <= 2).and_then(|n| n.parse::<u8>().ok());
+    let major = number().unwrap_or(0);
+    (major, number().unwrap_or(0)) >= (5, minor)
+}
+
+pub(crate) fn provider_id(channel: &Channel) -> &str {
+    if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset }
+}
+
+/// 上游要不要把历史思考放回去：渠道预设写了 `carry_reasoning` 就听它的，没写按模型名认，
+/// 中转站上的同款模型也要能用。和转换插件 `carry.rs` 的 `wanted` 是同一套规则，改一处得改两处。
+/// 时间 O(型号长度)。
+pub(crate) fn carries_reasoning(channel: &Channel, model: &str) -> bool {
+    let told = discover::preset(provider_id(channel))
+        .and_then(|preset| preset.quirks.get("carry_reasoning"))
+        .and_then(Value::as_bool);
+    told.unwrap_or_else(|| {
+        let model = model.to_ascii_lowercase();
+        ["deepseek", "kimi", "glm-", "mimo", "minimax"].iter().any(|name| model.contains(name))
+    })
+}
+
+/// 转换用的预设兼容规则及本次候选的联网搜索能力。O(规则数)。
+pub(crate) fn quirks(channel: &Channel, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>, image_budget: usize) -> String {
+    let id = provider_id(channel);
     let mut all = match discover::preset(id) {
         Some(preset) => {
             let mut all = preset.quirks.clone();
             if !id.ends_with("-compatible") {
-                all.insert("vendor".into(), id.as_str().into());
+                all.insert("vendor".into(), id.into());
             }
             all
         }
         None => Default::default(),
     };
+    all.insert("image_budget".into(), image_budget.into());
+    all.insert("image_channel".into(), channel.id.into());
     if codex_login {
         all.insert("codex_login".into(), true.into());
     }
     if !auto_cache {
         all.insert("auto_cache".into(), false.into());
+    }
+    if let Some(support) = web_search {
+        all.insert("web_search".into(), json!(support));
+    } else {
+        all.remove("web_search");
     }
     Value::Object(all).to_string()
 }
@@ -84,8 +131,7 @@ pub(crate) fn upstream_uri(url: &str, fresh: bool, headers: &mut HeaderMap) -> R
 }
 
 /// 从客户端的头得到发给上游的头，还没有凭据。`moved` 表示这个请求已经换过账号。
-/// 返回值第二项表示删掉了别的账号的会话状态。
-pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, bool) {
+pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> HeaderMap {
     let listed: Vec<&str> = client
         .get_all(CONNECTION)
         .iter()
@@ -94,32 +140,36 @@ pub(crate) fn outgoing_headers(client: &HeaderMap, moved: bool) -> (HeaderMap, b
         .map(str::trim)
         .collect();
     let mut out = HeaderMap::with_capacity(client.len() + 3);
-    let mut removed = false;
     for (name, value) in client {
         let n = name.as_str();
         if HOP_BY_HOP.contains(&n) || NOT_FORWARDED.contains(&n) || listed.iter().any(|l| l.eq_ignore_ascii_case(n)) {
             continue;
         }
         if moved && n == TURN_STATE {
-            removed = true;
             continue;
         }
         out.append(name.clone(), value.clone());
     }
-    out.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    (out, removed)
+    out.insert(ACCEPT_ENCODING, encoding::accepted(client));
+    out
 }
 
 /// 换协议时，只留下和协议无关的头。
-pub(crate) fn translate_headers(headers: &mut HeaderMap, target: Protocol) {
-    let native = |name: &&HeaderName| NATIVE_PREFIXES.iter().any(|p| name.as_str().starts_with(p));
+pub(crate) fn translate_headers(headers: &mut HeaderMap, target: Protocol, claude: bool, codex: bool) {
+    let native = |name: &&HeaderName| {
+        let key = name.as_str();
+        let feature = claude && (matches!(key, "anthropic-beta" | "anthropic-version" | "anthropic-dangerous-direct-browser-access")
+            || key.starts_with("x-stainless-"))
+            || codex && matches!(key, "x-codex-beta-features" | "x-openai-internal-codex-responses-lite");
+        !feature && NATIVE_PREFIXES.iter().any(|p| key.starts_with(p))
+    };
     let names: Vec<HeaderName> = headers.keys().filter(native).cloned().collect();
     for name in names {
         headers.remove(name);
     }
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if target == Protocol::Messages {
-        headers.insert(HeaderName::from_static("anthropic-version"), HeaderValue::from_static("2023-06-01"));
+        headers.entry("anthropic-version").or_insert(HeaderValue::from_static("2023-06-01"));
     }
 }
 

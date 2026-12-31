@@ -1,17 +1,17 @@
-import { cleanup, colorScheme, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
-import { Button as Base } from "nsh/base";
+import { cleanup, colorScheme, computed, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { Button as Base, NavPage, NavStack } from "nsh/base";
 import { t } from "nsh/i18n";
-import { adminToken, followHello, locked, redeem, restore, signIn, why } from "../api";
+import { adminToken, Failure, followHello, locked, redeem, restore, signIn, why } from "../api";
 import { followPlugins } from "../pages/plugins/data";
 import { Board, Channels, Models, Plugins, Requests, Settings } from "../pages";
 import { RequestsHead } from "../pages/Requests";
 import { BoardHead } from "../pages/Board";
 import { ModelsHead } from "../pages/Models";
-import { ChannelsHead, ChannelsTitle } from "../pages/Channels";
-import { Icon, IconButton, Page, toast, Toaster } from "../ui";
+import { ChannelsHead, ChannelsHost, channelsName, ChannelsTitle } from "../pages/Channels";
+import { Icon, IconButton, Offset, Page, Shown, tip, toast, Toaster } from "../ui";
 import { RING, WASH } from "../ui/tokens";
 import { accountsDown, Banners } from "./Banners";
-import { go, login, PAGES, route, takeLogin } from "./routes";
+import { back, below, dropLogin, follow, go, login, offsetOf, PAGES, read, route, type Spot, stack } from "./routes";
 import { SignIn, spent } from "./SignIn";
 import { Version } from "./Version";
 
@@ -31,16 +31,34 @@ async function boot() {
 }
 void boot();
 
-/** 地址里带来的登录。换不成就留着原来的口令：点了旧链接时本来可能就进得去。 */
+/** 地址里带来的登录，一次只办一个。换不成就留着原来的口令：点了旧链接时本来可能就进得去。 */
+let entering = false;
 async function enter() {
-  const given = takeLogin();
-  if (!given) return;
+  if (entering) return;
+  entering = true;
   try {
-    await (given.kind === "o" ? redeem(given.value) : signIn(given.value));
-  } catch (error) {
-    // 票用过或过期时还没登录，落到登录页说明。
-    if (given.kind === "o") spent.set(true);
-    if (given.kind !== "o" || adminToken()) toast({ text: why(error), tone: "red" });
+    // 每一轮都现读地址：等的时候又打开了另一个登录链接，就改办那个。
+    for (let given = login(); given; given = login()) {
+      let wrong: unknown;
+      try {
+        await (given.kind === "o" ? redeem(given.value) : signIn(given.value));
+      } catch (error) {
+        wrong = error;
+      }
+      // 没等到回答不算口令错，留着再试。票只能用一次，不重试。
+      if (given.kind === "t" && wrong instanceof Failure && (wrong.code === "timeout" || wrong.code === "network")) {
+        await new Promise((done) => setTimeout(done, 1000));
+        continue;
+      }
+      if (login()?.value !== given.value) continue;
+      dropLogin();
+      if (!wrong) continue;
+      // 票用过或过期时还没登录，落到登录页说明。
+      if (given.kind === "o") spent.set(true);
+      if (given.kind !== "o" || adminToken()) toast({ text: why(wrong), tone: "red" });
+    }
+  } finally {
+    entering = false;
   }
 }
 
@@ -58,7 +76,26 @@ const HEADS: Partial<Record<string, () => JSX.Element>> = { board: BoardHead, re
 const TITLES: Partial<Record<string, () => JSX.Element>> = { channels: ChannelsTitle };
 const Theme = () => <IconButton size="md" icon={colorScheme() === "dark" ? "sun" : "moon"} label={colorScheme() === "dark" ? t("shell.light") : t("shell.dark")} onPress={flip} />;
 
-/** 不是表格的页整页滚。每次切进来都是新的滚动容器，所以从顶部开始；表格页自己滚，不套这一层。 */
+/** 返回按钮写要回到的那一页，不写“返回”。名字不只是页名的页在这里登记。 */
+const NAMES: Partial<Record<string, (args: string[]) => string>> = { channels: channelsName };
+/** 有上一页才画。窄屏只画箭头，按得到的地方 44 见方。 */
+const Back = () => (
+  <If when={below()}>
+    {(to) => {
+      const name = () => NAMES[to().page]?.(to().args) ?? t(`nav.${to().page}`);
+      const label = () => t("shell.back_to", { name: name() });
+      return (
+        <Base role="link" accessibilityLabel={label()} tooltip={tip(label())} onPress={back}
+          class={`shrink-0 flex-row items-center rounded-(--radius) hover:bg-accent active:bg-muted ${narrow() ? "-ml-3 size-11 justify-center" : "-ml-2 h-8 max-w-44 gap-1 pl-1.5 pr-2.5"} ${WASH} ${RING}`}>
+          <Icon name="back" tone="muted" />
+          <If when={!narrow()}><Text class="truncate min-w-0 shrink text-sm text-muted-foreground">{name()}</Text></If>
+        </Base>
+      );
+    }}
+  </If>
+);
+
+/** 不是表格的页整页滚。表格页自己滚，不套这一层。 */
 const scrolled = (children: JSX.Element) => <Page>{children}</Page>;
 
 function Links() {
@@ -79,8 +116,31 @@ function Links() {
   );
 }
 
+/** 叠着的一页。底色要盖住下面那页。 */
+function Screen(props: { spot: Spot }) {
+  const mine = computed(() => read(props.spot()));
+  const at = (id: string) => mine().page === id;
+  return (
+    <View class={`min-h-0 flex-1 gap-3 bg-background ${narrow() ? "p-3 pt-1" : "px-6 pb-5 pt-1"}`}>
+      <Shown.Provider value={() => stack.routes().at(-1) === props.spot}>
+        <Offset.Provider value={offsetOf(props.spot)}>
+          <If when={at("board")}><Board /></If>
+          <If when={at("requests")}><Requests /></If>
+          <If when={at("channels")}><Channels args={mine().args} /></If>
+          <If when={at("models")}><Models /></If>
+          <If when={at("plugins")}>{scrolled(<Plugins />)}</If>
+          <If when={at("settings")}><Settings part={mine().args[0]} /></If>
+        </Offset.Provider>
+      </Shown.Provider>
+    </View>
+  );
+}
+function Screens() {
+  follow(); // 登录前后地址可能停在下面那页的
+  return <NavStack state={stack} class="min-h-0 flex-1" onChange={follow}>{(spot) => <NavPage animation="none"><Screen spot={spot} /></NavPage>}</NavStack>;
+}
+
 export function Shell() {
-  const at = (id: string) => route().page === id;
   effect(() => { if (ready() && login()) void enter(); });
   cleanup(followHello());
   cleanup(followPlugins());
@@ -102,20 +162,15 @@ export function Shell() {
           <View class="min-h-0 min-w-0 flex-1">
             <View class={`h-14 flex-row items-center gap-2 ${narrow() ? "px-3" : "px-6"}`}>
               <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                <Back />
                 <Each of={[route().page]} key={(page) => page}>{(page) => TITLES[page()]?.() ?? <Text role="header" accessibilityLevel={1} class="truncate text-xl font-semibold text-foreground">{t(`nav.${page()}`)}</Text>}</Each>
               </View>
               <Each of={[route().page]} key={(page) => page}>{(page) => HEADS[page()]?.()}</Each>
-              <If when={narrow() && !(at("channels") && route().args[0])}><Theme /></If>
+              <If when={narrow() && !below()}><Theme /></If>
             </View>
-            <View class={`min-h-0 flex-1 gap-3 ${narrow() ? "p-3 pt-1" : "px-6 pb-5 pt-1"}`}>
-              <Banners />
-              <If when={at("board")}><Board /></If>
-              <If when={at("requests")}><Requests /></If>
-              <If when={at("channels")}><Channels /></If>
-              <If when={at("models")}><Models /></If>
-              <If when={at("plugins")}>{scrolled(<Plugins />)}</If>
-              <If when={at("settings")}><Settings /></If>
-            </View>
+            <Banners class={narrow() ? "px-3 pb-2 pt-1" : "px-6 pb-2 pt-1"} />
+            <Screens />
+            <If when={stack.routes().some((spot) => read(spot()).page === "channels")}><ChannelsHost /></If>
           </View>
           <If when={narrow()}>
             <View role="navigation" accessibilityLabel={t("shell.nav")} class="border-t border-border bg-card px-1 pt-1 pb-[env(safe-area-inset-bottom)]">

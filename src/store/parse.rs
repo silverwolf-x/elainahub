@@ -5,27 +5,32 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use elaina_plugin::outcome;
+use elaina_plugin::{operation, outcome};
 use hyper::HeaderMap;
 use memchr::memmem;
-use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::forward::encoding::encoded;
+use crate::forward::proxy::generates;
 use crate::forward::scan::session_header;
+use crate::forward::session::jobs::ROLLBACK_WHY;
 use crate::plugins::Plugins;
+use crate::routing::rules;
 use crate::said::Said;
 use crate::secrets::Secrets;
-use crate::store::add_usage;
+use crate::store::{add_usage, cost};
 pub use crate::store::redact::HeaderList;
-use crate::store::redact::{self, HeaderRules, Known, Side, redact, redact_pairs};
+use crate::store::redact::{self, Known, redact, redact_pairs};
 use crate::types::{
-    AttemptFacts, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
+    AttemptFacts, AttemptTiming, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
 };
 
 const MAX_ERROR: usize = 300;
 /// 模型名、档位这类短字段的上限。
-const MAX_NAME: usize = 200;
+pub(crate) const MAX_NAME: usize = 200;
 /// 交给插件的正文上限。
 const MAX_BODY: usize = 1024 * 1024;
 /// 转发侧给的错误正文至多这么长，到了这个长度就当作被截断过。
@@ -43,10 +48,14 @@ pub struct ParsedTry {
     pub protocol: Protocol,
     /// 0 表示没有收到响应头。
     pub status: u16,
+    pub started_ms: Option<i64>,
     pub duration_ms: u32,
     pub rule: u8,
     pub why: &'static str,
+    pub error: Option<String>,
     pub facts: AttemptFacts,
+    pub timing: AttemptTiming,
+    pub final_output: Option<u64>,
     pub usage: Usage,
     pub usage_state: UsageState,
     /// 边答边压的那几轮，已经加在 `usage` 里。
@@ -57,7 +66,7 @@ pub struct ParsedTry {
     pub res_headers: HeaderList,
     /// 流内事件带来的头。
     pub stream_headers: HeaderList,
-    pub turnstate_removed: bool,
+    pub header_trace: Option<crate::types::HeaderTrace>,
     pub losses: Vec<Box<str>>,
 }
 
@@ -81,14 +90,20 @@ pub struct Parsed {
     pub status: u16,
     pub gw_us: u32,
     pub duration_ms: u32,
+    pub total_ms: u32,
+    /// 只有流式的才有。
+    pub ttft_ms: Option<u32>,
+    pub first_text_ms: Option<u32>,
     pub req_headers: HeaderList,
     /// 发给客户端的头。
     pub res_headers: HeaderList,
+    pub early_headers: bool,
     /// 正文收完了。这时 `facts` 里没有的，就是客户端没有写。
     pub complete: bool,
     /// 客户端程序，取自 `user-agent`，去掉版本。
     pub app: String,
     pub tries: Vec<ParsedTry>,
+    pub body_rules: Vec<(u32, String)>,
     pub skipped: Vec<(u32, Said)>,
     /// 失败原因，一句 `Said` 的 JSON。没有时是空串。
     pub error: String,
@@ -107,6 +122,31 @@ pub struct Parsed {
     pub error_body: String,
     /// 读不懂的事件数。
     pub unread: u32,
+}
+
+impl Parsed {
+    pub(super) fn multiple_for_cost(&self) -> bool {
+        operation::token_priced(self.operation)
+            && self.tries.iter().filter(|t| t.why != ROLLBACK_WHY).take(2).count() == 2
+    }
+
+    pub(crate) fn billable_tries(&self) -> impl Iterator<Item = (usize, &ParsedTry)> {
+        let last = self.tries.len().saturating_sub(1);
+        self.tries.iter().enumerate().filter(move |(at, t)| {
+            if t.why == ROLLBACK_WHY {
+                return false;
+            }
+            let sent = !t.header_trace.as_ref().is_some_and(|trace| {
+                matches!(trace.send, crate::types::HeaderSend::NotSent)
+            });
+            if self.operation == operation::ALPHA_SEARCH {
+                return *at == last && cost::search_billable(t.status, t.rule, self.outcome, sent);
+            }
+            let canceled = self.outcome == outcome::CANCELED && *at == last;
+            sent && operation::token_priced(self.operation)
+                && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing, canceled)
+        })
+    }
 }
 
 /// 事件里的一个值。类型对不上就当没写，不连累整个事件。
@@ -297,6 +337,120 @@ object!(Tokens {
     "thoughtsTokenCount" => thoughts_count: u64,
 });
 
+object!(InteractionCounts {
+    "total_input_tokens" => input: u64,
+    "total_cached_tokens" => cached: u64,
+    "total_tool_use_tokens" => tool: u64,
+    "total_output_tokens" => output: u64,
+    "total_thought_tokens" => thoughts: u64,
+});
+
+object!(InteractionMetadata {
+    "total_usage" => total: InteractionCounts,
+});
+
+#[derive(Deserialize)]
+pub(crate) struct Interaction {
+    pub(crate) id: Option<String>,
+    pub(crate) status: Option<String>,
+    usage: Option<Lax<InteractionCounts>>,
+    service_tier: Option<Lax<String>>,
+}
+
+impl Interaction {
+    pub(crate) fn observe(self, report: &mut InteractionUsage, finish: Option<&'static str>) {
+        report.observe(self.usage.and_then(|u| u.0), finish);
+        if let Some(Lax(Some(tier))) = self.service_tier {
+            report.tier = Some(tier);
+        }
+    }
+
+    pub(crate) fn finish(&self) -> Option<&'static str> {
+        match self.status.as_deref()? {
+            "completed" => Some("completed"),
+            "requires_action" => Some("requires_action"),
+            "requires_continuation" => Some("requires_continuation"),
+            "cancelled" => Some("cancelled"),
+            "failed" => Some("failed"),
+            "incomplete" => Some("incomplete"),
+            _ => None,
+        }
+    }
+
+
+}
+
+#[derive(Deserialize)]
+pub(crate) struct InteractionEvent {
+    pub(crate) event_type: Option<String>,
+    pub(crate) interaction: Option<Interaction>,
+    pub(crate) interaction_id: Option<String>,
+    service_tier: Option<Lax<String>>,
+    usage: Option<Lax<InteractionCounts>>,
+    metadata: Option<Lax<InteractionMetadata>>,
+}
+
+impl InteractionEvent {
+    pub(crate) fn observe(self, report: &mut InteractionUsage, delta: bool, finish: Option<&'static str>) {
+        if let Some(Lax(Some(tier))) = self.service_tier {
+            report.tier = Some(tier);
+        }
+        let counts = if delta {
+            self.metadata.and_then(|m| m.0?.total)
+        } else {
+            self.usage.and_then(|u| u.0)
+        };
+        report.observe(counts, finish);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InteractionUsage {
+    usage: Usage,
+    state: UsageState,
+    finish: Option<&'static str>,
+    cached: Option<u64>,
+    thoughts: Option<u64>,
+    tier: Option<String>,
+}
+
+impl InteractionUsage {
+    /// 等客户端操作的任务还会继续累计；没有终态用量时也不能拿中间值结算。
+    pub(crate) fn finished(self) -> Option<(Usage, Option<String>)> {
+        (matches!(self.finish, Some("completed" | "failed" | "cancelled" | "incomplete"))
+            && self.state == UsageState::Complete && self.usage != Usage::default())
+            .then_some((self.usage, self.tier))
+    }
+
+    fn observe(&mut self, counts: Option<InteractionCounts>, finish: Option<&'static str>) {
+        self.finish = finish.or(self.finish);
+        let Some(InteractionCounts { input, cached, tool, output, thoughts }) = counts else { return };
+        if [input, cached, tool, output, thoughts].iter().all(Option::is_none) {
+            return;
+        }
+        // 官方样例推断：输入含缓存，输出与思考分列。工具提示词独立于输入的证据较弱，沿用 generateContent 计费口径。
+        let input = u128::from(input.unwrap_or(0)) + u128::from(tool.unwrap_or(0));
+        self.usage = Usage {
+            input: input.saturating_sub(u128::from(cached.unwrap_or(0))).min(u128::from(u64::MAX)) as u64,
+            cache_read: cached.unwrap_or(0),
+            output: output.unwrap_or(0).saturating_add(thoughts.unwrap_or(0)),
+            reasoning: thoughts.unwrap_or(0),
+            ..Usage::default()
+        };
+        self.cached = cached;
+        self.thoughts = thoughts;
+        self.state = if finish.is_some() { UsageState::Complete } else { UsageState::Partial };
+    }
+}
+
+fn interaction_body_usage(data: &[u8]) -> Result<InteractionUsage, serde_json::Error> {
+    let interaction = serde_json::from_slice::<Interaction>(data)?;
+    let mut report = InteractionUsage::default();
+    let finish = interaction.finish();
+    interaction.observe(&mut report, finish);
+    Ok(report)
+}
+
 object!(Details {
     "cached_tokens" => cached: u64,
     "cache_write_tokens" => cache_write: u64,
@@ -412,6 +566,8 @@ struct Found {
     any_usage: bool,
     /// 看到了最终用量，而不是开头或中途的。
     final_usage: bool,
+    final_output: Option<u64>,
+    provisional_response_usage: bool,
     gemini_usage: bool,
     unread: u32,
 }
@@ -469,26 +625,32 @@ fn salvage(hay: &[u8]) -> Option<Node> {
 }
 
 /// 一份用量，和它有没有说缓存读、推理。OpenAI 的输入含缓存，Anthropic 的不含，归成互斥的四类。
-fn counted(u: &Tokens) -> (Usage, Option<u64>, Option<u64>) {
+fn counted(u: &Tokens) -> Option<(Usage, Option<u64>, Option<u64>)> {
     let input = u.prompt_details.as_ref().or(u.input_details.as_ref());
     let output = u.completion_details.as_ref().or(u.output_details.as_ref());
     let cached = input.and_then(|d| d.cached).or(u.cache_hit);
-    let written = input.and_then(|d| d.cache_write).unwrap_or(0);
+    let written = input.and_then(|d| d.cache_write);
     let total = u.prompt.or(u.input);
     let read = cached.or(u.cache_read);
     let reasoning = output.and_then(|d| d.reasoning).or_else(|| output.and_then(|d| d.thinking));
-    (
+    let write = u.cache_creation_input.or(written);
+    let hour = u.cache_creation.as_ref().and_then(|c| c.hour);
+    let output = u.completion.or(u.output);
+    if [total, read, write, hour, output, reasoning].iter().all(Option::is_none) {
+        return None;
+    }
+    Some((
         Usage {
-            input: total.unwrap_or(0).saturating_sub(cached.unwrap_or(0)).saturating_sub(written),
+            input: total.unwrap_or(0).saturating_sub(cached.unwrap_or(0)).saturating_sub(written.unwrap_or(0)),
             cache_read: read.unwrap_or(0),
-            cache_write: u.cache_creation_input.unwrap_or(written),
-            cache_write_1h: u.cache_creation.as_ref().and_then(|c| c.hour).unwrap_or(0),
-            output: u.completion.or(u.output).unwrap_or(0),
+            cache_write: write.unwrap_or(0),
+            cache_write_1h: hour.unwrap_or(0),
+            output: output.unwrap_or(0),
             reasoning: reasoning.unwrap_or(0),
         },
         read,
         reasoning,
-    )
+    ))
 }
 
 impl Found {
@@ -528,7 +690,16 @@ impl Found {
 
     fn broken(&mut self, hay: &[u8]) {
         match salvage(hay) {
-            Some(mut o) => self.fields(&mut o, ""),
+            Some(mut o) => {
+                // 长事件只留下头尾。捞不到数字时，仍保留已知的临时用量。
+                if self.provisional_response_usage
+                    && !self.final_usage
+                    && o.usage.as_ref().and_then(counted).is_some()
+                {
+                    self.clear_usage();
+                }
+                self.fields(&mut o, "");
+            }
             None => self.unread += 1,
         }
     }
@@ -536,8 +707,15 @@ impl Found {
     fn object(&mut self, mut o: Node) {
         let kind = o.kind.clone().unwrap_or_default();
         self.fields(&mut o, &kind);
-        for inner in [&mut o.response, &mut o.message].into_iter().flatten() {
-            self.fields(inner, &kind);
+        if let Some(response) = &mut o.response {
+            // 完整的结束事件带整份用量，空用量也不能沿用开头的估计。
+            if matches!(kind.as_str(), "response.completed" | "response.incomplete") {
+                self.clear_usage();
+            }
+            self.fields(response, &kind);
+        }
+        if let Some(message) = &mut o.message {
+            self.fields(message, &kind);
         }
         if let Some(delta) = &o.delta {
             self.ending(delta);
@@ -609,28 +787,49 @@ impl Found {
             self.headers.push((name, value));
         }
         if let Some(u) = o.usage.take() {
-            self.count(&u);
-            self.final_usage |= kind != "message_start";
+            if self.count(&u) {
+                if matches!(kind, "response.created" | "response.in_progress" | "response.queued") {
+                    self.provisional_response_usage = true;
+                } else if kind != "message_start" {
+                    self.final_usage = true;
+                    self.final_output = u.completion.or(u.output).or(self.final_output);
+                }
+            }
             last(&mut self.tier, u.speed.or(u.service_tier));
         }
         if let Some(u) = o.usage_metadata.take() {
             self.gemini(&u);
-            self.gemini_usage = true;
         }
     }
 
+    fn clear_usage(&mut self) {
+        self.usage = Usage::default();
+        self.rounds = None;
+        self.reasoning = None;
+        self.cache_read = None;
+        self.any_usage = false;
+        self.final_usage = false;
+        self.final_output = None;
+        self.provisional_response_usage = false;
+    }
+
     /// 流里的用量是累计的。
-    fn count(&mut self, u: &Tokens) {
-        let (usage, read, reasoning) = counted(u);
-        self.merge(usage, read, reasoning);
+    fn count(&mut self, u: &Tokens) -> bool {
+        if u.kind.as_deref() == Some("duration") {
+            return false;
+        }
+        let counted_total = counted(u);
+        if let Some((usage, read, reasoning)) = counted_total {
+            self.merge(usage, read, reasoning);
+        }
         let is_compaction = |round: &Tokens| round.kind.as_deref() == Some("compaction");
         let rounds = u.iterations.as_deref().unwrap_or_default();
         if !rounds.iter().any(is_compaction) {
-            return;
+            return counted_total.is_some();
         }
         let mut sum = Rounds { all: Usage::default(), compacted: Usage::default(), context: 0 };
         for round in rounds {
-            let (one, ..) = counted(round);
+            let Some((one, ..)) = counted(round) else { continue };
             add_usage(&mut sum.all, &one);
             if is_compaction(round) {
                 add_usage(&mut sum.compacted, &one);
@@ -638,10 +837,18 @@ impl Found {
             sum.context = sum.context.max(one.context());
         }
         self.rounds = Some(sum);
+        counted_total.is_some()
     }
 
     fn gemini(&mut self, u: &Tokens) {
         let (cached, thoughts) = (u.cached_count, u.thoughts_count);
+        if [u.prompt_count, u.tool_count, cached, u.candidates_count, thoughts].iter().all(Option::is_none) {
+            return;
+        }
+        self.gemini_usage = true;
+        if let Some(tokens) = u.candidates_count {
+            self.final_output = Some(tokens.saturating_add(thoughts.unwrap_or(0)));
+        }
         let input = u.prompt_count.unwrap_or(0) + u.tool_count.unwrap_or(0);
         self.merge(
             Usage {
@@ -685,8 +892,35 @@ impl Found {
 
 fn read(t: &Try) -> Found {
     let mut found = Found::default();
-    // 要了 identity 却收到压缩体时读不了，不当成坏 JSON。
-    if (200..300).contains(&t.status) && !compressed(&t.res_headers) {
+    // 网关解不了的压缩体读不了，不当成坏 JSON。
+    if (200..300).contains(&t.status) && (t.timing.decoded || !encoded(&t.res_headers)) {
+        if let Some(observed) = &t.interaction {
+            let captured;
+            let report = if let [body] = t.events.as_slice() {
+                captured = match interaction_body_usage(body) {
+                    Ok(usage) => usage,
+                    Err(error) => {
+                        if !t.partial {
+                            log::warn!("交互正文的用量无法解析，位置 {}:{}", error.line(), error.column());
+                            found.unread = 1;
+                        }
+                        return found;
+                    }
+                };
+                &captured
+            } else {
+                observed.as_ref()
+            };
+            found.usage = report.usage;
+            found.any_usage = report.state != UsageState::Missing;
+            found.final_usage = report.state == UsageState::Complete && !t.partial;
+            found.final_output = found.final_usage.then_some(report.usage.output);
+            found.cache_read = report.cached;
+            found.reasoning = report.thoughts;
+            found.finish = report.finish.map(str::to_owned);
+            found.tier.clone_from(&report.tier);
+            return found;
+        }
         t.events.iter().for_each(|event| found.slice(event));
     }
     // Anthropic 的总数不含压缩那几轮。哪天含了，就不再加。
@@ -696,10 +930,6 @@ fn read(t: &Try) -> Found {
         add_usage(&mut found.usage, &rounds.compacted);
     }
     found
-}
-
-fn compressed(headers: &HeaderMap) -> bool {
-    headers.get("content-encoding").is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 fn header(headers: &HeaderMap, names: &[&str]) -> Option<String> {
@@ -719,11 +949,16 @@ struct Context<'a> {
     efforts: &'a [(u32, Option<Box<str>>)],
     /// 最后一次尝试的响应没有收完。
     cut: bool,
+    generates: bool,
 }
 
 fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
     let found = read(&t);
-    let usage_state = found.usage_state(last && ctx.cut);
+    let usage_state = if ctx.generates && t.ttft_ms.is_some() && found.usage == Usage::default() {
+        UsageState::Missing
+    } else {
+        found.usage_state(last && ctx.cut)
+    };
     let name = |value: Option<String>| value.map(|v| redact::text(v, &ctx.known, MAX_NAME));
     let changed = ctx.efforts.iter().find(|(seq, _)| *seq == t.seq);
     let effort = changed.map_or(&ctx.sent.effort, |(_, effort)| effort);
@@ -733,8 +968,17 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             safety.push(format!("{part}={value}"));
         }
     }
+    let mut timing = t.timing;
+    timing.unknown_event = timing
+        .unknown_event
+        .map(|kind| redact::text(kind.into_string(), &ctx.known, 96).into_boxed_str());
     let joined = |parts: Vec<String>| (!parts.is_empty()).then(|| parts.join("; "));
     let fallbacks = (!found.fallbacks.is_empty()).then(|| Value::from(found.fallbacks).to_string());
+    let error = t.error.map(|reason| {
+        let mut reason = Value::from(reason);
+        hide(&mut reason, &ctx.known);
+        reason.to_string()
+    });
     let upstream_id = ["x-request-id", "request-id", "x-oai-request-id", "x-goog-request-id"];
     let stream_headers = found.headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes()));
     let parsed = ParsedTry {
@@ -746,9 +990,11 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         official: t.official,
         protocol: t.protocol,
         status: t.status,
+        started_ms: Some(t.started_ms),
         duration_ms: t.duration_ms,
         rule: t.rule,
         why: t.why,
+        error,
         facts: AttemptFacts {
             transport: t.transport,
             upstream_ws: t.upstream_ws,
@@ -774,16 +1020,22 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             upstream_request_id: name(header(&t.res_headers, &upstream_id)),
             ttft_ms: t.ttft_ms,
             body_bytes: t.body_bytes,
-            partial: if compressed(&t.res_headers) { 2 } else { u8::from(t.partial) },
+            partial: if !timing.decoded && encoded(&t.res_headers) { 2 } else { u8::from(t.partial) },
         },
+        timing,
+        final_output: found.final_output,
         usage: found.usage,
         usage_state,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),
         context: found.rounds.map_or(found.usage.context(), |rounds| rounds.context),
-        req_headers: redact(&t.req_headers, &ctx.known, Side::Request),
-        res_headers: redact(&t.res_headers, &ctx.known, Side::Response),
-        stream_headers: redact_pairs(stream_headers, &ctx.known, Side::Response),
-        turnstate_removed: t.turnstate_removed,
+        req_headers: redact(&t.req_headers, &ctx.known),
+        res_headers: redact(&t.res_headers, &ctx.known),
+        stream_headers: redact_pairs(stream_headers, &ctx.known),
+        header_trace: Some(crate::types::HeaderTrace {
+            send: t.head_send,
+            ws_request: t.ws_head.as_ref().map_or_else(Vec::new, |(sent, _)| redact(sent, &ctx.known)),
+            ws_response: t.ws_head.as_ref().map_or_else(Vec::new, |(_, got)| redact(got, &ctx.known)),
+        }),
         losses: t.losses,
     };
     // 本来就截断过的事件读不全，不算上游的错。
@@ -828,19 +1080,27 @@ fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compa
 }
 
 /// 时间 O(事件字节 + 正文字节 + 头字节 × 密钥数)。
-pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed {
+pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
     let ctx = Context {
-        known: Known::new(secrets, [&r.req.headers, &r.credentials]).with_rules(rules),
+        known: Known::new(secrets, [&r.req.headers, &r.credentials]),
         sent: &r.req.facts,
         efforts: &r.efforts,
         cut: cut_short(r.outcome),
+        generates: r.req.operation == operation::GENERATE && (generates(&r.req.path) || r.req.path == "/completions"),
     };
     let known = &ctx.known;
-    let error_body = body(std::slice::from_ref(&r.error_body), known, MAX_ERROR_BODY);
-    let told = (!error_body.is_empty()).then(|| Said::new("error.detail").with("detail", error_body.as_str()));
-    let mut error = r.error.or(told).map(Value::from);
+    let private_errors = r.error_identifiers.as_deref().filter(|values| !values.is_empty())
+        .map(|values| Known::new(secrets, [&r.req.headers, &r.credentials]).with_values(values));
+    let error_known = private_errors.as_ref().unwrap_or(known);
+    let error_body = body(std::slice::from_ref(&r.error_body), error_known, MAX_ERROR_BODY);
+    let told = || match rules::page(error_body.as_bytes()) {
+        // 网页读不懂，换成一句话。原文由“失败请求留存”插件留着，详情里能看。
+        true => rules::unsaid(r.status, error_body.as_bytes()),
+        false => Said::new("error.detail").with("detail", error_body.as_str()),
+    };
+    let mut error = r.error.or_else(|| (!error_body.is_empty()).then(told)).map(Value::from);
     if let Some(error) = &mut error {
-        hide(error, known);
+        hide(error, error_known);
     }
     let mut unread = 0;
     let total = r.tries.len();
@@ -880,6 +1140,9 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
         status: r.status,
         gw_us: r.gw_us,
         duration_ms: r.duration_ms,
+        total_ms: r.total_ms,
+        ttft_ms: r.ttft_ms.filter(|_| r.req.stream),
+        first_text_ms: r.first_text_ms.filter(|_| r.req.stream),
         // 凭据在收到时就移走了，记录里补回来，值照样遮住。
         req_headers: redact_pairs(
             r.req
@@ -888,9 +1151,10 @@ pub fn parse(r: RequestRecord, secrets: &Secrets, rules: &HeaderRules) -> Parsed
                 .chain(r.credentials.iter().filter(|_| from_client))
                 .map(|(n, v)| (n.as_str(), v.as_bytes())),
             known,
-            Side::Request,
         ),
-        res_headers: redact(&r.res_headers, known, Side::Response),
+        res_headers: redact(&r.res_headers, known),
+        early_headers: r.early_headers,
+        body_rules: r.body_rules.into_iter().map(|(seq, name)| (seq, short(&name))).collect(),
         skipped: r.skipped,
         error: error.map_or_else(String::new, |error| error.to_string()),
         plugins: r.plugins,

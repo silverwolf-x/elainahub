@@ -4,6 +4,8 @@
 
 mod clean;
 pub mod cost;
+mod estimate;
+pub(crate) mod interaction;
 pub(crate) mod ledger;
 pub(crate) mod mask;
 mod owed;
@@ -21,12 +23,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use elaina_plugin::{operation, outcome};
 use hyper::HeaderMap;
 use tokio::sync::broadcast;
 use tokio::task::block_in_place;
 
+use crate::forward::session::jobs::ROLLBACK_WHY;
 use crate::now_ms;
-use crate::plugins::Plugins;
+use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::Cost;
@@ -34,7 +38,8 @@ use crate::store::parse::usage_of;
 use crate::store::redact::{HeaderRules, keep_credentials};
 use crate::store::sqlite::{Db, DbError, Tx};
 use crate::types::{
-    Counters, Finding, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
+    Counters, Finding, HeaderSend, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
+    UsageState,
 };
 
 const FILE: &str = "telemetry.db";
@@ -43,12 +48,17 @@ const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// 估算内存用，一个头连同哈希表的开销。
 const HEADER_BYTES: usize = 128;
 const RECORD_BYTES: usize = 1024;
-/// 单次查询的上限，免得一条慢查询占住读连接。
+/// 等待读连接和执行查询共用的时限。
 const READ_LIMIT: Duration = Duration::from_secs(5);
+const READERS: usize = 2;
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
+
+fn request_hour(id: i64) -> i64 {
+    (id >> 10).div_euclid(HOUR_MS)
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -75,11 +85,14 @@ struct Hour {
     n: u64,
     errors: u64,
     /// 没算出价钱的条数。
-    unpriced: u64,
+    without_cost: u64,
     usage: Usage,
-    /// 只算流式的：不是流式的，首字和整段回答一起到。
+    /// 请求首字，只算成功的流式请求。
     ttft_sum: u64,
     ttft_n: u64,
+    /// 最后一次尝试的上游首字，从发送算，只算成功的。
+    upstream_sum: u64,
+    upstream_n: u64,
     /// 首字之后的毫秒数，和这段时间里的输出。
     gen_ms: u64,
     gen_tokens: u64,
@@ -91,10 +104,12 @@ impl Hour {
     fn add(&mut self, o: &Hour) {
         self.n += o.n;
         self.errors += o.errors;
-        self.unpriced += o.unpriced;
+        self.without_cost += o.without_cost;
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;
         self.ttft_n += o.ttft_n;
+        self.upstream_sum += o.upstream_sum;
+        self.upstream_n += o.upstream_n;
         self.gen_ms += o.gen_ms;
         self.gen_tokens += o.gen_tokens;
         self.cost = self.cost.saturating_add(o.cost);
@@ -102,11 +117,44 @@ impl Hour {
 
     fn bill(&mut self, cost: Cost) {
         self.cost = cost.nano.unwrap_or_default();
-        self.unpriced = if cost.nano.is_none() { self.n } else { 0 };
+        self.without_cost = if cost.nano.is_none() { self.n } else { 0 };
     }
 }
 
 type Hours = HashMap<HourKey, Hour>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FoldedCost {
+    Free,
+    Missing,
+    Estimate,
+    Search,
+    SearchUnknown,
+}
+
+impl FoldedCost {
+    fn of(op: u8, result: u8, billable: bool, usage: &Usage) -> Self {
+        if !billable {
+            return Self::Free;
+        }
+        if op == operation::ALPHA_SEARCH {
+            return if result == outcome::OK { Self::Search } else { Self::SearchUnknown };
+        }
+        if *usage == Usage::default() {
+            Self::Missing
+        } else {
+            Self::Estimate
+        }
+    }
+}
+
+type LostHours = HashMap<usize, (Arc<Plugins>, HashMap<(HourKey, FoldedCost), Hour>)>;
+
+fn fold_hour(lost: &mut LostHours, plugins: &Arc<Plugins>, key: HourKey, hour: &Hour, cost: FoldedCost) {
+    lost.entry(Arc::as_ptr(plugins) as usize)
+        .or_insert_with(|| (plugins.clone(), HashMap::new()))
+        .1.entry((key, cost)).or_default().add(hour);
+}
 
 pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
     all.input = all.input.saturating_add(u.input);
@@ -137,6 +185,9 @@ impl Item {
         let mut rest = RECORD_BYTES;
         for t in &record.tries {
             headers += t.req_headers.len() + t.res_headers.len();
+            if let Some((sent, got)) = &t.ws_head {
+                headers += sent.len() + got.len();
+            }
             rest += t.events.iter().map(|e| e.len()).sum::<usize>();
         }
         Box::new(Item { record, body, headers: headers * HEADER_BYTES, rest })
@@ -161,6 +212,7 @@ impl Item {
         for t in &mut r.tries {
             t.req_headers = HeaderMap::new();
             t.res_headers = HeaderMap::new();
+            t.ws_head = None;
         }
         std::mem::take(&mut self.headers)
     }
@@ -184,8 +236,7 @@ struct Queue {
     body_at: usize,
     header_at: usize,
     /// 丢了明细的请求只剩用量。
-    lost: Hours,
-    lost_plugins: Option<Arc<Plugins>>,
+    lost: LostHours,
     health: HashMap<(String, String), HealthRow>,
     jobs: VecDeque<Job>,
     settings: Option<Settings>,
@@ -232,19 +283,35 @@ impl Queue {
     fn fold(&mut self, r: &RequestRecord, shared: &Shared) {
         shared.details_lost.fetch_add(1, Relaxed);
         let last = r.tries.last();
-        let (usage, _) = last.map(|t| usage_of(t, r.outcome)).unwrap_or_default();
+        let (usage, state) = last.map(|t| usage_of(t, r.outcome)).unwrap_or_default();
+        let op = r.req.operation;
+        let billable = if op == operation::ALPHA_SEARCH {
+            last.is_some_and(|t| {
+                cost::search_billable(t.status, t.rule, r.outcome, !matches!(t.head_send, HeaderSend::NotSent))
+            })
+        } else {
+            operation::token_priced(op)
+                && r.tries.iter().rev().enumerate().any(|(at, t)| {
+                    if t.why == ROLLBACK_WHY || matches!(t.head_send, HeaderSend::NotSent) {
+                        return false;
+                    }
+                    let state = if at == 0 { state } else { usage_of(t, outcome::ERROR).1 };
+                    elaina_plugin::billed(t.status, t.rule, t.ttft_ms.is_some(), state != UsageState::Missing,
+                        at == 0 && r.outcome == outcome::CANCELED)
+                })
+        };
         let key = HourKey {
-            hour: r.time_ms.div_euclid(HOUR_MS),
+            hour: request_hour(r.req.id as i64),
             channel: last.map_or(0, |t| t.channel_id),
             account: last.map_or(0, |t| t.account_id),
-            model: last.map_or(&r.req.model, |t| &t.model_sent).clone(),
+            model: last.map(|t| &t.model_sent).filter(|name| !name.is_empty()).unwrap_or(&r.req.model).clone(),
             client: r.req.client.clone(),
             origin: r.origin.clone(),
             protocol: r.req.protocol,
         };
         let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), usage, ..Hour::default() };
-        self.lost.entry(key).or_default().add(&one);
-        self.lost_plugins = Some(r.plugins.clone());
+        let cost = FoldedCost::of(op, r.outcome, billable, &usage);
+        fold_hour(&mut self.lost, &r.plugins, key, &one, cost);
     }
 
     fn take(&mut self, max: usize) -> VecDeque<Box<Item>> {
@@ -275,7 +342,42 @@ struct Status {
     keep_headers_days: u32,
 }
 
+struct Readers {
+    // 空闲槽里没有连接时，借出后再打开。借出的槽暂时不在这里。
+    free: Vec<Option<(Db, Instant)>>,
+    waiting: usize,
+    paused: bool,
+    closed: bool,
+}
+
+struct Reader<'a> {
+    shared: &'a Shared,
+    idle: Option<(Db, Instant)>,
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let mut readers = lock(&self.shared.readers);
+        readers.free.push(self.idle.take());
+        if readers.paused && readers.free.len() == READERS {
+            self.shared.read_ready.notify_all();
+        } else if !readers.paused && readers.waiting > 0 {
+            self.shared.read_ready.notify_one();
+        }
+    }
+}
+
+struct PausedReaders<'a>(&'a Shared);
+
+impl Drop for PausedReaders<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.readers).paused = false;
+        self.0.read_ready.notify_all();
+    }
+}
+
 struct Shared {
+    estimates: Mutex<estimate::Totals>,
     dir: PathBuf,
     path: PathBuf,
     secrets: Arc<Secrets>,
@@ -283,7 +385,8 @@ struct Shared {
     wake: Condvar,
     status: Mutex<Status>,
     /// 两条只读连接：合计在扫全表时，列表和详情不用等它。
-    readers: [Mutex<Option<(Db, Instant)>>; 2],
+    readers: Mutex<Readers>,
+    read_ready: Condvar,
     live: broadcast::Sender<Option<Arc<RequestView>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     bodies_lost: AtomicU64,
@@ -300,6 +403,58 @@ struct Shared {
 }
 
 impl Shared {
+    fn take_reader(&self, end: Instant) -> Result<Reader<'_>, DbError> {
+        let mut readers = lock(&self.readers);
+        loop {
+            if readers.closed {
+                return Err(DbError::new(14, Said::new("error.db.closed")));
+            }
+            let wait = end.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                // 连接若刚空出来，超时的等待者把唤醒交给下一个。
+                if !readers.paused && !readers.free.is_empty() && readers.waiting > 0 {
+                    self.read_ready.notify_one();
+                }
+                return Err(DbError::read_timeout());
+            }
+            if !readers.paused && !readers.free.is_empty() {
+                let at = readers.free.iter().rposition(Option::is_some).unwrap_or(readers.free.len() - 1);
+                return Ok(Reader { shared: self, idle: readers.free.swap_remove(at) });
+            }
+            readers.waiting += 1;
+            readers = self.read_ready.wait_timeout(readers, wait).unwrap_or_else(PoisonError::into_inner).0;
+            readers.waiting -= 1;
+        }
+    }
+
+    fn pause_readers(&self, close: bool) -> PausedReaders<'_> {
+        let mut readers = lock(&self.readers);
+        if close {
+            readers.closed = true;
+            self.read_ready.notify_all();
+        }
+        while readers.paused {
+            readers = self.read_ready.wait(readers).unwrap_or_else(PoisonError::into_inner);
+        }
+        readers.paused = true;
+        while readers.free.len() != READERS {
+            readers = self.read_ready.wait(readers).unwrap_or_else(PoisonError::into_inner);
+        }
+        let idle: [_; READERS] = std::array::from_fn(|at| readers.free[at].take());
+        drop(readers);
+        let paused = PausedReaders(self);
+        drop(idle);
+        paused
+    }
+
+    fn report_plugins(&self, errors: Vec<PluginError>) {
+        for e in errors {
+            self.plugin_errors.fetch_add(1, Relaxed);
+            let why = crate::plugins::said(&e.plugin, &e.reason);
+            self.note(Said::new("error.db.plugin").with("plugin", e.plugin).with("why", why));
+        }
+    }
+
     fn note(&self, message: Said) {
         let mut status = lock(&self.status);
         status.last_error = Some(message);
@@ -316,13 +471,20 @@ impl Store {
     /// 只有起不了线程才失败。数据库打不开时照样返回，原因在 `storage()` 里，之后自动重试。
     pub fn open(dir: &Path, secrets: Arc<Secrets>) -> io::Result<Store> {
         let shared = Arc::new(Shared {
+            estimates: Mutex::default(),
             dir: dir.to_owned(),
             path: dir.join(FILE),
             secrets,
             queue: Mutex::default(),
             wake: Condvar::new(),
             status: Mutex::default(),
-            readers: Default::default(),
+            readers: Mutex::new(Readers {
+                free: Vec::from([const { None }; READERS]),
+                waiting: 0,
+                paused: false,
+                closed: false,
+            }),
+            read_ready: Condvar::new(),
             live: broadcast::channel(256).0,
             writer: Mutex::default(),
             bodies_lost: AtomicU64::new(0),
@@ -362,25 +524,42 @@ impl Store {
         }
     }
 
-    /// 只读查询，不占写线程，也不占转发线程。至多 5 秒。
+    /// 只读查询，排队和查询共用 5 秒时限。同步磁盘调用返回后才能补判超时。
     pub fn read<T>(&self, work: impl FnOnce(&Db) -> Result<T, DbError>) -> Result<T, DbError> {
+        let start = Instant::now();
+        let end = start + READ_LIMIT;
         block_in_place(|| {
-            let free = self.shared.readers.iter().find_map(|reader| reader.try_lock().ok());
-            let mut slot = free.unwrap_or_else(|| lock(&self.shared.readers[0]));
-            let (db, opened) = match slot.take() {
-                Some((db, _)) => (db, false),
-                None => (Db::open(&self.shared.path, true)?, true),
-            };
-            let result = db.bounded(READ_LIMIT, work);
-            // 库坏了会被换掉，不留着旧连接。
-            if result.as_ref().err().is_none_or(|e| !e.is_corrupt()) {
-                *slot = Some((db, Instant::now()));
-            }
-            drop(slot);
+            let reader = self.shared.take_reader(end);
+            let acquired = Instant::now();
+            let mut finished = acquired;
+            let mut opened = false;
+            let result = reader.and_then(|mut reader| {
+                let db = match reader.idle.take() {
+                    Some((db, _)) => Ok(db),
+                    None => Db::open_until(&self.shared.path, true, Some(end)).inspect(|_| opened = true),
+                };
+                let result = db.and_then(|db| {
+                    let result = db.bounded_until(end, work);
+                    // 库坏了或事务回滚失败时关掉连接。
+                    if result.as_ref().err().is_none_or(|e| !e.is_corrupt()) && !db.in_transaction() {
+                        reader.idle = Some((db, Instant::now()));
+                    }
+                    result
+                });
+                finished = Instant::now();
+                if finished >= end && result.as_ref().err().is_none_or(|e| e.is_busy()) {
+                    Err(DbError::read_timeout())
+                } else {
+                    result
+                }
+            });
             if opened {
                 // 叫醒写线程，让它记下什么时候关这条连接。先过一下队列锁，免得叫在它睡着之前。
                 drop(lock(&self.shared.queue));
                 self.shared.wake.notify_one();
+            }
+            if finished.duration_since(start) > Duration::from_secs(1) {
+                log::warn!("数据库读取较慢：等待 {:.3?}，执行 {:.3?}", acquired.duration_since(start), finished.duration_since(acquired));
             }
             result
         })
@@ -448,7 +627,7 @@ impl Store {
         let mut writer = lock(&self.shared.writer);
         let Some(handle) = writer.take() else { return };
         // 写线程最后一个关连接，WAL 才会并回主文件。
-        self.shared.readers.iter().for_each(|reader| *lock(reader) = None);
+        drop(self.shared.pause_readers(true));
         lock(&self.shared.queue).closing = Some(Instant::now() + EXIT_LIMIT);
         self.shared.wake.notify_one();
         if handle.join().is_err() {

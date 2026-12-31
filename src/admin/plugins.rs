@@ -38,12 +38,14 @@ pub(super) fn enable(app: &App, id: &str, body: &Map<String, Value>) -> Outcome 
         }
         draft.set(&["feature", id, "enabled"], &true.into())
     })?;
+    super::live::plugin_changed(app, id);
     Ok(json!(find(app, id)))
 }
 
 pub(super) fn disable(app: &App, id: &str) -> Outcome {
     find(app, id).ok_or_else(|| Failure::missing("error.plugin_missing"))?;
     app.update(None, |draft| draft.set(&["feature", id, "enabled"], &false.into()))?;
+    super::live::plugin_changed(app, id);
     Ok(json!(find(app, id)))
 }
 
@@ -65,6 +67,7 @@ pub(super) fn uninstall(app: &App, id: &str) -> Outcome {
         }
         draft.set(&["feature", id], &Value::Null)
     })?;
+    super::live::plugin_changed(app, id);
     Ok(json!({}))
 }
 
@@ -72,6 +75,7 @@ pub(super) fn uninstall(app: &App, id: &str) -> Outcome {
 pub(super) fn resume(app: &App) -> Outcome {
     app.snapshot().plugins.resume().map_err(Failure::internal)?;
     app.update(None, |_| Ok(()))?;
+    super::live::plugin_changed(app, "");
     Ok(list(app))
 }
 

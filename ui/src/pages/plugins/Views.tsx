@@ -1,8 +1,8 @@
-import { effect, signal, untracked, View } from "nsh";
+import { effect, type JSX, Scroll, signal, untracked, View } from "nsh";
 import { t } from "nsh/i18n";
 import { call, type Plugin, type PluginAction, type PluginList, type PluginTable, type Said, say, why, type Words } from "../../api";
 import * as T from "../../text";
-import { Button, Card, CopyButton, Label, Section } from "../../ui";
+import { Button, Card, CopyButton, Icon, Label, Section } from "../../ui";
 import { facts, register, word } from "./data";
 
 /** 清单里一个视图查回来的结果。at 是它在清单里的第几个。 */
@@ -58,35 +58,47 @@ function Rows(props: { one: ViewGot }) {
 /** 按钮的回答。带 items 的逐份显示全文，别的摊成一句话。 */
 interface Answer { items?: { kind: string; text: string | null; error: Said | null }[]; error?: Said }
 
-/** 请求上的按钮（比如 bodies 的“展开”），回答显示在表下面。 */
-function Press(props: { one: ViewGot; action: PluginAction }) {
-  const got = signal("");
-  const failed = signal(false);
-  const name = () => word(props.one.id, `action_${props.action.id}`, props.action.label);
+/**
+ * 一块带按钮的内容（比如 bodies 的“展开”）。标题和按钮一行，children 在下面，回答再往下单独占一块，自己滚动，
+ * 所以多长的正文也挤不到别的内容。
+ */
+function Pressable(props: { one: ViewGot; actions: PluginAction[]; title: JSX.Element; children?: JSX.Element }) {
+  const answers = signal<Record<string, { text: string; failed: boolean }>>({});
   const title = (kind: string) => {
     const column = props.one.table?.columns.find((c) => c.key === "kind");
     return column ? word(props.one.id, `column_${column.key}`, column.label) + " " + cell(props.one.id, column, kind) : kind;
   };
-  const press = async () => {
+  const press = async (action: PluginAction, name: string) => {
+    let text: string;
+    let failed = false;
     try {
-      const answer = await call<Answer>("POST", `plugins/${encodeURIComponent(props.one.id)}/action/${props.action.id}`, { request: props.one.press?.subject });
-      failed.set(!!answer.error);
-      got.set(answer.error ? say(answer.error) : answer.items?.length ? answer.items.map((item) => title(item.kind) + "\n" + (item.error ? say(item.error) : item.text ?? "")).join("\n\n") : facts(answer));
+      const answer = await call<Answer>("POST", `plugins/${encodeURIComponent(props.one.id)}/action/${action.id}`, { request: props.one.press?.subject });
+      failed = !!answer.error;
+      text = answer.error ? say(answer.error) : answer.items?.length ? answer.items.map((item) => title(item.kind) + "\n" + (item.error ? say(item.error) : item.text ?? "")).join("\n\n") : facts(answer);
     } catch (error) {
-      failed.set(true);
-      got.set(t("plugins.action_failed", { name: name(), why: why(error) }));
+      failed = true;
+      text = t("plugins.action_failed", { name, why: why(error) });
     }
+    answers.update((now) => ({ ...now, [action.id]: { text, failed } }));
   };
   return (
-    <View class="gap-1.5">
-      <View class="flex-row items-center gap-2"><Button size="sm" text={name()} onPress={press} /><If when={got() && !failed()}><CopyButton text={() => got()} /></If></View>
-      <If when={got()}><Label size="xs" mono wrap tone={failed() ? "red" : "default"} text={got()} /></If>
+    <View class="min-w-0 gap-1.5">
+      <View class="min-w-0 flex-row items-center gap-2">
+        {props.title}
+        <Each of={props.actions} key={(a) => a.id}>{(a) => {
+          const name = () => word(props.one.id, `action_${a().id}`, a().label);
+          const got = () => answers()[a().id];
+          return <><Button size="sm" text={name()} onPress={() => press(a(), name())} /><If when={got()?.text && !got()!.failed}><CopyButton size="sm" text={() => got()?.text ?? ""} /></If></>;
+        }}</Each>
+      </View>
+      {props.children}
+      <Each of={props.actions.filter((a) => answers()[a.id]?.text)} key={(a) => a.id}>{(a) => (
+        <If when={answers()[a().id]?.failed} else={<View class="min-w-0 overflow-hidden rounded-md border border-line"><Scroll class="max-h-96" contentClass="p-2.5"><Label size="xs" mono wrap text={answers()[a().id]?.text ?? ""} /></Scroll></View>}>
+          <Label size="xs" wrap tone="red" text={answers()[a().id]?.text ?? ""} />
+        </If>
+      )}</Each>
     </View>
   );
-}
-
-function Body(props: { one: ViewGot }) {
-  return <><Rows one={props.one} /><Each of={props.one.press?.actions ?? []} key={(a) => a.id}>{(a) => <Press one={props.one} action={a()} />}</Each></>;
 }
 
 /** 插件视图的表。抽屉里是小节，页面上 card 是卡片。 */
@@ -94,7 +106,7 @@ export function ViewList(props: { list: ViewGot[]; card?: boolean }) {
   return (
     <Each of={props.list} key={(one) => one.key}>
       {(one) => (
-        <If when={props.card} else={<Section title={word(one().id, `view_${one().at}`, one().words)}><Body one={one()} /></Section>}>
+        <If when={props.card} else={<Section title={word(one().id, `view_${one().at}`, one().words)}><Rows one={one()} /></Section>}>
           <Card title={word(one().id, `view_${one().at}`, one().words)}><Rows one={one()} /></Card>
         </If>
       )}
@@ -106,7 +118,7 @@ export function ViewList(props: { list: ViewGot[]; card?: boolean }) {
  * 启用着的插件在某个位置的视图。没有内容的不显示，整个不占地方。
  * subject 是请求的编号；stamp 变了就重查。
  */
-export function PluginViews(props: { slot: "request" | "overview"; subject?: number; stamp?: unknown; card?: boolean }) {
+export function usePluginViews(props: { slot: "request" | "overview"; subject?: number; stamp?: unknown }) {
   const list = signal<ViewGot[]>([]);
   let turn = 0;
   const load = async (slot: string, subject: number | undefined) => {
@@ -119,8 +131,10 @@ export function PluginViews(props: { slot: "request" | "overview"; subject?: num
       const shownViews = got.filter((one) => one.error || one.table?.rows.length);
       // 请求上的按钮跟着这个插件的第一块内容走；没内容就不给按钮。
       if (subject !== undefined && slot === "request") {
+        const firstByPlugin = new Map<string, ViewGot>();
+        for (const one of shownViews) if (one.table && !firstByPlugin.has(one.id)) firstByPlugin.set(one.id, one);
         for (const plugin of plugins) {
-          const first = shownViews.find((one) => one.id === plugin.id && one.table);
+          const first = firstByPlugin.get(plugin.id);
           const actions = (plugin.manifest.action ?? []).filter((a) => a.slot === "request");
           if (first && actions.length) first.press = { subject, actions };
         }
@@ -137,8 +151,34 @@ export function PluginViews(props: { slot: "request" | "overview"; subject?: num
     untracked(() => {
       if (subject !== shown) list.set([]); // 换了请求，上一个的内容不能留着
       shown = subject;
-      void load(slot, subject);
+      if (slot === "request" && subject === undefined) turn++;
+      else void load(slot, subject);
     });
   });
+  return list;
+}
+
+export function PluginViews(props: { slot: "request" | "overview"; subject?: number; stamp?: unknown; card?: boolean }) {
+  const list = usePluginViews(props);
   return <ViewList list={list()} card={props.card} />;
+}
+
+export function RequestPluginRows(props: { list: ViewGot[] }) {
+  return <Each of={props.list} key={(one) => one.key}>{(one) => {
+    const icon = () => <Icon name="plugins" size="sm" tone="muted" />;
+    const title = () => word(one().id, `view_${one().at}`, one().words);
+    const lines = () => <>
+      <If when={one().error}><Label wrap size="xs" tone="red" text={one().error} /></If>
+      <Each of={one().table?.rows.slice(0, 20) ?? []} key={(_, at) => at}>{(row) => (
+        <Label size="xs" wrap text={one().table?.columns.map((column, at) => cell(one().id, column, row()[at])).filter(Boolean).join(" · ") ?? ""} />
+      )}</Each>
+    </>;
+    return (
+      <If when={one().press?.actions} else={
+        <View class="min-w-0 flex-row items-start gap-2">{icon()}<Label size="xs" strong wrap text={title()} /><View class="min-w-0 flex-1 gap-1">{lines()}</View></View>
+      }>
+        {(actions) => <Pressable one={one()} actions={actions()} title={<>{icon()}<Label size="xs" strong wrap grow text={title()} /></>}>{lines()}</Pressable>}
+      </If>
+    );
+  }}</Each>;
 }

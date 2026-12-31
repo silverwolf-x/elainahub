@@ -1,8 +1,8 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal } from "nsh";
-import { firstOf, getUsage, inputOf, type UsageBy, type UsageRow, why } from "../../api";
+import { type CostCounts, type CostState, firstOf, getUsage, inputOf, type UsageBy, type UsageRow, why } from "../../api";
 import { toRequests } from "../../shell/routes";
-import { midnight, type Range, shift, span } from "../../span";
+import { HOUR, midnight, type Range, shift, span } from "../../span";
 import * as T from "../../text";
 import type { Tone } from "../../ui";
 
@@ -11,15 +11,17 @@ export type Dim = "model" | "channel" | "account" | "key" | "protocol";
 export const METRICS = [{ value: "cost" as const, get text() { return t("common.cost"); } }, { value: "count" as const, get text() { return t("nav.requests"); } }, { value: "tokens" as const, get text() { return t("common.tokens"); } }];
 export const DIMS = [{ value: "model" as const, get text() { return t("common.model"); } }, { value: "channel" as const, get text() { return t("common.channel"); } }, { value: "account" as const, get text() { return t("common.account"); } }, { value: "key" as const, get text() { return t("common.key"); } }, { value: "protocol" as const, get text() { return t("common.api"); } }];
 const BY: Record<Dim, UsageBy> = { model: "model", channel: "upstream", account: "account", key: "key", protocol: "protocol" };
-const HOUR = 3600000;
 
 export const range = signal<Range>("month");
 export const metric = signal<Metric>("cost");
 export const dim = signal<Dim>("model");
 
 /** 都是总和，几段加起来还是准的；首字和速度由 api 的 firstOf、paceOf 去除。 */
-export interface Sum { requests: number; errors: number; input: number; cacheRead: number; cacheWrite: number; output: number; cost: number; unpriced: number; ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number }
-export const zero = (): Sum => ({ requests: 0, errors: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, unpriced: 0, ttft_sum_ms: 0, ttft_n: 0, gen_ms: 0, gen_tokens: 0 });
+export interface Sum { requests: number; errors: number; input: number; cacheRead: number; cacheWrite: number; output: number; cost: number; cost_known: boolean; cost_counts: CostCounts; cost_listed: CostCounts; ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number }
+export const zero = (): Sum => ({ requests: 0, errors: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, cost_known: false, cost_counts: {}, cost_listed: {}, ttft_sum_ms: 0, ttft_n: 0, gen_ms: 0, gen_tokens: 0 });
+function addCosts(into: CostCounts, from: CostCounts) {
+  for (const state of Object.keys(from) as CostState[]) into[state] = (into[state] ?? 0) + (from[state] ?? 0);
+}
 function add(into: Sum, row: UsageRow) {
   into.requests += row.requests;
   into.errors += row.errors;
@@ -28,7 +30,9 @@ function add(into: Sum, row: UsageRow) {
   into.cacheWrite += row.usage.cache_write;
   into.output += row.usage.output;
   into.cost += row.cost_usd ?? 0;
-  into.unpriced += row.unpriced;
+  into.cost_known ||= row.cost_usd !== null;
+  addCosts(into.cost_counts, row.cost_counts);
+  addCosts(into.cost_listed, row.cost_listed);
   into.ttft_sum_ms += row.ttft_sum_ms;
   into.ttft_n += row.ttft_n;
   into.gen_ms += row.gen_ms;
@@ -55,6 +59,7 @@ let loadedAt = 0;
 export const buckets = signal<Bucket[]>([]);
 export const days = signal<Bucket[]>([]);
 export const totals = signal<Sum>(zero());
+export const totalRange = signal({ from: 0, to: 0 });
 export const previous = signal<Sum | null>(null);
 export const groups = signal<Group[]>([]);
 /** 最近一小时每分钟完成的请求用了多少 Token，键是那一分钟的起点。 */
@@ -136,7 +141,7 @@ export async function load() {
       one.parts.set(row.name, part);
     }
     const found = new Map<string, Group>();
-    const old = new Map(before?.map((row) => [row.key, row.cost_usd ?? 0]));
+    const old = new Map(before?.map((row) => [row.key, row.cost_usd]));
     for (const row of rows) {
       const one = found.get(row.key) ?? { ...zero(), id: row.key, name: row.name, before: old.get(row.key) ?? null };
       add(one, row);
@@ -147,6 +152,7 @@ export async function load() {
       days.set([...byDay.values()]);
       buckets.set(bars);
       totals.set(sumOf(hours, from, to));
+      totalRange.set({ from: Math.ceil(from / HOUR) * HOUR, to: Math.ceil(to / HOUR) * HOUR });
       previous.set(last?.requests ? last : null);
       groups.set([...found.values()]);
       minutes.set(new Map(recent.items.map((row) => [Number(row.key), inputOf(row.usage) + row.usage.output])));

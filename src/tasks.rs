@@ -8,6 +8,7 @@ use tokio::task::{JoinSet, block_in_place};
 use tokio::time::{Instant, sleep_until};
 
 use crate::accounts;
+use crate::channels::cloud;
 use crate::channels::discover::{Broken, Step};
 use crate::config::{Config, EditError, Found};
 use crate::notice::{Finder, Trouble};
@@ -115,6 +116,10 @@ pub(crate) async fn watch_balances(app: Arc<App>) {
         tokio::time::sleep(WATCH).await;
         let now = crate::now_ms();
         let mut sites = app.pool.wallets_used();
+        // 还没有分组的登录站点也要查余额。
+        for site in app.config().sites.iter().filter(|site| site.logged()) {
+            sites.entry(site.id).or_insert(0);
+        }
         {
             let wallets = app.wallets();
             sites.retain(|id, used| {
@@ -162,10 +167,10 @@ pub(crate) async fn watch_usage(app: Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
         let mut reads = JoinSet::new();
-        for id in app.pool.usage_due(crate::now_ms()) {
+        for account in app.pool.usage_due(crate::now_ms()) {
             let app = app.clone();
             // 失败原因记在账号上。
-            reads.spawn(async move { app.pool.limits(&app, id).await });
+            reads.spawn(async move { app.pool.limits(&app, account, false).await });
         }
         while let Some(done) = reads.join_next().await {
             if let Err(e) = done {
@@ -296,7 +301,9 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
         let partial = block_in_place(|| app.file().partial());
         let mut open = BTreeSet::new();
         // 没失败过、还没有接口的新渠道排在重试和旧渠道复查前面。
-        let mut order: Vec<_> = config.channels.iter().filter(|c| c.enabled && !c.base_url.is_empty()).collect();
+        let mut order: Vec<_> = config.channels.iter()
+            .filter(|c| c.enabled && !c.base_url.is_empty() && cloud::can_probe(c))
+            .collect();
         let mut taken = jobs.values().filter(|job| job.holds(now).is_some()).count();
         order.sort_by_key(|c| !c.discovery.endpoints.is_empty() || jobs.get(&c.id).is_some_and(|job| job.failed > 0));
         for channel in order {

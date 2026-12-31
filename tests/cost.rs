@@ -1,7 +1,8 @@
-//! 四种协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
+//! 各协议的真实用量形状，从记录一路走到金额，和手算的一致。算错的钱没人看得出来。
 #![cfg(feature = "cost")]
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use elaina_plugin::outcome;
+use elaina_plugin::{operation, outcome, uncertain};
 use elainahub::Gateway;
 use elainahub::config::FeatureConfig;
 use elainahub::forward::tap::Tap;
@@ -20,16 +21,19 @@ use elainahub::secrets::Secrets;
 use elainahub::store::Store;
 use elainahub::store::cost::{self, CostState};
 use elainahub::store::parse::{Parsed, parse};
-use elainahub::store::redact::HeaderRules;
 use elainahub::store::sqlite::{Db, DbError};
 use elainahub::types::{
-    CompactKind, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestSort, RequestState, RequestView, StorageConfig,
+    CompactKind, HeaderSend, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestSort, RequestState, RequestView, StorageConfig,
     Transport, Try, Usage, UsageBy, UsageState,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use http_body_util::BodyExt;
-use hyper::{HeaderMap, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
@@ -68,16 +72,21 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         model_sent: model.into(),
         official: None,
         status: 200,
+        started_ms: time_ms,
         duration_ms: 5,
         ttft_ms: Some(1),
+        timing: Default::default(),
         rule: 0,
+        error: None,
         why: "tier",
         body_bytes: 2,
         req_headers: HeaderMap::new(),
+        head_send: Default::default(),
+        ws_head: None,
         res_headers: HeaderMap::new(),
         events: events.iter().map(|e| Bytes::from_static(e.as_bytes())).collect(),
+        interaction: None,
         partial: false,
-        turnstate_removed: false,
         losses: Vec::new(),
         upstream_ws: false,
         ws_conn: 0,
@@ -273,7 +282,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     // 最后那份还存着。用户确认了千倍价，就用它，重启也不变回去。
     let gateway = start();
     let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
-    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、低谷时段、分段价、下线日期。
+    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、空闲时段、分段价、下线日期。
     let want = json!({
         "gpt-99": {
             "vendor": "openai", "in": 5.0, "write": 6.25, "out": 30.0,
@@ -372,7 +381,6 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // SAFETY: CI 让每个测试各占一个进程，这时还没有别的线程读环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", &base) };
     let secrets = Secrets::new().map(Arc::new).expect("secrets");
-    let rules = HeaderRules::default();
     let prices = json!({"by-hand": "3/15/0.3/3.75/6", "tiny": "0.0015/0.0025/0.0005"});
     let settings = json!({"prices": prices}).as_object().expect("object").clone();
     let feature = FeatureConfig { enabled: Some(true), settings, ..FeatureConfig::default() };
@@ -423,7 +431,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         let t = &mut r.tries[0];
         t.protocol = protocol;
         (t.events, t.partial) = tap.into_events();
-        let parsed = parse(r, &secrets, &rules);
+        let parsed = parse(r, &secrets);
         assert_eq!((parsed.usage.input, parsed.usage.output), (1000, 50));
         assert_eq!(parsed.usage_state, UsageState::Complete);
         assert_eq!(parsed.tries[0].facts.finish.as_deref(), Some(reason));
@@ -468,7 +476,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         ),
     ];
     for (n, (events, _)) in (0..).zip(samples) {
-        save(&parse(record(n, "by-hand", events, &plugins), &secrets, &rules));
+        save(&parse(record(n, "by-hand", events, &plugins), &secrets));
     }
     let costs = db.rows("SELECT cost_nano FROM ft_cost ORDER BY time_ms", &[], |r| r.int(0)).expect("costs");
     assert_eq!(costs, samples.map(|(_, nano)| nano));
@@ -480,12 +488,12 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(kept(), (4, total));
 
     // 查不到价是未知，不是 0。
-    save(&parse(record(9, "nobody-knows-this", samples[0].0, &plugins), &secrets, &rules));
+    save(&parse(record(9, "nobody-knows-this", samples[0].0, &plugins), &secrets));
     assert_eq!(db.int("SELECT count(*) FROM ft_cost WHERE cost_nano IS NULL AND state = 2", &[]).expect("null"), 1);
     assert_eq!(kept(), (5, total));
 
     // 一批没提交成会整批回滚，再写一次。只能算一次：又是 2670。
-    let again = parse(record(10, "by-hand", samples[0].0, &plugins), &secrets, &rules);
+    let again = parse(record(10, "by-hand", samples[0].0, &plugins), &secrets);
     let failed = db.transaction(|tx| {
         assert!(plugins.record(&again, tx).errors.is_empty());
         Err::<(), _>(DbError::new(13, Said::new("error.detail").with("detail", "磁盘满")))
@@ -497,7 +505,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(kept(), (6, total));
 
     // 队列满时只剩合起来的用量，钱照样要加上：1000×3 + 100×15 = 4500。
-    let mut lost = parse(record(HOUR as u64, "by-hand", &[], &plugins), &secrets, &rules);
+    let mut lost = parse(record(HOUR as u64, "by-hand", &[], &plugins), &secrets);
     lost.detail_lost = 7;
     lost.tries.clear();
     lost.usage = Usage { input: 1000, output: 100, ..Usage::default() };
@@ -508,7 +516,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // 中转的写法按官方名计价：claude-sonnet-4-6 也是 3/15/0.3。
     let mut relay = record(11, "[官转]claude-sonnet-4-6", samples[0].0, &plugins);
     relay.tries[0].official = Some("claude-sonnet-4-6".into());
-    save(&parse(relay, &secrets, &rules));
+    save(&parse(relay, &secrets));
     let last = "SELECT cost_nano FROM ft_cost WHERE seq > 0 ORDER BY time_ms DESC LIMIT 1";
     assert_eq!(db.int(last, &[]).expect("relay"), 2_670_000);
 
@@ -526,6 +534,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let event: &'static str = event.leak();
     let mut records: Vec<_> =
         (0..).zip(samples).map(|(n, (events, _))| record(n, "by-hand", events, &plugins)).collect();
+    records[0].time_ms -= 1;
     records.push(record(4, &long, &[event], &plugins));
     records.push(record(5, "nobody-knows-this", samples[0].0, &plugins));
     // 1500 + 500 + 2500 皮美元，各行分别取整会多出一纳美元。
@@ -535,38 +544,40 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // 换过两次渠道：第一次失败不计费，第二次计了费，第三次成功。
     let mut moved = record(7, "by-hand", samples[0].0, &plugins);
     let last = moved.tries.remove(0);
-    moved.tries.push(Try { channel_id: 3, status: 500, events: Vec::new(), ..last.clone() });
+    moved.tries.push(Try { channel_id: 3, status: 500, ttft_ms: None, events: Vec::new(), ..last.clone() });
     moved.tries.push(Try { seq: 2, channel_id: 2, ..last.clone() });
     moved.tries.push(Try { seq: 3, ..last });
     records.push(moved);
     let store = Store::open(&dir, secrets.clone()).expect("store");
-    store.configure(StorageConfig::default(), rules, plugins.clone());
+    store.configure(StorageConfig::default(), Default::default(), plugins.clone());
     let count = records.len();
     let held = records.remove(4);
     let id = held.req.id;
     records.into_iter().for_each(|r| store.submit(r));
-    // 写不进花费表的请求算作没有价格，不会悄悄少一笔；修好后清理时补算，下面的合计里就有它。
+    // 写不进花费表的请求标为待补算。修好后，下一次清理把费用计入合计。
     let run = |sql: &'static str| store.write(move |tx| tx.exec(sql)).expect("sql");
     run("CREATE TRIGGER broken BEFORE INSERT ON ft_cost BEGIN SELECT RAISE(ABORT, 'broken'); END");
     store.submit(held);
     run("DROP TRIGGER broken");
+    let classified = |counts: &cost::CostCounts, state: &str| serde_json::to_value(counts).expect("counts")[state].as_u64().unwrap_or(0);
     let missing = || {
-        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, &|key| key, true).expect("usage");
+        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, &|key| key).expect("usage");
         let one = store.read(|db| cost::of(db, id)).expect("of").expect("held");
-        (hours.iter().filter_map(|r| r.unpriced).sum::<u64>(), one.state)
+        let count = |state| hours.iter().map(|r| classified(&r.cost_counts, state)).sum::<u64>();
+        (count("unpriced"), count("pending"), one.state, one.pending)
     };
-    assert_eq!(missing(), (2, CostState::Unpriced));
+    assert_eq!(missing(), (1, 1, CostState::Pending, true));
     store.clean();
     let started = Instant::now();
-    while missing() != (1, CostState::Ok) {
+    while missing() != (1, 0, CostState::Ok, false) {
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", missing());
         std::thread::sleep(Duration::from_millis(5));
     }
 
     let nano = |usd: f64| (usd * 1e9).round() as i64;
     let page = RequestQuery { limit: 100, ..RequestQuery::default() };
-    let list = |query: &RequestQuery, priced| store.search(query, priced).expect("list");
-    let items = list(&page, true);
+    let list = |query: &RequestQuery| store.search(query).expect("list");
+    let items = list(&page);
     assert_eq!(items.len(), count);
     let compact: Vec<_> = items.iter().filter_map(|r| r.compact).map(|c| (c.kind, c.before, c.out)).collect();
     assert_eq!(compact, [(CompactKind::Inline, 180_000, 3500)]);
@@ -584,45 +595,376 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     assert_eq!(items.iter().filter(|r| r.cost_state == CostState::Unpriced).count(), 1);
     assert_eq!((nano(items[0].cost_usd.expect("moved")), nano(items[1].cost_usd.expect("tiny"))), (5_340_000, 5));
     assert!(notes.contains("\"bill.long_context\"") && notes.contains("\"bill.late\""), "{notes}");
+    assert_eq!(items.iter().find(|r| r.id == id).expect("long").cost_over, Some(over));
+    assert!(items.iter().filter(|r| r.id != id).all(|r| r.cost_over.is_none()));
     // 两个写法归到同一个名字，并成一行。
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {
         let range = (items[0].time_ms - HOUR, items[0].time_ms);
-        let rows = store.usage(by, range, false, &rename, true).expect("usage");
+        let rows = store.usage(by, range, false, &rename).expect("usage");
+        if by == UsageBy::Hour {
+            assert_eq!(rows.len(), 1);
+        }
         assert_eq!(rows.iter().map(|r| r.requests).sum::<u64>(), count as u64, "{by:?}");
         let sum: i64 = rows.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum();
-        assert_eq!((sum, rows.iter().filter_map(|r| r.unpriced).sum::<u64>()), (spent, 1), "{by:?}");
+        assert_eq!((sum, rows.iter().map(|r| classified(&r.cost_counts, "unpriced")).sum::<u64>()), (spent, 1), "{by:?}");
+        assert_eq!(rows.iter().map(|r| classified(&r.cost_listed, "unpriced")).sum::<u64>(), 1, "{by:?}");
     }
-    let totals = store.totals(&page, true).expect("totals");
-    assert_eq!((totals.count, totals.cost_usd.map(nano), totals.cost_unknown), (count as u64, Some(spent), Some(1)));
+    let totals = store.totals(&page).expect("totals");
+    assert_eq!((totals.count, totals.cost_usd.map(nano), classified(&totals.cost_counts, "unpriced")), (count as u64, Some(spent), 1));
+    let unpriced = RequestQuery { cost_state: Some(CostState::Unpriced), ..page.clone() };
+    assert_eq!(list(&unpriced).len(), 1);
+    assert_eq!(store.totals(&unpriced).expect("totals").count, 1);
     // 按花费排，一页两条接着翻，不丢不重。没有价格的排最后，一样多的新的在前。
     // 翻完第一页进来一个排在前面的新请求，钉住了 `upto`，后面的页不能错位。
     let first = RequestQuery { limit: 2, sort: RequestSort::Cost, ..RequestQuery::default() };
     let pinned = RequestQuery { upto: Some(items[0].id), ..first.clone() };
-    let mut paged: Vec<RequestView> = list(&pinned, true);
+    let mut paged: Vec<RequestView> = list(&pinned);
     let late = record(8, "by-hand", samples[2].0, &plugins);
     let late_id = late.req.id;
     store.submit(late);
     // 写线程先写完排着的请求，才轮到它。
     store.write(|_| Ok(())).expect("written");
-    assert!(list(&first, true).iter().any(|r| r.id == late_id));
+    assert!(list(&first).iter().any(|r| r.id == late_id));
     loop {
-        let next = list(&RequestQuery { offset: paged.len() as u32, ..pinned.clone() }, true);
+        let next = list(&RequestQuery { offset: paged.len() as u32, ..pinned.clone() });
         if next.is_empty() {
             break;
         }
         paged.extend(next);
     }
-    assert_eq!(store.totals(&pinned, true).expect("totals").count, count as u64);
+    assert_eq!(store.totals(&pinned).expect("totals").count, count as u64);
     let rank = |r: &RequestView| (Reverse(r.cost_usd.map(nano)), Reverse(r.id));
     let mut sorted: Vec<_> = items.iter().map(rank).collect();
     sorted.sort_unstable();
     assert_eq!(paged.iter().map(rank).collect::<Vec<_>>(), sorted);
-    // 关掉插件就没有花费，不是 0。
-    assert!(list(&page, false).iter().all(|r| r.cost_usd.is_none() && r.cost_state == CostState::Off));
+
+    // WebSocket 建连成功，流里报错。第一字即使在 0 ms 到达，也不能把随后断掉的尝试当成免费。
+    for (n, delta, state, first) in [(9, "", CostState::Ok, "ok"), (10, "hi", CostState::Partial, "unknown")] {
+        let mut tap = Tap::new(Protocol::Responses);
+        tap.feed(&Bytes::from(format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{delta}\"}}\n\n\
+             data: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\"}}}}\n\n"
+        )));
+        assert!(tap.failed().is_some());
+        let ttft_ms = tap.content().then_some(0);
+        let mut r = record(n, "by-hand", samples[0].0, &plugins);
+        let id = r.req.id;
+        let success = r.tries.remove(0);
+        r.tries.push(Try {
+            upstream_ws: true,
+            protocol: Protocol::Responses,
+            rule: 20,
+            ttft_ms,
+            events: tap.into_events().0,
+            ..success.clone()
+        });
+        r.tries.push(Try { seq: 2, ..success });
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, id)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, Some(samples[0].1)));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        assert_eq!(bill[0]["state"], first);
+        assert_eq!(bill[0]["usd"], if ttft_ms.is_none() { json!(0.0) } else { Value::Null });
+        if ttft_ms.is_none() {
+            assert_eq!(bill[0]["note"][0]["key"], "bill.free");
+        }
+        assert_eq!(bill[1]["state"], "ok");
+    }
+    let mut cut = record(11, "by-hand", &[], &plugins);
+    cut.outcome = outcome::INCOMPLETE;
+    cut.tries[0].rule = 15;
+    let id = cut.req.id;
+    store.submit(cut);
+    store.write(|_| Ok(())).expect("written");
+    let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+    assert_eq!(bill[0]["state"], "unknown");
+    assert_eq!(bill[0]["note"][0]["key"], "upstream.incomplete");
+
+    const ZERO: &str = r#"{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":0}}}"#;
+    const TEXT: &str = r#"{"type":"response.output_text.delta","delta":"hi"}"#;
+    const CREATED: &str = r#"{"type":"response.created","response":{"usage":{"input_tokens":100,"output_tokens":1}}}"#;
+    const EMPTY: &str = r#"{"type":"response.completed","response":{"usage":{}}}"#;
+    const UNRECOGNIZED: &str = r#"{"type":"response.incomplete","response":{"usage":{"other_tokens":1}}}"#;
+    for (n, events, has_content, retry, usage_state, state, nano) in [
+        (12, &[TEXT, ZERO][..], true, None, UsageState::Missing, CostState::Unknown, None),
+        (13, &[][..], false, None, UsageState::Missing, CostState::Unknown, None),
+        (14, &[EMPTY][..], false, None, UsageState::Missing, CostState::Unknown, None),
+        (15, &[UNRECOGNIZED][..], false, None, UsageState::Missing, CostState::Unknown, None),
+        (16, &[][..], false, Some(samples[0].0), UsageState::Missing, CostState::Partial, Some(samples[0].1)),
+        (17, &[][..], false, Some(&[][..]), UsageState::Missing, CostState::Partial, None),
+        (18, &[ZERO][..], false, None, UsageState::Complete, CostState::Ok, Some(0)),
+        (19, &[ZERO][..], false, Some(&[][..]), UsageState::Complete, CostState::Partial, None),
+        (20, &[CREATED, TEXT, ZERO][..], true, None, UsageState::Missing, CostState::Unknown, None),
+        (21, &[CREATED, TEXT, EMPTY][..], true, None, UsageState::Missing, CostState::Unknown, None),
+        (22, &[CREATED, TEXT, UNRECOGNIZED][..], true, None, UsageState::Missing, CostState::Unknown, None),
+        (23, &[CREATED, ZERO][..], false, None, UsageState::Complete, CostState::Ok, Some(0)),
+    ] {
+        let mut r = record(n, "by-hand", events, &plugins);
+        r.req.path = "/responses".into();
+        r.req.protocol = Protocol::Responses;
+        let t = &mut r.tries[0];
+        t.protocol = Protocol::Responses;
+        t.ttft_ms = has_content.then_some(1);
+        if events.is_empty() {
+            r.status = 502;
+            r.outcome = outcome::ERROR;
+            t.rule = uncertain::PREAMBLE;
+        }
+        if let Some(events) = retry {
+            let next = Try {
+                seq: 2,
+                ttft_ms: (!events.is_empty()).then_some(1),
+                rule: if events.is_empty() { uncertain::PREAMBLE } else { 0 },
+                events: events.iter().map(|event| Bytes::from_static(event.as_bytes())).collect(),
+                ..t.clone()
+            };
+            r.tries.push(next);
+            if !events.is_empty() {
+                r.status = 200;
+                r.outcome = outcome::OK;
+            }
+        }
+        let id = r.req.id;
+        let parsed = parse(r.clone(), &secrets);
+        assert_eq!(parsed.tries[0].usage_state, usage_state);
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, id)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, nano));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        if usage_state == UsageState::Missing {
+            assert_eq!(bill[0]["state"], "unknown");
+            assert_eq!(bill[0]["usd"], Value::Null);
+        } else {
+            assert_eq!(bill[0]["state"], "ok");
+            assert_eq!(bill[0]["usd"], json!(0.0));
+        }
+    }
+
+    for (n, send, status, rule, result, state, nano, usd) in [
+        (24, HeaderSend::Http, 0, 0, outcome::CANCELED, CostState::Unknown, None, Value::Null),
+        (25, HeaderSend::NotSent, 0, 0, outcome::CANCELED, CostState::Ok, Some(0), json!(0.0)),
+        (26, HeaderSend::NotSent, 0, 17, outcome::ERROR, CostState::Ok, Some(0), json!(0.0)),
+        (27, HeaderSend::NotSent, 0, 18, outcome::ERROR, CostState::Ok, Some(0), json!(0.0)),
+        (28, HeaderSend::Unknown, 0, uncertain::FIRST_EVENT, outcome::ERROR, CostState::Unknown, None, Value::Null),
+        (29, HeaderSend::Websocket, 200, uncertain::PREAMBLE, outcome::ERROR, CostState::Unknown, None, Value::Null),
+        (30, HeaderSend::Unknown, 0, uncertain::TIMEOUT, outcome::ERROR, CostState::Unknown, None, Value::Null),
+        (31, HeaderSend::Http, 408, uncertain::REQUEST_TIMEOUT, outcome::ERROR, CostState::Unknown, None, Value::Null),
+        (32, HeaderSend::NotSent, 0, uncertain::FIRST_EVENT, outcome::ERROR, CostState::Ok, Some(0), json!(0.0)),
+    ] {
+        let mut r = record(n, "by-hand", &[], &plugins);
+        r.outcome = result;
+        r.status = if result == outcome::CANCELED { 0 } else { 502 };
+        let attempt = &mut r.tries[0];
+        attempt.status = status;
+        attempt.rule = rule;
+        attempt.ttft_ms = None;
+        attempt.head_send = send;
+        let id = r.req.id;
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, id)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, nano));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        assert_eq!(bill[0]["state"], json!(state));
+        assert_eq!(bill[0]["usd"], usd);
+    }
+
+    for (n, op, status, result, rollback, state) in [
+        (33, operation::TASK_QUERY, 200, outcome::OK, false, CostState::Ok),
+        (34, operation::GENERATE, 200, outcome::ERROR, true, CostState::Unknown),
+        (35, operation::GENERATE, 101, outcome::CANCELED, false, CostState::Unknown),
+    ] {
+        let mut r = record(n, "by-hand", &[], &plugins);
+        r.req.operation = op;
+        r.outcome = result;
+        r.status = if rollback { 502 } else { status };
+        r.tries[0].status = status;
+        r.tries[0].ttft_ms = None;
+        r.tries[0].head_send = if status == 101 { HeaderSend::Websocket } else { HeaderSend::Http };
+        if rollback {
+            let created = r.tries[0].clone();
+            r.tries.push(Try { seq: 2, why: "attempt.session_rollback", ..created });
+        }
+        let id = r.req.id;
+        let nano = (state == CostState::Ok).then_some(0);
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, id)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, nano));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        assert_eq!(bill.len(), 1 + usize::from(rollback));
+        assert_eq!(bill[0]["state"], json!(state));
+        if rollback {
+            assert_eq!(bill[1]["state"], "ok");
+            assert_eq!(bill[1]["usd"], json!(0.0));
+        }
+    }
+
+    // 基准时间是周五 08:00 UTC，10:00 起为空闲时段。
+    for (hour, peak, key) in [
+        (0, Some(true), "bill.peak"),
+        (2, None, "bill.off_peak"),
+        (21 * 24, None, "bill.off_peak"),
+    ] {
+        let r = record(1000 + hour * HOUR as u64, "deepseek-flash", samples[0].0, &plugins);
+        let id = r.req.id;
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let rows = list(&page);
+        let row = rows.iter().find(|r| r.id == id).expect("timed rate");
+        assert_eq!((row.cost_peak, row.cost_over), (peak, None));
+        let bill = store.read(|db| cost::bill(db, &plugins, id)).expect("bill");
+        assert_eq!(bill[0]["note"][0]["key"], key);
+    }
 
     store.close();
     drop(store);
+
+    let usage = json!({"total_input_tokens":1200, "total_cached_tokens":200, "total_tool_use_tokens":7,
+        "total_output_tokens":80, "total_thought_tokens":20, "total_tokens":1307});
+    let full = (1007, 200, 100, 20);
+    let sse = |kind: &str, data: Value| format!("event: {kind}\ndata: {data}\n\n");
+    let created = |id: &str| sse("interaction.created", json!({"interaction":{"id":id,"status":"in_progress"}}));
+    let status = sse("interaction.status_update", json!({"usage":{"total_input_tokens":1400,"total_output_tokens":1}}));
+    let stop = sse("step.stop", json!({"usage":{"total_input_tokens":1200,"total_output_tokens":4},
+        "step_usage":{"total_input_tokens":9999,"total_output_tokens":99}}));
+    let delta = sse("step.delta", json!({"delta":{"type":"text","text":"hi"},
+        "metadata":{"total_usage":{"total_input_tokens":1000,"total_output_tokens":9,"total_thought_tokens":1}}}));
+    // 事件的形状照官方 OpenAPI。这几种都不是模型的内容，标注里的 text 也不是。
+    let blank = [
+        sse("step.start", json!({"index":0,"step":{"type":"user_input","content":[{"type":"text","text":"hi"}]}})),
+        sse("step.start", json!({"index":1,"step":{"type":"model_output"}})),
+        sse("step.delta", json!({"index":1,"delta":{"type":"thought_signature","signature":"c2ln"}})),
+        sse("step.delta", json!({"index":1,"delta":{"type":"text_annotation_delta","annotations":[{"type":"word_info","text":"hi"}]}})),
+        delta.replace("\"hi\"", "\"\""),
+    ].concat();
+    let thought = sse("step.delta", json!({"index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"hm"}}}));
+    let opening = sse("step.start", json!({"index":0,"step":{"type":"model_output","content":[{"type":"text","text":"hi"}]}}));
+    let call = sse("step.start", json!({"index":0,"step":{"type":"function_call","id":"call-1","name":"now","arguments":{}}}));
+    let completed = sse("interaction.completed", json!({"event_type":"interaction.completed", "interaction":{
+        "id":"i-complete", "status":"requires_action", "steps":[{"type":"model_output","text":"x".repeat(300_000)}], "usage":usage}}));
+    let canceled = sse("interaction.cancelled", json!({"event_type":"interaction.cancelled", "interaction_id":"i-canceled", "usage":usage}));
+    let unary = json!({"id":"i-unary","status":"completed","usage":usage}).to_string();
+    let unstored = json!({"id":"i-unstored","status":"completed","usage":{
+        "total_input_tokens":2,"total_cached_tokens":5,"total_tool_use_tokens":4,"total_output_tokens":3}}).to_string();
+    let background = json!({"id":"i-background","status":"in_progress"}).to_string();
+    let cases = [
+        (false, true, unary, UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (false, false, unstored, UsageState::Complete, CostState::Ok, (1, 5, 3, 0), Some(49_500)),
+        (true, true, format!("{}{status}{stop}{delta}{completed}", created("i-complete")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (true, true, format!("{}{status}{stop}", created("i-stop")), UsageState::Partial, CostState::Partial, (1200, 0, 4, 0), Some(3_660_000)),
+        (true, true, format!("{}{status}{stop}{delta}", created("i-delta")), UsageState::Partial, CostState::Partial, (1000, 0, 10, 1), Some(3_150_000)),
+        // 空增量照样记用量和费用，只是没有首字。
+        (true, true, format!("{}{status}{stop}{blank}", created("i-blank")), UsageState::Partial, CostState::Partial, (1000, 0, 10, 1), Some(3_150_000)),
+        (true, true, format!("{}{call}{completed}", created("i-call")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (true, true, format!("{}{thought}{completed}", created("i-thought")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (true, true, format!("{}{opening}{completed}", created("i-opening")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (true, true, format!("{}{canceled}", created("i-canceled")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (false, true, background, UsageState::Missing, CostState::Unknown, (0, 0, 0, 0), None),
+    ];
+    let rt = Runtime::new().expect("runtime");
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).expect("bind");
+    let upstream = format!("http://{}/v1beta", listener.local_addr().expect("addr"));
+    let replies: Vec<_> = cases.iter().map(|(stream, _, body, ..)| (*stream, Bytes::copy_from_slice(body.as_bytes()))).collect();
+    let mut serve_interactions = rt.spawn(async move {
+        let replies = Mutex::new(replies.into_iter());
+        while replies.lock().expect("replies").len() != 0 {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let replies = &replies;
+            let service = service_fn(move |request: Request<Incoming>| async move {
+                if request.method() == Method::HEAD {
+                    return Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())));
+                }
+                // 后台余额、倍率探测用 GET，404 表示假上游没有这些接口。
+                if request.method() == Method::GET {
+                    let mut response = Response::new(Full::new(Bytes::new()));
+                    *response.status_mut() = StatusCode::NOT_FOUND;
+                    return Ok(response);
+                }
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(request.uri().path(), "/v1beta/interactions");
+                request.into_body().collect().await.expect("read request");
+                let (stream, reply) = replies.lock().expect("replies").next().expect("interaction reply");
+                let response = Response::builder()
+                    .header("content-type", if stream { "text/event-stream" } else { "application/json" })
+                    .body(Full::new(reply)).expect("response");
+                Ok(response)
+            });
+            http1::Builder::new().keep_alive(false).serve_connection(TokioIo::new(socket), service).await.expect("serve interaction");
+        }
+    });
+    let interaction_dir = dir.join("interactions");
+    std::fs::create_dir_all(&interaction_dir).expect("dir");
+    std::fs::write(interaction_dir.join("config.toml"), "[feature.cost.prices]\nby-hand = '3/15/0.3/3.75/6'\n").expect("config");
+    let gateway = Gateway::start(interaction_dir, Some("127.0.0.1:0".into())).expect("start");
+    let admin = |method: &str, path: &str, body: String| ask(&rt, &gateway, method, path, body);
+    let upstream_added = admin("POST", "/api/upstreams", json!({
+        "name": "interactions", "base_url":upstream, "key":"fixture-key",
+        "discovery":{"base_url":upstream,"vendor":"other","models":["by-hand"],"quota":[],
+            "latency_ms":null,"checked_at_ms":0,"endpoints":[{"protocol":"gemini","status":"yes","prefix":upstream,"reason":{"key":"detect.manual"}}]}
+    }).to_string());
+    let channel = upstream_added["id"].as_u64().expect("channel id");
+    // 默认列表也含后台请求，只等这组交互的记录写入。
+    let requests = format!("/api/requests?origin=client&protocol=gemini&channel={channel}");
+    let client = admin("GET", "/api/clients/default/key", String::new());
+    let auth = client["key"].as_str().expect("key");
+    let url = gateway.url();
+    let (gateway_base, _) = url.split_once("/#t=").expect("url");
+    let mut fixture_finished = false;
+    for (n, (stream, stored, reply, state, price, tokens, amount)) in cases.into_iter().enumerate() {
+        let request = Request::post(format!("{gateway_base}/v1beta/interactions")).header("x-goog-api-key", auth)
+            .header("content-type", "application/json")
+            .body(Bytes::from(json!({"model":"by-hand","input":"hi","stream":stream,"store":stored,
+                "background":state == UsageState::Missing}).to_string()).into()).expect("request");
+        let (status, received) = rt.block_on(async {
+            let receive = async {
+                let response = http_client().request(request).await.expect("send");
+                let status = response.status();
+                (status, response.into_body().collect().await.expect("read").to_bytes())
+            };
+            tokio::pin!(receive);
+            tokio::select! {
+                biased;
+                // 先检查假上游的断言，避免只看到网关返回的 502。
+                result = &mut serve_interactions, if !fixture_finished => {
+                    result.expect("interaction fixture");
+                    fixture_finished = true;
+                    receive.await
+                }
+                result = &mut receive => result,
+            }
+        });
+        assert_eq!(status, 200, "interaction {n}: {}", String::from_utf8_lossy(&received));
+        assert!(received.starts_with(reply.as_bytes()));
+        let start = Instant::now();
+        let id = loop {
+            let page = admin("GET", &requests, String::new());
+            let items = page["items"].as_array().expect("items");
+            if items.len() > n {
+                break items[0]["id"].as_u64().expect("id");
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "request {n} was not recorded");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let detail = admin("GET", &format!("/api/requests/{id}"), String::new());
+        let (input, cache_read, output, reasoning) = tokens;
+        assert_eq!(detail["usage"], json!({"input":input,"cache_read":cache_read,"cache_write":0,
+            "cache_write_1h":0,"output":output,"reasoning":reasoning}));
+        assert_eq!(detail["tries"][0]["usage_state"], json!(state));
+        // 文字、思考和无参数的工具调用有首字，空增量、标注、累计用量和结束事件没有。
+        let text = reply.contains(&delta) || reply.contains(&opening);
+        let first = text || reply.contains(&call) || reply.contains(&thought);
+        assert_eq!((detail["ttft_ms"].is_number(), detail["first_text_ms"].is_number()), (first, text), "{detail}");
+        assert_eq!((detail["cost_state"].clone(), detail["cost_usd"].as_f64().map(nano)), (json!(price), amount));
+    }
+    if !fixture_finished {
+        rt.block_on(serve_interactions).expect("interaction fixture");
+    }
+    gateway.shutdown();
+
     names_fold_to_the_priced_model(&dir.join("gateway"));
     only_believable_prices_are_used(&dir.join("saved"), &base, &site);
     std::fs::remove_dir_all(&dir).expect("clean");

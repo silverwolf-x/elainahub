@@ -11,8 +11,229 @@ use crate::ir::{
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::Name;
-use crate::{Context, cache_marks, carry, custom_tools, messages, models, signature};
+use crate::token_details::TokenDetails;
+use crate::{Context, cache_marks, carry, custom_tools, logprobs, messages, models, signature};
 use elaina_plugin::{about, protocol};
+
+fn bailian_can_disable(context: &Context<'_>) -> bool {
+    context.about.thinks != about::ALWAYS_THINKING
+        && context.quirks.list("enable_thinking_models").iter().any(|model| model.text() == Some(context.model))
+}
+
+fn write_mistral_thought(list: &mut List<'_>, text: &str) {
+    list.object(|o| {
+        o.str("type", "thinking");
+        o.put("closed", true);
+        o.list("thinking", |l| l.object(|o| {
+            o.str("type", "text");
+            o.str("text", text);
+        }));
+    });
+}
+
+/// 把一条消息改成 Mistral 认的形状：没有 developer 角色，name 只在 tool 消息上，
+/// 推理放进 thinking 块，reasoning 和 reasoning_content 一律删掉。
+fn mistral_message(item: &Node<'_>, carry: bool) -> Option<String> {
+    let Kind::Object(fields) = &item.kind else { return None };
+    let role = item.str("role").unwrap_or_default();
+    let legacy = ["reasoning_content", "reasoning"];
+    let content = item.get("content");
+    let content_kind = content.map(|node| &node.kind);
+    let native = matches!(content_kind, Some(Kind::List(parts)) if parts.iter().any(|p| p.str("type") == Some("thinking")));
+    // 只有兼容明文推理、正文和推理都是简单形状时，才把 reasoning_content 换成 thinking 块。
+    let thought = if role == "assistant" && carry && !native
+        && matches!(content_kind, None | Some(Kind::Null | Kind::Text(_) | Kind::List(_)))
+        && item.get(DETAILS).is_none()
+        && legacy.iter().filter_map(|key| item.get(key)).all(|field| matches!(field.kind, Kind::Null | Kind::Text(_)))
+    {
+        legacy.iter().filter_map(|key| item.str(key)).find(|text| !text.is_empty())
+    } else {
+        None
+    };
+    let rename = role == "developer";
+    let has_name = role != "tool" && fields.0.iter().any(|(key, _)| key == "name");
+    let has_legacy = fields.0.iter().any(|(key, _)| legacy.contains(&key.as_ref()));
+    if !rename && !has_name && !has_legacy && thought.is_none() {
+        return None;
+    }
+    let mut wrote = false;
+    let mut out = String::with_capacity(item.raw.len());
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            if legacy.contains(&key.as_ref()) || (role != "tool" && key == "name") {
+                continue;
+            }
+            match key.as_ref() {
+                "role" if rename => o.str("role", "system"),
+                "content" if thought.is_some() => {
+                    if let Some(text) = thought {
+                        write_mistral_content(o, text, content_kind);
+                        wrote = true;
+                    }
+                }
+                _ => o.raw(key, value.raw),
+            }
+        }
+        if !wrote && let Some(text) = thought {
+            write_mistral_content(o, text, content_kind);
+        }
+    });
+    Some(out)
+}
+
+/// 直通时给助手消息补 reasoning_content。原来就有字面量的留着（空串也算），`null` 换成空串；
+/// 没有的补上，文字写在 `reasoning` 里的照抄过去。带工具调用的回复和 DeepSeek 每条回复都要带。
+fn reasoning_pad(item: &Node<'_>, deepseek: bool) -> Option<String> {
+    let Kind::Object(fields) = &item.kind else { return None };
+    if item.str("role") != Some("assistant") || !deepseek && item.list("tool_calls").is_empty() {
+        return None;
+    }
+    let text = match fields.0.iter().find(|(key, _)| key.as_ref() == "reasoning_content") {
+        Some((_, value)) if matches!(value.kind, Kind::Text(_)) => return None,
+        Some(_) => "",
+        None => item.str("reasoning").unwrap_or_default(),
+    };
+    let mut out = String::with_capacity(item.raw.len() + 24);
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            if key.as_ref() != "reasoning_content" {
+                o.raw(key, value.raw);
+            }
+        }
+        o.str("reasoning_content", text);
+    });
+    Some(out)
+}
+/// 把一段推理和原来的正文一起写成 Mistral 的 content 块数组。
+fn write_mistral_content(o: &mut Object<'_>, thought: &str, content: Option<&Kind<'_>>) {
+    o.list("content", |l| {
+        write_mistral_thought(l, thought);
+        match content {
+            Some(Kind::List(parts)) => parts.iter().for_each(|part| l.item().push_str(part.raw)),
+            Some(Kind::Text(text)) if !text.is_empty() => l.object(|o| {
+                o.str("type", "text");
+                o.str("text", text);
+            }),
+            _ => {}
+        }
+    });
+}
+
+/// 助手消息的正文：有推理时写成 [thinking, text] 块数组。
+fn write_mistral_blocks(o: &mut Object<'_>, thought: &str, text: &str) {
+    o.list("content", |l| {
+        write_mistral_thought(l, thought);
+        l.object(|o| {
+            o.str("type", "text");
+            o.str("text", text);
+        });
+    });
+}
+
+/// Mistral 的 thinking 内容块：字符串，或带 text 的块（type 可以不写）。
+fn mistral_thought<'n>(item: &'n Node<'_>) -> Option<&'n str> {
+    item.text().or_else(|| match item.str("type") {
+        None | Some("text") => item.get("text").and_then(Node::text),
+        Some(_) => None,
+    })
+}
+
+/// Mistral 不收的顶层字段，来自 OpenAI 的兼容写法。
+const MISTRAL_DROP: [&str; 8] = [
+    "user", "logit_bias", "store", "safety_identifier", "verbosity", "thinking", "reasoning_budget", "reasoning_summary",
+];
+
+/// Mistral 认的 service_tier 档位。
+fn mistral_tier_ok(tier: &str) -> bool {
+    matches!(tier, "auto" | "standard_only" | "priority" | "fast")
+}
+
+/// Mistral 的 metadata 只收非空字符串的条目；一条不剩时整个键去掉。
+fn write_mistral_metadata(o: &mut Object<'_>, value: &Node<'_>) {
+    let Kind::Object(meta) = &value.kind else { return };
+    let kept: Vec<_> = meta.0.iter().filter(|(_, item)| item.text().is_some_and(|text| !text.is_empty())).collect();
+    if kept.is_empty() {
+        return;
+    }
+    o.object("metadata", |o| {
+        for (key, item) in kept {
+            o.raw(key, item.raw);
+        }
+    });
+}
+
+pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<String> {
+    let Kind::Object(fields) = &body.kind else { return None };
+    let off = context.vendor == "bailian"
+        && body.str("reasoning_effort").is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
+        && bailian_can_disable(context);
+    let mistral = context.vendor == "mistral";
+    let drop_stream_options = mistral && context.quirk("stream_options") == Some(false);
+    let messages = body.list("messages");
+    let changed: Vec<Option<String>> = if mistral {
+        messages.iter().map(|item| mistral_message(item, context.history.plain)).collect()
+    } else if context.history.plain {
+        // 要求回传历史思考的厂商，同协议直通也按转发的写法补：带工具调用的回复要带，DeepSeek 每条回复都带。
+        let deepseek = context.history.pad(false);
+        messages.iter().map(|message| reasoning_pad(message, deepseek)).collect()
+    } else {
+        Vec::new()
+    };
+    let history = changed.iter().any(Option::is_some);
+    let rename = body.get("model").and_then(Node::text).is_some_and(|model| model != context.model);
+    if !off && !mistral && !history && !rename {
+        return None;
+    }
+    if off {
+        context.send("none");
+    }
+    let greedy = mistral && body.get("temperature").and_then(Node::as_f64) == Some(0.0);
+    let has_max_tokens = body.get("max_tokens").is_some();
+    let has_random_seed = body.get("random_seed").is_some();
+    let has_top_p = body.get("top_p").is_some();
+    let mut out = String::with_capacity(body.raw.len() + 64);
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            let name: &str = key.as_ref();
+            if off && matches!(name, "reasoning_effort" | "enable_thinking") {
+                continue;
+            }
+            if mistral && MISTRAL_DROP.contains(&name) {
+                continue;
+            }
+            match name {
+                "model" if rename => o.str("model", context.model),
+                "messages" if history => o.list("messages", |l| {
+                    for (item, changed) in messages.iter().zip(&changed) {
+                        l.item().push_str(changed.as_deref().unwrap_or(item.raw));
+                    }
+                }),
+                "stream_options" if drop_stream_options => {}
+                "service_tier" if mistral && !value.text().is_some_and(mistral_tier_ok) => {}
+                "max_completion_tokens" if mistral => {
+                    if !has_max_tokens {
+                        o.raw("max_tokens", value.raw);
+                    }
+                }
+                "seed" if mistral => {
+                    if !has_random_seed {
+                        o.raw("random_seed", value.raw);
+                    }
+                }
+                "top_p" if greedy => o.raw("top_p", "1"),
+                "metadata" if mistral => write_mistral_metadata(o, value),
+                _ => o.raw(key, value.raw),
+            }
+        }
+        if off {
+            o.put("enable_thinking", false);
+        }
+        if greedy && !has_top_p {
+            o.put("top_p", 1);
+        }
+    });
+    Some(out)
+}
 
 pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>, String> {
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
@@ -24,6 +245,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         return Err(elaina_plugin::said!("old_functions").to_string());
     }
     let limit = body.take("max_tokens");
+    let enabled = match body.take("logprobs") {
+        Some(value) => value.as_bool().ok_or("logprobs must be a boolean")?,
+        None => false,
+    };
+    let top = body.take("top_logprobs").as_ref().map(logprobs::count).transpose()?;
+    if top.is_some() && !enabled {
+        return Err("top_logprobs requires logprobs: true".to_owned());
+    }
     let mut request = Request {
         max_tokens: body.take("max_completion_tokens").or(limit).and_then(|n| n.as_u64()),
         temperature: body.take("temperature").map(|n| n.raw),
@@ -33,6 +262,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         seed: body.take("seed").map(|n| n.raw),
         presence_penalty: body.take("presence_penalty").map(|n| n.raw),
         frequency_penalty: body.take("frequency_penalty").map(|n| n.raw),
+        logprobs: enabled.then_some(top.unwrap_or(0)),
         verbosity: body.text("verbosity"),
         tier: body.text("service_tier"),
         cache: cache_marks::read(&mut body, "cache_control"),
@@ -80,7 +310,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
         if let Some(message) = message.into_fields() {
-            read_message(message, &mut request, context);
+            read_message(message, &mut request, context)?;
         }
     }
     for tool in body.list("tools") {
@@ -106,9 +336,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         context.losses.rest("tools[].function.", function);
     }
     if let Some(fields) = body.fields("web_search_options") {
-        crate::search::Search::read(&mut request, "web_search_options".into(), fields, &mut context.losses)?;
+        crate::search::Search::read(&mut request, fields, &mut context.losses)?;
     }
-    request.tool_choice = body.take("tool_choice").and_then(|node| allowed(node, &mut request));
+    request.tool_choice = body.take("tool_choice").map(|node| allowed(node, &mut request)).transpose()?.flatten();
     context.losses.rest("", body);
     Ok(request)
 }
@@ -123,19 +353,25 @@ pub fn read_format(mut format: Fields<'_>) -> Option<Format<'_>> {
 }
 
 /// `allowed_tools` 是“这几个里选”：只发名单内的工具，模式照旧。时间 O(工具数 × 名单长度)。
-pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Option<Choice<'a>> {
-    if node.str("type") != Some("allowed_tools") {
-        return choice_of(node);
+pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Result<Option<Choice<'a>>, String> {
+    match node.str("type") {
+        Some(kind) if crate::search::responses_kind(kind) => return Ok(Some(Choice::Search)),
+        Some("allowed_tools") => {}
+        _ => return Ok(choice_of(node)),
     }
     let list = node.get("allowed_tools").unwrap_or(&node);
-    if !list.list("tools").iter().any(|t| t.str("type").is_some_and(|k| k.starts_with("web_search"))) {
+    let allowed = list.list("tools");
+    if allowed.iter().any(|t| t.str("type").is_some_and(crate::search::responses_kind)) {
+        if request.search.is_none() {
+            return Err(elaina_plugin::said!("search_not_declared").to_string());
+        }
+    } else {
         request.search = None;
     }
-    let names = list.list("tools").iter();
     let names: std::collections::HashSet<&str> =
-        names.filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
+        allowed.iter().filter_map(|t| t.str("name").or_else(|| t.at(&["function", "name"]).and_then(Node::text))).collect();
     request.tools.retain(|tool| names.contains(&tool.name.as_ref()));
-    Some(if list.str("mode") == Some("required") { Choice::Required } else { Choice::Auto })
+    Ok(Some(if list.str("mode") == Some("required") { Choice::Required } else { Choice::Auto }))
 }
 
 /// Chat 把名字放在 `function` 里，Responses 直接放在外面。
@@ -157,10 +393,13 @@ pub fn choice_of(node: Node<'_>) -> Option<Choice<'_>> {
     }
 }
 
-fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) {
+fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context: &mut Context<'_>) -> Result<(), String> {
     let role = message.text("role").unwrap_or_default();
     let cache = cache_marks::read(&mut message, "messages[].cache_control");
-    let mut content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context));
+    let mut content = crate::ir::content_parts(message.take("content"), |n| content_part(n, context))?;
+    if let Some(refusal) = message.take("refusal") {
+        content.push(Part::Refusal(Block::new(refusal.into_text().ok_or("Chat message.refusal must be a string or null")?)));
+    }
     if message.take("audio").is_some_and(|n| !matches!(n.kind, Kind::Null)) {
         content.push(Part::Missing("audio"));
     }
@@ -228,12 +467,13 @@ fn read_message<'a>(mut message: Fields<'a>, request: &mut Request<'a>, context:
         }
     }
     context.losses.rest("messages[].", message);
+    Ok(())
 }
 
 /// 写在整条消息上的断点，等于写在最后一块上。
 fn set_mark<'a>(parts: &mut [Part<'a>], cache: Option<Mark<'a>>) {
     let slot = match parts.last_mut() {
-        Some(Part::Text(block)) => &mut block.cache,
+        Some(Part::Text(block) | Part::Refusal(block)) => &mut block.cache,
         Some(Part::Media(media)) => &mut media.cache,
         Some(Part::Call(call)) => &mut call.cache,
         _ => return,
@@ -247,7 +487,7 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
     let cache = cache_marks::read(&mut fields, "messages[].content[].cache_control");
     let part = match &*kind {
         "text" => Part::Text(Block { seal: None, text: fields.text("text").filter(|t| !t.is_empty())?, cache }),
-        "refusal" => Part::Text(Block { seal: None, text: fields.text("refusal")?, cache }),
+        "refusal" => Part::Refusal(Block { seal: None, text: fields.text("refusal")?, cache }),
         "image_url" => {
             let image = fields.take("image_url")?;
             let mut detail = None;
@@ -271,10 +511,11 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
         "input_audio" => {
             let mut audio = fields.fields("input_audio")?;
             let mime = match &*audio.text("format")? {
-                "mp3" => "audio/mpeg".into(),
-                format => format!("audio/{format}").into(),
+                "mp3" => "audio/mpeg",
+                "wav" => "audio/wav",
+                _ => return Some(Part::Missing("audio")),
             };
-            let source = Source::Data { mime, data: audio.text("data")? };
+            let source = Source::Data { mime: mime.into(), data: audio.text("data")? };
             Part::Media(Media { seal: None, image: false, source, name: None, detail: None, cache })
         }
         "video_url" => {
@@ -295,15 +536,17 @@ fn content_part<'a>(item: Node<'a>, context: &mut Context<'_>) -> Option<Part<'a
 }
 
 fn write_media(list: &mut List<'_>, media: &Media<'_>) {
-    list.object(|o| match (&media.source, media.image) {
-        (Source::Data { mime, data }, _) if media.kind_av() == Some("audio") => {
+    if let (Some(format), Source::Data { data, .. }) = (media.chat_audio_format(), &media.source) {
+        list.object(|o| {
             o.str("type", "input_audio");
             o.object("input_audio", |o| {
                 o.str("data", data);
-                let format = mime.trim_start_matches("audio/").trim_start_matches("x-");
-                o.str("format", if format == "mpeg" { "mp3" } else { format });
+                o.str("format", format);
             });
-        }
+        });
+        return;
+    }
+    list.object(|o| match (&media.source, media.image) {
         (source, _) if media.kind_av() == Some("video") => {
             o.str("type", "video_url");
             o.object("video_url", |o| write_url(o.key("url"), source));
@@ -353,7 +596,9 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
         return;
     }
     list.object(|o| {
-        o.str("role", message.role.name());
+        // Mistral 没有 developer 角色，只有 system。
+        let role = if context.vendor == "mistral" && message.role == Role::Developer { "system" } else { message.role.name() };
+        o.str("role", role);
         if media.is_empty() {
             return o.str("content", &joined(texts.into_iter(), "\n"));
         }
@@ -369,7 +614,7 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
     });
 }
 
-fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pad: bool, google: Option<bool>, context: &mut Context<'_>) {
+fn write_assistant(list: &mut List<'_>, message: &Message<'_>, google: Option<bool>, context: &mut Context<'_>) {
     let path = Field::Thinking.path(context.client);
     let keep = context.settings.signature;
     let has_calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
@@ -390,27 +635,42 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
         }
     }
     let details = (!kept.is_empty()).then(|| format!("[{}]", kept.join(",")));
+    let mistral = context.vendor == "mistral";
     let mut reasoning = None;
-    if details.is_none() && carries && context.settings.reasoning_carry {
+    if details.is_none() && context.history.plain {
         let text = carry::restored(&message.parts, &mut context.losses, path);
-        reasoning = (has_calls || !text.is_empty()).then_some(text);
+        // Mistral 没有 reasoning_content，只有真有一段推理才写 thinking 块。
+        reasoning = (context.history.pad(has_calls) || !text.is_empty()).then_some(text);
     } else if details.is_none() && message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
         context.losses.add(path);
     }
     let texts = message.parts.iter().filter_map(|p| if let Part::Text(b) = p { Some(&b.text) } else { None });
     let text = joined(texts, "");
-    if text.is_empty() && !has_calls && reasoning.is_none() && details.is_none() {
+    let mut refusals = message.parts.iter().filter_map(|p| if let Part::Refusal(b) = p { Some(&b.text) } else { None });
+    let refusal = refusals.next().map(|first| match refusals.next() {
+        Some(second) => {
+            context.losses.add("input[].content[].refusal");
+            joined([first, second].into_iter().chain(refusals), "")
+        }
+        None => Cow::Borrowed(first.as_ref()),
+    });
+    if text.is_empty() && refusal.is_none() && !has_calls && reasoning.is_none() && details.is_none() {
         return;
-    }
-    if reasoning.is_none() && details.is_none() && pad {
-        reasoning = Some(Default::default());
     }
     list.object(|o| {
         o.str("role", "assistant");
-        // 有的兼容站要求 content 在且不是 null，空串所有实现都收。
-        o.str("content", &text);
-        if let Some(reasoning) = reasoning {
-            o.str("reasoning_content", &reasoning);
+        if mistral && reasoning.is_some() {
+            // Mistral 只认思考块，content 写成块数组。
+            write_mistral_blocks(o, reasoning.as_deref().unwrap_or_default(), &text);
+        } else {
+            // 有的兼容站要求 content 在且不是 null，空串所有实现都收。
+            o.str("content", &text);
+        }
+        if let Some(refusal) = refusal {
+            o.str("refusal", &refusal);
+        }
+        if !mistral && let Some(reasoning) = &reasoning {
+            o.str("reasoning_content", reasoning.as_ref());
         }
         if let Some(details) = &details {
             o.raw(DETAILS, details);
@@ -503,11 +763,6 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     let google = (context.vendor == signature::vendor_of(protocol::GEMINI) || name.contains("gemini"))
         .then(|| !context.gemini_budget());
     let reasoner = context.quirk("max_completion_tokens").unwrap_or(false) || models::openai_reasoner(context.model);
-    let carries = carry::wanted(context.quirks, context.model);
-    let pad = carries
-        && context.settings.reasoning_carry
-        && name.contains("deepseek")
-        && !request.reasoning.is_some_and(|r| r.off());
     json::object(out, |o| {
         o.str("model", context.model);
         o.list("messages", |l| {
@@ -520,7 +775,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             for message in &request.messages {
                 match message.role {
                     Role::User | Role::System | Role::Developer => write_user(l, message, context),
-                    Role::Assistant => write_assistant(l, message, carries, pad, google, context),
+                    Role::Assistant => write_assistant(l, message, google, context),
                 }
             }
         });
@@ -567,11 +822,18 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             }
         }
         if let Some(limit) = request.max_tokens {
-            o.put(if reasoner { "max_completion_tokens" } else { "max_tokens" }, limit);
+            // Mistral 只收 max_tokens。
+            let key = if reasoner && context.vendor != "mistral" { "max_completion_tokens" } else { "max_tokens" };
+            o.put(key, limit);
         }
         write_sampling(o, request, reasoner, context);
+        if let Some(top) = request.logprobs {
+            o.put("logprobs", true);
+            o.put("top_logprobs", top);
+        }
         if let Some(seed) = request.seed {
-            o.raw("seed", seed);
+            let key = if context.vendor == "mistral" { "random_seed" } else { "seed" };
+            o.raw(key, seed);
         }
         // 推理型号不收惩罚项。
         for (key, value, field) in [
@@ -593,9 +855,20 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             || kimi
             || name.contains("glm-5.3")
             || name.contains("glm-5.4");
-        // MiniMax 只回传历史推理；关思考没查到它的官方写法，不写。
-        let unknown = name.contains("minimax");
-        if carries && !forced && !unknown && effort == Some(Effort::None) {
+        if context.vendor == "bailian" && effort == Some(Effort::None) {
+            if bailian_can_disable(context) {
+                o.put("enable_thinking", false);
+                context.send("none");
+            } else {
+                context.lose(Field::Reasoning);
+            }
+        } else if let Some(can_disable) = models::minimax_can_disable(name) && effort == Some(Effort::None) {
+            if can_disable && !forced {
+                o.object("thinking", |o| o.str("type", "disabled"));
+            } else {
+                context.lose(Field::Reasoning);
+            }
+        } else if effort == Some(Effort::None) && !forced && !name.contains("minimax") && carry::wanted(context.quirks, context.model) {
             // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {
@@ -629,7 +902,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             None => {}
         }
         if let Some(verbosity) = &request.verbosity {
-            if reasoner { o.str("verbosity", verbosity) } else { context.lose(Field::Verbosity) }
+            if reasoner && context.vendor != "mistral" { o.str("verbosity", verbosity) } else { context.lose(Field::Verbosity) }
         }
         if let Some(tier) = &request.tier {
             write_tier(o, tier, context);
@@ -638,8 +911,10 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             o.str("prompt_cache_key", &cache_key(key));
         }
         if let Some(user) = &request.user {
-            // GLM 和豆包只收 6 到 128 个字符。超长的换成会话编号或哈希，不截断：截掉的正是区分会话的那一段。
-            if name.contains("glm") || name.contains("doubao") {
+            if context.vendor == "mistral" {
+                context.lose(Field::User);
+            } else if name.contains("glm") || name.contains("doubao") {
+                // GLM 和豆包只收 6 到 128 个字符。哈希保留对超长 ID 的区分。
                 match user.len() {
                     ..6 => context.lose(Field::User),
                     6..=128 => o.str("user", user),
@@ -666,22 +941,32 @@ pub fn write_tier(o: &mut Object<'_>, tier: &str, context: &mut Context<'_>) {
     // Messages 客户端只有要快速模式时这里是 `priority`，它自己的档位名和 OpenAI 的对不上。
     if context.client == elaina_plugin::protocol::MESSAGES && tier != "priority" {
         context.lose(Field::Tier);
+    } else if context.vendor == "mistral" && !mistral_tier_ok(tier) {
+        context.lose(Field::Tier);
     } else {
         o.str("service_tier", tier);
     }
 }
 
 pub fn write_sampling(o: &mut Object<'_>, request: &Request<'_>, reasoner: bool, context: &mut Context<'_>) {
+    // Mistral 不接受 temperature=0 搭配 top_p 不是 1 的贪心采样。
+    let greedy = context.vendor == "mistral" && request.temperature.and_then(|raw| raw.parse::<f64>().ok()) == Some(0.0);
     for (key, value, field) in
         [("temperature", request.temperature, Field::Temperature), ("top_p", request.top_p, Field::TopP)]
     {
         let Some(raw) = value else { continue };
+        if key == "top_p" && greedy {
+            continue;
+        }
         // OpenAI 的推理模型只收默认值 1。
         if !reasoner {
             o.raw(key, raw);
         } else if raw.parse::<f64>() != Ok(1.0) {
             context.lose(field);
         }
+    }
+    if greedy {
+        o.put("top_p", 1);
     }
     if request.top_k.is_some() {
         context.lose(Field::TopK);
@@ -693,6 +978,7 @@ pub fn choice_text(choice: &Choice<'_>) -> &'static str {
         Choice::None => "none",
         Choice::Required => "required",
         Choice::Auto | Choice::Tool(_) => "auto",
+        Choice::Search => unreachable!("native web search requires a search-capable target"),
     }
 }
 
@@ -709,6 +995,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         reasoning: nested(["completion_tokens_details", "reasoning_tokens"])
             .or_else(|| node.get("reasoning_tokens").and_then(Node::as_u64))
             .unwrap_or(0),
+        ..Usage::default()
     }
 }
 
@@ -722,8 +1009,12 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
             if usage.cache_write > 0 {
                 o.put("cache_write_tokens", usage.cache_write);
             }
+            usage.input_details.write_chat(o, false);
         });
-        o.object("completion_tokens_details", |o| o.put("reasoning_tokens", usage.reasoning));
+        o.object("completion_tokens_details", |o| {
+            o.put("reasoning_tokens", usage.reasoning);
+            usage.output_details.write_chat(o, true);
+        });
     });
 }
 
@@ -746,12 +1037,40 @@ fn stop_text(stop: Stop) -> &'static str {
     }
 }
 
+pub const NO_ERROR_REASON: &str = "The upstream reported an error without a reason";
+
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
-    let error = data.get("error")?;
-    let nested = || error.at(&["error", "message"]).and_then(Node::text).or_else(|| error.str("msg"));
-    let told = error.text().or_else(|| error.str("message")).or_else(nested);
-    let told = told.or_else(|| data.at(&["errors", "message"]).and_then(Node::text));
-    Some(told.unwrap_or("The upstream reported an error without a reason"))
+    if let Some(error) = data.get("error").filter(|e| matches!(e.kind, Kind::Text(_) | Kind::Object(_))) {
+        return Some(error_reason(data, error).unwrap_or(NO_ERROR_REASON));
+    }
+    // Mistral 和 FastAPI 的错误没有 `error` 键：object/type 写着 error，或者只有 detail。
+    let detail_only = matches!(&data.kind, Kind::Object(fields) if fields.0.len() == 1)
+        && data.get("detail").is_some_and(|d| matches!(d.kind, Kind::Text(_) | Kind::List(_)));
+    let explicit = data.str("object") == Some("error") || data.str("type") == Some("error") || detail_only;
+    if !explicit {
+        return None;
+    }
+    Some(error_reason(data, data).unwrap_or(NO_ERROR_REASON))
+}
+
+/// FastAPI 的 `detail`：字符串，或数组里第一条的 `msg`。
+fn detail_message<'n>(node: &'n Node<'_>) -> Option<&'n str> {
+    let nonblank = |text: &&str| !text.trim().is_empty();
+    if let Some(text) = node.str("detail").filter(nonblank) {
+        return Some(text);
+    }
+    node.list("detail").iter().find_map(|item| item.str("msg").or_else(|| item.text()).filter(nonblank))
+}
+
+pub fn error_reason<'n>(data: &'n Node<'_>, error: &'n Node<'_>) -> Option<&'n str> {
+    let nonblank = |text: &&str| !text.trim().is_empty();
+    error.text().filter(nonblank)
+        .or_else(|| error.str("message").filter(nonblank))
+        .or_else(|| error.get("message").and_then(detail_message))
+        .or_else(|| error.at(&["error", "message"]).and_then(Node::text).filter(nonblank))
+        .or_else(|| error.str("msg").filter(nonblank))
+        .or_else(|| data.at(&["errors", "message"]).and_then(Node::text).filter(nonblank))
+        .or_else(|| detail_message(data))
 }
 
 /// 有的上游把推理写进正文开头的 `<think>` 里。
@@ -916,7 +1235,7 @@ impl Upstream {
 
     fn call(&mut self, call: &Node<'_>, index: u64, flow: &mut Flow) -> Result<(), String> {
         self.wrote = true;
-        let id = call.str("id").unwrap_or_default();
+        let id = call.str("id").filter(|id| flow.vendor != "mistral" || *id != "null").unwrap_or_default();
         let known = self.calls.get(&index).filter(|(known, _)| id.is_empty() || known == id);
         let name = call.at(&["function", "name"]).and_then(Node::text).unwrap_or_default();
         let slot = match known {
@@ -956,19 +1275,53 @@ impl Upstream {
     }
 
     fn message(&mut self, message: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        self.reasoning(message, flow);
+        let mistral = flow.vendor == "mistral";
+        let blocks = message.list("content");
+        if !mistral || !blocks.iter().any(|block| block.str("type") == Some("thinking")) {
+            self.reasoning(message, flow);
+        }
         // 正文或调用一来，推理就说完了。
-        if message.str("content").is_some_and(|s| !s.is_empty()) || !message.list("content").is_empty() || !message.list("tool_calls").is_empty()
-        {
+        if message.str("content").is_some() || !blocks.is_empty() || !message.list("tool_calls").is_empty() {
             self.seal_details(flow);
         }
         match message.get("content") {
             Some(Node { kind: Kind::Text(text), .. }) => self.content(text, flow),
+            Some(Node { kind: Kind::List(parts), .. }) if mistral => {
+                for part in parts {
+                    match part.str("type") {
+                        Some("thinking") => {
+                            let Some(Node { kind: Kind::List(chunks), .. }) = part.get("thinking") else {
+                                flow.losses.add("response.content[].thinking");
+                                continue;
+                            };
+                            for chunk in chunks {
+                                match mistral_thought(chunk) {
+                                    Some(text) => flow.thinking(text),
+                                    None => flow.losses.add("response.content[].thinking"),
+                                }
+                            }
+                        }
+                        Some("text") => self.content(part.str("text").unwrap_or_default(), flow),
+                        _ => flow.losses.add("response.content[]"),
+                    }
+                }
+            }
+            Some(_) if mistral => flow.losses.add("response.content"),
             Some(content) => self.content(&text_of(content.clone()), flow),
             None => {}
         }
-        if let Some(text) = message.str("refusal") {
-            flow.text(text);
+        if let Some(refusal) = message.get("refusal") {
+            match refusal.text() {
+                Some(text) => {
+                    if flow.is_complete_body() {
+                        self.seal_details(flow);
+                        self.flush(flow);
+                    }
+                    flow.refusal(text);
+                }
+                None if flow.is_complete_body() => return Err("Chat message.refusal must be a string or null".to_owned()),
+                None => {}
+            }
         }
         for annotation in message.list("annotations") {
             match Cite::read(annotation) {
@@ -976,12 +1329,19 @@ impl Upstream {
                 None => flow.losses.add("response.annotations"),
             }
         }
-        if message.get("audio").is_some_and(|a| !matches!(a.kind, Kind::Null)) {
+        if message.get("audio").is_some() {
+            if flow.is_complete_body() {
+                return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
+            }
             flow.losses.add("response.audio");
         }
         // OpenRouter 画的图。
-        for url in message.list("images").iter().filter_map(|i| i.at(&["image_url", "url"]).and_then(Node::text)) {
-            flow.image(url);
+        for image in message.list("images") {
+            match image.at(&["image_url", "url"]).and_then(Node::text).filter(|url| !url.is_empty()) {
+                Some(url) => flow.image(url, "")?,
+                None if flow.is_complete_body() => return Err("Chat image entry has no URL".to_owned()),
+                None => {}
+            }
         }
         for (at, call) in (0..).zip(message.list("tool_calls")) {
             let index = call.get("index").and_then(Node::as_u64).unwrap_or(at);
@@ -1013,8 +1373,12 @@ impl Reader for Upstream {
         }
     }
 
-    fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        if let Some(message) = message_of(data) {
+    fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        // Mistral 和 FastAPI 还会把错误放在名为 error 的事件里。
+        let told = message_of(data).or_else(|| {
+            (name == "error").then(|| error_reason(data, data).unwrap_or(NO_ERROR_REASON))
+        });
+        if let Some(message) = told {
             flow.code_from(data);
             flow.fail(message);
             return Ok(());
@@ -1046,8 +1410,30 @@ impl Reader for Upstream {
         if let Some(message) = message_of(data) {
             return Err(message.to_owned());
         }
-        if data.list("choices").is_empty() {
-            return Err(elaina_plugin::said!("no_choices").to_string());
+        let choice = data.list("choices").first().ok_or_else(|| elaina_plugin::said!("no_choices").to_string())?;
+        let scores = choice.get("logprobs");
+        if scores.is_some_and(|scores| !scores.is_object()) {
+            return Err("Chat choice.logprobs must be an object or null".to_owned());
+        }
+        if let Some(refusal) = scores.and_then(|scores| scores.get("refusal"))
+            && !matches!(&refusal.kind, Kind::List(items) if items.is_empty())
+        {
+            return Err("The target protocol cannot represent Chat refusal logprobs".to_owned());
+        }
+        let content = choice.get("delta").or_else(|| choice.get("message")).and_then(|message| message.get("content"));
+        let text = content.and_then(Node::text);
+        let tokens = scores.and_then(|scores| scores.get("content"));
+        let has_tokens = tokens.is_some_and(|tokens| !matches!(&tokens.kind, Kind::List(items) if items.is_empty()));
+        if (flow.expects_logprobs() || has_tokens)
+            && content.is_some_and(|content| content.text().is_none_or(|text| text.trim_start().starts_with(OPEN)))
+        {
+            return Err("Chat logprobs require an ordinary text string".to_owned());
+        }
+        flow.logprobs(tokens, text.is_some_and(|text| !text.is_empty()))?;
+        if let Some(usage) = data.get("usage").or_else(|| choice.get("usage")) {
+            let input = TokenDetails::chat(usage.get("prompt_tokens_details"), usage.get("prompt_tokens").and_then(Node::as_u64))?;
+            let output = TokenDetails::chat(usage.get("completion_tokens_details"), usage.get("completion_tokens").and_then(Node::as_u64))?;
+            flow.token_details(input, output);
         }
         self.event("", data, flow)?;
         self.done(flow);
@@ -1249,13 +1635,14 @@ pub fn error(message: &str, code: &str, out: &mut String) {
 /// 写给 Chat 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
     let (mut text, mut reasoning) = (String::new(), String::new());
+    let refusal = answer.refusal();
     let (mut calls, mut images) = (Vec::new(), Vec::new());
     for piece in &answer.pieces {
         match piece {
             Piece::Text(more, _) => text.push_str(more),
             Piece::Image(url) => images.push(url),
             // 来源走引用。
-            Piece::Search(_) => {}
+            Piece::Search(_) | Piece::Refusal(_) => {}
             Piece::Thinking { text: more, .. } => reasoning.push_str(more),
             Piece::Call { id, name, args, form, seal, .. } => calls.push((id, name, args, seal, *form == Form::Custom)),
         }
@@ -1270,10 +1657,13 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                 o.put("index", 0);
                 o.object("message", |o| {
                     o.str("role", "assistant");
-                    if text.is_empty() && !calls.is_empty() {
+                    if text.is_empty() && (!calls.is_empty() || refusal.is_some() || answer.stop == Stop::Refusal) {
                         o.raw("content", "null")
                     } else {
                         o.str("content", &text)
+                    }
+                    if let Some(refusal) = &refusal {
+                        o.str("refusal", refusal);
                     }
                     if !reasoning.is_empty() {
                         o.str("reasoning_content", &reasoning);
@@ -1306,6 +1696,15 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                         });
                     }
                 });
+                if let Some(tokens) = &answer.logprobs {
+                    o.object("logprobs", |o| {
+                        let out = o.key("content");
+                        out.push('[');
+                        out.push_str(tokens);
+                        out.push(']');
+                        o.raw("refusal", "null");
+                    });
+                }
                 o.str("finish_reason", stop_text(answer.stop));
             });
         });

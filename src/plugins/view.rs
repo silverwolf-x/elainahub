@@ -3,18 +3,13 @@ use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr;
 
-use elaina_plugin::{AttemptView, Headers, List, RecordView, RequestView, Str, Tokens, TryView, Visit};
+use elaina_plugin::{AttemptView, Headers, List, RecordView, RequestView, RuleHit, Str, Tokens, TryView, Visit};
 use hyper::HeaderMap;
 
 use crate::secrets::Secrets;
 use crate::store::parse::{HeaderList, Parsed, ParsedTry};
+use crate::store::redact::is_secret;
 use crate::types::{AttemptState, RequestState, Usage, UsageState};
-
-/// 名字像凭据的头，插件看不到。和落盘脱敏用同一条规则。
-pub(super) fn is_credential(name: &str) -> bool {
-    ["key", "auth", "authorization", "token"].iter().any(|end| name.ends_with(end))
-        || ["secret", "password", "signature", "cookie"].iter().any(|part| name.contains(part))
-}
 
 /// 给插件看的一组头。读到哪个查哪个，插件不读就没有开销。
 pub struct Shown<'a> {
@@ -33,7 +28,7 @@ impl<'a> Shown<'a> {
     }
 
     fn allows(&self, name: &str, value: &[u8]) -> bool {
-        !is_credential(name) && self.known.is_none_or(|known| !known.found_in(&String::from_utf8_lossy(value)))
+        !is_secret(name) && self.known.is_none_or(|known| !known.found_in(&String::from_utf8_lossy(value)))
     }
 }
 
@@ -173,36 +168,55 @@ fn tokens(usage: &Usage, state: UsageState) -> Tokens {
 pub struct Tries<'a> {
     room: [MaybeUninit<TryView<'a>>; 4],
     many: Vec<TryView<'a>>,
-}
-
-impl Default for Tries<'_> {
-    fn default() -> Self {
-        Tries { room: [const { MaybeUninit::uninit() }; 4], many: Vec::new() }
-    }
+    protocols: Vec<u8>,
+    officials: Vec<Str<'a>>,
+    contexts: Vec<u64>,
 }
 
 impl<'a> Tries<'a> {
-    pub fn fill(&mut self, record: &'a Parsed, losses: &'a [String]) -> &[TryView<'a>] {
-        if record.tries.len() > self.room.len() {
-            self.many.extend(tries(record, losses));
-            return &self.many;
+    pub fn new(
+        record: &'a Parsed, losses: &'a [String], selected: impl Iterator<Item = (usize, &'a ParsedTry)>,
+    ) -> Self {
+        let mut batch = Self {
+            room: [const { MaybeUninit::uninit() }; 4],
+            many: Vec::new(),
+            protocols: Vec::new(),
+            officials: Vec::new(),
+            contexts: Vec::new(),
+        };
+        let many = record.tries.len() > batch.room.len();
+        for (slot, (t, view)) in tries(record, losses, selected).enumerate() {
+            if many {
+                batch.many.push(view);
+            } else {
+                batch.room[slot].write(view);
+            }
+            batch.protocols.push(t.protocol as u8);
+            batch.officials.push(t.official.as_deref().map_or(Str::NONE, Str::from));
+            batch.contexts.push(t.context);
         }
-        let mut used = 0;
-        for (slot, view) in self.room.iter_mut().zip(tries(record, losses)) {
-            slot.write(view);
-            used += 1;
-        }
-        // SAFETY: 前 `used` 个刚写好。
-        unsafe { std::slice::from_raw_parts(self.room.as_ptr().cast(), used) }
+        batch
+    }
+
+    pub fn items(&self) -> (&[TryView<'a>], &[u8], &[Str<'a>], &[u64]) {
+        let views: &[TryView<'a>] = if self.many.is_empty() {
+            // SAFETY: 走栈上数组时，每个协议都对应一个已初始化的尝试。
+            unsafe { std::slice::from_raw_parts(self.room.as_ptr().cast(), self.protocols.len()) }
+        } else {
+            &self.many
+        };
+        (views, &self.protocols, &self.officials, &self.contexts)
     }
 }
 
 /// `losses` 要么是空的，要么和 `record.tries` 一一对应。
-fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = TryView<'a>> {
+fn tries<'a>(
+    record: &'a Parsed, losses: &'a [String], selected: impl Iterator<Item = (usize, &'a ParsedTry)>,
+) -> impl Iterator<Item = (&'a ParsedTry, TryView<'a>)> {
     let last = record.tries.len().saturating_sub(1);
-    record.tries.iter().enumerate().map(move |(at, t)| {
+    selected.map(move |(at, t)| {
         let f = &t.facts;
-        TryView {
+        (t, TryView {
             seq: t.seq,
             rule: t.rule,
             partial: f.partial,
@@ -211,7 +225,7 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             channel: t.channel_id,
             account: t.account_id,
             duration_ms: t.duration_ms,
-            ttft_ms: f.ttft_ms.unwrap_or(u32::MAX),
+            ttft_ms: f.ttft_ms.map_or(u32::MAX, |ms| ms.min(u32::MAX - 1)),
             body_bytes: f.body_bytes,
             tokens: Tokens {
                 reported: u8::from(f.cache_read.is_some()) | u8::from(f.reasoning_tokens.is_some()) << 1,
@@ -234,10 +248,9 @@ fn tries<'a>(record: &'a Parsed, losses: &'a [String]) -> impl Iterator<Item = T
             upstream_request_id: text(f.upstream_request_id.as_deref()),
             // 解析结果里只有整个请求的错误文字，它说的是最后一次。
             error: text(Some(record.error.as_str()).filter(|e| at == last && !e.is_empty())),
-            turnstate_removed: u8::from(t.turnstate_removed),
             response_headers: recorded(&t.res_headers),
             losses: text(losses.get(at).map(String::as_str).filter(|l| !l.is_empty())),
-        }
+        })
     })
 }
 
@@ -248,9 +261,11 @@ pub fn record<'a>(
     (tries, protocols, officials, contexts): (&'a [TryView<'a>], &'a [u8], &'a [Str<'a>], &'a [u64]),
     body: bool,
     late: bool,
+    body_rules: &'a [RuleHit<'a>],
 ) -> RecordView<'a> {
     let some = |text: &'a str| if text.is_empty() { Str::NONE } else { text.into() };
     RecordView {
+        body_rules: List::new(body_rules),
         outcome: record.outcome,
         detail_lost: record.detail_lost,
         status: record.status,

@@ -19,8 +19,8 @@ use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::ledger::Payer;
 use crate::types::{
-    AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
-    QuotaWindow, RequestState, ResetCredits, Scope, Secret, Stop,
+    AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, OAuthTokens, Origin,
+    Protocol, QuotaWindow, RequestState, ResetCredits, Scope, Secret, Stop,
 };
 use crate::{App, now_ms, routing::rules};
 
@@ -44,8 +44,15 @@ const RECENT: usize = 13;
 const WINDOWS: usize = 8;
 /// 令牌剩不到这么久，请求就等它刷新。
 const MARGIN_MS: i64 = 60_000;
-/// 连续几次 401 就停用。
+/// 连续几次被判为密钥失效就停用。
 const MAX_REFUSED: u32 = 3;
+
+pub(crate) enum KeyCheck {
+    Accepted,
+    Rejected,
+    Unknown,
+}
+
 const BALANCE_USED_MS: i64 = 600_000;
 const BALANCE_IDLE_MS: i64 = 6 * 3_600_000;
 
@@ -65,7 +72,7 @@ const USAGE_USED_MS: i64 = 600_000;
 const USAGE_IDLE_MS: i64 = 30 * 60_000;
 const USAGE_BACKOFF_MS: i64 = 6 * 3_600_000;
 const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
-const OAUTH_BETA: &str = "oauth-2025-04-20";
+pub(crate) const OAUTH_BETA: &str = "oauth-2025-04-20";
 const CHATGPT_ACCOUNT: HeaderName = HeaderName::from_static("chatgpt-account-id");
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const X_GOOG_API_KEY: HeaderName = HeaderName::from_static("x-goog-api-key");
@@ -122,9 +129,20 @@ impl HeaderSet {
         secret: Option<&Secret>,
     ) -> Result<HeaderSet, AuthError> {
         let bearer = |token: &str| header_value(&format!("Bearer {token}")).map_err(AuthError::Failed);
+        // 环境变量可能换过值，保存时查过也不算数。
+        match secret {
+            Some(Secret::ApiKey(sent)) | Some(Secret::OAuth(OAuthTokens { access: sent, .. })) => {
+                oauth::refuse_refresh(sent).map_err(AuthError::Failed)?;
+            }
+            None => {}
+        }
         let auth = match (config.kind, secret) {
             (AccountKind::ClientLogin, _) => Auth::Client,
             (_, None) => return Err(AuthError::Missing),
+            // 自定义地址和环境变量里的令牌按密钥保存，发送时认令牌本身：发往哪里听渠道的，怎么鉴权听令牌的。
+            (AccountKind::ApiKey, Some(Secret::ApiKey(key))) if oauth::claude_token(key) => {
+                Auth::Claude { bearer: bearer(key)? }
+            }
             (AccountKind::ApiKey, Some(Secret::ApiKey(key))) => Auth::Key {
                 key: header_value(key).map_err(AuthError::Failed)?,
                 bearer: bearer(key)?,
@@ -142,6 +160,7 @@ impl HeaderSet {
             if is_reference(value) {
                 return Err(AuthError::Failed(Said::new("login.header_lost").with("name", name.as_str())));
             }
+            oauth::refuse_refresh(value).map_err(AuthError::Failed)?;
             let mut value = HeaderValue::from_str(value).map_err(|_| wrong())?;
             // 落盘时按密钥遮住。
             value.set_sensitive(true);
@@ -153,13 +172,18 @@ impl HeaderSet {
     pub fn apply(&self, protocol: Protocol, headers: &mut HeaderMap) {
         match &self.auth {
             Auth::Key { key, bearer, only } => match (only, protocol) {
+                (Some(AuthHeader::Bedrock), Protocol::Messages) => {
+                    headers.insert(X_API_KEY, key.clone());
+                    headers.entry(HeaderName::from_static("anthropic-version"))
+                        .or_insert(HeaderValue::from_static("2023-06-01"));
+                }
                 (Some(AuthHeader::XApiKey), _) => {
                     headers.insert(X_API_KEY, key.clone());
                 }
                 (Some(AuthHeader::XGoogApiKey), _) | (None, Protocol::Gemini) => {
                     headers.insert(X_GOOG_API_KEY, key.clone());
                 }
-                (Some(AuthHeader::Bearer), _) | (None, Protocol::Chat | Protocol::Responses) => {
+                (Some(AuthHeader::Bearer | AuthHeader::Bedrock), _) | (None, Protocol::Chat | Protocol::Responses) => {
                     headers.insert(AUTHORIZATION, bearer.clone());
                 }
                 // 不知道对方读哪个，两个都给。
@@ -177,7 +201,7 @@ impl HeaderSet {
             Auth::Claude { bearer } => {
                 headers.insert(AUTHORIZATION, bearer.clone());
                 let has = |v: &HeaderValue| memchr::memmem::find(v.as_bytes(), OAUTH_BETA.as_bytes()).is_some();
-                if !headers.get_all(ANTHROPIC_BETA).iter().any(has) {
+                if protocol == Protocol::Messages && !headers.get_all(ANTHROPIC_BETA).iter().any(has) {
                     headers.append(ANTHROPIC_BETA, HeaderValue::from_static(OAUTH_BETA));
                 }
             }
@@ -186,6 +210,20 @@ impl HeaderSet {
         for (name, value) in &self.extra {
             headers.insert(name.clone(), value.clone());
         }
+    }
+
+    /// 自定义头覆盖了账号凭据时，无法确定上游验证的是哪一把。
+    fn credential(&self) -> Option<&str> {
+        let bearer = match &self.auth {
+            Auth::Key { bearer, .. } | Auth::Codex { bearer, .. } | Auth::Claude { bearer } => bearer,
+            Auth::Client => return None,
+        };
+        let key = bearer.to_str().ok()?.strip_prefix("Bearer ")?;
+        let conflict = self.extra.iter().any(|(name, value)| {
+            (*name == AUTHORIZATION && value != bearer)
+                || ((*name == X_API_KEY || *name == X_GOOG_API_KEY) && value.as_bytes() != key.as_bytes())
+        });
+        (!conflict && !key.is_empty()).then_some(key)
     }
 }
 
@@ -244,8 +282,13 @@ pub struct Gate {
 }
 
 impl Gate {
-    pub(crate) fn blocked(&self, job: &Job<'_>, now_ms: i64) -> Option<Block> {
-        self.cooling.check(Key { login: 0, model: job.model, op: job.op }, now_ms)
+    /// `alone` 是没有别家可用，推算的冷却只等到下一次试探。
+    pub(crate) fn blocked(&self, job: &Job<'_>, now_ms: i64, alone: bool) -> Option<Block> {
+        self.cooling.check(Key { login: 0, model: job.model, op: job.op }, now_ms, alone)
+    }
+
+    pub(crate) fn enter(&self, job: &Job<'_>, now_ms: i64) -> bool {
+        self.cooling.enter(Key { login: 0, model: job.model, op: job.op }, now_ms)
     }
 }
 
@@ -292,13 +335,18 @@ struct State {
     stopped_as: Option<(Cause, i64)>,
     /// 已经存盘的停用记录的键，撤销时按它删。
     stopped_row: Option<String>,
-    /// 连续几次 401，和最后一次的时间。
+    /// 连续几次 R31，以及不再接受更早在途失败的时间。
     refused: u32,
     refused_ms: i64,
     token: refresh::Token,
 }
 
 impl State {
+    fn authenticated(&mut self, now_ms: i64) {
+        self.refused = 0;
+        self.refused_ms = now_ms;
+    }
+
     fn push(&mut self, ok: bool, now_ms: i64) {
         if self.recent.len() == RECENT {
             self.recent.pop_front();
@@ -322,6 +370,7 @@ use queue::Queues;
 
 pub struct Account {
     pub id: u32,
+    pub(crate) generation: u64,
     pub channel: u32,
     pub kind: AccountKind,
     /// 官方 Anthropic 渠道上的 API 密钥：它查的是限额，不是余额。
@@ -349,6 +398,7 @@ pub struct Account {
     state: Mutex<State>,
     /// 同一账号同时只有一个刷新。
     refreshing: tokio::sync::Mutex<()>,
+    checking: tokio::sync::Mutex<()>,
     queues: Arc<Queues>,
 }
 
@@ -366,10 +416,6 @@ impl Account {
             let old = lock(&old.state);
             state.recent.clone_from(&old.recent);
             state.last_used_ms = old.last_used_ms;
-            (state.usage_checked_ms, state.usage_failed) = (old.usage_checked_ms, old.usage_failed);
-            state.usage_error.clone_from(&old.usage_error);
-            (state.plan_expires_ms, state.reset_credits) = (old.plan_expires_ms, old.reset_credits);
-            state.extras_error.clone_from(&old.extras_error);
         }
         state.token.obtained_ms = now_ms();
         let expires_ms = match &secret {
@@ -377,8 +423,10 @@ impl Account {
             _ => 0,
         };
         let headers = HeaderSet::new(version, config, &channel.preset, secret.as_ref()).map(Arc::new);
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Account {
             id: config.id,
+            generation: NEXT_GENERATION.fetch_add(1, Relaxed),
             channel: channel.id,
             kind: config.kind,
             official: AtomicBool::new(official_key(channel, config)),
@@ -397,6 +445,7 @@ impl Account {
             live: RwLock::new(Live { version, secret, headers }),
             state: Mutex::new(state),
             refreshing: tokio::sync::Mutex::new(()),
+            checking: tokio::sync::Mutex::new(()),
             queues: queues.clone(),
         }
     }
@@ -434,6 +483,15 @@ impl Account {
         matches!(&read(&self.live).secret, Some(Secret::OAuth(t)) if t.refresh.is_empty())
     }
 
+    fn refused_reason(&self) -> Said {
+        Said::new(match self.kind {
+            AccountKind::ApiKey => "login.key_invalid",
+            AccountKind::Claude if self.long_lived() => "login.setup_token_dead",
+            AccountKind::Claude | AccountKind::Codex => "reason.invalid",
+            AccountKind::ClientLogin => return Cause::Refused.say(),
+        })
+    }
+
     /// Claude 的长期令牌和 API 密钥没有用量接口，额度只写在回答的头里。
     fn limits_in_headers(&self) -> bool {
         self.official.load(Relaxed) || self.kind == AccountKind::Claude && self.long_lived()
@@ -450,12 +508,14 @@ impl Account {
     }
 
     fn stop(&self, why: AuthError, cause: Cause, at_ms: i64) {
-        let mut state = self.state();
+        self.stop_locked(&mut self.state(), why, cause, at_ms);
+        self.changed();
+    }
+
+    fn stop_locked(&self, state: &mut State, why: AuthError, cause: Cause, at_ms: i64) {
         state.stopped = Some(why);
         state.stopped_as = Some((cause, at_ms));
-        drop(state);
         self.stopped.store(true, Relaxed);
-        self.changed();
     }
 
     fn key<'a>(&self, job: &Job<'a>, scope: Scope) -> Key<'a> {
@@ -466,16 +526,25 @@ impl Account {
         }
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        !self.active.load(Relaxed) || self.stopped.load(Relaxed)
+    }
+
     /// 停用、冷却和令牌，不看上限。
     pub(crate) fn unfit(&self, job: &Job<'_>, now_ms: i64) -> Option<Unfit> {
-        if !self.active.load(Relaxed) || self.stopped.load(Relaxed) {
+        if self.is_stopped() {
             return Some(Unfit::Stopped);
         }
         let (expires, retry) = (self.expires_ms.load(Relaxed), self.retry_ms.load(Relaxed));
         if expires != 0 && expires <= now_ms && retry > now_ms {
             return Some(Unfit::Token(retry));
         }
-        self.cooling.check(self.key(job, Scope::AccountModel), now_ms).map(Unfit::Cooling)
+        self.cooling.check(self.key(job, Scope::AccountModel), now_ms, false).map(Unfit::Cooling)
+    }
+
+    pub(crate) fn accepts_reference(&self, now_ms: i64) -> bool {
+        let expires = self.expires_ms.load(Relaxed);
+        !self.is_stopped() && (expires == 0 || expires > now_ms)
     }
 
     pub(crate) fn inflight(&self) -> u32 {
@@ -499,13 +568,22 @@ impl Account {
         (used, reset_ms)
     }
 
-    fn windows(&self, seen: Vec<QuotaWindow>, bad: u32, now_ms: i64) {
+    fn windows(&self, store: Option<&crate::store::Store>, seen: Vec<QuotaWindow>, bad: u32, now_ms: i64) {
         if seen.is_empty() && bad == 0 {
             return;
         }
+        let group = match &read(&self.live).secret {
+            Some(Secret::OAuth(t)) => Some(format!("{:?}:{}", self.kind, t.plan)),
+            _ => None,
+        };
         let mut state = self.state();
         state.bad_quota = state.bad_quota.saturating_add(bad);
         for window in seen {
+            if let (Some(store), Some(group)) = (store, &group)
+                && matches!(self.kind, AccountKind::Claude | AccountKind::Codex)
+            {
+                store.quota_reading(self.id, group, &window);
+            }
             match state.windows.iter_mut().find(|w| w.label == window.label) {
                 Some(old) => *old = window,
                 None => {
@@ -521,10 +599,15 @@ impl Account {
     }
 
     fn view(&self, gates: &[Arc<Gate>], now_ms: i64) -> AccountView {
+        use elaina_plugin::operation;
         let config = self.config();
         let trouble = self.trouble();
         let job = Job { model: "", op: ANY_OP, login: 0 };
-        let whole = self.cooling.check(self.key(&job, Scope::Account), now_ms);
+        let whole = self.cooling.check(self.key(&job, Scope::Account), now_ms, false).map(|b| AccountStatus::Cooling {
+            until_ms: b.until_ms,
+            rule: b.rule,
+            reason: if b.rule == 31 { self.refused_reason() } else { rules::describe(b.rule) },
+        });
         let mut limited = Vec::new();
         let mut limit = |what: Said, b: Block| {
             let reason = rules::describe(b.rule);
@@ -537,8 +620,9 @@ impl Account {
                 (false, op) => {
                     let what = Said::new(match op {
                         op if op & FAST != 0 => "login.limit_fast",
-                        elaina_plugin::operation::COUNT_TOKENS => "login.limit_count",
-                        elaina_plugin::operation::COMPACT => "login.limit_compact",
+                        operation::COUNT_TOKENS => "login.limit_count",
+                        operation::COMPACT => "login.limit_compact",
+                        operation::ALPHA_SEARCH => "login.limit_search",
                         _ => "login.limit_model",
                     });
                     limit(what.with("model", &*model), block);
@@ -548,13 +632,13 @@ impl Account {
         for gate in gates {
             let prefix = &gate.prefix;
             for (model, op, block) in gate.cooling.active(now_ms) {
-                let fast = op != ANY_OP && op & FAST != 0;
-                let what = Said::new(if model.is_empty() {
-                    "login.limit_address"
-                } else if fast {
-                    "login.limit_fast_route"
-                } else {
-                    "login.limit_route"
+                let what = Said::new(match op {
+                    _ if model.is_empty() => "login.limit_address",
+                    op if op & FAST != 0 => "login.limit_fast_route",
+                    operation::COUNT_TOKENS => "login.limit_count_route",
+                    operation::COMPACT => "login.limit_compact_route",
+                    operation::ALPHA_SEARCH => "login.limit_search_route",
+                    _ => "login.limit_route",
                 });
                 limit(what.with("address", &**prefix).with("model", &*model), block);
             }
@@ -576,11 +660,7 @@ impl Account {
             Some(why @ AuthError::Missing) => AccountStatus::NeedsLogin { reason: why.into(), stop: None },
             None if s.token.busy => AccountStatus::Refreshing,
             None => match whole {
-                Some(b) => AccountStatus::Cooling {
-                    until_ms: b.until_ms,
-                    rule: b.rule,
-                    reason: rules::describe(b.rule),
-                },
+                Some(cooling) => cooling,
                 None if expired && retry_ms > now_ms => AccountStatus::Cooling {
                     until_ms: retry_ms,
                     rule: 35,
@@ -601,7 +681,12 @@ impl Account {
         let (key_tail, email, plan, token_expires_at_ms) = match &live.secret {
             Some(Secret::ApiKey(key)) => (key_tail(key), String::new(), String::new(), None),
             Some(Secret::OAuth(t)) => {
-                (String::new(), t.email.clone(), t.plan.clone(), Some(t.expires_at_ms).filter(|at| *at != 0))
+                let tail = if self.kind == AccountKind::Claude && t.refresh.is_empty() {
+                    key_tail(&t.access)
+                } else {
+                    String::new()
+                };
+                (tail, t.email.clone(), t.plan.clone(), Some(t.expires_at_ms).filter(|at| *at != 0))
             }
             None => Default::default(),
         };
@@ -693,6 +778,7 @@ struct Core {
     wake: Notify,
     queues: Arc<Queues>,
     sticky: Arc<Sticky>,
+    quota_store: OnceLock<crate::store::Store>,
     /// 存一条要跨重启的冷却。
     save: OnceLock<Box<dyn Fn(HealthRow) + Send + Sync>>,
 }
@@ -731,6 +817,7 @@ impl Pool {
             wake: Notify::new(),
             queues: Arc::default(),
             sticky: Arc::default(),
+            quota_store: OnceLock::new(),
             save: OnceLock::new(),
         }))
     }
@@ -744,10 +831,15 @@ impl Pool {
         {
             let accounts = read(&core.accounts);
             for (channel, config) in channels.iter().flat_map(|c| c.accounts.iter().map(move |a| (c, a))) {
-                let secret = core.secrets.resolve(&config.secret);
-                let old = accounts.get(&config.id).filter(|old| old.channel == channel.id && old.kind == config.kind);
+                let secret = match core.secrets.resolve(&config.secret) {
+                    Some(Secret::ApiKey(value)) if config.kind == AccountKind::Claude && config.secret.starts_with("env:") => {
+                        oauth::claude_token(&value).then(|| oauth::setup_token(value))
+                    }
+                    other => other,
+                };
+                let old = accounts.get(&config.id).filter(|old| old.channel == channel.id);
                 let account = match old {
-                    Some(old) if core.holds(old, secret.as_ref()) => {
+                    Some(old) if old.kind == config.kind && core.holds(old, secret.as_ref()) => {
                         old.configure(channel, config);
                         old.clone()
                     }
@@ -814,7 +906,9 @@ impl Pool {
         }
         let current = a.headers()?;
         let expires = a.expires_ms.load(Relaxed);
-        if expires == 0 || expires - now_ms() > MARGIN_MS {
+        let left = expires - now_ms();
+        // 续不了的用到到期为止。过期后走刷新那条路停用账号，没有刷新令牌时它不发请求。
+        if expires == 0 || left > MARGIN_MS || left > 0 && a.long_lived() {
             return Ok(current);
         }
         match self.0.refreshed(a, current.version, false).await {
@@ -827,6 +921,7 @@ impl Pool {
     /// 401 之后刷新一次。`seen_version` 是发请求时用的 `HeaderSet::version`，别人已经刷新过就直接返回。
     pub async fn renew(&self, a: &Arc<Account>, seen_version: u32) -> Result<(), AuthError> {
         match a.kind {
+            AccountKind::Claude if a.long_lived() => Err(AuthError::NeedsLogin(Said::new("login.setup_token_dead"))),
             AccountKind::Codex | AccountKind::Claude => self.0.refreshed(a, seen_version, false).await,
             _ => Err(AuthError::Failed(Said::new("login.not_refreshable"))),
         }
@@ -871,11 +966,12 @@ impl Pool {
         let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
         let (base, _) = discover::normalize(&channel.base_url)?;
         let last = a.state().balance.as_ref().map_or("", |b| b.source);
-        let mut found = balance::read(&client, &base, &key, last).await;
+        let (mut found, auth) = balance::read(&client, &base, &key, last).await;
         // 读的时候地址改了，这次读到的是旧地址的。
         if read(&self.0.channels).get(&a.channel).is_none_or(|now| now.base_url != channel.base_url) {
             return Ok(found);
         }
+        self.checked_key(&a, auth, found.checked_ms);
         let mut state = a.state();
         if found.error.is_some() {
             state.balance_failed = state.balance_failed.saturating_add(1);
@@ -891,18 +987,21 @@ impl Pool {
     /// 连请求都发不出去（代理或地址写错）：同样记在账号上，免得每两秒重试。
     pub(crate) fn balance_broken(&self, id: u32, why: Said) {
         let Some(a) = self.get(id) else { return };
+        if a.plan_quota() {
+            return;
+        }
         let mut state = a.state();
         state.balance_failed = state.balance_failed.saturating_add(1);
         let source = state.balance.as_ref().map_or("", |b| b.source);
         state.balance = Some(Balance { source, checked_ms: now_ms(), error: Some(why), ..Balance::default() });
     }
 
-    /// 到时间该自己查余额的账号，余额记在站点上的不在内。O(账号数)，不在请求路径上。
+    /// 到时间该自己查余额的账号，跳过已停用和共用站点余额的账号。O(账号数)，不在请求路径上。
     pub(crate) fn balance_due(&self, now_ms: i64) -> Vec<u32> {
         let channels = read(&self.0.channels);
         let accounts = read(&self.0.accounts);
         let due = accounts.values().filter(|a| {
-            if a.kind != AccountKind::ApiKey || a.plan_quota() || !a.active.load(Relaxed) {
+            if a.kind != AccountKind::ApiKey || a.plan_quota() || !a.active.load(Relaxed) || a.stopped.load(Relaxed) {
                 return false;
             }
             if channels.get(&a.channel).is_some_and(|c| c.wallet.is_some()) {
@@ -937,12 +1036,13 @@ impl Pool {
     /// 到时间该查限额的账号：没查过的、窗口刚重置的马上查；用过的 10 分钟一次，空闲的 30 分钟一次；
     /// 停用的不查；连续失败逐次加倍，最长 6 小时。长期令牌和 API 密钥查一次要发一句话，长期令牌还会开始一个新的 5 小时窗口，
     /// 所以只在什么都不知道时查一次，之后靠真实请求的响应头和手动刷新。O(账号数)，不在请求路径上。
-    pub(crate) fn usage_due(&self, now_ms: i64) -> Vec<u32> {
+    pub(crate) fn usage_due(&self, now_ms: i64) -> Vec<Arc<Account>> {
         let accounts = read(&self.0.accounts);
         let due = accounts.values().filter(|a| {
             if !a.plan_quota()
                 || !a.active.load(Relaxed)
                 || a.stopped.load(Relaxed)
+                || a.checking.try_lock().is_err()
             {
                 return false;
             }
@@ -962,79 +1062,125 @@ impl Pool {
             };
             now_ms - checked >= wait
         });
-        due.map(|a| a.id).collect()
+        due.cloned().collect()
     }
 
     /// 查账号的限额，不管它有没有用量接口。点击、刚登录和定时任务调用，合起来同时最多查 4 个，其余排队。
     /// 成功但要告诉用户什么时返回那句话。
-    pub(crate) async fn limits(&self, app: &Arc<App>, id: u32) -> Result<Option<Said>, Said> {
+    pub(crate) async fn limits(&self, app: &Arc<App>, a: Arc<Account>, notify: bool) -> Result<Option<Said>, Said> {
         static SLOTS: Semaphore = Semaphore::const_new(4);
-        let _slot = SLOTS.acquire().await.expect("从不关闭");
-        if self.find(id)?.limits_in_headers() {
-            let done = self.ask_hi(app, id).await;
-            return self.checked(id, done);
+        // 同一账号排队期间已有查询完成时直接复用，避免重复发送计费请求。
+        let before = a.state().usage_checked_ms;
+        let _turn = a.checking.lock().await;
+        {
+            let state = a.state();
+            if state.usage_checked_ms != before {
+                return match &state.usage_error {
+                    Some(why) if state.usage_failed != 0 => Err(why.clone()),
+                    note => Ok(note.clone()),
+                };
+            }
         }
-        self.usage(id).await.map(|()| None)
-    }
-
-    /// 查官方用量接口，更新额度窗口，并记下时间和失败原因。
-    pub async fn usage(&self, id: u32) -> Result<(), Said> {
-        let done = self.ask_usage(id).await.map(|()| None);
-        self.checked(id, done).map(drop)
-    }
-
-    fn checked(&self, id: u32, done: Result<Option<Said>, Said>) -> Result<Option<Said>, Said> {
-        if let Some(a) = self.get(id) {
-            let mut state = a.state();
-            state.usage_checked_ms = now_ms();
-            match &done {
-                Ok(note) => (state.usage_failed, state.usage_error) = (0, note.clone()),
-                Err(why) => {
-                    state.usage_failed = state.usage_failed.saturating_add(1);
-                    state.usage_error = Some(self.0.secrets.mask_said(why.clone(), &[]));
+        let _slot = SLOTS.acquire().await.expect("从不关闭");
+        if !self.0.current(&a) {
+            return Err(Said::new("login.changed_meanwhile"));
+        }
+        let done = if a.limits_in_headers() {
+            self.ask_hi(app, &a).await
+        } else {
+            self.ask_usage(&a).await.map(|()| None)
+        };
+        let done = self.checked(&a, done);
+        let accounts = read(&self.0.accounts);
+        if accounts.get(&a.id).is_some_and(|now| Arc::ptr_eq(now, &a)) {
+            let code = format!("usage.{}", a.id);
+            if let Err(why) = &done {
+                if notify {
+                    app.notices.raise(
+                        "info",
+                        &code,
+                        Said::new("notice.usage_unread").with("id", a.id).with("detail", why.clone()),
+                    );
                 }
+            } else {
+                app.notices.clear(&code);
             }
         }
         done
     }
 
-    async fn ask_usage(&self, id: u32) -> Result<(), Said> {
+    /// 查官方用量接口，更新额度窗口，并记下时间和失败原因。
+    pub async fn usage(&self, id: u32) -> Result<(), Said> {
         let a = self.find(id)?;
+        let done = self.ask_usage(&a).await.map(|()| None);
+        self.checked(&a, done).map(drop)
+    }
+
+    /// 只写发请求时的账号。查询期间可能已经在同一编号下换了凭据。
+    fn checked(&self, a: &Account, done: Result<Option<Said>, Said>) -> Result<Option<Said>, Said> {
+        let done = done.map_err(|why| self.0.secrets.mask_said(why, &[]));
+        let mut state = a.state();
+        state.usage_checked_ms = now_ms();
+        match &done {
+            Ok(note) => (state.usage_failed, state.usage_error) = (0, note.clone()),
+            Err(why) => {
+                state.usage_failed = state.usage_failed.saturating_add(1);
+                state.usage_error = Some(why.clone());
+            }
+        }
+        done
+    }
+
+    async fn ask_usage(&self, a: &Arc<Account>) -> Result<(), Said> {
         if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
             return Err(Said::new("login.usage_only"));
         }
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
-        let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
+        let client = self.0.upstreams.for_account(&channel, a, &read(&self.0.proxy))?;
         let mut renewed = false;
         loop {
-            let auth = self.auth(&a).await?;
+            let auth = self.auth(a).await?;
             let mut headers = HeaderMap::new();
             auth.apply(Protocol::Messages, &mut headers);
-            match oauth::usage(&client, a.kind, headers).await {
+            let started_ms = now_ms();
+            let result = oauth::usage(&client, a.kind, headers).await;
+            let known = auth.credential().is_some();
+            if known && matches!(&result, Ok(_) | Err((200, ..))) {
+                self.0.revive(a);
+            }
+            match result {
                 Ok(windows) => {
-                    self.0.revive(&a);
-                    a.windows(windows, 0, now_ms());
+                    a.windows(self.0.quota_store.get(), windows, 0, now_ms());
                     if a.kind == AccountKind::Codex {
-                        self.codex_extras(&a, &client).await;
+                        self.codex_extras(a, &client).await;
                     }
                     return Ok(());
                 }
-                Err((401, _)) if !renewed => {
-                    self.renew(&a, auth.version).await?;
-                    renewed = true;
+                Err((status, true, why)) if known => {
+                    let why = if renewed || status != 401 {
+                        why
+                    } else {
+                        match self.renew(a, auth.version).await {
+                            Ok(()) => {
+                                renewed = true;
+                                continue;
+                            }
+                            Err(error) => error.into(),
+                        }
+                    };
+                    self.refused(a, started_ms);
+                    return Err(why);
                 }
-                Err((_, why)) => return Err(why),
+                Err((_, _, why)) => return Err(why),
             }
         }
     }
 
     /// 发一句 hi，最多回 1 个 token，从回答的头里读限额，照样记账。被限流的回答也带着限额。
     /// 长期令牌先问 Fable（只有它的回答带 Fable 周限额），没读到再问 Haiku；API 密钥只问一次 Haiku。
-    /// system 的写法照 claude-terminal 的 probeLimits、probeApiKey。
-    async fn ask_hi(&self, app: &Arc<App>, id: u32) -> Result<Option<Said>, Said> {
-        let a = self.find(id)?;
+    async fn ask_hi(&self, app: &Arc<App>, a: &Arc<Account>) -> Result<Option<Said>, Said> {
         let channel = read(&self.0.channels).get(&a.channel).cloned().ok_or_else(|| Said::new("error.account_missing"))?;
-        let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
+        let client = self.0.upstreams.for_account(&channel, a, &read(&self.0.proxy))?;
         let token = a.kind == AccountKind::Claude;
         let names = discover::preset("anthropic").map(|p| p.login_names.as_slice()).unwrap_or_default();
         let wanted: &[&str] = if token { &["fable", "haiku"] } else { &["haiku"] };
@@ -1042,43 +1188,74 @@ impl Pool {
         let prefix = oauth::official(AccountKind::Claude, Protocol::Messages).ok_or_else(|| Said::new("login.usage_none"))?;
         let system = token.then(|| {
             let mut forced = discover::Forced::default();
-            forced.set.insert("system".into(), "You are Claude Code, Anthropic's official CLI for Claude.".into());
+            let system = serde_json::json!([{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}]);
+            forced.set.insert("system".into(), system);
             forced
         });
-        let auth = self.auth(&a).await?;
-        let payer = Payer::of(app, Origin::Probe, &channel, id);
-        let apply = |protocol, headers: &mut HeaderMap| auth.apply(protocol, headers);
+        let auth = self.auth(a).await?;
+        let credential = auth.credential();
+        let payer = Payer::of(app, Origin::Probe, &channel, a.id);
+        let apply = |protocol, headers: &mut HeaderMap| {
+            if token {
+                headers.insert(ANTHROPIC_BETA, HeaderValue::from_static(
+                    "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14",
+                ));
+                headers.insert("x-app", HeaderValue::from_static("cli"));
+                headers.insert("anthropic-dangerous-direct-browser-access", HeaderValue::from_static("true"));
+            }
+            auth.apply(protocol, headers);
+        };
         let mut failed = Said::new("login.usage_none");
         for model in models {
             let to = (Protocol::Messages, &*prefix, model.as_str());
+            let started_ms = now_ms();
             let asked = discover::ask(&payer, &client, to, ("hi", 1), None, system.as_ref(), &apply).await;
             let reply = asked.sent.map_err(|f| f.message)?;
+            if let Some(rule) = rules::claude_generation_rejection(
+                a.kind,
+                elaina_plugin::operation::GENERATE,
+                reply.status,
+                &reply.body,
+            ) {
+                let why = rules::describe(rule);
+                return Err(Said::new("login.usage_refused").with("why", why));
+            }
+            if rules::bad_key(reply.status, &reply.body) {
+                if credential.is_none() {
+                    return Err(Said::new("detect.http").with("status", reply.status));
+                }
+                self.refused(a, started_ms);
+                return Err(a.refused_reason());
+            }
+            if reply.ok() && credential.is_some() {
+                self.0.revive(a);
+            }
             let (windows, bad) = quota::read(&reply.headers, now_ms());
-            if !windows.is_empty() {
-                self.0.revive(&a);
-                a.windows(windows, bad, now_ms());
+            let accepted = reply.ok() || reply.status == 429;
+            if accepted && !windows.is_empty() {
+                a.windows(self.0.quota_store.get(), windows, bad, now_ms());
                 return Ok(None);
             }
-            let exhausted = memchr::memmem::find(&reply.body, b"credit balance").is_some();
+            let refused = || {
+                let why = match credential {
+                    Some(value) => reply.describe(value),
+                    None => Said::new("detect.http").with("status", reply.status),
+                };
+                Said::new("login.usage_refused").with("why", why)
+            };
             if !token {
                 // 官方没给限额头时只说密钥的状态，不编数字。
                 return match reply.status {
-                    200..=299 | 429 => Ok(Some(Said::new("login.key_no_limits"))),
-                    401 => Err(Said::new("login.key_invalid")),
-                    _ if exhausted => Err(Said::new("login.key_exhausted")),
-                    _ => Err(Said::new("login.usage_refused").with("why", reply.describe(""))),
+                    _ if memchr::memmem::find(&reply.body, b"credit balance").is_some() => Err(Said::new("login.key_exhausted")),
+                    _ if accepted => Ok(Some(Said::new("login.key_no_limits"))),
+                    _ => Err(refused()),
                 };
             }
             failed = if reply.ok() {
                 Said::new("login.usage_unknown")
             } else {
-                Said::new("login.usage_refused").with("why", reply.describe(""))
+                refused()
             };
-            if reply.status == 401 {
-                // 不能刷新的令牌失效了：停用账号，说清要重新生成。
-                self.renew(&a, auth.version).await?;
-                break;
-            }
         }
         Err(failed)
     }
@@ -1157,7 +1334,27 @@ impl Pool {
         serde_json::to_string_pretty(&files).map_err(crate::secrets::raw)
     }
 
-    /// 手动测试的回答和真实请求记同一份账号状态。只记成功和账号本身的错（401、402、403、429）：
+    /// 临时密钥、试填的地址和检测期间更换的凭据都不归到现有账号。
+    pub(crate) fn probed(&self, payer: &Payer<'_>, base: &str, key: &str, result: KeyCheck, started_ms: i64) {
+        let Some(a) = self.get(payer.account.0) else { return };
+        if a.id == 0 || a.channel != payer.channel.0
+            || read(&self.0.channels).get(&a.channel).is_none_or(|c| c.base_url != base)
+            || !matches!(&read(&a.live).secret, Some(Secret::ApiKey(secret)) if secret == key)
+        {
+            return;
+        }
+        self.checked_key(&a, result, started_ms);
+    }
+
+    fn checked_key(&self, a: &Account, result: KeyCheck, started_ms: i64) {
+        match result {
+            KeyCheck::Accepted => self.0.revive(a),
+            KeyCheck::Rejected => self.refused(a, started_ms),
+            KeyCheck::Unknown => {}
+        }
+    }
+
+    /// 手动测试的回答和真实请求记同一份账号状态。只记成功和账号本身的错（R31、402、403、429）：
     /// 别的错可能只是测试请求的写法上游不收，不能因此冷却好账号。`started_ms` 见 [`Self::punish`]。
     pub(crate) fn tested(&self, a: &Account, prefix: &str, model: &str, reply: &discover::Reply, started_ms: i64) {
         let gate = self.gate(a.channel, &prefix.into());
@@ -1165,7 +1362,7 @@ impl Pool {
         if reply.ok() {
             self.0.revive(a);
             self.succeed(a, &gate, &job, &reply.headers);
-        } else if matches!(reply.status, 401 | 402 | 403 | 429) {
+        } else if matches!(reply.status, 400..=403 | 429) {
             let decision = rules::classify(&rules::Seen {
                 status: reply.status,
                 headers: &reply.headers,
@@ -1174,41 +1371,60 @@ impl Pool {
                 op: job.op,
                 kind: a.kind,
                 now_ms: now_ms(),
-                renewed: false,
+                renewed: a.kind == AccountKind::Claude && a.long_lived(),
                 stripped: false,
                 auto_cache: false,
                 remote: false,
                 sealed: false,
             });
-            self.punish(a, &gate, &job, &decision, started_ms);
+            if reply.status != 400 || decision.rule == 31 {
+                self.punish(a, &gate, &job, &decision, started_ms);
+            }
         }
+    }
+
+    /// R31 只作用于被拒的账号，和探测的模型、协议地址无关。
+    fn refused(&self, a: &Account, started_ms: i64) {
+        let now_ms = now_ms();
+        let why = a.refused_reason();
+        let mut s = a.state();
+        // 同时在途的一批 R31 只算一次。
+        if started_ms < s.refused_ms {
+            return;
+        }
+        s.push(false, now_ms);
+        s.last_error = Some(why.clone());
+        s.refused = s.refused.saturating_add(1);
+        s.refused_ms = now_ms;
+        let stop = s.refused >= MAX_REFUSED && s.stopped.is_none();
+        a.cooling.punish(Key { login: 0, model: "", op: ANY_OP }, 31, None, started_ms, now_ms);
+        if stop {
+            a.stop_locked(&mut s, AuthError::NeedsLogin(why), Cause::Refused, now_ms);
+        }
+        drop(s);
+        if stop {
+            self.0.save_stopped(a);
+        }
+        a.changed();
     }
 
     /// `started_ms` 是请求发出的时间，`gate` 和 `job` 决定冷却落在哪一格。
     pub fn punish(&self, a: &Account, gate: &Gate, job: &Job<'_>, d: &Decision, started_ms: i64) {
+        if d.rule == 31 {
+            self.refused(a, started_ms);
+            return;
+        }
         let now_ms = now_ms();
-        let refused = d.rule == 31 && a.kind != AccountKind::ClientLogin;
         let mut s = a.state();
         s.push(false, now_ms);
         s.last_error = Some(rules::describe(d.rule));
-        // 同时在途的一批 401 只算一次。
-        if refused && started_ms >= s.refused_ms {
-            s.refused += 1;
-            s.refused_ms = now_ms;
-        }
-        let stop = refused && s.refused >= MAX_REFUSED && s.stopped.is_none();
         drop(s);
-        if stop {
-            let why = Said::new("login.refused_often").with("n", MAX_REFUSED);
-            a.stop(AuthError::NeedsLogin(why), Cause::Refused, now_ms);
-            self.0.save_stopped(a);
-        }
         let (cooling, key, owner) = match d.scope {
             Scope::None => return,
             Scope::Endpoint => (&gate.cooling, Key { login: 0, model: "", op: ANY_OP }, Owner::Gate(gate)),
             Scope::Route => {
-                // 529 和过载（R50）在快速请求上只说明快速档没容量。
-                let op = if d.rule == 50 && job.op != ANY_OP && job.op & FAST != 0 { job.op } else { ANY_OP };
+                // 对话、搜索、数 token、压缩各走各的接口，一个坏了不停别的。529 和过载（R50）在快速请求上只说明快速档没容量。
+                let op = if d.rule == 50 { job.op } else { job.op & !FAST };
                 (&gate.cooling, Key { login: 0, model: job.model, op }, Owner::Gate(gate))
             }
             Scope::Account | Scope::AccountModel => (&a.cooling, a.key(job, d.scope), Owner::Account(a)),
@@ -1227,18 +1443,28 @@ impl Pool {
     pub fn succeed(&self, a: &Account, gate: &Gate, job: &Job<'_>, headers: &HeaderMap) {
         self.observe(a, headers);
         let now_ms = now_ms();
-        a.cooling.succeed(a.key(job, Scope::AccountModel), now_ms);
-        gate.cooling.succeed(Key { login: 0, model: job.model, op: job.op }, now_ms);
+        if gate.cooling.succeed(Key { login: 0, model: job.model, op: job.op }, now_ms) {
+            self.0.queues.recovered();
+        }
         let mut s = a.state();
-        s.refused = 0;
+        a.cooling.succeed(a.key(job, Scope::AccountModel), now_ms);
+        s.authenticated(now_ms);
         s.push(true, now_ms);
     }
 
     /// 从响应头里读额度窗口。失败的响应也读。
     pub fn observe(&self, a: &Account, headers: &HeaderMap) {
+        // 客户端登录的额度属于当前工作区，不能写入共用账号。
+        if a.kind == AccountKind::ClientLogin {
+            return;
+        }
         let now_ms = now_ms();
         let (windows, bad) = quota::read(headers, now_ms);
-        a.windows(windows, bad, now_ms);
+        a.windows(self.0.quota_store.get(), windows, bad, now_ms);
+    }
+
+    pub(crate) fn attach_quota(&self, store: crate::store::Store) {
+        self.0.quota_store.get_or_init(|| store);
     }
 
     /// 按编号直接取，O(这个渠道的账号数)。
@@ -1248,6 +1474,9 @@ impl Pool {
         let now_ms = now_ms();
         let mine = channel.accounts.iter().filter_map(|a| accounts.get(&a.id));
         let mut views: Vec<AccountView> = mine.map(|a| a.view(&gates, now_ms)).collect();
+        if let Some(store) = self.0.quota_store.get() {
+            store.quota_totals(&mut views);
+        }
         // 稳定排序，同优先级照配置里的先后。
         views.sort_by_key(|v| v.priority);
         views
@@ -1260,7 +1489,11 @@ impl Pool {
         dead.filter_map(|a| {
             let state = a.state();
             let why = state.stopped.clone()?;
-            let why = state.stopped_as.map_or_else(|| why.into(), |(cause, _)| cause.say());
+            let why = match (state.stopped_as, why) {
+                (Some((Cause::Refused, _)), AuthError::NeedsLogin(reason)) => reason,
+                (Some((cause, _)), _) => cause.say(),
+                (None, why) => why.into(),
+            };
             drop(state);
             let config = a.config();
             let name = match config.label.as_str() {
@@ -1281,7 +1514,19 @@ impl Pool {
         for gate in lock(&self.0.gates).get(&account.channel).into_iter().flatten() {
             gate.cooling.reset(|key| self.0.save_cooldown(Owner::Gate(gate), key, 0, 0));
         }
+        self.0.queues.recovered();
         self.0.wake.notify_one();
+    }
+
+    /// 批量粘贴时一次收齐长期令牌，避免每行都扫描整个网关。
+    pub(crate) fn setup_tokens(&self) -> HashMap<String, u32> {
+        read(&self.0.accounts).values().filter_map(|a| {
+            let live = read(&a.live);
+            match &live.secret {
+                Some(Secret::OAuth(t)) if t.refresh.is_empty() => Some((t.access.clone(), a.id)),
+                _ => None,
+            }
+        }).collect()
     }
 
     /// 这份凭据是不是已经有了。登录账号在整个网关里找，因为同一个刷新令牌只能有一个主人；API 密钥只在本渠道找。
@@ -1294,9 +1539,26 @@ impl Pool {
                 }
                 (Secret::OAuth(new), Some(Secret::OAuth(old))) if oauth::same_account(new, old) => {
                     let usable = !account.stopped.load(Relaxed);
-                    let known =
-                        new.refresh == old.refresh || new.origin == old.origin || self.0.spent(account, &new.refresh);
-                    let older = usable && new.expires_at_ms <= old.expires_at_ms;
+                    let (fixed, was_fixed) = (new.refresh.is_empty(), old.refresh.is_empty());
+                    // 同一个长期令牌这次写了到期时间，补上。能续期的不补，免得丢掉刷新令牌；环境变量里的没地方存。
+                    let dated = usable && fixed && was_fixed && new.access == old.access
+                        && old.expires_at_ms == 0 && new.expires_at_ms > 0
+                        && account.config().secret.starts_with("secret:");
+                    if dated {
+                        return Place::Update(*id);
+                    }
+                    let known = !fixed && new.refresh == old.refresh
+                        || new.origin == old.origin
+                        || self.0.spent(account, &new.refresh);
+                    let older = usable
+                        && match (fixed, was_fixed) {
+                            // 能续期的不换成不能续期的，反过来总是换。
+                            (true, false) => true,
+                            (false, true) => false,
+                            // 不知道什么时候到期，比不出新旧，听用户的。
+                            (true, true) if new.expires_at_ms == 0 => false,
+                            _ => new.expires_at_ms <= old.expires_at_ms,
+                        };
                     return if known || older { Place::Keep(*id) } else { Place::Update(*id) };
                 }
                 _ => {}

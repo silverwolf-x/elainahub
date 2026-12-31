@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use elaina_plugin::{agent, class, outcome};
+use elaina_plugin::{agent, class, outcome, uncertain};
 use http_body_util::BodyExt;
 use hyper::header::CONTENT_TYPE;
 use hyper::{HeaderMap, Request};
@@ -13,6 +13,7 @@ use crate::config::Channel;
 use crate::forward::proxy::operation;
 use crate::forward::relay::{Log, millis};
 use crate::forward::scan::Scan;
+use crate::forward::tap::{self, Reply, Tap};
 use crate::forward::upload::SendBody;
 use crate::forward::upstream::{HttpClient, dead_proxy, explain};
 use crate::said::Said;
@@ -49,7 +50,9 @@ impl<'a> Payer<'a> {
         let path = path.split('?').next().unwrap_or_default();
         let mut scan = Scan::new(protocol == Protocol::Gemini);
         // 读不懂的正文也照发，只是记录里少几项。
-        let _ = scan.feed(body);
+        if let Err(why) = scan.feed(body) {
+            log::warn!("内部请求信息提取不完整：{why}");
+        }
         let named = match protocol {
             Protocol::Gemini => path.trim_start_matches("/models/").rsplit_once(':').map(|(name, _)| name.to_owned()),
             _ => scan.model().map(|(name, _)| name.clone()),
@@ -88,17 +91,22 @@ impl<'a> Payer<'a> {
             transport: Transport::Http,
             model_sent: model,
             status: 0,
+            started_ms: record.time_ms,
             duration_ms: 0,
             ttft_ms: None,
+            timing: Default::default(),
             rule: 0,
+            error: None,
             official,
             why: "attempt.own",
             body_bytes: body.len() as u64,
             req_headers: headers.clone(),
+            head_send: crate::types::HeaderSend::Unknown,
+            ws_head: None,
             res_headers: HeaderMap::new(),
             events: Vec::new(),
+            interaction: None,
             partial: false,
-            turnstate_removed: false,
             losses: Vec::new(),
             upstream_ws: false,
             ws_conn: 0,
@@ -135,11 +143,13 @@ pub(crate) async fn send(
     request: Request<SendBody>,
     limit: Duration,
     cap: usize,
-    log: Option<&mut Log>,
+    mut log: Option<&mut Log>,
 ) -> Got {
     let start = Instant::now();
     let mut got = Got::default();
     let mut all = BytesMut::new();
+    let mut stream = None;
+    let protocol = log.as_deref_mut().map(|log| log.this().protocol);
     let exchange = async {
         let response = client.request(request).await.map_err(|e| {
             got.proxy = dead_proxy(&e);
@@ -151,9 +161,25 @@ pub(crate) async fn send(
         got.headers = parts.headers;
         while let Some(frame) = incoming.frame().await {
             let frame = frame.map_err(|e| (false, Said::new("attempt.read_failed").with("why", explain(&e))))?;
-            if let Ok(chunk) = frame.into_data() {
-                got.first_ms.get_or_insert_with(|| millis(start));
+            if let Ok(chunk) = frame.into_data() && !chunk.is_empty() {
                 let room = cap - all.len();
+                if all.is_empty()
+                    && let Some(protocol) = protocol
+                    && (200..300).contains(&got.status)
+                {
+                    let text = tap::without_bom(&chunk);
+                    if got.headers.get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"))
+                        || [b"data:".as_slice(), b"event:", b":"].iter().any(|p| text.starts_with(p))
+                    {
+                        stream = Some(Tap::new(protocol));
+                    }
+                }
+                if let Some(tap) = &mut stream {
+                    tap.feed(&chunk.slice(..chunk.len().min(room)));
+                }
+                if stream.as_ref().is_none_or(Tap::content) {
+                    got.first_ms.get_or_insert_with(|| millis(start));
+                }
                 all.extend_from_slice(&chunk[..chunk.len().min(room)]);
                 if chunk.len() > room {
                     return Ok(());
@@ -170,31 +196,63 @@ pub(crate) async fn send(
     }
     got.body = all.freeze();
     if let Some(log) = log {
-        note(log, &got);
+        if let Some(tap) = &mut stream && got.whole && tap.unclosed() {
+            tap.feed(&Bytes::from_static(b"\n\n"));
+            if tap.content() {
+                got.first_ms.get_or_insert_with(|| millis(start));
+            }
+        }
+        note(log, &got, stream.as_ref());
     }
     got
 }
 
-fn note(log: &mut Log, got: &Got) {
+fn note(log: &mut Log, got: &Got, stream: Option<&Tap>) {
     let took = millis(log.start);
     let ok = (200..300).contains(&got.status);
+    let mut first = got.first_ms.filter(|_| ok);
+    let error = match stream {
+        Some(tap) => tap.failed(),
+        None if ok && got.whole => match tap::judge_body(log.this().protocol, &got.body) {
+            Reply::Failed => {
+                first = None;
+                Some(&got.body)
+            }
+            Reply::Empty => {
+                first = None;
+                None
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    let rule = if got.status == 0 && !got.unreachable && got.error.is_some() {
+        uncertain::TIMEOUT
+    } else {
+        error.map_or(0, |body| log.rejection(body).rule)
+    };
     let record = log.record();
     record.status = got.status;
-    record.outcome = match (ok, got.whole) {
-        (true, true) => outcome::OK,
-        (true, false) => outcome::INCOMPLETE,
-        (false, _) => outcome::ERROR,
+    record.outcome = if !ok || error.is_some() && first.is_none() {
+        outcome::ERROR
+    } else if !got.whole || error.is_some() {
+        outcome::INCOMPLETE
+    } else {
+        outcome::OK
     };
     if got.error.is_some() {
         record.error.clone_from(&got.error);
-    } else if !ok {
-        record.error_body = got.body.slice(..got.body.len().min(MAX_ERROR_BODY));
+    } else if !ok || error.is_some() {
+        let body = error.unwrap_or(&got.body);
+        record.error_body = body.slice(..body.len().min(MAX_ERROR_BODY));
     }
     let this = log.this();
     this.status = got.status;
+    this.error.clone_from(&got.error);
     this.duration_ms = took;
-    this.ttft_ms = got.first_ms.filter(|_| ok);
-    if got.headers.get(CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream")) {
+    this.rule = rule;
+    this.ttft_ms = first;
+    if stream.is_some() {
         this.transport = Transport::Sse;
     }
     this.res_headers = got.headers.clone();

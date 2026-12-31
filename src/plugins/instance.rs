@@ -15,11 +15,11 @@ use serde::{Deserialize, Deserializer};
 
 use super::manifest::{Manifest, OnError};
 use super::table::{self, Cell};
-use super::view::is_credential;
 use super::{Core, Reply};
 use crate::now_ms;
 use crate::said::Said;
 use crate::store::Store;
+use crate::store::redact::is_secret;
 use crate::store::sqlite::Db;
 use crate::types::Finding;
 
@@ -69,7 +69,7 @@ fn extra_headers<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<(HeaderName, 
     let given = BTreeMap::<String, String>::deserialize(from)?;
     let one = |(name, value): (String, String)| {
         let name = settable(name.as_bytes()).map_err(|_| format!("header not allowed: {name}"))?;
-        if is_credential(name.as_str()) || name.as_str().starts_with("proxy-") {
+        if is_secret(name.as_str()) || name.as_str().starts_with("proxy-") {
             return Err(format!("header not allowed: {name}"));
         }
         let value = HeaderValue::from_str(&value).map_err(|_| format!("bad header value: {name}"))?;
@@ -103,8 +103,10 @@ pub enum Op {
     Avoid(u64, Box<str>),
     RemoveHeader(HeaderName),
     SetHeader(HeaderName, HeaderValue),
-    Bytes(Bytes, bool),
+    Bytes(Bytes, u64),
     Loss(Box<str>),
+    RuleHit(Box<str>),
+    DenyBody(Box<str>),
     Effort(Box<str>),
     Row(String, Vec<Cell>),
     Finding(Finding),
@@ -122,6 +124,7 @@ pub mod allow {
     pub const REQUEST: u32 =
         1 << op::MODEL | 1 << op::IDENTITY | 1 << op::RESPOND;
     pub const PICK: u32 = 1 << op::AVOID;
+    pub const BODY: u32 = 1 << op::BYTES | 1 << op::RULE_HIT | 1 << op::DENY_BODY;
     pub const OUTBOUND: u32 = 1 << op::REMOVE_HEADER | 1 << op::SET_HEADER;
     pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS | 1 << op::EFFORT;
     pub const RECORD: u32 = 1 << op::ROW | 1 << op::FINDING | 1 << op::NOTIFY;
@@ -187,8 +190,10 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
             let value = value.map_err(|_| super::coded(Said::new("error.plugin.header_value").with("name", name.as_str())))?;
             Op::SetHeader(name, value)
         }
-        op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default()), n == 1),
+        op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default()), n),
         op::LOSS => Op::Loss(text(a, "path")?.into()),
+        op::RULE_HIT => Op::RuleHit(text(a, "rule")?.into()),
+        op::DENY_BODY => Op::DenyBody(text(a, "rule")?.into()),
         op::EFFORT => Op::Effort(text(a, "effort")?.into()),
         op::ROW => {
             let row = elaina_plugin::shell::values(b, n).ok_or_else(|| super::coded(Said::new("error.plugin.row_length")))?;
@@ -288,6 +293,28 @@ extern "C" fn channels(ctx: *const c_void, out: Out) {
     out.put(code, 0, text.as_str().into(), Str::NONE);
 }
 
+/// 插件目录的上一层就是数据目录。
+fn data_dir<'a>(ctx: *const c_void) -> Result<&'a std::path::Path, String> {
+    // SAFETY: `ctx` 是实例自己的 `Handle`，比实例活得久；返回值只在这次调用里用。
+    let handle = unsafe { &*ctx.cast::<Handle>() };
+    handle.core.dir.parent().ok_or_else(|| "no data directory".to_owned())
+}
+
+extern "C" fn keep_image(ctx: *const c_void, url: Str<'_>, seal: Str<'_>, out: Out) {
+    let (url, seal) = (url.text().unwrap_or_default(), seal.text().unwrap_or_default());
+    match data_dir(ctx).and_then(|dir| crate::images::keep(dir, url, seal)) {
+        Ok(path) => out.put(op::RESULT, 0, path.display().to_string().as_str().into(), Str::NONE),
+        Err(why) => out.put(op::ERROR, 0, why.as_str().into(), Str::NONE),
+    }
+}
+
+extern "C" fn load_image(ctx: *const c_void, name: Str<'_>, out: Out) {
+    match data_dir(ctx).and_then(|dir| crate::images::load(dir, name.text().unwrap_or_default())) {
+        Ok((url, seal)) => out.put(op::RESULT, 0, url.as_str().into(), seal.as_str().into()),
+        Err(why) => out.put(op::ERROR, 0, why.as_str().into(), Str::NONE),
+    }
+}
+
 #[derive(Default)]
 struct Trouble {
     last_error: String,
@@ -342,7 +369,7 @@ impl Instance {
     ) -> Result<Instance, String> {
         let handle = Box::new(Handle { core: core.clone(), id: manifest.id.clone() });
         let ctx = (&raw const *handle).cast();
-        let host = Host { ctx, log, query, channels };
+        let host = Host { ctx, log, query, channels, keep_image, load_image };
         let mut sink = Sink::new(allow::NONE);
         let this = (vtable.create)(&host, settings.to_string().as_str().into(), &sink.out());
         if this.is_null() {
@@ -479,9 +506,10 @@ impl Instance {
                 self.strike(&super::coded(Said::new("error.plugins.slow").with("n", ms)));
             }
         }
+        let rejected = (sink.allowed == allow::BODY).then(|| sink.refused.first().cloned()).flatten();
         sink.refused.drain(..).for_each(|why| self.refuse(why));
-        let error = sink.error.take();
-        if code == status::OK {
+        let error = sink.error.take().or(rejected);
+        if code == status::OK && (sink.allowed != allow::BODY || error.is_none()) {
             if let Some(why) = error {
                 self.complain(&why);
             }
@@ -494,6 +522,10 @@ impl Instance {
             self.strike(&why);
         }
         Err(why)
+    }
+
+    pub(super) fn has_settings(&self, settings: &serde_json::Value) -> bool {
+        *self.settings.lock().unwrap_or_else(PoisonError::into_inner) == *settings
     }
 
     /// 换设置。失败时插件继续用旧的。

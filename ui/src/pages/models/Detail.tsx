@@ -4,7 +4,7 @@ import { type Member, type Official, fingerprint, previewNames, say, why } from 
 import { Jump } from "../../shell/Jump";
 import { toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Drawer, EditField, type IconName, Label, Pill, StateMark, TextField, type Tone } from "../../ui";
+import { Button, Drawer, EditField, effortPill, type IconName, Label, Pill, StateMark, TextField, type Tone } from "../../ui";
 import { VERDICT } from "../channels/test";
 import { AboutSection } from "./about";
 import { PriceHeads, Prices, rateName, vendorName } from "./cells";
@@ -40,8 +40,8 @@ function Channel(props: { member: Member }) {
           <If when={result()} else={<Label mono size="xs" tone="muted" text={props.member.model} />}>{(now) => <StateMark {...now()} />}</If>
         </View>
       </View>
-      <If when={props.member.effort}>{(effort) => <><Pill text={t("models.effort", { name: effort() })} /><Button size="sm" variant="ghost" text={t("models.no_split")} tip={t("models.split_help")} onPress={() => void split(props.member.model, false, t("models.split_off"))} /></>}</If>
-      <If when={channel() && !channel()!.enabled}><Pill text={t("models.channel_off")} /></If>
+      <If when={props.member.effort}>{(effort) => <><Pill {...effortPill(effort())} /><Button size="sm" variant="ghost" text={t("models.no_split")} tip={t("models.split_help")} onPress={() => void split(props.member.model, false, t("models.split_off"))} /></>}</If>
+      <If when={channel() && !channel()!.enabled}><StateMark icon="pause" tone="faint" text={t("models.channel_off")} /></If>
       <Button size="sm" icon="test" text={t("common.test")} tip={t("models.test_tip")} busy={busy()} onPress={test} />
     </View>
   );

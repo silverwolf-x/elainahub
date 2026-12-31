@@ -4,7 +4,7 @@ import { listen, type Held, type Official, say } from "../api";
 import { Jump } from "../shell/Jump";
 import { toRequests } from "../shell/routes";
 import * as T from "../text";
-import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, Label, Mini, modelBrand, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
+import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, keepOffset, Label, Mini, modelBrand, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
 import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
@@ -51,11 +51,12 @@ const flipped = (set: ReadonlySet<string>, one: string) => { const next = new Se
 const rows = computed(() => {
   if (tab() === "held") return [...heldByName().keys()].filter(has).map((name) => `h${name}`);
   if (tab() === "loose") return [...looseByName().keys()].filter(has).map((name) => `l${name}`);
-  /** “已禁用”也要有没关联的停用名字：关掉自动启用后，上游新来的多半是这种。 */
-  const looseOff = () => (tab() === "off" ? looseOffNames().filter(has).map((name) => `l${name}`) : []);
-  if (tab() === "custom") return (data()?.models ?? []).filter((one) => has(one.name)).map((one) => `c${one.name}`);
+  const customs = () => (data()?.models ?? []).filter((one) => has(one.name)).map((one) => `c${one.name}`);
+  if (tab() === "custom") return customs();
+  /** 没关联的和自定义的也能请求到，“全部”里要有；关掉自动启用后，上游新来的停用名字多半没关联，“已禁用”里也要有。它们没有能力说明，按能力筛时不列。 */
+  const rest = () => (canFilter() ? [] : tab() === "all" ? [...customs(), ...[...looseByName().keys()].filter(has).map((name) => `l${name}`)] : tab() === "off" ? looseOffNames().filter(has).map((name) => `l${name}`) : []);
   const vendors = [...groups().keys()].sort((a, b) => Number(!a) - Number(!b) || vendorName(a).localeCompare(vendorName(b)));
-  return vendors.flatMap((vendor) => [`g${vendor}`, ...(folded().has(vendor) ? [] : groups().get(vendor)!.map((one) => `m${one.official}`))]).concat(looseOff());
+  return vendors.flatMap((vendor) => [`g${vendor}`, ...(folded().has(vendor) ? [] : groups().get(vendor)!.map((one) => `m${one.official}`))]).concat(rest());
 }, { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
 const looseOffNames = () => (data()?.unnamed ?? []).filter((one) => !one.enabled).map((one) => one.model);
 const listing = () => tab() === "all" || tab() === "off" || tab() === "unpriced";
@@ -107,12 +108,13 @@ function Head() {
   );
 }
 
+/** 高和模型那行一样，也是列表给没画过的行估的 40：矮一截的话，后退回来时上面有几行就偏几截。 */
 function VendorRow(props: { name: string }) {
   const list = () => groups().get(props.name) ?? [];
   const n = () => list().filter((one) => picked().has(one.official)).length;
   const all = (on: boolean) => picked.update((set) => { const next = new Set(set); for (const one of list()) if (on) next.add(one.official); else next.delete(one.official); return next; });
   return (
-    <View class={`h-9 bg-head ${ROW}`}>
+    <View class={`h-10 bg-head ${ROW}`}>
       <Checkbox label={t("models.select_all", { name: vendorName(props.name) })} on={n() > 0 && n() === list().length} some={n() > 0 && n() < list().length} onChange={all} />
       <PressArea accessibilityLabel={vendorName(props.name)} expanded={!folded().has(props.name)} onPress={() => fold(props.name)} class={`h-full min-w-0 flex-1 flex-row items-center gap-2 ${FOCUS}`}>
         <If when={list()[0]}>{(one) => <Brand name={modelBrand(one().official)} size="sm" />}</If>
@@ -176,7 +178,7 @@ function ModelRow(props: { name: string }) {
 }
 
 const priceName = (field: string) => { const key = KEYS.find((one) => one[0] === field); return key ? t(key[1]) : field; };
-const moves = (one: Held) => one.changes.map((c) => `${c.over ? `${t("models.long")} ` : ""}${c.week ? `${t("models.peak")} ` : ""}${priceName(c.field)} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model");
+const moves = (one: Held) => one.changes.map((c) => `${c.over ? `${t("models.long")} ` : ""}${c.week ? `${t("models.time_pricing")} ` : ""}${priceName(c.field)} ${c.old ?? t("models.none")} → ${c.new ?? t("models.none")}`).join(t("models.sep")) || t("models.new_model");
 /** 新价差得太多，先不用，等人确认。 */
 function HeldRow(props: { name: string }) {
   const one = () => heldByName().get(props.name);
@@ -296,13 +298,14 @@ function Nothing() {
   return (
     <If when={!filtered()} else={<Empty title={t("models.no_match")}><Button text={t("common.clear_filters")} onPress={clear} /></Empty>}>
       <If when={tab() === "all"} else={tab() === "custom" ? <Empty icon="models" title={t("models.no_custom")} text={t("models.custom_note")} /> : <Empty icon="ok" title={t(tab() === "loose" ? "models.all_sorted" : "models.none_held")} />}>
-        <Empty icon="models" title={t("models.empty")} text={looseByName().size ? t("models.loose_hint") : t("models.empty_hint")} />
+        <Empty icon="models" title={t("models.empty")} text={t("models.empty_hint")} />
       </If>
     </If>
   );
 }
 
 export function Models() {
+  const kept = keepOffset();
   void reload();
   void loadPrices();
   cleanup(listen((event) => { if (event === "open") void reload(); }));
@@ -315,7 +318,7 @@ export function Models() {
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         <If when={rows().length} else={<Nothing />}>
           <If when={listing() && shown().length}><Head /></If>
-          <List each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 62 : 40} accessibilityLabel={t("nav.models")} class="min-h-0 flex-1" contentClass={chosen().length ? "pb-18" : ""}>
+          <List {...kept} each={rows()} keyExtractor={(row) => row} estimatedItemSize={cards() ? 62 : 40} accessibilityLabel={t("nav.models")} class="min-h-0 flex-1" contentClass={chosen().length ? "pb-18" : ""}>
             {(row) => { const kind = computed(() => row()[0] as keyof typeof ROWS); return <Each of={[kind()]} key={(one) => one}>{(one) => { const Line = ROWS[one()]; return <Line name={row().slice(1)} />; }}</Each>; }}
           </List>
         </If>

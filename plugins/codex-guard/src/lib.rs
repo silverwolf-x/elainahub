@@ -241,9 +241,13 @@ impl Guard {
     fn finish(&self, book: &mut Book, id: u32, now: i64, out: &Out) {
         let Some(run) = book.runs.remove(&id) else { return };
         let account = book.accounts.entry(id).or_default();
+        let failed = run.done.iter().find(|(_, f)| f.state == "failed").map(|(_, f)| f.detail.as_str());
+        let no_result = elaina_plugin::said!("no_result").to_string();
+        let error = failed.or((!run.todo.is_empty()).then_some(no_result.as_str()));
         let sure: Vec<bool> = run.done.iter().filter_map(|(_, found)| found.hit()).collect();
         let hits = sure.iter().filter(|hit| **hit).count();
         let event = match (hits, sure.len()) {
+            _ if error.is_some() => Event::Failed,
             (_, 0) => Event::Unsure,
             (0, _) => Event::Pass,
             (hits, all) if hits == all => Event::Hit,
@@ -251,12 +255,9 @@ impl Guard {
         };
         let names: Vec<&str> = run.done.iter().map(|(name, _)| *name).collect();
         let seen = run.done.iter().map(|(_, found)| found.model.as_str()).find(|m| !m.is_empty());
-        let score = (!sure.is_empty()).then_some(hits as f64 / sure.len() as f64);
+        let score = (error.is_none() && !sure.is_empty()).then(|| hits as f64 / sure.len() as f64);
         account.checked_ms = now;
         // 没测成的原因跟着这次结果走：状态不变时页面靠它说明。
-        let failed = run.done.iter().find(|(_, f)| f.state == "failed").map(|(_, f)| f.detail.as_str());
-        let no_result = elaina_plugin::said!("no_result").to_string();
-        let error = failed.or(run.done.is_empty().then_some(no_result.as_str()));
         account.last = json!({"method": names.join("+"), "model_seen": seen, "score": score,
             "requests": run.done.len(), "error": error});
         let before = account.state;
@@ -325,25 +326,39 @@ impl Guard {
             self.host.note(1, &elaina_plugin::said!("check_timeout", id = id).to_string());
             self.finish(&mut book, id, now, out);
         }
-        let due = |(id, a): (&u32, &Account)| (a.next_ms != 0 && a.next_ms <= now).then_some(*id);
+        let due = |(id, a): (&u32, &Account)| {
+            ((a.next_ms != 0 && a.next_ms <= now) || (a.next_ms == 0 && a.state == State::Suspect)).then_some(*id)
+        };
         let due: Vec<u32> = book.accounts.iter().filter_map(due).filter(|id| !book.runs.contains_key(id)).collect();
         if due.is_empty() || !settings.auto {
             return Ok(());
         }
         let all = self.channels()?;
+        let current: BTreeMap<_, _> = list(&all)
+            .iter()
+            .flat_map(|channel| list(&channel["accounts"]).iter().filter_map(move |account| {
+                let id = u32::try_from(account["id"].as_u64()?).ok()?;
+                Some((id, (channel, account)))
+            }))
+            .collect();
+        let mut avoided_changed = false;
         for id in due {
-            let found = locate(&all, id);
-            // 自动检测只用 Codex 登录的账号：别的渠道是按量付费的，要用户自己按。
-            let other = found.is_some_and(|(_, a)| a["kind"] != "codex").then(|| elaina_plugin::said!("not_codex").to_string());
+            let found = current.get(&id).copied();
             let account = book.accounts.entry(id).or_default();
-            if let Some(why) = refuse(found).or(other) {
+            if account.next_ms == 0 && found.is_some() {
+                continue;
+            }
+            // 自动检测只用 Codex 登录的账号：别的渠道是按量付费的，要用户自己按。
+            let other = found.is_some_and(|(_, a)| a["kind"] != "codex");
+            if let Some(why) = refuse(found).or_else(|| other.then(|| elaina_plugin::said!("not_codex").to_string())) {
                 self.host.note(0, &elaina_plugin::said!("account_why", id = id, why = serde_json::from_str::<Json>(&why).unwrap_or_else(|_| why.clone().into())).to_string());
-                if found.is_some() && (account.streak > 0 || account.state == State::Degraded) {
-                    // 用户自己测出来的结论留着，只是不再自动测。
+                if found.is_some() {
+                    // 账号还在，只取消本次自动检测安排。
                     account.next_ms = 0;
                 } else {
                     let before = account.state;
                     account.step(&Event::Release, now, &settings.pace);
+                    avoided_changed |= before == State::Degraded;
                     if account.state != before {
                         let text = elaina_plugin::said!("state_changed", id = id, before = before.name(), after = account.state.name()).to_string();
                         self.host.note(0, &text);
@@ -358,7 +373,9 @@ impl Guard {
                 self.host.note(0, &elaina_plugin::said!("account_why", id = id, why = serde_json::from_str::<Json>(&why).unwrap_or_else(|_| why.clone().into())).to_string());
             }
         }
-        self.publish(&book);
+        if avoided_changed {
+            self.publish(&book);
+        }
         Ok(())
     }
 
@@ -425,10 +442,14 @@ impl Guard {
         let today = now / state::DAY;
         let empty = Account::default();
         let mut items = Vec::new();
-        for channel in list(all).iter().filter(|c| takes_responses(c)) {
+        for channel in list(all) {
+            let responses = takes_responses(channel);
             for account in list(&channel["accounts"]) {
                 let id = account["id"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
                 let a = book.accounts.get(&id).unwrap_or(&empty);
+                if !responses && !matches!(a.state, State::Suspect | State::Degraded) {
+                    continue;
+                }
                 items.push(json!({
                     "account_id": id, "state": a.state.name(), "avoided": a.state == State::Degraded,
                     "signals": a.signals, "checked_ms": a.checked_ms, "next_ms": a.next_ms, "last": a.last,
@@ -486,6 +507,7 @@ impl Plugin for Guard {
             account.channel = t.channel;
             for (kind, detail) in &found {
                 account.note(kind, detail, now);
+                out.row("signal", &[now.into(), view.request.id.into(), t.seq.into(), (*kind).into(), detail.as_str().into()]);
             }
             account.step(&Event::Signal, now, &self.settings.get().pace);
             save(t.account, account, now, out);

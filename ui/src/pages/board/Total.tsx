@@ -6,9 +6,10 @@ import { FAILURES, toRequests } from "../../shell/routes";
 import { RANGES } from "../../span";
 import * as T from "../../text";
 import { Card, ChartPress, Mini, Spark, type Tone } from "../../ui";
-import { GROW, TEXT } from "../../ui/tokens";
+import { TEXT } from "../../ui/tokens";
+import { CostBreakdown } from "../requests/Cost";
 import { TipLine } from "./Chart";
-import { type Bucket, buckets, cacheOf, calm, firstOf, okRate, previous, range, type Sum, tokensOf, totals } from "./data";
+import { type Bucket, buckets, cacheOf, calm, firstOf, okRate, previous, range, type Sum, tokensOf, totalRange, totals } from "./data";
 
 /** 一个数：现在多少、上一时段多少、怎么变的，点了去看哪些请求。 */
 interface Fact { name: string; text: string; unit?: string; tone?: Tone; before: string; change: string; line: number[]; hint: string; sort?: string }
@@ -30,7 +31,7 @@ const facts = computed(() => {
   const cache = cacheOf(totals()), first = firstOf(totals());
   return {
     tokens: fact(t("board.total_tokens"), tokensOf, T.count),
-    cost: fact(t("common.cost"), (sum) => sum.cost, T.money, { hint: `${t("common.list_price")}\n${t("common.see_costly")}`, sort: "cost" }),
+    cost: fact(t("common.cost"), (sum) => sum.cost_known ? sum.cost : null, T.money, { hint: `${t("common.cost_note")}\n${t("common.see_costly")}`, sort: "cost" }),
     count: fact(t("nav.requests"), (sum) => sum.requests, T.count),
     ok: fact(t("board.success"), okRate, rate, { unit: "%" }),
     first: fact(t("common.ttft"), firstOf, (ms) => (ms / 1000).toFixed(1), { unit: " s", tone: calm(T.level.first(first)), hint: t("common.see_slow"), sort: "ttft" }),
@@ -93,7 +94,7 @@ function Mix() {
     <If when={parts().length} else={<Text class="text-xs text-muted-foreground">{t("common.no_requests_in_range")}</Text>}>
       <View class="gap-2">
         <View class="h-2.5 flex-row gap-0.5 overflow-hidden rounded-full">
-          <Each of={parts()} key={(one) => one.key}>{(one) => <Piece part={one()} class={`h-full min-w-1 shrink ${GROW}`} width={one().share}><View class={`h-full w-full ${MIX[one().key]}`} /></Piece>}</Each>
+          <Each of={parts()} key={(one) => one.key}>{(one) => <Piece part={one()} class="h-full min-w-1 shrink" width={one().share}><View class={`h-full w-full ${MIX[one().key]}`} /></Piece>}</Each>
         </View>
         <View class="flex-row items-center justify-between gap-6">
           <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-4 gap-y-0.5">
@@ -125,7 +126,6 @@ export function Total() {
             </See>
             <View class="flex-row items-center gap-3">
               <See of="cost" class="flex-row items-baseline gap-2"><Text class="text-xl font-semibold tabular-nums text-foreground">{facts().cost.text}</Text><Change of="cost" /></See>
-              <If when={totals().unpriced}><Jump label={t("common.see_unpriced")} query={{ range: range(), unpriced: "1" }}><Mini icon="warn" tone="yellow" text={t("common.unpriced_n", { n: T.count(totals().unpriced) })} tip={t("common.see_unpriced")} /></Jump></If>
             </View>
           </View>
           <View class="shrink-0 flex-row gap-5">
@@ -134,6 +134,10 @@ export function Total() {
             <Metric of="first"><If when={pace() !== null}><Mini icon="speed" tone={calm(T.level.speed(pace()))} text={T.speed(pace()!)} tip={t("channels.speed")} /></If></Metric>
           </View>
         </View>
+        <CostBreakdown counts={totals().cost_counts} listed={totals().cost_listed} onPick={(state) => {
+          const { from, to } = totalRange();
+          toRequests({ range: range(), since: String(from), until: String(to), cost_state: state });
+        }} />
         <Mix />
       </View>
     </Card>

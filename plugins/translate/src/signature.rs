@@ -145,7 +145,7 @@ pub fn plain_id(id: &str) -> Text<'_> {
 
 /// 同协议直通前的清洗：本厂的签名去掉标记，别家的连推理一起去掉。其余字节不动。
 /// 时间 O(正文)，只复制一次。
-pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, losses: &mut Losses) -> String {
+pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, history: crate::carry::Policy, losses: &mut Losses) -> String {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     // Gemini 的模型名在路径里。
     if let Some(old) = root.get("model").filter(|_| client != protocol::GEMINI) {
@@ -161,12 +161,26 @@ pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str,
     let items = root.list(key);
     let mut kept: Vec<Option<String>> = Vec::with_capacity(items.len());
     let mut bare_tools = false;
+    let mut has_reasoning = false;
     for item in items {
-        let cleaned = match client {
-            protocol::RESPONSES => reasoning_item(item, vendor),
+        let mut cleaned = match client {
+            protocol::RESPONSES => reasoning_item(item, vendor, history.plain),
             protocol::GEMINI => content(item, vendor),
-            _ => message(item, vendor, &mut bare_tools),
+            _ => message(item, vendor, history, &mut bare_tools),
         };
+        if client == protocol::RESPONSES && history.plain {
+            let call = matches!(item.str("type"), Some("function_call" | "custom_tool_call"));
+            if item.str("type") == Some("reasoning") {
+                has_reasoning |= !matches!(cleaned, Cleaned::Dropped);
+            } else if call || item.str("role") == Some("assistant") {
+                if !has_reasoning && history.pad(call) {
+                    cleaned = Cleaned::Changed([r#"{"type":"reasoning","summary":[]},"#, item.raw].concat());
+                    has_reasoning = true;
+                }
+            } else {
+                has_reasoning = false;
+            }
+        }
         kept.push(match cleaned {
             Cleaned::Same => Some(String::new()),
             Cleaned::Changed(text) => Some(text),
@@ -238,17 +252,34 @@ fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
     }
 }
 
-fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
+fn reasoning_item(item: &Node<'_>, vendor: &str, plain: bool) -> Cleaned {
     if item.str("type") == Some("web_search_call") && item.str("id").is_some_and(|id| id.starts_with("ws_elaina:")) {
         let mut text = String::new();
         json::object(&mut text, |o| {
             o.str("role", "assistant");
-            o.str("content", &search::call_history(item.get("action")));
+            o.str("content", &search::call_history(item.get("action"), item.str("status")));
         });
         return Cleaned::Changed(text);
     }
     if item.str("type") != Some("reasoning") {
         return Cleaned::Same;
+    }
+    // 我们自己标的无签名推理只有摘要：去掉标记留着。别家的推理照旧整条去掉。
+    let carried = item.get("encrypted_content").and_then(Node::text).is_some_and(|seal| {
+        seal.strip_prefix(TAG).and_then(|rest| rest.strip_suffix(':')).is_some_and(|vendor| vendor == crate::carry::VENDOR)
+    });
+    if carried && plain {
+        let mut text = String::new();
+        json::object(&mut text, |o| {
+            if let Kind::Object(fields) = &item.kind {
+                for (name, value) in &fields.0 {
+                    if name.as_ref() != "encrypted_content" {
+                        o.raw(name, value.raw);
+                    }
+                }
+            }
+        });
+        return Cleaned::Changed(text);
     }
     unsealed(item, "encrypted_content", vendor)
 }
@@ -298,17 +329,36 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
 }
 
 /// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。
-fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
+fn message(item: &Node<'_>, vendor: &str, history: crate::carry::Policy, bare_tools: &mut bool) -> Cleaned {
     let anthropic = vendor == "anthropic";
     let Some(content) = item.get("content") else { return Cleaned::Same };
+    if item.str("role") == Some("assistant") && history.pad(false) && let Some(words) = content.text() {
+        let mut text = String::new();
+        json::list(&mut text, |l| {
+            l.item().push_str(r#"{"type":"thinking","thinking":""}"#);
+            l.object(|o| {
+                o.str("type", "text");
+                o.str("text", words);
+            });
+        });
+        return Cleaned::Changed(replaced(item.raw, content.raw, &text));
+    }
     let Kind::List(blocks) = &content.kind else { return Cleaned::Same };
     let (mut changed, mut lost, mut thinks, mut tools) = (false, false, false, false);
     let mut text = String::new();
     json::list(&mut text, |l| {
         for block in blocks {
             let cleaned = match block.str("type").unwrap_or_default() {
+                "thinking" if history.plain && matches!(block.str("signature"), None | Some("" | "elaina:carry:")) => {
+                    let mut new = String::new();
+                    json::object(&mut new, |o| {
+                        o.str("type", "thinking");
+                        o.str("thinking", block.str("thinking").unwrap_or_default());
+                    });
+                    Cleaned::Changed(new)
+                }
                 // 没有签名的推理原厂也不收。
-                "thinking" if block.str("signature").is_none() => Cleaned::Dropped,
+                "thinking" if block.str("signature").is_none_or(str::is_empty) => Cleaned::Dropped,
                 "thinking" => unsealed(block, "signature", vendor),
                 "tool_use" => {
                     tools = true;
@@ -357,6 +407,11 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
         }
     });
     if item.str("role") == Some("assistant") {
+        if history.pad(tools) && !thinks && text != "[]" {
+            text.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
+            changed = true;
+            thinks = true;
+        }
         *bare_tools = lost && tools && !thinks;
     }
     match text.as_str() {

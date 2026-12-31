@@ -7,9 +7,9 @@ const group = (n: number, digits: number) => n.toLocaleString(locale(), { minimu
 const two = (n: number) => String(n).padStart(2, "0");
 
 export const KIND: Record<AccountKind, string> = { get api_key() { return t("channels.kind_key"); }, get codex() { return t("channels.kind_codex"); }, get claude() { return t("channels.kind_claude"); }, get client_login() { return t("channels.kind_client"); } };
-/** 账号叫什么：名字、邮箱、密钥尾号；都没有时只写账号类型。类型也不知道的是已删掉的账号。不显示编号。 */
+/** 账号叫什么：名字、邮箱、密钥或长期令牌的尾号；都没有时只写账号类型。类型也不知道的是已删掉的账号。不显示编号。 */
 export const accountName = (one: { id: number; label?: string; email?: string; key_tail?: string; kind?: AccountKind }) =>
-  one.label || one.email || (one.key_tail ? t("common.key_tail", { tail: one.key_tail }) : one.kind ? KIND[one.kind] : t("common.deleted_account"));
+  one.label || one.email || (one.key_tail ? t(one.kind === "claude" ? "common.token_tail" : "common.key_tail", { tail: one.key_tail }) : one.kind ? KIND[one.kind] : t("common.deleted_account"));
 /** 中英文字长不同，列宽各给各的。 */
 export const wide = (zh: number, en: number) => (locale().startsWith("zh") ? zh : en);
 /** 几个名字连成一串。 */
@@ -35,8 +35,10 @@ export function cash(n: number) {
 const joined = (one: AmountParts) => one.sign + one.int + one.frac + one.unit;
 /** token 数：K、M、B，和表格里的数字同一种写法。 */
 export const tokens = (n: number, digits?: number) => joined(parts("tokens", n, digits));
+export const contextK = (n: number) => `${Math.round(n / 1000)}K`;
 
-export const price = (perMillion: number) => `$${perMillion.toFixed(2)}/M`;
+/** 每百万 Token 的单价：至少两位小数，最多四位，0.125 和 0.003 都写全。 */
+export const price = (perMillion: number) => `$${perMillion.toFixed(4).replace(/0{1,2}$/, "")}/M`;
 export const percent = (ratio: number, digits = 0) => `${(ratio * 100).toFixed(digits)}%`;
 /** 过千写成 3.6K，窄列里才放得下。 */
 export const speed = (n: number) => `${n >= 1e5 ? `${Math.round(n / 1e3)}K` : n >= 999.5 ? `${(n / 1e3).toFixed(1)}K` : n.toFixed(n >= 100 ? 0 : 1)} t/s`;
@@ -101,10 +103,11 @@ export const level = {
   status: (code: number) => (code >= 500 ? "red" : "yellow"),
 };
 /** 五档的界限写成一句话，放在表头的提示里。 */
-export function bands(kind: keyof typeof CUTS) {
+export function bands(kind: keyof typeof CUTS, note = kind === "first" ? t("common.ttft_note") : "") {
   const show = (cut: number) => (kind === "cache" ? percent(cut) : kind === "speed" ? `${cut} t/s` : `${cut / 1000} s`);
   const [worse, better] = kind === "first" ? [">", "≤"] : ["<", "≥"];
-  return TIERS.map((tone, i) => `${t(`ui.tone_${tone}`)} ${i ? better : worse} ${show(CUTS[kind][Math.max(0, i - 1)])}`).join(" · ");
+  const ranges = TIERS.map((tone, i) => `${t(`ui.tone_${tone}`)} ${i ? better : worse} ${show(CUTS[kind][Math.max(0, i - 1)])}`).join(" · ");
+  return note ? `${note}\n${ranges}` : ranges;
 }
 
 export type AmountKind = "money" | "price" | "tokens" | "count" | "time" | "percent" | "ratio" | "speed";

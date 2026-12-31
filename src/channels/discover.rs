@@ -1,5 +1,5 @@
-//! 渠道预设，和按地址加密钥认出上游的协议、模型。不在请求路径上。
-use std::collections::BTreeMap;
+//! 渠道预设与上游协议、模型探测。
+use std::collections::{BTreeMap, HashMap};
 use std::pin::pin;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -11,15 +11,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
+use crate::accounts::{KeyCheck, OAUTH_BETA, oauth};
 use crate::config::{Channel, private_url};
 use crate::forward::compact;
 use crate::forward::relay::Log;
 use crate::forward::upstream::HttpClient;
 use crate::now_ms;
+use crate::routing::rules;
 use crate::said::{self, Said};
 use crate::store::ledger::{self, Payer};
 use crate::store::parse::usage_of;
-use crate::types::{AccountKind, Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState};
+use crate::types::{
+    AccountKind, Availability, Discovery, Endpoint, Fault, Protocol, Usage, UsageState, WebSearchModels,
+};
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/presets.rs"));
@@ -30,11 +34,12 @@ mod embedded {
 #[serde(rename_all = "kebab-case")]
 pub enum AuthHeader {
     Bearer,
+    Bedrock,
     XApiKey,
     XGoogApiKey,
 }
 
-/// 每种协议的完整前缀。空串表示没有这种接口。
+/// 每种协议的完整前缀。空串沿用自动探测，`off` 跳过探测。
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Prefixes {
@@ -175,7 +180,9 @@ pub fn presets() -> &'static [Preset] {
 }
 
 pub fn preset(id: &str) -> Option<&'static Preset> {
-    presets().iter().find(|p| p.id == id)
+    static BY_ID: OnceLock<HashMap<&'static str, &'static Preset>> = OnceLock::new();
+    let by_id = BY_ID.get_or_init(|| presets().iter().map(|preset| (preset.id.as_str(), preset)).collect());
+    by_id.get(id).copied()
 }
 
 const BODY_CAP: usize = 4 * 1024 * 1024;
@@ -188,8 +195,6 @@ const LIST_WAIT: Duration = Duration::from_secs(1);
 const ENDPOINT_SUFFIXES: [&str; 6] =
     ["/chat/completions", "/completions", "/responses", "/messages", "/embeddings", "/models"];
 const VERSION_SUFFIXES: [&str; 2] = ["/v1", "/v1beta"];
-const STATUS_RULES: [(u16, Verdict); 4] =
-    [(401, Verdict::BadKey), (404, Verdict::No), (405, Verdict::No), (501, Verdict::No)];
 const REQUIRED_FIELDS: [&str; 5] = ["model", "messages", "input", "contents", "max_tokens"];
 const NON_CHAT_MARKS: [&str; 10] =
     ["embed", "image", "dall-e", "tts", "whisper", "rerank", "moderation", "audio", "realtime", "transcribe"];
@@ -198,7 +203,7 @@ const NON_CHAT_MARKS: [&str; 10] =
 pub enum Verdict {
     Yes,
     No,
-    BadKey,
+    BadKey(u16),
     Unsure,
 }
 
@@ -207,10 +212,10 @@ fn is_html(content_type: &str, body: &[u8]) -> bool {
 }
 
 pub fn classify(status: u16, content_type: &str, body: &[u8]) -> Verdict {
-    if let Some(&(_, verdict)) = STATUS_RULES.iter().find(|rule| rule.0 == status) {
-        return verdict;
+    if rules::bad_key(status, body) {
+        return Verdict::BadKey(status);
     }
-    if is_html(content_type, body) {
+    if matches!(status, 404 | 405 | 501) || is_html(content_type, body) {
         return Verdict::No;
     }
     if matches!(status, 400 | 422) && serde_json::from_slice::<Value>(body).is_ok() {
@@ -280,13 +285,14 @@ pub(crate) struct Failure {
     connect: bool,
     /// 没连上是因为这个代理。
     proxy: Option<String>,
+    pub(crate) status: u16,
     pub(crate) message: Said,
 }
 
 type Sent = Result<Reply, Failure>;
 
 fn bad_url() -> Failure {
-    Failure { connect: false, proxy: None, message: Said::new("detect.address_chars") }
+    Failure { connect: false, proxy: None, status: 0, message: Said::new("detect.address_chars") }
 }
 
 /// 花钱的要带 `log`。
@@ -307,22 +313,26 @@ pub(crate) async fn exchange(
     *request.headers_mut() = headers;
     let got = ledger::send(client, request, limit, BODY_CAP, log).await;
     if let Some(message) = got.error {
-        return Err(Failure { connect: got.unreachable, proxy: got.proxy, message });
+        return Err(Failure { connect: got.unreachable, proxy: got.proxy, status: got.status, message });
     }
     let content_type = got.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let (truncated, latency_ms) = (!got.whole, got.head_ms);
     Ok(Reply { status: got.status, content_type, headers: got.headers, body: got.body, truncated, latency_ms })
 }
 
-/// 密钥已经在 `discover` 开头查过，都能放进请求头。
+/// 密钥已经在 `discover` 开头查过，都能放进请求头。Claude 的 OAuth 令牌对哪个协议都只放 Bearer。
 pub(crate) fn auth_headers(protocol: Protocol, key: &str) -> HeaderMap {
     let bearer = ("authorization", format!("Bearer {key}"));
+    let signed_in = oauth::claude_token(key);
     let all = match protocol {
+        Protocol::Messages if signed_in => {
+            vec![bearer, ("anthropic-beta", OAUTH_BETA.to_owned()), ("anthropic-version", "2023-06-01".to_owned())]
+        }
         Protocol::Messages => {
             vec![bearer, ("x-api-key", key.to_owned()), ("anthropic-version", "2023-06-01".to_owned())]
         }
-        Protocol::Gemini => vec![("x-goog-api-key", key.to_owned())],
-        Protocol::Chat | Protocol::Responses => vec![bearer],
+        Protocol::Gemini if !signed_in => vec![("x-goog-api-key", key.to_owned())],
+        _ => vec![bearer],
     };
     let parsed = all.into_iter().filter_map(|(name, value)| Some((HeaderName::from_static(name), value.parse().ok()?)));
     parsed.collect()
@@ -388,17 +398,23 @@ fn ends_with_version(base: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn parse_models(value: &Value) -> Option<Vec<String>> {
+fn parse_models(value: &Value, prefix: &str) -> Option<(Vec<String>, Option<WebSearchModels>)> {
     let list = value.get("data").or_else(|| value.get("models")).unwrap_or(value).as_array()?;
-    Some(
-        list.iter()
-            .filter_map(|item| {
-                item.as_str()
-                    .or_else(|| ["id", "name", "slug"].iter().find_map(|k| item.get(k).and_then(Value::as_str)))
-            })
-            .map(|id| id.strip_prefix("models/").unwrap_or(id).to_owned())
-            .collect(),
-    )
+    let mut models = Vec::new();
+    let mut search: BTreeMap<String, bool> = BTreeMap::new();
+    for item in list {
+        let id = item.as_str().or_else(|| ["id", "name", "slug"].iter().find_map(|k| item.get(k).and_then(Value::as_str)));
+        let Some(id) = id else { continue };
+        if item.get("type").and_then(Value::as_str) == Some("model")
+            && item.get("id").and_then(Value::as_str) == Some(id)
+            && let Some(supported) = item.pointer("/capabilities/server_tools/web_search/supported").and_then(Value::as_bool)
+        {
+            search.entry(id.to_owned()).and_modify(|known| *known &= supported).or_insert(supported);
+        }
+        models.push(id.strip_prefix("models/").unwrap_or(id).to_owned());
+    }
+    let search = (!search.is_empty()).then(|| WebSearchModels { prefix: prefix.to_owned(), models: search });
+    Some((models, search))
 }
 
 /// 没检测成的原因。
@@ -440,43 +456,63 @@ fn add(all: &mut Vec<Said>, one: Said) {
 
 struct ModelList {
     models: Vec<String>,
+    messages_web_search: Option<WebSearchModels>,
     versioned: bool,
     problem: Option<Said>,
     /// 列表没拿到，但只是暂时的：超时、限流或上游出错。
     flaky: Option<Said>,
     /// 几个地址各回了什么。
     said: Vec<Said>,
-    rejected: bool,
+    rejected: Option<u16>,
     responded: bool,
 }
 
-fn listed(sent: &Sent) -> Option<Vec<String>> {
-    sent.as_ref().ok().filter(|reply| reply.ok())?.json().as_ref().and_then(parse_models)
+fn listed(sent: &Sent, url: &str) -> Option<(Vec<String>, Option<WebSearchModels>)> {
+    let value = sent.as_ref().ok().filter(|reply| reply.ok())?.json()?;
+    parse_models(&value, url.strip_suffix("/models")?)
 }
 
-/// 先问 `/v1/models`，它给了列表就用它。没给，或 `LIST_WAIT` 内没答，才同时问另外两个地址。
+/// 优先问 Chat 模型列表。Bedrock Mantle 只使用官方模型列表地址。
 async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<ModelList, Broken> {
-    let shared = auth_headers(Protocol::Messages, key);
-    // Google rejects an API key sent as a Bearer token, so its path gets its own header only.
-    let google = auth_headers(Protocol::Gemini, key);
-    // 有的服务商把版本号放在别处，预设里写着。
-    let v1 = known(base).map(|p| p.prefix(Protocol::Chat)).filter(|prefix| !prefix.is_empty());
-    let v1 = v1.map_or_else(|| format!("{base}/v1/models"), |prefix| format!("{prefix}/models"));
+    // 检测的第一步，后面的探测和试发都在它之后。
+    oauth::refuse_refresh(key).map_err(|why| Broken::fixed(Fault::Key, why))?;
+    let preset = known(base);
+    let mantle = preset.is_some_and(|p| p.id == "bedrock");
+    let official = preset.filter(|p| !matches!(p.prefix(Protocol::Chat), "" | "off"));
+    let v1 = official.map_or_else(|| format!("{base}/v1/models"), |p| format!("{}/models", p.prefix(Protocol::Chat)));
+    let list_protocol = if official.is_some_and(|p| matches!(p.auth_header, Some(AuthHeader::Bearer | AuthHeader::Bedrock))) {
+        Protocol::Chat
+    } else {
+        Protocol::Messages
+    };
+    let shared = auth_headers(list_protocol, key);
     let urls = [v1, format!("{base}/models"), format!("{base}/v1beta/models")];
     let mut out = ModelList {
         models: Vec::new(),
+        messages_web_search: None,
         versioned: ends_with_version(base),
         problem: None,
         flaky: None,
         said: Vec::new(),
-        rejected: false,
+        rejected: None,
         responded: false,
     };
     let mut v1 = pin!(exchange(client, Method::GET, &urls[0], shared.clone(), Bytes::new(), PROBE_TIMEOUT, None));
     let mut others = pin!(async {
+        if mantle {
+            return (None, None);
+        }
+        let gemini = async {
+            if preset.is_some_and(|p| p.prefix(Protocol::Gemini) == "off") {
+                return None;
+            }
+            // Google 拒绝用 Bearer 传 API key。
+            let headers = auth_headers(Protocol::Gemini, key);
+            Some(exchange(client, Method::GET, &urls[2], headers, Bytes::new(), PROBE_TIMEOUT, None).await)
+        };
         tokio::join!(
-            exchange(client, Method::GET, &urls[1], shared, Bytes::new(), PROBE_TIMEOUT, None),
-            exchange(client, Method::GET, &urls[2], google, Bytes::new(), PROBE_TIMEOUT, None),
+            async { Some(exchange(client, Method::GET, &urls[1], shared, Bytes::new(), PROBE_TIMEOUT, None).await) },
+            gemini,
         )
     });
     let mut early = None;
@@ -489,8 +525,9 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
             }
         },
     };
-    if let Some(models) = listed(&v1) {
+    if let Some((models, web_search)) = listed(&v1, &urls[0]) {
         out.models = models;
+        out.messages_web_search = web_search;
         out.versioned = false;
         out.responded = true;
         return Ok(out);
@@ -501,17 +538,21 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
     };
     let mut unreachable = None;
     let mut forbidden = false;
-    for (sent, versioned) in [(v1, false), (bare, true), (v1beta, false)] {
-        let parsed = listed(&sent);
+    for (sent, versioned, url) in [(Some(v1), false, &urls[0]), (bare, true, &urls[1]), (v1beta, false, &urls[2])] {
+        let Some(sent) = sent else { continue };
+        let parsed = listed(&sent, url);
         let flaky;
         let problem = match sent {
             Ok(reply) => {
                 out.responded = true;
-                out.rejected |= reply.status == 401;
+                if rules::bad_key(reply.status, &reply.body) {
+                    out.rejected = Some(reply.status);
+                }
                 forbidden |= reply.status == 403;
                 flaky = matches!(reply.status, 408 | 429 | 500 | 502..=599);
-                if let Some(models) = parsed {
+                if let Some((models, web_search)) = parsed {
                     out.models = models;
+                    out.messages_web_search = web_search;
                     out.versioned = versioned;
                     out.problem = None;
                     out.flaky = None;
@@ -543,7 +584,7 @@ async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<Model
         }
     }
     // 密钥不对或没有权限，再试也一样。
-    if forbidden || out.rejected {
+    if forbidden || out.rejected.is_some() {
         out.flaky = None;
     }
     match unreachable {
@@ -596,6 +637,28 @@ pub(crate) fn login_names(channel: &Channel) -> &'static [String] {
         Some(_) => "anthropic",
     };
     preset(id).map(|p| p.login_names.as_slice()).unwrap_or_default()
+}
+
+/// 界面和插件看到的型号和接口。只有登录账号时用官方接口，手写的别的接口用不了。
+pub(crate) fn shown(channel: &Channel) -> Discovery {
+    let mut discovery = channel.discovery.clone();
+    if discovery.models.is_empty() {
+        discovery.models = listed_models(channel).to_vec();
+    }
+    let Some(protocol) = login_protocol(channel) else { return discovery };
+    let Some(prefix) = oauth::official(AccountKind::ClientLogin, protocol) else { return discovery };
+    let keyed = channel.has_api_key();
+    discovery.endpoints.retain(|e| keyed && (e.protocol != protocol || e.status == Availability::Yes));
+    if discovery.endpoints.iter().all(|e| e.protocol != protocol) {
+        discovery.endpoints.push(Endpoint {
+            protocol,
+            status: Availability::Yes,
+            prefix: prefix.to_string(),
+            reason: Said::new("detect.login_fixed"),
+            manual: false,
+        });
+    }
+    discovery
 }
 
 /// 做测试用的模型：价表认识的里面挑最便宜的，都没有价钱才按名字挑。O(型号数)。
@@ -657,8 +720,10 @@ fn prefixes(protocol: Protocol, base: &str, versioned: bool) -> Vec<String> {
     if ignores_effort(protocol, base) {
         return Vec::new();
     }
-    if let Some(prefix) = known(base).map(|p| p.prefix(protocol)).filter(|prefix| !prefix.is_empty()) {
-        return vec![prefix.to_owned()];
+    match known(base).map(|p| p.prefix(protocol)).unwrap_or_default() {
+        "" => {}
+        "off" => return Vec::new(),
+        prefix => return vec![prefix.to_owned()],
     }
     let openai = if versioned { "" } else { "/v1" };
     match protocol {
@@ -700,7 +765,7 @@ async fn probe(
                     let verdict = classify(reply.status, &reply.content_type, &reply.body);
                     let note = match verdict {
                         Verdict::Yes => Said::new("detect.checked"),
-                        Verdict::BadKey => Said::new("detect.key_refused"),
+                        Verdict::BadKey(_) => Said::new("detect.key_refused"),
                         Verdict::No | Verdict::Unsure => reply.describe(key),
                     };
                     (Candidate { prefix, verdict, note, said: Some(reply.brief()) }, true)
@@ -800,7 +865,11 @@ pub(crate) async fn ask(
         crate::forward::outgoing::wire_headers(url, Some(bytes.len() as u64), &mut headers);
         let mut log = payer.open(protocol, &url[prefix.len()..], model, &headers, &bytes);
         let mut sent = exchange(client, Method::POST, url, headers, bytes, GENERATE_TIMEOUT, Some(&mut log)).await;
-        if let Ok(reply) = &mut sent
+        // 生成探测按上游正文判错，避免把拒绝合成空回答并恢复账号。插件代发仍拿原始响应。
+        let rule = log.this().rule;
+        if rule != 0 && sent.is_ok() {
+            sent = Err(Failure { connect: false, proxy: None, status: 0, message: Said::rule(rule) });
+        } else if let Ok(reply) = &mut sent
             && reply.ok()
             && forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true))
             && let Some(whole) = compact::whole(&reply.body)
@@ -868,8 +937,9 @@ async fn generate(
 struct Resolved {
     endpoint: Endpoint,
     asked: Option<Asked>,
-    /// 没确认下来只因为试发回了 401 或 403。
+    /// 没确认下来只因为试发时凭据被拒或缺少权限。
     denied: bool,
+    rejected: Option<u16>,
 }
 
 async fn resolve(
@@ -884,6 +954,7 @@ async fn resolve(
         endpoint: Endpoint { protocol, status, prefix: prefix.to_owned(), reason, manual: false },
         asked,
         denied: false,
+        rejected: None,
     };
     if let Some(c) = probed.candidates.iter().find(|c| c.verdict == Verdict::Yes) {
         return done(Availability::Yes, &c.prefix, c.note.clone(), None);
@@ -891,6 +962,7 @@ async fn resolve(
     let mut unknown: Option<(&str, Said)> = None;
     let mut refused: Option<(&str, Said)> = None;
     let mut denied: Option<(&str, Said)> = None;
+    let mut rejected = None;
     for candidate in &probed.candidates {
         let prefix = candidate.prefix.as_str();
         if candidate.verdict != Verdict::Unsure {
@@ -907,10 +979,14 @@ async fn resolve(
                 return done(Availability::Yes, prefix, reason, Some(asked));
             }
             // 密钥、余额和限流的问题说明不了支不支持这个协议。
+            Ok(reply) if rules::bad_key(reply.status, &reply.body) => {
+                rejected = Some(reply.status);
+                denied.get_or_insert((prefix, reply.describe(key)));
+            }
             Ok(reply) if (200..500).contains(&reply.status) && !matches!(reply.status, 401..=403 | 408 | 429) => {
                 refused.get_or_insert((prefix, reply.describe(key)));
             }
-            Ok(reply) if matches!(reply.status, 401 | 403) => {
+            Ok(reply) if reply.status == 403 => {
                 denied.get_or_insert((prefix, reply.describe(key)));
             }
             Ok(reply) => {
@@ -922,10 +998,10 @@ async fn resolve(
         }
     }
     if let Some((prefix, reason)) = unknown {
-        return done(Availability::Unknown, prefix, reason, None);
+        return Resolved { rejected, ..done(Availability::Unknown, prefix, reason, None) };
     }
     if let Some((prefix, reason)) = denied {
-        return Resolved { denied: true, ..done(Availability::Unknown, prefix, reason, None) };
+        return Resolved { denied: true, rejected, ..done(Availability::Unknown, prefix, reason, None) };
     }
     if let Some((prefix, reason)) = refused {
         return done(Availability::No, prefix, reason, None);
@@ -938,7 +1014,7 @@ async fn resolve(
 
 /// 读一次余额，写成一句话。查不到时写原因。
 async fn balance_quota(client: &HttpClient, base: &str, key: &str) -> Vec<Said> {
-    let found = crate::accounts::balance::left(client, base, key, "").await;
+    let (found, _) = crate::accounts::balance::left(client, base, key, "").await;
     vec![match (found.error, found.left) {
         (Some(error), _) => Said::new("balance.unread").with("why", error),
         (None, Some(left)) => {
@@ -988,6 +1064,8 @@ pub(crate) async fn discover(
         return Err(Broken::fixed(Fault::Key, Said::new("login.key_chars")));
     }
 
+    let started_ms = now_ms();
+    let record = |result| payer.app.pool.probed(payer, base_url, key, result, started_ms);
     let list = list_models(client, &base, key).await?;
     let models = &list.models;
     let price = |model: &str| payer.price(model);
@@ -1017,10 +1095,22 @@ pub(crate) async fn discover(
     let mut resolved = [r_chat, r_responses, r_messages, r_gemini];
 
     // One endpoint refusing the key is not proof the key is wrong: gateways differ in which header they read.
-    let key_refused = list.rejected || probes.iter().any(|p| p.candidates.iter().any(|c| c.verdict == Verdict::BadKey));
+    let key_refused = list.rejected.or_else(|| resolved.iter().find_map(|r| r.rejected)).or_else(|| {
+        probes.iter().flat_map(|p| &p.candidates).find_map(|c| match c.verdict {
+            Verdict::BadKey(status) => Some(status),
+            _ => None,
+        })
+    });
     let confirmed = resolved.iter().any(|r| r.endpoint.status == Availability::Yes);
-    if key_refused && !confirmed {
-        return Err(Broken::fixed(Fault::Key, Said::new("detect.key_invalid")));
+    if let Some(status) = key_refused.filter(|_| !confirmed) {
+        record(KeyCheck::Rejected);
+        let why = if status == 401 { "detect.key_invalid" } else { "login.key_invalid" };
+        return Err(Broken::fixed(Fault::Key, Said::new(why)));
+    }
+    // 空请求报缺字段只证明地址可用。有可试发的模型时只认实际试发成功。
+    let accepted = resolved.iter().any(|r| r.asked.is_some());
+    if accepted {
+        record(KeyCheck::Accepted);
     }
     // 没有模型就没有试发过，再试不花钱。
     let flaky = || {
@@ -1031,7 +1121,7 @@ pub(crate) async fn discover(
     if !confirmed && let Some(broken) = flaky() {
         return Err(broken);
     }
-    // 同一把密钥别的接口能用，这个却回 401、403：这把密钥用不了这个接口。
+    // 同一把密钥别的接口能用，这个却拒绝：这把密钥用不了这个接口。
     if confirmed {
         for r in resolved.iter_mut().filter(|r| r.denied) {
             r.endpoint.status = Availability::No;
@@ -1078,6 +1168,7 @@ pub(crate) async fn discover(
             vendor: vendor(&host, models).to_owned(),
             endpoints: resolved.iter().map(|r| r.endpoint.clone()).collect(),
             models: models.clone(),
+            messages_web_search: list.messages_web_search.clone(),
             quota: Vec::new(),
             latency_ms: None,
             checked_at_ms: now_ms(),
@@ -1097,8 +1188,15 @@ pub(crate) async fn discover(
         };
         let failed = match asked.map(|asked| asked.sent) {
             Some(Ok(reply)) if reply.ok() => {
+                if !accepted {
+                    record(KeyCheck::Accepted);
+                }
                 latency_ms = Some(reply.latency_ms);
                 None
+            }
+            Some(Ok(reply)) if !accepted && rules::bad_key(reply.status, &reply.body) => {
+                record(KeyCheck::Rejected);
+                Some(reply.describe(key))
             }
             Some(Ok(reply)) => Some(reply.describe(key)),
             Some(Err(failure)) => Some(failure.message),
@@ -1117,12 +1215,16 @@ pub(crate) async fn discover(
         }
     }
 
+    if chat.is_none() && list.problem.is_none() && key_refused.is_none() {
+        record(KeyCheck::Accepted);
+    }
     let vendor = vendor(&host, models).to_owned();
     Ok(Discovery {
         base_url: base,
         vendor,
         endpoints: resolved.into_iter().map(|r| r.endpoint).collect(),
         models: list.models,
+        messages_web_search: list.messages_web_search,
         quota,
         latency_ms,
         checked_at_ms: now_ms(),

@@ -11,7 +11,6 @@ use elainahub::config::FeatureConfig;
 use elainahub::plugins::{Opening, Plugins};
 use elainahub::secrets::Secrets;
 use elainahub::store::parse::parse;
-use elainahub::store::redact::HeaderRules;
 use elainahub::store::sqlite::Db;
 use elainahub::types::{AttemptState, PluginView, Protocol, ReqFacts, RequestRecord, RequestState, Transport, Try};
 use hyper::HeaderMap;
@@ -56,15 +55,14 @@ fn request(id: u64, extra: &[(&'static str, &str)]) -> RequestState {
     }
 }
 
-fn settings(plugins: &Plugins, form: &str, panic: &str) -> BTreeMap<String, FeatureConfig> {
-    let mut feature = FeatureConfig { source: form.into(), ..FeatureConfig::default() };
+fn settings(plugins: &Plugins, chosen: &mut BTreeMap<String, FeatureConfig>, panic: &str) {
+    let feature = chosen.get_mut("sample").expect("sample config");
     feature.settings = json!({"rename": {"asked": "used"}, "avoid": [7], "panic": panic})
         .as_object()
         .expect("object")
         .clone();
     let sha256 = page(plugins).sha256;
-    plugins.approve("sample", Some(&sha256), &mut feature).expect("approve");
-    BTreeMap::from([("sample".into(), feature)])
+    plugins.approve("sample", Some(&sha256), feature).expect("approve");
 }
 
 fn page(plugins: &Plugins) -> PluginView {
@@ -88,12 +86,15 @@ fn run(form: &str, dll: &Path, secrets: &Arc<Secrets>) -> String {
 /// 走一遍全部钩子，把看得到的结果都写下来。
 fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     let mut seen = String::new();
-    let chosen =
-        BTreeMap::from([("sample".to_owned(), FeatureConfig { source: form.into(), ..FeatureConfig::default() })]);
+    let mut chosen = BTreeMap::from([
+        ("translate".into(), FeatureConfig { enabled: Some(false), ..FeatureConfig::default() }),
+        ("sample".into(), FeatureConfig { source: form.into(), ..FeatureConfig::default() }),
+    ]);
     let plugins = Plugins::load(dir, &chosen);
     plugins.attach(secrets.clone());
     assert!(!page(&plugins).enabled, "没有启用就在运行");
-    let plugins = plugins.rebuild(&settings(&plugins, form, "none"));
+    settings(&plugins, &mut chosen, "none");
+    let plugins = plugins.rebuild(&chosen);
     let info = page(&plugins);
     assert_eq!((info.form.as_str(), info.stopped), (if form == "dll" { "dll" } else { "builtin" }, None));
 
@@ -151,16 +152,21 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
             model_sent: "used".into(),
             official: None,
             status,
+            started_ms: record.time_ms,
             duration_ms: 5,
             ttft_ms: Some(1),
+            timing: Default::default(),
             rule: 0,
+            error: None,
             why: "tier",
             body_bytes: 2,
             req_headers: HeaderMap::new(),
+            head_send: Default::default(),
+            ws_head: None,
             res_headers: HeaderMap::new(),
             events: vec![Bytes::new()],
+            interaction: None,
             partial: false,
-            turnstate_removed: false,
             losses: Vec::new(),
             upstream_ws: false,
             ws_conn: 0,
@@ -174,7 +180,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
         .and_then(|()| db.exec("INSERT INTO ft_sample VALUES (1700000000000, 1048576, 0)"))
         .expect("old table");
     assert!(plugins.migrate(&db).is_empty());
-    let parsed = parse(record, secrets, &HeaderRules::default());
+    let parsed = parse(record, secrets);
     let errors = db.transaction(|tx| Ok(plugins.record(&parsed, tx).errors)).expect("transaction");
     assert!(errors.is_empty(), "{errors:?}");
     for at in 0..2 {
@@ -188,12 +194,14 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     drop(stmt);
 
     // 出错的钩子被跳过，第三次之后停用，原因看得到，再启用就恢复。
-    let plugins = plugins.rebuild(&settings(&plugins, form, "pick"));
+    settings(&plugins, &mut chosen, "pick");
+    let plugins = plugins.rebuild(&chosen);
     for _ in 0..3 {
         assert_eq!(plugins.pick(&req, &[candidate(7, 0), candidate(8, 0)]).avoid, 0);
     }
     writeln!(seen, "{:?}", page(&plugins).stopped).expect("write");
-    let plugins = plugins.rebuild(&settings(&plugins, form, "none"));
+    settings(&plugins, &mut chosen, "none");
+    let plugins = plugins.rebuild(&chosen);
     assert_eq!(page(&plugins).stopped, None);
     assert_eq!(plugins.pick(&req, &[candidate(7, 0), candidate(8, 0)]).avoid, 1);
 

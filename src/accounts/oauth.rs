@@ -189,6 +189,32 @@ pub(crate) fn origin(refresh: &str) -> String {
     URL_SAFE_NO_PAD.encode(&digest(&SHA256, refresh.as_bytes()).as_ref()[..12])
 }
 
+/// Claude 的 OAuth 访问令牌，登录换来的和 `claude setup-token` 生成的都是这个开头。它只能放在 Bearer 里发。
+pub(crate) fn claude_token(key: &str) -> bool {
+    key.starts_with("sk-ant-oat")
+}
+
+/// Claude 的刷新令牌只能拿去换访问令牌。放在请求头里发出去之前，都要在这里拦下。
+pub(crate) fn refuse_refresh(value: &str) -> Result<(), Said> {
+    if value.contains("sk-ant-ort") { Err(Said::new("login.refresh_token_given")) } else { Ok(()) }
+}
+
+/// 没有刷新令牌的账号都记这个套餐名，界面靠它认。
+pub(crate) const SETUP_PLAN: &str = "setup-token";
+
+/// 长期令牌没有刷新令牌，以访问令牌本身去重。
+pub(crate) fn setup_token(access: String) -> Secret {
+    Secret::OAuth(OAuthTokens {
+        origin: origin(&access),
+        access,
+        refresh: String::new(),
+        expires_at_ms: 0,
+        subject: String::new(),
+        email: String::new(),
+        plan: SETUP_PLAN.into(),
+    })
+}
+
 /// 是不是同一个官方账号。读不到编号时只能看刷新令牌。
 pub(crate) fn same_account(a: &OAuthTokens, b: &OAuthTokens) -> bool {
     let known = !a.subject.is_empty() && a.subject == b.subject;
@@ -386,8 +412,24 @@ pub(crate) async fn refresh(
         Err(Unanswered::Lost(why)) => return Err(RefreshError::Lost(why)),
     };
     if (200..300).contains(&reply.status) {
-        let body = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-        return tokens(kind, &body, Some(old)).ok_or_else(|| RefreshError::Lost(Said::new("login.token_unreadable")));
+        let unreadable = || RefreshError::Lost(Said::new("login.token_unreadable"));
+        let body = serde_json::from_slice(&reply.body).map_err(|_| unreadable())?;
+        let new = tokens(kind, &body, Some(old)).ok_or_else(unreadable)?;
+        if !old.subject.is_empty() && old.subject != new.subject {
+            return Err(RefreshError::Lost(Said::new("login.refresh_identity_changed")));
+        }
+        if kind == AccountKind::Codex {
+            let old = claims(&old.access);
+            let fresh = claims(&new.access);
+            let changed = ["/https:~1~1api.openai.com~1auth/chatgpt_user_id", "/sub"].iter().any(|field| {
+                old.pointer(field).and_then(Value::as_str).zip(fresh.pointer(field).and_then(Value::as_str))
+                    .is_some_and(|(old, fresh)| !old.is_empty() && !fresh.is_empty() && old != fresh)
+            });
+            if changed {
+                return Err(RefreshError::Lost(Said::new("login.refresh_identity_changed")));
+            }
+        }
+        return Ok(new);
     }
     let code = error_code(&reply.body);
     let why = describe(reply.status, &code);
@@ -406,21 +448,22 @@ pub(crate) async fn refresh(
     Err(RefreshError::Later(why, after.map(|seconds| i64::from(seconds) * 1000)))
 }
 
-/// 查用量。`headers` 里已经有凭据。失败时给出状态码（0 表示没有回复）和原因。
+/// 查用量。失败时给出状态码、是否符合 R31 和原因，错误正文不离开这里。
 pub(crate) async fn usage(
     client: &HttpClient,
     kind: AccountKind,
     headers: HeaderMap,
-) -> Result<Vec<QuotaWindow>, (u16, Said)> {
-    let Some((_, vendor)) = login(kind) else { return Err((0, Said::new("login.usage_none"))) };
-    let reply = call(client, Method::GET, &vendor.usage, headers, String::new()).await.map_err(|e| (0, e.why()))?;
+) -> Result<Vec<QuotaWindow>, (u16, bool, Said)> {
+    let Some((_, vendor)) = login(kind) else { return Err((0, false, Said::new("login.usage_none"))) };
+    let reply = call(client, Method::GET, &vendor.usage, headers, String::new()).await.map_err(|e| (0, false, e.why()))?;
     if reply.status != 200 {
+        let rejected = crate::routing::rules::bad_key(reply.status, &reply.body);
         let why = describe(reply.status, &error_code(&reply.body));
-        return Err((reply.status, Said::new("login.usage_refused").with("why", why)));
+        return Err((reply.status, rejected, Said::new("login.usage_refused").with("why", why)));
     }
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     let windows = if kind == AccountKind::Codex { codex_windows(&body) } else { claude_windows(&body) };
-    if windows.is_empty() { Err((200, Said::new("login.usage_unknown"))) } else { Ok(windows) }
+    if windows.is_empty() { Err((200, false, Said::new("login.usage_unknown"))) } else { Ok(windows) }
 }
 
 /// Codex 账号接口和用量接口在同一处：`…/wham/usage` 旁边。路径和字段照 codex-proxy-rs。
@@ -479,9 +522,13 @@ fn codex_windows(body: &Value) -> Vec<QuotaWindow> {
         let w = body.pointer(&format!("/rate_limit/{name}_window"))?;
         let reset = w["reset_at"].as_i64().and_then(quota::reset_ms);
         let reset = reset.or_else(|| Some(now_ms + w["reset_after_seconds"].as_i64()? * 1000));
+        let (used_percent, used_permille) = quota::usage(w["used_percent"].as_f64()?)?;
         Some(QuotaWindow {
+            total_usd: None,
             label: w["limit_window_seconds"].as_i64().and_then(|s| quota::label(s / 60)).unwrap_or_else(|| name.into()),
-            used_permille: quota::permille(w["used_percent"].as_f64()? / 100.0)?,
+            quota_source: None,
+            used_percent,
+            used_permille,
             reset_at_ms: reset.unwrap_or(0),
             seen_at_ms: now_ms,
         })
@@ -491,9 +538,13 @@ fn codex_windows(body: &Value) -> Vec<QuotaWindow> {
 
 fn claude_windows(body: &Value) -> Vec<QuotaWindow> {
     let window = |label: String, used: &Value, reset: &Value| {
+        let (used_percent, used_permille) = quota::usage(used.as_f64()?)?;
         Some(QuotaWindow {
+            total_usd: None,
             label,
-            used_permille: quota::permille(used.as_f64()? / 100.0)?,
+            quota_source: None,
+            used_percent,
+            used_permille,
             reset_at_ms: reset.as_str().and_then(crate::routing::rules::date_ms).unwrap_or(0),
             seen_at_ms: now_ms(),
         })

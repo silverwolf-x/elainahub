@@ -4,6 +4,7 @@
 use std::sync::LazyLock;
 
 use elaina_plugin::operation;
+use elaina_plugin::uncertain::{COMMITTED, FIRST_EVENT, PREAMBLE, REQUEST_TIMEOUT, TIMEOUT, UNDECODABLE};
 use hyper::HeaderMap;
 use regex_lite::Regex;
 use serde_json::Value;
@@ -28,12 +29,16 @@ pub enum Lost {
     Committed,
     /// 没连上，请求没有发出。
     Connect,
+    /// 地址无法使用，请求没有发出。
+    BadEndpoint,
     /// 复用的旧连接断开，本次请求没有写出任何字节。
     Reused,
     /// 流式请求迟迟没有首个事件。
     FirstEvent,
     /// 只收到前导就断了。
     Preamble,
+    /// 超时，已确认本次请求没有写出。
+    UnsentTimeout,
     /// 其余“已发出但没有可用结果”。
     Timeout,
     /// 2xx，但正文读不懂。
@@ -85,8 +90,10 @@ const fn cool(base_s: i64, max_s: i64, after: u8) -> Option<Cool> {
     Some(Cool { base_ms: base_s * 1000, max_ms: max_s * 1000, after })
 }
 
+const CONNECT_COOL: Option<Cool> = cool(10, 300, 3);
+
 macro_rules! rules {
-    ($($id:literal $scope:ident $next:ident $cool:expr, $when:expr;)*) => {
+    ($($id:tt $scope:ident $next:ident $cool:expr, $when:expr;)*) => {
         &[$(Rule { id: $id, scope: Scope::$scope, next: Next::$next, cool: $cool, when: $when }),*]
     };
 }
@@ -95,17 +102,21 @@ pub static RULES: &[Rule] = rules! {
     0  None         Stop        None, |f| f.lost(Lost::Canceled);
     1  None         Stop        None, |f| f.lost(Lost::Local);
     2  None         Stop        None, |f| {
-        f.seen.kind == AccountKind::ClientLogin && matches!(f.seen.status, 401 | 403)
+        f.seen.kind == AccountKind::ClientLogin && (f.seen.status == 403 || f.bad_key())
     };
     14 None         Candidate   None, |f| f.lost(Lost::Convert);
-    15 Route        Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
-    10 Endpoint     Endpoint    cool(10, 300, 3), |f| f.lost(Lost::Connect);
-    11 None         SameOnce    None, |f| f.lost(Lost::Reused);
-    12 Route        UnknownOnce cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
-    13 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Preamble);
-    16 Route        UnknownOnce cool(10, 300, 3), |f| f.lost(Lost::Timeout);
-    60 None         Stop        None, |f| f.lost(Lost::Undecodable);
+    COMMITTED Route Stop        cool(10, 300, 3), |f| f.lost(Lost::Committed);
+    10 Endpoint     Retry       CONNECT_COOL, |f| f.lost(Lost::Connect);
+    18 Endpoint     Endpoint    CONNECT_COOL, |f| f.lost(Lost::BadEndpoint);
+    11 None         Retry       None, |f| f.lost(Lost::Reused);
+    17 None         Retry       None, |f| f.lost(Lost::UnsentTimeout);
+    FIRST_EVENT Route Retry     cool(30, 300, 2), |f| f.lost(Lost::FirstEvent);
+    PREAMBLE Route  Retry       cool(10, 300, 3), |f| f.lost(Lost::Preamble);
+    TIMEOUT Route   Retry       cool(10, 300, 3), |f| f.lost(Lost::Timeout);
+    UNDECODABLE None Stop       None, |f| f.lost(Lost::Undecodable);
     61 None         Candidate   None, |f| f.lost(Lost::Empty);
+    36 None         Stop        None, |f| f.claude_generation_rejection() == Some(36);
+    37 None         Stop        None, |f| f.claude_generation_rejection() == Some(37);
     20 Account      Candidate   None, |f| f.window().is_some();
     21 Account      Candidate   cool(1800, 21600, 1), |f| f.broke();
     22 AccountModel Candidate   cool(10, 1800, 1), |f| f.seen.status == 429;
@@ -137,11 +148,14 @@ pub static RULES: &[Rule] = rules! {
     46 None         Candidate   None, |f| {
         f.seen.sealed && f.seen.op != operation::COUNT_TOKENS && f.foreign_reasoning()
     };
-    50 Route        Route       cool(10, 300, 3), |f| {
-        matches!(f.seen.status, 503 | 529) || f.seen.status >= 500 && f.says(&["overloaded", "at capacity"])
+    50 Route        Retry       cool(10, 300, 3), |f| {
+        // Cloudflare 的 5xx 网页会猜“源站可能 overloaded”，那不是上游说的。
+        matches!(f.seen.status, 503 | 529)
+            || f.seen.status >= 500 && !page(f.seen.body) && f.says(&["overloaded", "at capacity"])
     };
+    REQUEST_TIMEOUT None Retry  None, |f| f.seen.status == 408;
     42 None         Stop        None, |f| (400..500).contains(&f.seen.status);
-    51 Route        Route       cool(10, 300, 3), |f| f.seen.status >= 500;
+    51 Route        Retry       cool(10, 300, 3), |f| f.seen.status >= 500;
     99 None         Route       None, |_| true;
 };
 
@@ -180,7 +194,7 @@ const CODES: [&str; 8] = [
     "/code",
     "/type",
 ];
-const MESSAGES: [&str; 9] = [
+const MESSAGES: [&str; 12] = [
     "/error/message",
     "/error/error/message",
     "/errors/message",
@@ -189,6 +203,9 @@ const MESSAGES: [&str; 9] = [
     "/message",
     "/error",
     "/detail",
+    "/detail/0/msg",
+    "/message/detail",
+    "/message/detail/0/msg",
     "/msg",
 ];
 
@@ -201,6 +218,29 @@ pub fn message(body: &[u8]) -> Option<String> {
     parse(body).and_then(|json| strings(&json, &MESSAGES).next().map(str::to_owned))
 }
 
+/// 上游该回接口的错误，却回了一张网页。
+pub(crate) fn page(body: &[u8]) -> bool {
+    let body = body.trim_ascii_start();
+    let starts = |tag: &[u8]| body.get(..tag.len()).is_some_and(|head| head.eq_ignore_ascii_case(tag));
+    starts(b"<!doctype html") || starts(b"<html")
+}
+
+/// 上游或它前面的网关明说现在服务不了，隔一会儿再发一般不会重复收费。
+pub(crate) fn unavailable(rule: u8, status: u16) -> bool {
+    rule == 50 || matches!(status, 502 | 503 | 520..=523 | 529)
+}
+
+/// 上游回的不是能读的错误时，按状态码替它说一句。
+pub(crate) fn unsaid(status: u16, body: &[u8]) -> Said {
+    let key = match status {
+        _ if !page(body) => "attempt.status",
+        504 | 524 => "attempt.page_timeout",
+        502 | 520..=523 | 525 | 526 => "attempt.page_down",
+        _ => "attempt.page",
+    };
+    Said::new(key).with("status", status)
+}
+
 /// 在任意深度找一个键。
 fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     match v {
@@ -210,17 +250,86 @@ fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
+fn fields(json: Option<&Value>, body: &[u8]) -> (Vec<String>, String) {
+    let Some(json) = json else { return (Vec::new(), String::from_utf8_lossy(body).to_lowercase()) };
+    let codes = strings(json, &CODES).map(str::to_lowercase).collect();
+    let text = strings(json, &MESSAGES).next().or_else(|| json.as_str()).unwrap_or_default().to_lowercase();
+    (codes, text)
+}
+
+fn invalid_key(json: Option<&Value>, codes: &[String], text: &str) -> bool {
+    let code = |s: &str| matches!(s, "invalid_api_key" | "api_key_invalid" | "authentication_error");
+    let says = |s: &str| ["api key not valid", "invalid api key", "incorrect api key", "无效的令牌"]
+        .iter().any(|p| s.contains(p));
+    codes.iter().any(|c| code(c) || says(c))
+        || says(text)
+        || text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(code)
+        || json.and_then(|v| v.pointer("/error/details")).and_then(Value::as_array).is_some_and(|details| {
+            details.iter().any(|d| d.get("reason").and_then(Value::as_str) == Some("API_KEY_INVALID"))
+        })
+}
+
+fn rejected(status: u16, explicit: impl FnOnce() -> bool) -> bool {
+    status == 401 || matches!(status, 400 | 403) && explicit()
+}
+
+fn claude_generation_rejection_parts(
+    kind: AccountKind,
+    op: u8,
+    status: u16,
+    text: &str,
+) -> Option<u8> {
+    if kind != AccountKind::Claude || op != operation::GENERATE || !(400..500).contains(&status) {
+        return None;
+    }
+    let only_claude_code = text.contains(
+        "this credential is only authorized for use with claude code and cannot be used for other api requests",
+    );
+    if only_claude_code {
+        return Some(36);
+    }
+    let third_party_extra_usage = text.contains(
+        "third-party apps now draw from your extra usage, not your plan limits",
+    ) || text.contains("third party apps now draw from your extra usage, not your plan limits")
+        || text.contains("you're out of extra usage")
+        || text.contains("you are out of extra usage");
+    third_party_extra_usage.then_some(37)
+}
+
+/// 上游明说 Claude 登录账号被限定用途的拒绝。只用于生成请求，不改变凭据健康状态。
+pub(crate) fn claude_generation_rejection(kind: AccountKind, op: u8, status: u16, body: &[u8]) -> Option<u8> {
+    let json = parse(body);
+    let (_, text) = fields(json.as_ref(), body);
+    claude_generation_rejection_parts(kind, op, status, &text)
+}
+
+/// 额度查询和渠道检测也只认 R31 的状态和错误字段。
+pub(crate) fn bad_key(status: u16, body: &[u8]) -> bool {
+    rejected(status, || {
+        let json = parse(body);
+        let (codes, text) = fields(json.as_ref(), body);
+        invalid_key(json.as_ref(), &codes, &text)
+    })
+}
+
 impl<'a> Facts<'a> {
     fn new(seen: &'a Seen<'a>) -> Facts<'a> {
         let json = if seen.lost.is_some() { None } else { parse(seen.body) };
-        let (codes, text) = match &json {
-            Some(json) => (
-                strings(json, &CODES).map(str::to_lowercase).collect(),
-                strings(json, &MESSAGES).next().unwrap_or_default().to_lowercase(),
-            ),
-            None => (Vec::new(), String::from_utf8_lossy(seen.body).to_lowercase()),
-        };
+        let (codes, text) = fields(json.as_ref(), seen.body);
         Facts { seen, json, codes, text }
+    }
+
+    fn bad_key(&self) -> bool {
+        rejected(self.seen.status, || invalid_key(self.json.as_ref(), &self.codes, &self.text))
+    }
+
+    fn claude_generation_rejection(&self) -> Option<u8> {
+        claude_generation_rejection_parts(
+            self.seen.kind,
+            self.seen.op,
+            self.seen.status,
+            &self.text,
+        )
     }
 
     fn lost(&self, lost: Lost) -> bool {
@@ -303,7 +412,14 @@ impl<'a> Facts<'a> {
         // 负数和写错的当作没有。
         let plain = || match self.header("retry-after")?.parse::<u64>() {
             Ok(secs) => self.after((secs as f64).max(1.0)),
-            Err(_) => self.future(date_ms(self.header("retry-after")?)?),
+            Err(_) => {
+                let text = self.header("retry-after")?;
+                let at = date_ms(text);
+                if at.is_none() {
+                    log::warn!("上游的 Retry-After 读不懂，按推算的时间冷却：{text}");
+                }
+                self.future(at?)
+            }
         };
         let millis = || self.after(f64::from(self.header("retry-after-ms")?.parse::<u32>().ok()?) / 1000.0);
         let delay = || self.after(duration(find(self.json.as_ref()?, "retryDelay")?.as_str()?)?);
@@ -331,13 +447,6 @@ impl<'a> Facts<'a> {
                 "billing_not_active",
                 "arrearage",
             ]) || self.says(&["credit balance is too low", "insufficient balance", "余额不足", "额度不足", "欠费"]))
-    }
-
-    fn bad_key(&self) -> bool {
-        self.seen.status == 401
-            || matches!(self.seen.status, 400 | 403)
-                && (self.code(&["invalid_api_key", "authentication_error"])
-                    || self.says(&["api key not valid", "invalid api key", "incorrect api key", "无效的令牌"]))
     }
 
     fn blocked(&self) -> bool {
@@ -407,7 +516,9 @@ impl<'a> Facts<'a> {
     fn foreign_reasoning(&self) -> bool {
         // Claude 的原文有时给字段名加反引号。
         let plain = || self.text.replace('`', "");
-        self.seen.status == 400
+        // 官方文档说只能认这句话，后半句会变。写得够明白，中转把 400 换成别的状态码也认。
+        // https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
+        self.text.contains("bound to a different conversation") || self.seen.status == 400
             && (self.code(&["invalid_encrypted_content"])
                 || self.text.contains("encrypted")
                     && self.says(&[
@@ -423,6 +534,9 @@ impl<'a> Facts<'a> {
                 || Some(plain()).is_some_and(|text| {
                     text.contains("invalid signature in thinking")
                         || text.contains("redacted_thinking") && text.contains("invalid ")
+                        || text.contains("thinking") && text.contains("cannot be modified")
+                        // 我们主动写的设置被拒：去掉思考块后就不再写它。
+                        || text.contains("block_binding")
                 }))
     }
 }
@@ -436,10 +550,12 @@ pub fn classify(seen: &Seen<'_>) -> Decision {
             Some((until, false)) => (Scope::Account, Some(until)),
             None => (rule.scope, None),
         },
-        22 | 50 => (rule.scope, facts.retry_after()),
+        // 5xx 的 `Retry-After` 不算：它多半是 Cloudflare 的错误页自带的固定值，不是上游说的限流。
+        22 => (rule.scope, facts.retry_after()),
         _ => (rule.scope, None),
     };
-    Decision { rule: rule.id, scope, next: rule.next, until_ms }
+    let next = if rule.id == 32 && seen.status == 503 { Next::Retry } else { rule.next };
+    Decision { rule: rule.id, scope, next, until_ms }
 }
 
 pub fn rule(id: u8) -> Option<&'static Rule> {
@@ -454,7 +570,10 @@ pub fn describe(id: u8) -> Said {
 /// 流内错误事件相当于哪个状态码。0 表示认不出，按 R99 处理。
 pub fn normalize(data: &[u8]) -> u16 {
     let Some(json) = parse(data) else { return 0 };
-    let numeric = ["/error/code", "/error/status", "/status", "/status_code", "/error/status_code", "/code"]
+    let numeric = [
+        "/error/code", "/error/status", "/error/status_code", "/response/error/code", "/response/error/status",
+        "/response/error/status_code", "/status", "/status_code", "/code",
+    ]
         .iter()
         .filter_map(|p| match json.pointer(p)? {
             Value::Number(n) => n.as_u64(),
@@ -559,4 +678,31 @@ pub(crate) fn date_ms(text: &str) -> Option<i64> {
     let of_era = y.rem_euclid(400) * 365 + y.rem_euclid(400) / 4 - y.rem_euclid(400) / 100 + of_year;
     let days = era * 146_097 + of_era - 719_468;
     Some((((days * 24 + h) * 60 + m - zone) * 60 + s) * 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claude_generation_rejection;
+    use crate::types::AccountKind;
+    use elaina_plugin::operation;
+
+    #[test]
+    fn claude_code_only_rejection_matches_generation() {
+        let body = br#"{"error":{"message":"This credential is only authorized for use with Claude Code and cannot be used for other API requests"}}"#;
+        assert_eq!(claude_generation_rejection(AccountKind::Claude, operation::GENERATE, 400, body), Some(36));
+    }
+
+    #[test]
+    fn extra_usage_rejection_matches_generation() {
+        let body = br#"{"message":"Third-party apps now draw from your extra usage, not your plan limits"}"#;
+        assert_eq!(claude_generation_rejection(AccountKind::Claude, operation::GENERATE, 400, body), Some(37));
+    }
+
+    #[test]
+    fn claude_generation_rejection_does_not_match_other_context() {
+        let body = br#"{"message":"You're out of extra usage"}"#;
+        assert_eq!(claude_generation_rejection(AccountKind::ApiKey, operation::GENERATE, 400, body), None);
+        assert_eq!(claude_generation_rejection(AccountKind::Claude, operation::COUNT_TOKENS, 400, body), None);
+        assert_eq!(claude_generation_rejection(AccountKind::Claude, operation::GENERATE, 500, body), None);
+    }
 }

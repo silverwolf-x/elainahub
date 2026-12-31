@@ -1,0 +1,12 @@
+# https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html
+id = "bedrock"
+name = "Amazon Bedrock (Mantle)"
+base_url = "https://bedrock-mantle.us-east-1.api.aws"
+hosts = ["bedrock-mantle.us-east-1.api.aws"]
+auth_header = "bedrock"
+
+[endpoints]
+chat = "https://bedrock-mantle.us-east-1.api.aws/v1"
+responses = "off"
+messages = "off"
+gemini = "off"

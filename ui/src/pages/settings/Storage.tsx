@@ -5,10 +5,10 @@ import * as T from "../../text";
 import { Button, Card, CopyButton, IconButton, Label, Segments } from "../../ui";
 import { SOLID } from "../../ui/tokens";
 import { act, ask, backups, disk, parts, put, save, state } from "./api";
-import { Pick, Row } from "./Row";
+import { Pick, Row, Typed } from "./Row";
 
 const size = (bytes: number) => (bytes >= 1 << 30 ? (bytes / (1 << 30)).toFixed(2) + " GB" : (bytes / (1 << 20)).toFixed(1) + " MB");
-const days = (n: number) => t("settings.days", { n });
+const days = (n: number) => n ? t("settings.days", { n }) : t("channels.unlimited");
 const DAYS = [7, 30, 90, 180, 365];
 const LIMITS = [128, 512, 1024, 4096, 10240];
 
@@ -20,6 +20,7 @@ const KINDS: { id: string; tone: keyof typeof SOLID; clean?: boolean; keep?: { p
   { id: "findings", tone: "default", keep: { path: "/storage/finding_days", now: () => state()!.storage.finding_days } },
   { id: "logs", tone: "default", clean: true },
   { id: "prices", tone: "default", clean: true },
+  { id: "images", tone: "default", clean: true, keep: { path: "/storage/image_days", now: () => state()!.storage.image_days } },
   { id: "config_backups", tone: "default" },
   { id: "backups", tone: "red", clean: true },
   { id: "free", tone: "default" },
@@ -29,7 +30,7 @@ const bytesOf = (id: string) => parts().find((one) => one.kind === id)?.bytes;
 
 /** 调小会删掉旧数据，删了回不来，先问一句。 */
 function keep(path: string, title: string, unit: (n: number) => string, before: number, next: number) {
-  if (next < before) ask.set({ title: t("settings.shrink_of", { name: title }), text: t("settings.shrink_warn", { from: unit(before), to: unit(next) }), action: t("settings.shrink"), run: () => save({ [path]: next }, undefined, t("channels.setting_saved", { name: title })) });
+  if (next !== 0 && (before === 0 || next < before)) ask.set({ title: t("settings.shrink_of", { name: title }), text: t("settings.shrink_warn", { from: unit(before), to: unit(next) }), action: t("settings.shrink"), run: () => save({ [path]: next }, undefined, t("channels.setting_saved", { name: title })) });
   else void put(path, next, before, title);
 }
 
@@ -46,7 +47,7 @@ function Kind(props: { id: string }) {
       <View class={`size-2 rounded-full ${bytes() == null ? "" : SOLID[one.tone]}`} />
       <View class="min-w-0 flex-1"><Label wrap text={nameOf(one.id)} /><If when={narrow() && bytes() != null}>{amount()}</If></View>
       <If when={!narrow()}>{cell("w-20", amount())}</If>
-      {cell("w-32", one.keep && <Pick label={t("settings.keep_of", { name: nameOf(one.id) })} value={one.keep.now()} options={DAYS} unit={days} onPick={(n) => keep(one.keep!.path, nameOf(one.id), days, one.keep!.now(), n)} />)}
+      {cell("w-32", one.keep && <Pick label={t("settings.keep_of", { name: nameOf(one.id) })} value={one.keep.now()} options={one.id === "images" ? [0, ...DAYS] : DAYS} unit={days} onPick={(n) => keep(one.keep!.path, nameOf(one.id), days, one.keep!.now(), n)} />)}
       {cell("w-7", one.clean && <IconButton icon="trash" label={t("settings.clean_of", { name: nameOf(one.id) })} onPress={clean} />)}
     </View>
   );
@@ -70,7 +71,8 @@ function Backups() {
 export function Storage() {
   const shown = () => KINDS.filter((one) => one.keep || (bytesOf(one.id) ?? 0) > 0);
   const limit = () => state()!.storage.max_mb;
-  const mb = (n: number) => (n >= 1024 ? n / 1024 + " GB" : n + " MB");
+  const imageLimit = () => state()!.storage.image_max_mb;
+  const mb = (n: number) => !n ? t("channels.unlimited") : n >= 1024 ? n / 1024 + " GB" : n + " MB";
   return (
     <>
       <Card flush>
@@ -85,6 +87,14 @@ export function Storage() {
           <Label size="xs" wrap tone={disk()?.error ? "red" : "muted"} text={say(disk()?.error) || t("settings.max_db_note")} />
         </View>
         <Each of={shown()} key={(one) => one.id}>{(one) => <Kind id={one().id} />}</Each>
+      </Card>
+      <Card flush>
+        <Row title={t("settings.image_limit")} note={t("settings.image_limit_note")}>
+          <Pick label={t("settings.image_limit")} value={imageLimit()} options={[0, ...LIMITS]} unit={mb} onPick={(n) => keep("/storage/image_max_mb", t("settings.image_limit"), mb, imageLimit(), n)} />
+        </Row>
+        <Row title={t("settings.image_base")} note={t("settings.image_base_note")}>
+          <Typed label={t("settings.image_base")} value={state()!.image_base_url} onSave={(value) => put("/server/image_base_url", value.trim(), state()!.image_base_url, t("settings.image_base"))} />
+        </Row>
       </Card>
       <Card flush><Row title={t("settings.data_dir")} note={state()!.data_dir}><CopyButton label={t("settings.copy_data_dir")} text={() => state()!.data_dir} /></Row></Card>
       <Backups />

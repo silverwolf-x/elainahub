@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
-use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, Searched, Writer as Write, data_url};
+use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, SearchStatus, Searched, Writer as Write, data_url};
 use crate::ir::{
     status_of_code,
     Block, Call, Choice, Effort, Field, Format, Media, Message, Part, Reasoning, Request, Role, Source, Stop,
@@ -15,6 +15,7 @@ use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::messages::object_text;
 use crate::names::Name;
 use crate::search::{self, Search};
+use crate::token_details::TokenDetails;
 use crate::{Context, chat, custom_tools, signature};
 
 /// Google 文档给的占位值，用在别家模型发起的工具调用上。不是签名。
@@ -36,6 +37,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     let config = either(&mut body, "generationConfig", "generation_config");
     let mut config = config.and_then(Node::into_fields).unwrap_or_default();
+    for flag in ["responseLogprobs", "response_logprobs"] {
+        if config.take(flag).is_some_and(|flag| flag.as_bool() != Some(false)) {
+            return Err(crate::logprobs::UNSUPPORTED.to_owned());
+        }
+    }
+    if config.take("logprobs").is_some() {
+        return Err(crate::logprobs::UNSUPPORTED.to_owned());
+    }
     if config.take("candidateCount").and_then(|n| n.as_u64()).is_some_and(|n| n > 1) {
         return Err(elaina_plugin::said!("candidate_count").to_string());
     }
@@ -134,7 +143,8 @@ fn read_tools<'a>(tool: Node<'a>, request: &mut Request<'a>, context: &mut Conte
     // 剩下的键都是 Google 自己执行的工具，例如 googleSearch。
     for (kind, value) in tool.remaining() {
         if matches!(&*kind, "googleSearch" | "google_search" | "googleSearchRetrieval" | "google_search_retrieval") {
-            Search::read(request, kind, value.into_fields().unwrap_or_default(), &mut context.losses)?;
+            let fields = value.into_fields().ok_or_else(|| elaina_plugin::said!("search_limits").to_string())?;
+            Search::read(request, fields, &mut context.losses)?;
             continue;
         }
         context.hosted(&kind)?;
@@ -410,7 +420,7 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                     }
                 }),
                 Part::Thinking(_) => {}
-                Part::Missing(_) => unreachable!("fit_media"),
+                Part::Missing(_) | Part::Refusal(_) => unreachable!("fit_media"),
             }
         });
     }
@@ -494,6 +504,7 @@ fn write_tools(o: &mut Object<'_>, request: &Request<'_>) {
                         None | Some(Choice::Auto) => "AUTO",
                         Some(Choice::None) => "NONE",
                         Some(Choice::Required | Choice::Tool(_)) => "ANY",
+                        Some(Choice::Search) => unreachable!("Gemini cannot force native web search"),
                     },
                 );
                 if let Some(Choice::Tool(name)) = choice {
@@ -568,6 +579,7 @@ fn usage_of(node: &Node<'_>) -> Usage {
         cache_read: node.number("cachedContentTokenCount"),
         cache_write: 0,
         reasoning,
+        ..Usage::default()
     }
 }
 
@@ -578,6 +590,8 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
         o.put("thoughtsTokenCount", usage.reasoning);
         o.put("cachedContentTokenCount", usage.cache_read);
         o.put("totalTokenCount", usage.input + usage.output);
+        usage.input_details.write_gemini(o, "promptTokensDetails");
+        usage.output_details.write_gemini(o, "candidatesTokensDetails");
     });
 }
 
@@ -615,15 +629,38 @@ impl Upstream {
         } else if let Some(text) = part.get("text") {
             flow.seal_from(Some("text"), seal, false);
             flow.text(text.text().unwrap_or_default());
-        } else if let Some(blob) = part.get("inlineData").or_else(|| part.get("inline_data"))
-            && let Some(data) = blob.str("data")
-            && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type")).filter(|m| m.starts_with("image/"))
-        {
-            flow.seal_from(Some("image"), seal, false);
-            flow.image(&format!("data:{mime};base64,{data}"));
-        } else if let Kind::Object(fields) = &part.kind {
-            for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
-                flow.losses.add(&format!("candidates[].content.parts[].{kind}"));
+        } else {
+            if let Some(blob) = part.get("inlineData").or_else(|| part.get("inline_data"))
+                && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type"))
+            {
+                if mime.starts_with("image/") && let Some(data) = blob.str("data") {
+                    // 给 Claude 的图：签名和图一起存，不另外交给客户端。
+                    if !flow.stores_seals() {
+                        flow.seal_from(Some("image"), seal, false);
+                    }
+                    flow.image(&format!("data:{mime};base64,{data}"), seal)?;
+                    return Ok(());
+                }
+                if flow.is_complete_body() && mime.starts_with("image/") {
+                    return Err("Gemini image part has no data".to_owned());
+                }
+                if flow.is_complete_body() && mime.starts_with("audio/") {
+                    return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
+                }
+            }
+            if flow.is_complete_body()
+                && let Some(file) = part.get("fileData").or_else(|| part.get("file_data"))
+                && file.str("mimeType").or_else(|| file.str("mime_type")).is_some_and(|mime| mime.starts_with("image/"))
+            {
+                let url = file.str("fileUri").or_else(|| file.str("file_uri")).ok_or("Gemini image file has no URI")?;
+                flow.seal_from(Some("image"), seal, false);
+                flow.image(url, seal)?;
+                return Ok(());
+            }
+            if let Kind::Object(fields) = &part.kind {
+                for (kind, _) in fields.0.iter().filter(|(k, _)| k != "thoughtSignature") {
+                    flow.losses.add(&format!("candidates[].content.parts[].{kind}"));
+                }
             }
         }
         Ok(())
@@ -641,12 +678,29 @@ impl Upstream {
         }
         flow.start(data.str("responseId").unwrap_or_default(), data.str("modelVersion").unwrap_or_default());
         if let Some(usage) = data.get("usageMetadata") {
+            if flow.is_complete_body() {
+                let input = TokenDetails::gemini(
+                    usage, "promptTokensDetails", usage.get("promptTokenCount").and_then(Node::as_u64), &mut flow.losses,
+                )?;
+                let output = TokenDetails::gemini(
+                    usage, "candidatesTokensDetails", usage.get("candidatesTokenCount").and_then(Node::as_u64), &mut flow.losses,
+                )?;
+                for key in ["cacheTokensDetails", "toolUsePromptTokensDetails"] {
+                    if !usage.list(key).is_empty() {
+                        flow.losses.add(&format!("response.usageMetadata.{key}"));
+                    }
+                }
+                flow.token_details(input, output);
+            }
             flow.usage.merge(usage_of(usage));
         }
         if data.list("candidates").len() > 1 {
             flow.losses.add("response.candidates[1..]");
         }
         let Some(candidate) = data.list("candidates").first() else { return Ok(None) };
+        if flow.is_complete_body() && ["logprobsResult", "logprobs_result"].iter().any(|field| candidate.get(field).is_some()) {
+            return Err(crate::logprobs::UNSUPPORTED.to_owned());
+        }
         for part in candidate.get("content").map(|c| c.list("parts")).unwrap_or_default() {
             self.part(part, flow)?;
         }
@@ -682,6 +736,9 @@ impl Upstream {
             Some("MAX_TOKENS") => flow.stop(Stop::MaxTokens),
             Some("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY" | "LANGUAGE"
                 | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION") => {
+                if flow.is_complete_body() && let Some(text) = candidate.str("finishMessage") {
+                    flow.refusal(text);
+                }
                 flow.stop(Stop::Refusal);
             }
             // 模型写坏了工具调用，回复里什么也没有。
@@ -702,7 +759,7 @@ impl Reader for Upstream {
         let id = format!("{}{}", search::OURS, self.calls);
         let queries = std::mem::take(&mut self.queries);
         let sources = std::mem::take(&mut self.found);
-        flow.searched(Searched { id, queries, sources, failed: false });
+        flow.searched(Searched { id, queries, sources, status: SearchStatus::Completed });
     }
 
     fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
@@ -746,7 +803,7 @@ impl Client {
         sse(out, "", |o| {
             let cites: &[Cite] = if stop.is_some() { &self.cites } else { &[] };
             let searches = self.searches.iter().filter(|_| stop.is_some());
-            write_candidate(o, stop.map(|(s, _)| s), cites, searches, |l| {
+            write_candidate(o, stop.map(|(s, _)| (s, None)), cites, searches, |l| {
                 if let Some(part) = part {
                     l.object(part);
                 }
@@ -760,17 +817,26 @@ impl Client {
     }
 }
 
-fn write_candidate<'a>(o: &mut Object<'_>, stop: Option<Stop>, cites: &[Cite], searches: impl Iterator<Item = &'a Searched>, parts: impl FnOnce(&mut List<'_>)) {
+fn write_candidate<'a>(
+    o: &mut Object<'_>,
+    stop: Option<(Stop, Option<&str>)>,
+    cites: &[Cite],
+    searches: impl Iterator<Item = &'a Searched>,
+    parts: impl FnOnce(&mut List<'_>),
+) {
     o.list("candidates", |l| {
         l.object(|o| {
             o.object("content", |o| {
                 o.str("role", "model");
                 o.list("parts", parts);
             });
-            if let Some(stop) = stop {
+            if let Some((stop, explanation)) = stop {
                 o.str("finishReason", stop_text(stop));
+                if let Some(explanation) = explanation {
+                    o.str("finishMessage", explanation);
+                }
             }
-            let searches: Vec<_> = searches.filter(|s| !s.failed).collect();
+            let searches: Vec<_> = searches.filter(|s| s.status == SearchStatus::Completed).collect();
             if !cites.is_empty() || !searches.is_empty() {
                 o.object("groundingMetadata", |o| {
                     if !searches.is_empty() {
@@ -896,12 +962,14 @@ pub fn error(message: &str, code: &str, out: &mut String) {
 
 /// 写给 Gemini 客户端的整个响应。
 pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
+    let refusal = answer.refusal();
+    let stop = if refusal.is_some() { Stop::Refusal } else { answer.stop };
     json::object(out, |o| {
         let searches = answer.pieces.iter().filter_map(|p| match p {
             Piece::Search(found) => Some(found),
             _ => None,
         });
-        write_candidate(o, Some(answer.stop), &answer.cites, searches, |l| {
+        write_candidate(o, Some((stop, refusal.as_deref())), &answer.cites, searches, |l| {
             for piece in &answer.pieces {
                 match piece {
                     Piece::Text(text, _) => l.object(|o| o.str("text", text)),
@@ -910,7 +978,7 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
                             l.object(|o| write_image(o, mime, data));
                         }
                     }
-                    Piece::Search(_) => {}
+                    Piece::Search(_) | Piece::Refusal(_) => {}
                     Piece::Thinking { text, .. } if text.is_empty() => {}
                     Piece::Thinking { text, .. } => l.object(|o| write_thought(o, text)),
                     Piece::Call { id, name, args, .. } => l.object(|o| write_call(o, id, name, args)),

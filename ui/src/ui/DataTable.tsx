@@ -1,15 +1,16 @@
 import { t } from "nsh/i18n";
-import { computed, effect, type JSX, List, type ListRef, signal, Text, untracked, View, windowSize } from "nsh";
+import { cleanup, computed, effect, type JSX, List, type ListRef, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { Button as Base, DataTable as BaseTable, type DataTableRef } from "nsh/base";
 import type { AmountKind } from "../text";
 import { Amount } from "./Amount";
-import { Pill, type PillSpec } from "./Badge";
+import { Pills, type PillSpec } from "./Badge";
 import { Button } from "./Button";
 import type { Layout } from "./Columns";
 import { Icon, type IconName } from "./Icon";
 import { Tap } from "./Line";
+import { pressed } from "./opener";
 import { tip } from "./Tip";
-import { RING, SIZE, type Tone as IconTone } from "./tokens";
+import { RING, type Tone as IconTone } from "./tokens";
 
 export interface Column<T> {
   key: string;
@@ -22,6 +23,7 @@ export interface Column<T> {
   width: number;
   /** 多出来的宽度分几份，默认一份。名称列多分。 */
   share?: number;
+  /** 只有两种：文字靠左，数字靠右，没有居中。列名、两行字、药丸和“–”都贴这一边，页面里不再往外伸或往里缩。 */
   align?: "start" | "end";
   /** 能按这列排序。true 是由外面排；给函数就在这里排，没有值的排最后。 */
   sort?: true | ((row: T) => string | number | null | undefined);
@@ -37,7 +39,7 @@ export interface Column<T> {
   text?: (row: T) => string;
   /** 自己画。row 是函数：格子会被别的行复用，要在 JSX 里现读。 */
   cell?: (row: () => T) => JSX.Element;
-  /** 第一行画药丸。表格负责挂出去，让药丸的字和表头的字对齐。 */
+  /** 第一行画药丸，一个都没有时写“–”。 */
   pills?: (row: T) => PillSpec[];
   /** 第二行，小图标加字。 */
   second?: (row: () => T) => JSX.Element;
@@ -67,16 +69,18 @@ export function DataTable<T extends { id: string | number }>(props: {
   label: string;
   onRow?: (row: T) => void;
   empty?: JSX.Element;
-  /** 窄屏（小于 760）改画成一条条卡片。row 是函数，理由同上。 */
+  /** 窄屏改画成一条条卡片。row 是函数，理由同上。 */
   card: (row: () => T) => JSX.Element;
+  /** 什么时候画卡片，不给就是窗口窄于 760。 */
+  cards?: boolean;
   /** 每行两行字，两条基线全表对齐。 */
   twoLines?: boolean;
   /** 一行多高，不给就按几行字算。 */
   rowHeight?: number;
   /** 离顶上多远。 */
   onOffset?: (offset: number) => void;
-  /** 变了就回到最上面。 */
-  topKey?: string | number;
+  /** 换一个就等行排好后恢复位置。 */
+  jump?: { to: () => number; done: () => void };
   /** 现在按哪列排。行由外面排时给 onSort，点表头就问它；不给 onSort 就在这里排，sort 是一开始的。 */
   sort: Sort;
   onSort?: (sort: Sort | null) => void;
@@ -85,7 +89,17 @@ export function DataTable<T extends { id: string | number }>(props: {
 }) {
   let table: DataTableRef | undefined;
   let list: ListRef | undefined;
-  effect(() => { void props.topKey; table?.scrollToOffset({ x: 0, y: 0 }, false); list?.scrollTo({ y: 0, animated: false }); });
+  effect(() => {
+    const jump = props.jump;
+    if (!jump) return;
+    const later = setTimeout(() => {
+      const y = jump.to();
+      table?.scrollToOffset({ x: 0, y }, false);
+      list?.scrollTo({ y, animated: false });
+      jump.done();
+    });
+    cleanup(() => clearTimeout(later));
+  });
   const own = signal<Sort | null>(null);
   const sort = () => (props.onSort ? null : own()) ?? props.sort;
   const view = computed(() => {
@@ -97,12 +111,13 @@ export function DataTable<T extends { id: string | number }>(props: {
   });
   const count = computed(() => view().length);
   const data = computed(() => Array.from({ length: count() }, () => ROW));
-  const ordered = computed(() => props.layout?.arrange(props.columns) ?? props.columns);
+  /** 页面每次刷新都可能给一个新数组。里面还是那几列就当没变，不然格子全部重建，开着的菜单会关，焦点会丢。O(列数)。 */
+  const ordered = computed(() => props.layout?.arrange(props.columns) ?? props.columns, { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
   const isShown = (one: Column<T>) => props.layout?.isShown(one) ?? !one.hidden;
   /** 两头的格子多空一点，和卡片标题对齐。 */
   const pads = computed(() => {
     const shown = ordered().filter(isShown);
-    return new Map(shown.map((one, i) => [one.key, `${i ? "pl-2" : "pl-4"} ${i === shown.length - 1 ? "pr-4" : "pr-2"}`]));
+    return new Map(shown.map((one, i) => [one.key, `${i ? "pl-1.5" : "pl-4"} ${i === shown.length - 1 ? "pr-4" : "pr-1.5"}`]));
   });
   /** 多出来的宽度按 share 分。后面紧跟右对齐列的左对齐列不分：那一列分到的已经是它俩之间的空白。 */
   const shares = computed(() => {
@@ -129,7 +144,7 @@ export function DataTable<T extends { id: string | number }>(props: {
   };
   const head = (cell: { key: string }) => {
     const one = () => props.columns.find((column) => column.key === cell.key);
-    const pad = () => pads().get(cell.key) ?? "px-2";
+    const pad = () => pads().get(cell.key) ?? "px-1.5";
     return (
       <If when={one()}>
         {(one) => (
@@ -141,7 +156,7 @@ export function DataTable<T extends { id: string | number }>(props: {
   /** 表格的行 Tab 不到，给每行头一个不带点按的格子做成按钮，回车等于点这一行。 */
   const opener = computed(() => (props.onRow ? ordered().find((one) => isShown(one) && !one.head)?.key : undefined));
   const columns = computed(() => ordered().map((one) => {
-    const pad = pads().get(one.key) ?? "px-2";
+    const pad = pads().get(one.key) ?? "px-1.5";
     const end = isEnd(one);
     const wide = untracked(() => props.layout?.width(one.key));
     return {
@@ -150,7 +165,7 @@ export function DataTable<T extends { id: string | number }>(props: {
         // 行数变少的那一刻，旧格子还会读一次，留住上一行。行没换就不往下传，只重画真变了的格子。
         const row = computed<T>((last: T | undefined) => view()[cell.row] ?? last!);
         const first = (one: Column<T>) => {
-          if (one.pills) return <If when={one.pills(row()).length} else={one.cell?.(row)}><Pills list={one.pills(row())} /></If>;
+          if (one.pills) return <If when={one.pills(row()).length} else={<Text class="text-sm text-faint">–</Text>}><Pills list={one.pills(row())} /></If>;
           if (one.cell) return one.cell(row);
           if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} strong={one.amount.strong} tone={one.amount.tone?.(row())} value={one.amount.value(row())} />;
           return <Text class="truncate min-w-0 shrink text-sm text-card-foreground">{one.text?.(row()) ?? ""}</Text>;
@@ -164,18 +179,28 @@ export function DataTable<T extends { id: string | number }>(props: {
         const box = `size-full justify-center ${pad} ${end ? "items-end" : "items-start"}`;
         return (
           <View class="size-full">
-            <If when={opener() === one.key} else={<If when={one.press} else={<View class={box}>{lines(one)}</View>}><Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => one.press!(row())}>{lines(one)}</Tap></If>}>
-              <Base accessibilityLabel={one.hint?.(row())} onPress={() => (one.press ? one.press(row()) : open(cell.row))} class={`${box} ${RING}`}>{lines(one)}</Base>
+            <If when={opener() === one.key} else={<If when={one.press} else={<View class={box}>{lines(one)}</View>}><Tap fill={box} label={one.hint?.(row()) ?? one.title} onPress={() => from(row(), () => one.press!(row()))}>{lines(one)}</Tap></If>}>
+              <Door row={row} label={one.hint?.(row())} onPress={() => (one.press ?? props.onRow)?.(row())} class={box}>{lines(one)}</Door>
             </If>
           </View>
         );
       },
     };
   }));
-  const open = (at: number) => { const row = view()[at]; if (row) props.onRow?.(row); };
-  const card = (row: () => T) => <Base onPress={() => props.onRow?.(row())} class={`border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted ${RING}`}>{props.card(row)}</Base>;
+  /** 画着的每一行的按钮。 */
+  const doors = new Set<{ row: () => T; view?: ViewRef }>();
+  /** 点这一行打开的抽屉关掉后，焦点回到这一行。按编号找：开着的时候行可能换了位置。O(画着的行)。 */
+  const from = (row: T, run: () => void) => pressed(() => [...doors].find((door) => untracked(door.row).id === row.id)?.view, run);
+  const open = (at: number) => { const row = view()[at]; if (row) from(row, () => props.onRow?.(row)); };
+  const Door = (one: { row: () => T; label?: string; class: string; onPress: () => void; children?: JSX.Element }) => {
+    const door: { row: () => T; view?: ViewRef } = { row: one.row };
+    doors.add(door);
+    cleanup(() => { doors.delete(door); });
+    return <Base ref={(ref: ViewRef) => { door.view = ref; }} accessibilityLabel={one.label} onPress={() => from(one.row(), one.onPress)} class={`${one.class} ${RING}`}>{one.children}</Base>;
+  };
+  const card = (row: () => T) => <Door row={row} onPress={() => props.onRow?.(row())} class="border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted">{props.card(row)}</Door>;
   return (
-    <If when={windowSize().width < 760} else={
+    <If when={props.cards ?? windowSize().width < 760} else={
       <Each of={[`${props.layout?.epoch() ?? 0} ${props.columns.map((one) => one.width).join()}`]} key={(made) => made}>
         {() => (
           <BaseTable
@@ -201,13 +226,5 @@ export function DataTable<T extends { id: string | number }>(props: {
         </List>
       </If>
     </If>
-  );
-}
-
-function Pills(props: { list: PillSpec[] }) {
-  return (
-    <View class={`shrink-0 flex-row items-center gap-1 ${SIZE.pillHangStart}`}>
-      <Each of={props.list} key={(one) => one.text}>{(one) => <Pill text={one().text} tone={one().tone} tip={one().tip} />}</Each>
-    </View>
   );
 }

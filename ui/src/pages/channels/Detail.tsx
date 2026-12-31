@@ -1,13 +1,15 @@
 import { t } from "nsh/i18n";
-import { computed, List, OffscreenCanvas, signal, View, windowSize } from "nsh";
+import { computed, List, signal, View, windowSize } from "nsh";
 import { type Channel, firstOf, paceOf, rateOf } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { FAILURES, toRequests } from "../../shell/routes";
+import { HOUR, midnight } from "../../span";
 import * as T from "../../text";
-import { Button, Card, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone } from "../../ui";
+import { Button, Card, Dialog, Icon, IconButton, type IconName, Label, Mini, Page, Protocols, SearchField, type StatItem, Stats, TextField, tip, type Tone, widthOf } from "../../ui";
+import { CostBreakdown } from "../requests/Cost";
 import { AccountDrawer } from "./Account";
 import { AccountBatch, Accounts } from "./Accounts";
-import { Fleet, gaugeOf, Level, PrintLine, printOf, protocolsOf, pursesOf, sharingSite, SIGN, usable, windowName, windowsOf, windowTone } from "./cells";
+import { channelFaces, Fleet, PrintLine, printOf, pursesOf, sharingSite, SIGN, usable, Windows } from "./cells";
 import { FacesDialog } from "./Faces";
 import { redetect, redetectable } from "./List";
 import { Setup } from "./Setup";
@@ -17,7 +19,7 @@ import { keyOf, runOf, test, testable, testing, VERDICT } from "./test";
 
 const narrow = () => windowSize().width < 760;
 /** 4.40s 拆成数字和小字的单位。 */
-export const split = (text: string) => { const [, value = text, unit = ""] = /^([\d.]+)(\D+)$/.exec(text) ?? []; return { value, unit }; };
+const split = (text: string) => { const [, value = text, unit = ""] = /^([\d.]+)(\D+)$/.exec(text) ?? []; return { value, unit }; };
 
 function numbers(channel: Channel): StatItem[] {
   const mine = { channel: String(channel.id), range: "today" };
@@ -31,17 +33,12 @@ function numbers(channel: Channel): StatItem[] {
   const see = (hint: string, sort = "") => (now?.requests ? { hint, press: () => toRequests({ ...mine, sort }) } : {});
   return [
     { key: "count", ...see(t("common.see_today")), label: t("channels.requests_today"), icon: "requests", value: T.count(now?.requests ?? 0), note: now?.requests ? <If when={now.errors}><Jump label={t("board.see_failed")} query={{ ...mine, ...FAILURES }}><Mini icon="bad" tone="red" text={T.count(now.errors)} tip={t("board.see_failed")} /></Jump></If> : undefined },
-    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("channels.cost_today"), icon: "cost", tip: t("common.list_price"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
-      note: now?.requests ? <If when={now.unpriced}><Jump label={t("common.see_unpriced")} query={{ ...mine, unpriced: "1" }}><Mini icon="warn" tone="yellow" text={T.count(now.unpriced)} tip={t("common.see_unpriced")} /></Jump></If> : undefined },
+    { key: "cost", ...see(t("common.see_costly"), "cost"), label: t("channels.cost_today"), icon: "cost", tip: t("common.cost_note"), ...(now?.cost_usd == null ? none : { sign: "$", value: T.cash(now.cost_usd) }),
+      note: now ? <CostBreakdown counts={now.cost_counts} listed={now.cost_listed} onPick={(state) =>
+        toRequests({ ...mine, since: String(Math.floor(midnight() / HOUR) * HOUR), cost_state: state })} /> : undefined },
     { key: "rate", ...see(t("common.see_today")), label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },
-    { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.ttft"), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: now?.requests ? <If when={pace != null}><Mini icon="speed" tone={T.level.speed(pace!)} text={T.speed(pace!)} tip={t("channels.speed")} /></If> : undefined },
+    { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.upstream_ttft"), tip: T.bands("first", t("common.upstream_ttft_note")), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: now?.requests ? <If when={pace != null}><Mini icon="speed" tone={T.level.speed(pace!)} text={T.speed(pace!)} tip={t("channels.speed")} /></If> : undefined },
     { key: "ok", label: t("channels.usable_accounts"), icon: "account", value: String(good), unit: `/${channel.accounts.length}`, tone: good ? undefined : "red", note: channel.accounts.length ? <View class="flex-1"><Fleet accounts={channel.accounts} /></View> : undefined },
-    ...windowsOf(channel.accounts).slice(0, 3).flatMap((label): StatItem[] => {
-      const one = gaugeOf(channel.accounts, label);
-      if (!one) return [];
-      const tone = windowTone(one.used);
-      return [{ key: label, label: windowName(label), icon: "quota", value: (one.used / 10).toFixed(0), unit: "%", tone, tip: one.tip, note: <><View class="flex-1"><Level value={one.used / 1000} tone={tone} /></View><If when={one.reset > Date.now()}><Mini icon="refresh" text={T.brief(one.reset - Date.now())} tip={t("channels.resets", { when: T.until(one.reset) })} /></If></> }];
-    }),
     ...pursesOf(sharingSite(channel.id) === undefined ? channel.accounts : []).slice(0, 2).map((one): StatItem => {
       const checked = Math.max(0, ...channel.accounts.map((account) => account.balance?.checked_ms ?? 0));
       return { key: one.currency, label: t("common.balance"), icon: "balance", sign: SIGN[one.currency] ?? `${one.currency} `, value: T.cash(one.left), tone: one.low ? "yellow" : undefined, note: checked ? <Mini icon="time" text={T.brief(Date.now() - checked)} tip={t("channels.checked_at", { ago: T.ago(checked) })} /> : undefined };
@@ -49,21 +46,24 @@ function numbers(channel: Channel): StatItem[] {
   ];
 }
 
-/** 指纹和接口，接在数字下面的一行。 */
+/** 指纹和接口，接在数字下面。窗口够 1400 宽才并排，不够就一上一下；检测时间和按钮放不下时整组换到下一行。 */
 function Facts(props: { channel: Channel }) {
   const editing = signal(false);
   const found = () => props.channel.discovery;
+  const beside = () => windowSize().width >= 1400;
   return (
-    <View class={`w-full border-t border-line ${narrow() ? "" : "flex-row"}`}>
-      <View class={`min-h-12 flex-row items-center px-4 ${narrow() ? "" : "min-w-0 flex-1"}`}><PrintLine print={printOf(props.channel)} run={keyOf(props.channel.id)} hidden={props.channel.hidden} /></View>
-      <View class={`min-h-12 flex-row flex-wrap content-center items-center gap-2 px-4 ${narrow() ? "border-t border-line" : "border-l border-line"}`}>
-        <Protocols compact ws={props.channel.websocket} list={protocolsOf(props.channel)} />
-        <If when={found().latency_ms}>{(ms) => <Mini icon="duration" text={t("channels.latency", { time: T.duration(ms()) })} tip={t("channels.latency_full", { time: T.duration(ms()) })} />}</If>
-        <If when={found().checked_at_ms > 0}><Mini icon="time" text={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} tip={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} /></If>
-        <If when={redetectable(props.channel)}>
-          <IconButton icon="edit" label={t("channels.edit_faces")} onPress={() => editing.set(true)} />
-          <IconButton icon="refresh" busy={busy()[`detect${props.channel.id}`]} label={t("channels.rediscover_tip")} onPress={() => void redetect(props.channel)} />
-        </If>
+    <View class={`w-full border-t border-line ${beside() ? "flex-row" : ""}`}>
+      <View class={`min-h-12 flex-row items-center px-4 ${beside() ? "min-w-0 flex-1" : ""}`}><PrintLine print={printOf(props.channel)} run={keyOf(props.channel.id)} hidden={props.channel.hidden} /></View>
+      <View class={`min-h-12 flex-row flex-wrap content-center items-center gap-x-2 gap-y-1 px-4 py-2 ${beside() ? "border-l border-line" : "border-t border-line"}`}>
+        <Protocols list={channelFaces([props.channel])} />
+        <View class="min-w-0 flex-row flex-wrap items-center gap-2">
+          <If when={found().latency_ms}>{(ms) => <Mini icon="duration" text={t("channels.latency", { time: T.duration(ms()) })} tip={t("channels.latency_full", { time: T.duration(ms()) })} />}</If>
+          <If when={found().checked_at_ms > 0}><Mini icon="time" text={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} tip={t("channels.detected_at", { ago: T.ago(found().checked_at_ms) })} /></If>
+          <If when={redetectable(props.channel)}>
+            <IconButton icon="edit" label={t("channels.edit_faces")} onPress={() => editing.set(true)} />
+            <IconButton icon="models" busy={busy()[`detect${props.channel.id}`]} label={t("channels.rediscover_tip")} onPress={() => void redetect(props.channel)} />
+          </If>
+        </View>
       </View>
       <FacesDialog channel={props.channel} open={editing()} onClose={() => editing.set(false)} />
     </View>
@@ -77,17 +77,8 @@ const TALL = 240;
 /** 一个标签：模型，或者别名。别名的 name 是客户端用的名字，to 是发给上游的。 */
 interface Tag { name: string; to?: string }
 const idOf = (one: Tag) => (one.to === undefined ? `m${one.name}` : `a${one.name}`);
-const pen = new OffscreenCanvas(1, 1).getContext("2d");
-pen.font = "14px system-ui";
-const widths = new Map<string, number>();
-/** 一段字多宽，量过的记住。留 2 的余地，再不够时标签自己会截断。 */
-function widthOf(text: string) {
-  let width = widths.get(text);
-  if (width === undefined) widths.set(text, width = Math.ceil(pen.measureText(text).width) + 2);
-  return width;
-}
 /** 边框 2、左空 10、右空 2、按钮 26；别名多一个箭头和它两边的空。 */
-const tagWidth = (one: Tag) => 40 + widthOf(one.name) + (one.to === undefined ? 0 : 24 + widthOf(one.to));
+const tagWidth = (one: Tag) => 40 + widthOf(one.name, 14) + (one.to === undefined ? 0 : 24 + widthOf(one.to, 14));
 
 /** 模型和别名在一处，别名在最前面：客户端用左边的名字，发给上游的是右边的。
  *  标签按量好的宽度分行，行放进 List，只画看得见的那几行。分行 O(标签数)，画面 O(看得见的)。 */
@@ -168,12 +159,43 @@ function Chip(props: { channel: Channel; tag: Tag; onDrop: (name: string) => voi
   );
 }
 
+const QUOTA_PREVIEW = 4;
+
+function QuotaComparison(props: { channel: Channel }) {
+  const open = signal(false);
+  const accounts = computed(() => props.channel.accounts.filter((one) => one.windows.length));
+  const columns = () => Math.min(accounts().length, narrow() ? 2 : windowSize().width < 1180 ? 3 : QUOTA_PREVIEW);
+  const title = () => t("channels.quota_used");
+  return (
+    <If when={accounts().length}>
+      <Card title={title()} icon="quota" actions={<If when={accounts().length > QUOTA_PREVIEW}><Button size="sm" text={t("channels.quota_all", { n: accounts().length })} onPress={() => open.set(true)} /></If>}>
+        <View class="flex-row flex-wrap gap-y-2">
+          <Each of={accounts().slice(0, QUOTA_PREVIEW)} key={(one) => one.id}>
+            {(one) => <View class="min-w-0 gap-1.5 pr-3" style={{ width: accounts().length === 1 ? "100%" : `${100 / columns()}%` }}>
+              <Label strong text={T.accountName(one())} tip={T.accountName(one())} />
+              <Windows account={one()} stacked={accounts().length > 1} resetTime />
+            </View>}
+          </Each>
+        </View>
+      </Card>
+      <Dialog title={title()} open={open()} onClose={() => open.set(false)}>
+        <If when={open()}>
+          <Each of={accounts()} key={(one) => one.id}>
+            {(one) => <View class="gap-1"><Label strong text={T.accountName(one())} tip={T.accountName(one())} /><Windows account={one()} resetTime /></View>}
+          </Each>
+        </If>
+      </Dialog>
+    </If>
+  );
+}
+
 export function Detail(props: { channel: Channel }) {
   const items = () => numbers(props.channel);
   return (
     <>
       <Page class="pb-20">
         <Stats columns={narrow() ? 2 : windowSize().width < 1180 ? 4 : items().length} items={items()}><Facts channel={props.channel} /></Stats>
+        <QuotaComparison channel={props.channel} />
         <Accounts channel={props.channel} />
         <If when={props.channel.spend}><Spend channel={props.channel} /></If>
         <Models channel={props.channel} />

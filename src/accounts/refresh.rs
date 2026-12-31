@@ -78,6 +78,10 @@ impl Account {
         if expires == 0 || !self.active.load(Relaxed) || self.stopped.load(Relaxed) {
             return None;
         }
+        // 续不了的不提前动，到期才停用。
+        if self.long_lived() {
+            return Some(expires.max(self.retry_ms.load(Relaxed)));
+        }
         let obtained = self.state().token.obtained_ms;
         let life = expires - obtained;
         let due = if life < SHORT_MS {
@@ -128,7 +132,11 @@ impl Core {
             (None, None) => true,
             (Some(Secret::ApiKey(old)), Some(Secret::ApiKey(new))) => old == new,
             (Some(Secret::OAuth(old)), Some(Secret::OAuth(new))) => {
-                old.refresh == new.refresh || self.spent(a, &new.refresh)
+                if old.refresh.is_empty() || new.refresh.is_empty() {
+                    old == new
+                } else {
+                    old.refresh == new.refresh || self.spent(a, &new.refresh)
+                }
             }
             _ => false,
         }
@@ -218,6 +226,7 @@ impl Core {
         drop(live);
         a.expires_ms.store(expires_ms, Relaxed);
         a.retry_ms.store(0, Relaxed);
+        self.queues.recovered();
         {
             let mut state = a.state();
             let token = &mut state.token;

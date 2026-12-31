@@ -1,7 +1,7 @@
 //! 只读查询和检测接口。
 use std::collections::BTreeSet;
 
-use elaina_plugin::outcome;
+use elaina_plugin::{operation, outcome};
 use hyper::StatusCode;
 use serde_json::{Map, Value, json};
 
@@ -11,7 +11,8 @@ use crate::said::Said;
 use crate::store::put_finding;
 use crate::store::sqlite::{Db, DbError, Value as Cell};
 use crate::types::{Finding, Protocol, RequestQuery, RequestSort, ResultFilter, TransportFilter, UsageBy};
-use crate::{App, now_ms, store::cost};
+use crate::store::cost::CostState;
+use crate::{App, now_ms};
 
 /// 一页最多多少行。
 const PAGE: usize = 1000;
@@ -23,8 +24,9 @@ const MAX_HOURS: u64 = 24 * 3660;
 
 impl From<DbError> for Failure {
     fn from(e: DbError) -> Failure {
+        let code = if e.is_interrupted() { "timeout" } else { "storage" };
         let say = Said::new("error.storage").with("detail", e.message);
-        Failure::new(StatusCode::SERVICE_UNAVAILABLE, "storage", say)
+        Failure::new(StatusCode::SERVICE_UNAVAILABLE, code, say)
     }
 }
 
@@ -136,7 +138,11 @@ fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
         class: query.text("class").map(class).transpose()?,
         key: text("key"),
         q,
-        unpriced: query.flag("unpriced")? == Some(true),
+        cost_state: query.text("cost_state").map(|value| {
+            serde_json::from_value::<CostState>(value.into()).ok()
+                .filter(|state| *state != CostState::Unclassified)
+                .ok_or_else(|| choice("cost_state", &["ok", "partial", "unpriced", "unknown", "off", "pending"]))
+        }).transpose()?,
     };
     let known = ["client", "plugin", "probe", "hidden", "test", "external"];
     if filter.origin.as_deref().is_some_and(|given| !known.contains(&given)) {
@@ -155,20 +161,16 @@ fn same_model(app: &App, name: &str) -> Result<Vec<String>, Failure> {
     Ok(all)
 }
 
-fn priced(app: &App) -> bool {
-    app.snapshot().plugins.prices_wanted()
-}
-
 /// 一页。翻页用 `offset`，用 `upto` 钉住第一页时最新的那条。
 pub(super) fn requests(app: &App, query: Option<&str>) -> Outcome {
     let filter = filter(app, &Query::parse(query)?)?;
-    Ok(json!({ "items": app.store.search(&filter, priced(app))? }))
+    Ok(json!({ "items": app.store.search(&filter)? }))
 }
 
 /// 同样条件的合计，不管翻到了哪一页。
 pub(super) fn totals(app: &App, query: Option<&str>) -> Outcome {
     let filter = filter(app, &Query::parse(query)?)?;
-    Ok(json!(app.store.totals(&filter, priced(app))?))
+    Ok(json!(app.store.totals(&filter)?))
 }
 
 /// 筛选里能选的值，只列来过的。模型归到官方名。
@@ -191,10 +193,19 @@ pub(super) fn values(app: &App, query: Option<&str>) -> Outcome {
 pub(super) fn request(app: &App, id: &str) -> Outcome {
     let missing = || Failure::missing("error.request_missing");
     let id: u64 = id.parse().map_err(|_| missing())?;
-    let mut detail = json!(app.store.detail(id, priced(app))?.ok_or_else(missing)?);
+    app.store.detail(id, &app.snapshot().plugins)?.ok_or_else(missing)
+}
+
+pub(super) fn reprice(app: &App, id: &str) -> Outcome {
+    let id = id.parse().map_err(|_| Failure::missing("error.request_missing"))?;
     let plugins = app.snapshot().plugins.clone();
-    detail["bill"] = app.store.read(|db| cost::bill(db, &plugins, id))?.into();
-    Ok(detail)
+    if !plugins.prices_running() {
+        return Err(Failure::bad(Said::new("error.plugin.not_running").with("id", "cost")));
+    }
+    if !app.store.reprice(plugins, id)? {
+        return Err(Failure::missing("bill.reprice_missing"));
+    }
+    Ok(json!({}))
 }
 
 /// 插件的一个视图。`subject` 是请求、账号或渠道的编号，`hours` 是往前看多久，默认 7 天。
@@ -251,7 +262,7 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
         Some(official) => official.to_string(),
         None => key,
     };
-    let items = app.store.usage(by, (from, to), own, &rename, priced(app))?;
+    let items = app.store.usage(by, (from, to), own, &rename)?;
     // 只有托盘面板按天取。
     if by == UsageBy::Day {
         app.panel_served();
@@ -279,14 +290,14 @@ pub(super) fn facts(app: &App, query: Option<&str>) -> Outcome {
     let names: Vec<String> = FACT_NAMES.split(", ").map(str::to_owned).collect();
     // operation 和 class 的编号见 sdk。
     let sql = "SELECT a.rowid, a.rowid, r.id >> 10, a.request_id, a.seq, a.channel_id, a.account_id, a.status, a.transport,
-        CASE WHEN r.operation = 1 THEN 'count_tokens' WHEN r.operation = 3 THEN 'models' ELSE CASE r.class
+        CASE r.operation WHEN 1 THEN 'count_tokens' WHEN 3 THEN 'models' WHEN ?3 THEN 'task_query' ELSE CASE r.class
             WHEN 1 THEN 'main' WHEN 2 THEN 'subagent' WHEN 3 THEN 'workflow' WHEN 4 THEN 'compaction'
             WHEN 5 THEN 'auxiliary' END END,
         r.model, a.model_sent, a.model_hdr, a.model_first, a.model_last, a.effort_sent, a.effort_reported, a.tier_sent,
         a.tier_reported, a.top_p_sent, a.top_p_reported, a.reasoning_tokens, a.cache_read, a.finish, a.fallback, a.safety,
         a.system_fingerprint, a.upstream_request_id, a.ttft_ms, a.duration_ms, a.body_bytes, a.partial, r.session, a.prefix
         FROM attempt a JOIN request r ON r.id = a.request_id WHERE a.rowid > ?1 ORDER BY a.rowid LIMIT ?2";
-    let items = app.store.read(|db| rows(db, sql, &[Cell::Int(after), Cell::Int(limit)], &names))?;
+    let items = app.store.read(|db| rows(db, sql, &[Cell::Int(after), Cell::Int(limit), Cell::Int(operation::TASK_QUERY.into())], &names))?;
     let next = items.last().map_or(json!(after), |last| last["cursor"].clone());
     Ok(json!({ "items": items, "next": next }))
 }

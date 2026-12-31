@@ -158,6 +158,7 @@ struct FileLog(Mutex<File>);
 impl log::Log for FileLog {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         metadata.level() <= log::Level::Warn
+            || metadata.level() == log::Level::Info && metadata.target() == "elainahub::forward::unserved"
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -194,7 +195,7 @@ fn start_log(dir: &std::path::Path) -> Result<(), Said> {
     let file = file.map_err(|e| Said::new("config.log_open").with("detail", e.to_string()))?;
     log::set_boxed_logger(Box::new(FileLog(Mutex::new(file))))
         .map_err(|e| Said::new("config.log_start").with("detail", e.to_string()))?;
-    log::set_max_level(log::LevelFilter::Warn);
+    log::set_max_level(log::LevelFilter::Info);
     Ok(())
 }
 

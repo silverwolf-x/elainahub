@@ -4,24 +4,23 @@ import { Button as Base } from "nsh/base";
 import { t } from "nsh/i18n";
 import { type Account, adminToken, type Banner, call, configure, firstOf, followHello, getUsage, listen, listRequests, locked, online, type Row, say, useLanguage, why } from "../api";
 import { paced } from "../pace";
-import { Heat } from "../pages/board/Chart";
-import { type Bucket, cacheOf, sumOf, type Sum } from "../pages/board/data";
+import { cacheOf, sumOf, type Sum } from "../pages/board/data";
 import { quotas } from "../pages/board/Quota";
-import { balances, brandsOf, Level, Money, SIGN, troubled, windowName, windowTone } from "../pages/channels/cells";
+import { balances, brandsOf, Money, SIGN, troubled, Windows } from "../pages/channels/cells";
 import { channels, follow, phase } from "../pages/channels/state";
 import { followPlugins } from "../pages/plugins/data";
 import { errorText, RESULT } from "../pages/requests/cells";
 import { flying, now } from "../pages/requests/state";
 import { FAILURES, channelAt, requestsAt } from "../shell/routes";
 import { Version } from "../shell/Version";
-import { midnight, shift } from "../span";
+import { HOUR, midnight } from "../span";
 import * as T from "../text";
 import { Brand, Brands, Button, complain, CopyButton, Icon, type IconName, Label, Mini, modelBrand, Tap, tip, Toaster, type Tone } from "../ui";
 import { TEXT, WASH } from "../ui/tokens";
+import { Hours } from "./Hours";
 
-const WEEKS = 24;
 const url = process.env.ELAINAHUB_URL ?? "";
-interface Shown { today: Sum; days: Bucket[]; failed: Row | undefined }
+interface Shown { day: number; today: Sum; hours: Sum[]; failed: Row | undefined }
 const shown = signal<Shown | null>(null);
 const problem = signal("");
 const banners = signal<Banner[]>([]);
@@ -33,17 +32,14 @@ async function enter() {
   adminToken.set(token);
 }
 
-/** 按天的汇总，今天的数也在里面，不查请求表。到手的行数不超过 WEEKS × 7。 */
+/** 只取今天的，都从小时汇总来，不查请求表：合计一行，每小时一行。网关靠 by=day 认出面板取到了数，记打开用了多久。 */
 async function load() {
   const day = midnight();
-  // 从 WEEKS 周前的周一起。
-  const from = shift(day, -((new Date(day).getDay() + 6) % 7) - 7 * (WEEKS - 1));
   try {
-    const [{ items }, [failed]] = await Promise.all([getUsage("day", from), listRequests({ ...FAILURES, since: day, origin: "external", limit: 1 })]);
-    const by = new Map(items.map((one) => [Number(one.key), one]));
-    const days: Bucket[] = [];
-    for (let at = from; at <= day; at = shift(at, 1)) { const one = by.get(at); days.push({ ...sumOf(one ? [one] : [], 0, Infinity), at, label: T.date(at), parts: new Map() }); }
-    shown.set({ today: sumOf(items, day, Infinity), days, failed });
+    const [total, hourly, [failed]] = await Promise.all([getUsage("day", day), getUsage("hour", day), listRequests({ ...FAILURES, since: day, origin: "external", limit: 1 })]);
+    const hours: Sum[] = [];
+    for (let at = day; at <= Date.now(); at += HOUR) hours.push(sumOf(hourly.items, at, at + HOUR));
+    shown.set({ day, today: sumOf(total.items, day, Infinity), hours, failed });
     problem.set("");
   } catch (error) {
     problem.set(why(error));
@@ -124,25 +120,16 @@ function Quota() {
   const cooling = computed(() => channels().filter((one) => one.enabled).flatMap((one) => one.accounts).filter((one): one is Account & { status: { until_ms: number } } => one.enabled && one.status.state === "cooling"));
   return (
     <If when={quotas().length || cooling().length}>
-      <Part icon="quota" title={t("common.quota")} rest={quotas().length - 3} page="board">
+      <Part icon="quota" title={t("channels.quota_used")} rest={quotas().length - 3} page="board">
         <Each of={quotas().slice(0, 3)} key={(one) => one.id}>
           {(one) => (
             <Line tall label={one().channel.name} page={channelAt(one().id)}>
               <View class="flex-row items-center gap-2"><Brands names={brandsOf(one().channel)} /><Label grow text={one().channel.name} /><If when={one().channel.accounts.length > 1}><Mini icon="account" text={String(one().channel.accounts.length)} tip={t("channels.accounts_n", { n: one().channel.accounts.length })} /></If></View>
-              <View class="h-4 flex-row items-center gap-3 pl-6.5">
-                <Each of={one().windows.slice(0, 3)} key={(window) => window.label}>
-                  {(window) => {
-                    const tone = () => windowTone(window().now.used);
-                    return (
-                      <View tooltip={tip(window().now.tip)} class="flex-row items-center gap-1">
-                        <Label size="xs" tone={tone() === "default" ? "muted" : tone()} text={windowName(window().label)} />
-                        <View class="w-5"><Level value={window().now.used / 1000} tone={tone()} /></View>
-                        <Label size="xs" tone={tone() === "default" ? "muted" : tone()} text={T.percent(window().now.used / 1000)} />
-                        <If when={window().now.reset > Date.now() && (one().windows.length < 3 || tone() !== "default")}><Mini icon="refresh" text={T.brief(window().now.reset - Date.now())} tip={t("channels.resets", { when: T.until(window().now.reset) })} /></If>
-                      </View>
-                    );
-                  }}
+              <View class="gap-0.5 pl-6.5">
+                <Each of={one().accounts.slice(0, 2)} key={(account) => account.id}>
+                  {(account) => <View><Label size="xs" tone="muted" text={T.accountName(account())} /><Windows account={account()} /></View>}
                 </Each>
+                <If when={one().accounts.length > 2}><Label size="xs" tone="muted" text={`+${one().accounts.length - 2}`} /></If>
               </View>
             </Line>
           )}
@@ -215,9 +202,7 @@ export function Panel() {
         {(data) => (
           <>
             <Numbers sum={data().today} />
-            <View role="group" accessibilityLabel={t("panel.days")} class="shrink-0 px-4">
-              <Heat class="" weeks={WEEKS} days={data().days} by="tokens" onDay={(at) => open(requestsAt({ range: "", since: String(at), until: String(shift(at, 1)) }))} />
-            </View>
+            <Hours from={data().day} list={data().hours} onHour={(at) => open(requestsAt({ range: "", since: String(at), until: String(at + HOUR) }))} />
             <Scroll class="mt-3 min-h-0 flex-1">
               <If when={phase() === "ready" && !channels().length}><Part icon="channels" title={t("nav.channels")} rest={0} page="channels"><Line label={t("channels.add")} page="channels/new"><Icon name="plus" size="sm" tone="brand" /><Label tone="brand" text={t("channels.add")} /></Line></Part></If>
               <Trouble />

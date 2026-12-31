@@ -17,7 +17,7 @@ CPR = `codex-proxy-rs/backend/crates/providers/openai/src/transport`，S2 = `sub
 | 空闲读超时 300 秒，握手 15 秒 | CPA/codex_websockets_connection.go:30；CPR/websocket/pool/mod.rs:46、handshake.rs:40 | 【读】 |
 | 握手失败退回 HTTP | CPA/codex_websockets_executor.go:170-188（426/404/405/501/502/503）、execute.go:253 | 【读】 |
 | 退回后冷却一段时间不再试 | S2/openai_ws_forwarder_support.go:893-940（按账号，没有配置对象时 30 秒）；CPR/websocket/breaker.rs:12-14（30 秒内失败 3 次，停 30 秒，按源站） | 【读】两家 |
-| 发出去以后不自动重放 | AX/websocket_executor.go:476-480（只有确认发送前已关闭才换连接） | 【读】一家，和我们现有规矩一致 |
+| 原连接恢复 | AX/websocket_executor.go:476-480（确认发送前已关闭才在执行器换连接） | 【读】一家。网关层的内容前重试见 #208 |
 | 续接只发增量并带 `previous_response_id`；对不上就发全量或报错 | AX:1112-1156；CPR/websocket/continuation.rs:67,160-200（model、tools、prompt_cache_key 等全相同才续）；CPA/codex_websockets_duplex.go:212 | 【读】三家 |
 | permessage-deflate 压缩 | CPR/websocket/handshake.rs:39,402；AX/websocket_dial.go:75（可选） | 【读】两家 |
 
@@ -34,7 +34,7 @@ WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止�
 **错误** 流里的 `{"type":"error","status":…}` 要按状态码进判定表，和 HTTP 非 2xx 同一条路（AX:1493 会拍平嵌套错误【读】函数名）。
 **响应头** 101 的头是整条连接的，复用时是旧的。给客户端的头合成 200 + `text/event-stream`，去掉 `upgrade`、`connection`、`sec-websocket-*`（CPA 的 `stripWebsocketUpgradeResponseHeaders`【读】）。
 复用连接上的额度和 turn-state 从事件里来：CPR/websocket/exchange/reducer.rs:77-96 读 rate_limits 事件和元数据事件【读】匹配行。
-我们要把这两样交给额度记录和 `turnstate`，事件的确切字段动手时照它核对。
+事件字段按该实现核对。网关目前从上游响应头登记轮次状态归属。
 **自己的头** 这几个握手头是协议要求的，不算“我们自己的头”；下游没带的身份头不补造。`OpenAI-Beta` 下游带了就用下游的。要用户知道。
 
 ## 3 记录
@@ -54,9 +54,10 @@ WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止�
 ## 5 退回 HTTP
 
 - 握手失败（426/404/405/501/502/503、连不上、超时）：同一账号立即改走 HTTP，记退回原因，这个“账号 + 地址”30 秒内不再试 WebSocket。401/403/429 不退回，按判定表处理。
-- 关闭帧只有在请求尚未发完，或首条消息前收到 1013（实测中转 101 后立即报 `no available account`）时才直接改走 HTTP 并冷却。其余关闭按结果未知处理，遵守 `replay_unknown` 和全请求一次的重放预算。
-- 复用的连接在发送前已关：换新连接发一次（现有 `SameOnce` / `Lost::Reused`，`proxy.rs:698`）。
-- 已经发出后断开：按“可能已送达”处理（`UnknownOnce`），不另写重放。流已提交给客户端就原样结束并记 aborted。
+- 确认没有写入推理消息或首条消息前收到 1013（实测中转 101 后立即报 `no available account`）时，按原规则直接改走 HTTP 并冷却。其余内容前中断使用 #208 的同请求重试。
+- 复用的连接在写出前已关时，先用同一候选的新连接。
+- Codex 带 `previous_response_id` 时，暂态握手和读写失败继续在原账号上用 WebSocket 重试。需要走 HTTP 的永久握手失败提示客户端重发完整输入。
+- 已经发出后断开，上游可能已执行并收费。有效内容交付前可重试，交付后按流中断记为不完整。
 
 ## 6 缓存
 
@@ -94,7 +95,7 @@ WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止�
 1. 开关关着时只有 HTTP；开着时同一会话连发两轮，假上游只见一次握手，两条记录各有用量，连接编号相同。
 2. 两个会话、两个账号、两个客户端密钥各自不共用连接。
 3. 握手回 426：同一请求走 HTTP 成功，记录有退回原因；30 秒内第二次不再握手。回 429：账号进冷却，不退回。
-4. 空闲时对端关闭：下一轮换连接成功。发出后、首字前关闭：最多重放一次。首字后关闭：记 aborted，不重放。
+4. 空闲时对端关闭时下一轮换连接。发出后、有效内容前关闭时按同请求重试限制处理。有效内容交付后关闭记为不完整。
 5. 分片消息、超长消息、连接中途 ping 都正常；经 HTTP 代理和 SOCKS5 代理各通一次。
 6. 流里的 error 事件记为失败且状态码正确；客户端收到的头里没有 `sec-websocket-*`。
 7. 真账号：第二轮 `cached_tokens` 不低于走 HTTP 时。没有真账号就在 PR 里写明没验证。
