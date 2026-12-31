@@ -31,6 +31,16 @@ const clean = (title) => title.replace(skip, "");
 // 约定式提交的脚注：整行的 Closes: #N 和 Refs: #N。
 const footer = /^(Closes|Refs): #(\d+)\r?$/gm;
 
+// 要关的 issue 里还有没打勾的任务项就交给 stop。读 GitHub 渲染后的 HTML，什么算任务项由它决定（代码块里的不算）。读不到时 gh 抛错。
+function checklist(issue, stop) {
+  const html = gh("api", `repos/{owner}/{repo}/issues/${issue}`, "-H", "Accept: application/vnd.github.html+json", "--jq", ".body_html");
+  const tasks = [...html.matchAll(/(<input [^>]*task-list-item-checkbox[^>]*>)([\s\S]*?)(?=<\/li>|<\/p>|<[uo]l[ >])/g)];
+  if (!tasks.length) return console.log(`  提醒：#${issue} 没有任务清单，审的人核对是否全做完了`);
+  const entities = { lt: "<", gt: ">", quot: '"', amp: "&" };
+  const open = tasks.filter(([, box]) => !box.includes(" checked")).map(([, , item]) => item.replace(/<[^>]*>/g, "").replace(/&(lt|gt|quot|amp);/g, (_, name) => entities[name]).trim());
+  if (open.length) stop(`#${issue} 写了 Closes，但还有 ${open.length} 项没打勾。改成 Refs: #${issue}，或核实做完后打勾：${open.map((item) => `\n    - ${item}`).join("")}`);
+}
+
 // 返回要写进 squash 正文的脚注，写法不对的交给 stop。反引号里的是举例，不算。
 function footers(body, titles, stop) {
   const text = body.replace(/(`+)[\s\S]*?\1/g, "`");
@@ -39,6 +49,7 @@ function footers(body, titles, stop) {
   const closes = issues("Closes");
   const refs = issues("Refs");
   for (const issue of closes) if (refs.has(issue)) stop(`#${issue} 既写了 Closes 又写了 Refs。全做完只留 Closes，否则只留 Refs`);
+  for (const issue of closes) checklist(issue, stop);
   const rest = [text.replace(footer, ""), ...titles].join("\n");
   for (const [word] of rest.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#\d+/gi)) stop(`标题或正文里的“${word}”不是规定格式。在正文单独一行写 Closes: #编号（做完）或 Refs: #编号（部分或相关），原处删掉`);
   for (const [, issue] of text.matchAll(/部分解决\s*#(\d+)/g)) if (!refs.has(issue)) stop(`写了“部分解决 #${issue}”但没有脚注。在正文最后单独一行加 Refs: #${issue}`);
