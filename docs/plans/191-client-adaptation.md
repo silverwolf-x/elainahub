@@ -4,7 +4,7 @@
 
 ## 开关
 
-配置项放在 `[server]`，默认关，可通过 `config.toml` 或管理接口 `PATCH /api/config { "revision": 1, "set": { "/server/claude_adaptation": true } }` 打开（示例 revision 需换成 GET /api/state 返回的当前值）：
+配置项放在 `[server]`，默认关，可在界面“设置 → 转发 → 官方账号”打开，也可通过 `config.toml` 或管理接口 `PATCH /api/config { "revision": 1, "set": { "/server/claude_adaptation": true } }` 打开（示例 revision 需换成 GET /api/state 返回的当前值）：
 
 - `claude_adaptation`：Claude 登录账号发往官方 Claude 的生成请求。
 - `codex_adaptation`：Codex 登录账号发往官方 Codex 的生成请求。
