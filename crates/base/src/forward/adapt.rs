@@ -19,22 +19,21 @@ use crate::types::{AccountKind, Protocol, RequestState};
 pub(crate) const CLAUDE_CODE_SENTENCE: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 /// 给非官方客户端的工具名加的前缀，回给客户端时去掉。
 const TOOL_PREFIX: &str = "proxy_";
-const CLAUDE_UA: &str = "claude-cli/2.1.287 (external, cli)";
-/// 对齐 AxonHub claudecode/constants.go 的 Claude Code beta 列表，客户端自带的 beta 合并保留。
-const CLAUDE_BETA: &str = "claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24";
-/// 客户端没带时补上的官方特征头，取值对齐 AxonHub claudecode/outbound.go。
-const CLAUDE_HEADERS: [(&str, &str); 12] = [
+const CLAUDE_UA: &str = "claude-cli/2.1.358 (external, cli)";
+/// 照真实 Claude Code 2.1.358 发出的 anthropic-beta 抄，取同一版本最常见的一组（会随模型和开关变化），客户端自带的 beta 合并保留。
+const CLAUDE_BETA: &str = "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24,dangerous-tool-use-2026-09-03,afk-mode-2026-01-31";
+/// 客户端没带时补上的官方特征头，取值照真实 Claude Code 2.1.358 的请求抄（x64/Windows 是这台机器上的观察值）。
+const CLAUDE_HEADERS: [(&str, &str); 11] = [
     ("anthropic-version", "2023-06-01"),
     ("anthropic-dangerous-direct-browser-access", "true"),
     ("x-app", "cli"),
-    ("x-stainless-helper-method", "stream"),
     ("x-stainless-retry-count", "0"),
-    ("x-stainless-runtime-version", "v26.3.0"),
-    ("x-stainless-package-version", "0.127.0"),
+    ("x-stainless-runtime-version", "v26.12.1"),
+    ("x-stainless-package-version", "0.128.0"),
     ("x-stainless-runtime", "node"),
     ("x-stainless-lang", "js"),
-    ("x-stainless-arch", "arm64"),
-    ("x-stainless-os", "MacOS"),
+    ("x-stainless-arch", "x64"),
+    ("x-stainless-os", "Windows"),
     ("x-stainless-timeout", "600"),
 ];
 
@@ -399,11 +398,10 @@ impl Restore {
     }
 }
 
-/// 官方 Codex CLI 的版本、User-Agent 和来源名，对齐 AxonHub openai/codex/constants.go。
-const CODEX_VERSION: &str = "0.159.0";
-const CODEX_UA: &str = "codex_cli_rs/0.159.0";
-pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
-const CODEX_BETA_FEATURES: &str = "remote_compaction_v2";
+/// 官方 Codex 客户端的版本、User-Agent 和来源名，照网关记录的真实 Codex 0.180.0 请求抄。
+const CODEX_UA: &str = "codex_exec/0.180.0 (Windows 10.0.26200; x86_64) vscode/1.151.1 (codex_exec; 0.180.0)";
+pub const CODEX_ORIGINATOR: &str = "codex_exec";
+const CODEX_BETA_FEATURES: &str = "network_proxy,prevent_idle_sleep,remote_compaction_v2";
 const CODEX_WINDOW_SUFFIX: &str = ":0";
 
 /// 这次尝试要不要给 Codex 登录账号补官方 Codex 客户端特征。O(1)。
@@ -455,18 +453,13 @@ pub fn codex_ids(secrets: &Secrets, account: u32, client: &str, seed: Option<&[u
 pub fn codex_headers(headers: &mut HeaderMap, ids: &CodexIds) {
     headers.insert(USER_AGENT, HeaderValue::from_static(CODEX_UA));
     headers.insert(HeaderName::from_static("originator"), HeaderValue::from_static(CODEX_ORIGINATOR));
-    headers.insert(HeaderName::from_static("version"), HeaderValue::from_static(CODEX_VERSION));
     headers.insert(HeaderName::from_static("session-id"), header(&ids.session));
     headers.insert(HeaderName::from_static("thread-id"), header(&ids.session));
     headers.insert(HeaderName::from_static("x-codex-window-id"), header(&ids.window));
-    headers.insert(HeaderName::from_static("x-codex-installation-id"), header(&ids.installation));
     headers.insert(HeaderName::from_static("x-client-request-id"), header(&ids.request));
     headers
         .entry(HeaderName::from_static("x-codex-beta-features"))
         .or_insert(HeaderValue::from_static(CODEX_BETA_FEATURES));
-    headers
-        .entry(HeaderName::from_static("conversation_id"))
-        .or_insert_with(|| header(&ids.session));
     let kind = turn_kind(headers);
     let metadata = format!(
         "{{\"installation_id\":\"{}\",\"session_id\":\"{}\",\"thread_id\":\"{}\",\"turn_id\":\"{}\",\"window_id\":\"{}\",\"request_kind\":\"{kind}\",\"thread_source\":\"user\",\"sandbox\":\"none\",\"turn_started_at_unix_ms\":{}}}",

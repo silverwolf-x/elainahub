@@ -24,7 +24,7 @@
 
 常量与做法主要学 AxonHub `llm/transformer/anthropic/claudecode`，条件参考 #191 对照表：sub2api 只对「登录账号 + 非 Claude Code 客户端」做，我们相同。
 
-- 请求头：`User-Agent` 换成 `claude-cli/2.1.287 (external, cli)`；`Anthropic-Version`、`Anthropic-Dangerous-Direct-Browser-Access`、`X-App`、`X-Stainless-*` 缺才补，客户端有的以客户端为准；`Anthropic-Beta` 把官方列表和客户端已有的 beta 合并去重，不覆盖。
+- 请求头：`User-Agent` 换成 `claude-cli/2.1.358 (external, cli)`；`Anthropic-Version`、`Anthropic-Dangerous-Direct-Browser-Access`、`X-App`、`X-Stainless-*` 缺才补，客户端有的以客户端为准；`Anthropic-Beta` 把官方列表和客户端已有的 beta 合并去重，不覆盖。
 - 正文 `system`：最前面加固定块 `You are Claude Code, Anthropic's official CLI for Claude.` 并标 `cache_control: ephemeral`。第一块已经是这句就不重复加。正文里已有 4 个 `cache_control` 时不带缓存标记，免得超过 Claude 的上限。
 - `metadata.user_id`：按账号生成新版 JSON 写法（`device_id` 64 位十六进制、`account_uuid`、`session_id`）。设备号和账号号由本机密钥加账号编号派生，重启不变、换账号就变；会话号优先沿用客户端 `metadata.user_id` 里的会话编号，其次用会话头，同样按账号隔离。客户端原来的值不再发送。
 - 工具名：按尝试为非服务端工具加 `proxy_`，保留原生前缀，冲突或超长时用唯一短名。声明、指定工具、历史调用共用映射；在 Messages 整包或完整 SSE 事件转协议前，只还原映射命中的 `tool_use.name`。
@@ -35,12 +35,12 @@
 
 条件同上，目标改成官方 Codex 地址的 `/responses` 生成请求。客户端是官方 Codex（`originator` 或 `user-agent` 以 `codex` 开头）时原样透传。做法学 AxonHub `llm/transformer/openai/codex` 和 #191 第三条评论：
 
-- 身份头：`User-Agent` 换成 `codex_cli_rs/0.159.0`，`originator` 和 `version` 强制成 `codex_cli_rs` / `0.159.0`，客户端原来的值不再发。
-- 关联头：`session-id`、`thread-id`、`x-codex-window-id`（`<session>:0`）、`x-codex-installation-id`、`x-client-request-id`、`x-codex-turn-metadata`（`installation_id`、`session_id`、`thread_id`、`turn_id`、`window_id`、`request_kind`、`thread_source`、`sandbox: none`、`turn_started_at_unix_ms`）。`x-codex-beta-features` 和 `conversation_id` 客户端没带才补。
+- 身份头：`User-Agent` 换成 `codex_exec/0.180.0 (Windows 10.0.26200; x86_64) vscode/1.151.1 (codex_exec; 0.180.0)`，`originator` 强制成 `codex_exec`，客户端原来的值不再发；不补 `version`、`x-codex-installation-id` 和 `conversation_id`（真实 0.180.0 不发这几个头）。
+- 关联头：`session-id`、`thread-id`、`x-codex-window-id`（`<session>:0`）、`x-client-request-id`、`x-codex-turn-metadata`（`installation_id`、`session_id`、`thread_id`、`turn_id`、`window_id`、`request_kind`、`thread_source`、`sandbox: none`、`turn_started_at_unix_ms`）。`x-codex-beta-features`（`network_proxy,prevent_idle_sleep,remote_compaction_v2`）客户端没带才补。
 - 标识来源：安装号、会话号、轮次号、请求号都由本机密钥和账号编号派生（HMAC 出来的 UUID），换账号就换一组，同一账号同一会话保持稳定。会话种子只用隐私过滤没删的会话头，没有就用客户端密钥编号，绝不读取被删的 `x-codex-turn-metadata` / `session-id` / `thread-id` / `x-codex-installation-id` / `x-codex-window-id` 等客户端值。`request_kind` 保留隐私过滤后剩下的协议字段。
-- 正文：已有的 `client_metadata.originator` 同步成 `codex_cli_rs`，不改其它字段；没有就不加。
+- 正文：已有的 `client_metadata.originator` 同步成 `codex_exec`，不改其它字段；没有就不加。
 - `x-openai-internal-codex-responses-lite` 只在客户端明确发 `true` 时保留，和 AxonHub 相同。
-- 不做客户端归属头清理（`Http-Referer`、`X-Title`、`X-Zcode-*` 等仍按 PROTOCOLS.md 原样透传），也不做 AxonHub 的 guardian 头。
+
 
 ## 和出站隐私的关系
 
@@ -51,7 +51,7 @@ AGENTS.md 的出站隐私仍然先执行：客户端的 `x-codex-turn-metadata`�
 
 ## 取舍与未验证
 
-- 没做 AxonHub 的 `X-Claude-Code-Session-Id` 伪造、sub2api 的计费行重写（CCH 签名）和 Codex 的 guardian 头：保留客户端自己的计费行，不做这些额外伪装。版本号写死在常量里（Claude `2.1.287`、Codex `0.159.0`），后续跟官方版本要手动改（#191 提到的持续跟版本不在这一版）。
+- 版本号写死在常量里（Claude `2.1.358`、Codex `0.180.0`），后续跟官方版本要手动改（#191 提到的持续跟版本不在这一版）。
 - 工具名只改工具声明和 `tool_choice`，历史里已有的 `tool_use.name` 不改，和 AxonHub 一致；Codex 的 `client_metadata` 只同步 `originator`，不补别的字段。
 - 流式响应按字节模式还原，只在适配过工具名时启用；请求不加适配就零额外开销。
 - 未验证：没有在真实 Claude、Codex 登录账号上验证上游是否因此接受请求，没测缓存命中变化；本机不编 Rust，代码只做过静态检查，`tests/client_adaptation.rs` 没在本机跑过。
