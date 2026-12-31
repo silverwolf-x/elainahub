@@ -8,4 +8,4 @@ Responses 的 HTTP 头和协议 JSON（包括 SSE 和 WebSocket 事件）携带 
 
 与 codex-proxy-rs 3.71.0 的 bucket 预热相比，本项目已有官方用量读取、单账号查询锁和窗口存储。预热直接查询用量，不发送推理请求。失败从配置间隔起逐次加倍，最多 6 小时或用户设置的更长间隔。活跃账号、人工刷新、导入账号沿用原有查询，客户端自带登录不参与后台任务。没有新增依赖。
 
-Guardian 请求识别和每账号独立并发池由 `feat/guardian` 维护。
+Guardian 请求识别和每账号独立并发池已由 #275 接入。`codex-guardian.reserved_concurrency` 默认 5，设为 0 使用常规队列。

@@ -28,11 +28,13 @@ bench = false
 default = [
     "agent-claude-code",
     "codex-fidelity",
+    "codex-guardian",
     "bodies",
     "codex-guard",
     "cost",
     "model-check",
     "model-fingerprint",
+    "privacy-rules",
     "prompt-rules",
     "responses-websocket",
     "scene",
@@ -40,12 +42,14 @@ default = [
 ]
 agent-claude-code = ["dep:agent-claude-code"]
 codex-fidelity = ["dep:codex-fidelity"]
+codex-guardian = ["dep:codex-guardian"]
 bodies = ["dep:bodies"]
 codex-guard = ["dep:codex-guard"]
 cost = ["dep:cost"]
 model-check = ["dep:model-check"]
 model-fingerprint = ["dep:model-fingerprint"]
 notify = ["dep:notify"]
+privacy-rules = ["dep:privacy-rules"]
 prompt-rules = ["dep:prompt-rules"]
 responses-websocket = ["dep:responses-websocket"]
 sample = ["dep:sample"]
@@ -56,6 +60,7 @@ translate = ["dep:translate"]
 admin = { path = "crates/admin" }
 agent-claude-code = { path = "plugins/agent-claude-code", optional = true }
 codex-fidelity = { path = "plugins/codex-fidelity", optional = true }
+codex-guardian = { path = "plugins/codex-guardian", optional = true }
 base = { path = "crates/base" }
 bodies = { path = "plugins/bodies", optional = true }
 bytes.workspace = true
@@ -71,6 +76,7 @@ model-check = { path = "plugins/model-check", optional = true }
 model-fingerprint = { path = "plugins/model-fingerprint", optional = true }
 notify = { path = "plugins/notify", optional = true }
 percent-encoding.workspace = true
+privacy-rules = { path = "plugins/privacy-rules", optional = true }
 prompt-rules = { path = "plugins/prompt-rules", optional = true }
 proxy = { path = "crates/proxy" }
 responses-websocket = { path = "plugins/responses-websocket", optional = true }

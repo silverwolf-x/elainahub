@@ -148,11 +148,11 @@ macro_rules! said {
 }
 
 /// 接口版本。边界上的结构或编号有任何改动就加一；主程序只加载版本和函数表大小都相同的插件。
-pub const ABI: u32 = 8;
+pub const ABI: u32 = 9;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-8\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-9\0";
 const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
@@ -323,6 +323,14 @@ pub struct AttemptView<'a> {
 
 /// 一个正文输入的插件状态。输入字节变化时主程序重置，同一份输入在换渠道时仍有效。
 pub type BodyState = Option<Box<dyn std::any::Any + Send>>;
+
+/// 出站规则所见的正文和过滤过凭据的头。scope_key 仅在本账号和会话内稳定。
+#[repr(C)]
+pub struct WireView<'a> {
+    pub headers: Headers<'a>,
+    pub body: Str<'a>,
+    pub scope_key: [u8; 32],
+}
 
 #[repr(C)]
 pub struct BodyView<'a> {
@@ -740,6 +748,7 @@ pub mod hook {
     pub const TASK: u32 = 1 << 6;
     pub const CONVERT: u32 = 1 << 7;
     pub const BODY: u32 = 1 << 8;
+    pub const WIRE: u32 = 1 << 9;
 }
 
 pub type This = *const c_void;
@@ -769,6 +778,7 @@ pub struct VTable {
     pub convert_close: Option<extern "C" fn(This, *mut c_void) -> u8>,
     /// 用 [`op::RESULT`] 送回官方型号的列表，见 [`Plugin::models`]。
     pub models: Option<extern "C" fn(This, *const Out) -> u8>,
+    pub wire: Option<extern "C" fn(This, *const WireView<'_>, *const Out) -> u8>,
 }
 
 pub type EntryFn = extern "C" fn() -> *const VTable;
@@ -797,6 +807,9 @@ pub trait Plugin: Send + Sync + Sized + 'static {
         Ok(())
     }
     fn pick(&self, _view: &PickView<'_>, _out: &Out) -> Result<(), String> {
+        Ok(())
+    }
+    fn wire(&self, _view: &WireView<'_>, _out: &Out) -> Result<(), String> {
         Ok(())
     }
     fn outbound(&self, _view: &AttemptView<'_>, _out: &Out) -> Result<(), String> {

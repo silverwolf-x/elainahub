@@ -427,6 +427,7 @@ pub struct Plugins {
     pick: Vec<Arc<Instance>>,
     outbound: Vec<Arc<Instance>>,
     body: Vec<Arc<Instance>>,
+    wire: Vec<Arc<Instance>>,
     head: Vec<Arc<Instance>>,
     record: Vec<Arc<Instance>>,
     converters: Vec<(Protocol, Protocol, Arc<Instance>)>,
@@ -839,6 +840,47 @@ impl Plugins {
         Some(read(&plugin.settings.lock().unwrap_or_else(PoisonError::into_inner)))
     }
 
+    pub fn wire_enabled(&self) -> bool {
+        !self.wire.is_empty()
+    }
+
+    pub fn wire_key(&self, req: &RequestState, account: u32, secrets: &Secrets) -> [u8; 32] {
+        let session = crate::forward::scan::session_header(&req.headers).map(|id| secrets.fingerprint(id))
+            .or_else(|| req.facts.session_known.then_some(req.facts.session));
+        let seed = serde_json::to_vec(&("wire", account, req.client.as_ref(), session)).expect("scope tuple");
+        secrets.derive(&seed)
+    }
+
+    pub fn wire(&self, headers: &mut HeaderMap, raw: &[u8], scope_key: [u8; 32]) -> Result<Option<Bytes>, Said> {
+        let mut edited: Option<Bytes> = None;
+        for plugin in &self.wire {
+            if plugin.stopped() {
+                return Err(failure(plugin, &not_ready()));
+            }
+            let Some(hook) = plugin.vtable.wire else { continue };
+            let shown = view::Shown::new(headers, self.core.known());
+            let view = elaina_plugin::WireView {
+                headers: shown.headers(), body: Str::new(edited.as_deref().unwrap_or(raw)), scope_key,
+            };
+            let mut sink = Sink::new(allow::WIRE);
+            plugin.call(&mut sink, false, true, |this, out| hook(this, &view, out)).map_err(|why| failure(plugin, &why))?;
+            for op in sink.ops {
+                match op {
+                    Op::RemoveHeader(ref name) | Op::SetHeader(ref name, _)
+                        if crate::store::redact::is_secret(name.as_str()) || name.as_str().starts_with("proxy-")
+                            || matches!(name.as_str(), "chatgpt-account-id" | "host" | "content-length" | "connection" | "upgrade") =>
+                        return Err(failure(plugin, &coded(Said::new("error.plugin.header_forbidden").with("name", name.as_str())))),
+                    Op::DenyBody(name) => return Err(failure(plugin, &name)),
+                    Op::Bytes(bytes, _) => edited = Some(bytes),
+                    Op::RemoveHeader(name) => { headers.remove(name); }
+                    Op::SetHeader(name, value) => { headers.insert(name, value); }
+                    _ => unreachable!("wire operations"),
+                }
+            }
+        }
+        Ok(edited)
+    }
+
     pub fn body_enabled(&self) -> bool {
         !self.body.is_empty() || self.features.get(PROMPT_RULES).is_some_and(|f| f.enabled == Some(true))
     }
@@ -1081,6 +1123,7 @@ impl Plugins {
         self.pick = using(hook::PICK);
         self.outbound = using(hook::OUTBOUND);
         self.body = using(hook::BODY);
+        self.wire = using(hook::WIRE);
         self.head = using(hook::HEAD);
         let converters = using(hook::CONVERT);
         self.converters = converters

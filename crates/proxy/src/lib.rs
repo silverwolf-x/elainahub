@@ -1,5 +1,7 @@
 //! 转发：选候选、发送、判定、换人，直到提交。规则见 docs/architecture.md 9.2、10.5、10.6。
 //! 收完正文再选路。时间 O(正文 + 尝试次数 × 候选数)，空间 O(正文 + 候选数 + 缓冲回复)。
+#[path = "../../../plugins/codex-guardian/src/protocol.rs"]
+mod guardian;
 pub mod client_login;
 pub mod responses;
 pub mod session;
@@ -152,7 +154,7 @@ pub async fn forward(
     call: Call<'_>,
     body: impl hyper::body::Body<Data = Bytes, Error: std::error::Error + Send> + Send + Unpin + 'static,
 ) -> Response<Body> {
-    forward_turn(engine, snapshot, call, body, None).await
+    forward_turn(engine, snapshot, call, body, None, None).await
 }
 
 async fn forward_turn(
@@ -161,6 +163,7 @@ async fn forward_turn(
     call: Call<'_>,
     body: impl hyper::body::Body<Data = Bytes, Error: std::error::Error + Send> + Send + Unpin + 'static,
     turn: Option<Arc<responses::Turn>>,
+    frame_role: Option<guardian::Role>,
 ) -> Response<Body> {
     let start = call.start;
     let mut clock = Clock { mark: start, spent: Duration::ZERO };
@@ -380,10 +383,25 @@ async fn forward_turn(
         }
         bound = Some(Bound { kind, ..selected });
     }
+    let guardian_settings = (protocol == Protocol::Responses && method == Method::POST && req.path == "/responses")
+        .then(|| plugins.active_settings("codex-guardian", |settings| {
+            (settings["reserved_concurrency"].as_u64().unwrap_or(5) as u32,
+                settings["replace_review_model"].as_bool().unwrap_or(true))
+        })).flatten();
+    let guardian_role = if guardian_settings.is_none() || turn.is_some() {
+        frame_role
+    } else if upload.scan.codex_metadata() || req.headers.contains_key("x-openai-subagent") {
+        apart(upload.size() as usize, || guardian::classify(Some(&req.headers), &upload.whole()))
+    } else {
+        None
+    };
+    let reserved = guardian_settings.filter(|_| guardian_role == Some(guardian::Role::Reviewer))
+        .map_or(0, |(slots, _)| slots);
     let generates = generates(&req.path);
     let sse = api.is_none() && bound.is_none() && req.stream
         && req.facts.compact.is_none() && req.operation != operation::COMPACT
         && !(generates && plugins.body_enabled())
+        && !plugins.wire_enabled()
         && !req.headers.contains_key(hyper::header::UPGRADE)
         && (protocol != Protocol::Gemini || query.split('&').any(|part| part == "alt=sse"));
     let config = &snapshot.config;
@@ -413,7 +431,11 @@ async fn forward_turn(
         turn,
         engine: engine.clone(),
         snapshot: snapshot.clone(),
-        queue: Queue::default(),
+        queue: Queue::with_reserved(reserved),
+        guardian_settings,
+        guardian_role,
+        guardian_wire: false,
+        guardian_tier: None,
         upload,
         protocol,
         method,
@@ -733,6 +755,10 @@ struct Flow {
     engine: Arc<Engine>,
     snapshot: Arc<Snapshot>,
     queue: Queue,
+    guardian_settings: Option<(u32, bool)>,
+    guardian_role: Option<guardian::Role>,
+    guardian_wire: bool,
+    guardian_tier: Option<String>,
     upload: Arc<Upload>,
     protocol: Protocol,
     method: Method,
@@ -1012,7 +1038,6 @@ impl Flow {
         let record = self.log.record();
         let seq = record.tries.len() as u32 + 1;
         let req = &record.req;
-        let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
         let fidelity = plugins.codex_fidelity();
         let fidelity_enabled = fidelity.is_some();
         let claude = adapt::claude_applies(fidelity.is_some_and(|settings| settings.claude_adaptation), req, account.kind, target, &pick.prefix, self.generates);
@@ -1020,6 +1045,15 @@ impl Flow {
         let responses = target == Protocol::Responses && self.method == Method::POST
             && self.generates && req.operation == operation::GENERATE;
         let codex_wire = responses && (account.kind == AccountKind::Codex || provider_id(&channel) == "codex");
+        self.guardian_wire = codex_wire && self.guardian_settings.is_some();
+        self.guardian_tier = None;
+        let model_sent = if self.guardian_wire && self.guardian_role == Some(guardian::Role::Reviewer)
+            && self.guardian_settings.is_some_and(|(_, replace)| replace)
+        {
+            "codex-auto-review"
+        } else {
+            pick.rename.as_deref().unwrap_or(&req.model)
+        }.to_owned();
         let codex_state = codex_wire || responses && self.protocol == Protocol::Responses && req.agent == agent::CODEX;
         let mut entry = Try {
             seq,
@@ -1281,6 +1315,14 @@ impl Flow {
         if claude {
             adapt::claude_beta_path(&mut path);
         }
+        if self.guardian_wire {
+            guardian::headers(&mut headers, self.guardian_role, &model_sent, self.guardian_tier.as_deref());
+            if self.guardian_role.is_some() {
+                headers.insert("x-openai-subagent", HeaderValue::from_static("guardian"));
+            } else if self.turn.is_some() && headers.get("x-openai-subagent").is_some_and(|v| v == "guardian") {
+                headers.remove("x-openai-subagent");
+            }
+        }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
         let header_order = (fidelity_enabled && target == self.protocol).then(|| official_http_order(target, &prefix)).flatten();
@@ -1408,7 +1450,7 @@ impl Flow {
             (url, proxy, &*req.client, session, self.identity).hash(&mut hasher);
             self.scope.hash(&mut hasher);
             let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
-                .chain(["chatgpt-account-id", "openai-beta", "user-agent"]);
+                .chain(["chatgpt-account-id", "openai-beta", "user-agent", "x-codex-guardian", "x-codex-routing-hint", "x-openai-subagent"]);
             hash_headers(&parts.headers, names, &mut hasher);
             req.headers.get("session_id").hash(&mut hasher);
             req.headers.get("thread_id").hash(&mut hasher);
@@ -2377,7 +2419,7 @@ impl Flow {
             let seq = self.log.this().seq;
             self.log.record().efforts.push((seq, effort));
             let pipe = Pipe::Convert(Box::new(Convert::new(conversion, None)));
-            let body = self.send_body(Some(body), None, billing)?;
+            let body = self.send_body(Some(body), None, billing, headers)?;
             return Ok((native_path(target, model, true), body, pipe));
         }
         let converter = plugins.converter(self.protocol, target);
@@ -2385,6 +2427,11 @@ impl Flow {
         if self.upload.form.is_some() {
             if model.is_empty() || model.trim() != model || model.chars().any(char::is_control) {
                 return Err(Unsendable::Convert(Said::new("error.multipart_model")));
+            }
+            if plugins.wire_enabled() {
+                let account = self.log.this().account_id;
+                let key = plugins.wire_key(&self.log.record().req, account, &self.engine.app.secrets);
+                plugins.wire(headers, &[], key).map_err(|why| Unsendable::Reject(StatusCode::FORBIDDEN, why))?;
             }
             let name = renamed.as_ref().map(|(_, range)| (range, Bytes::copy_from_slice(model.as_bytes())));
             return Ok((self.log.record().req.path.clone(), self.upload.body(name), Pipe::Direct));
@@ -2394,7 +2441,7 @@ impl Flow {
         {
             let range = range.clone();
             let field = format!(r#""model":{},"#, serde_json::Value::from(model));
-            let body = self.send_body(adapted, Some((&range, field.into())), billing)?;
+            let body = self.send_body(adapted, Some((&range, field.into())), billing, headers)?;
             return Ok((self.log.record().req.path.clone(), body, Pipe::Direct));
         }
         let mut path = self.log.record().req.path.clone();
@@ -2450,7 +2497,7 @@ impl Flow {
                                 let seq = self.log.this().seq;
                                 self.log.record().efforts.push((seq, Some(effort)));
                             }
-                            return Ok((path, self.send_body(Some(body), None, billing)?, Pipe::Direct));
+                            return Ok((path, self.send_body(Some(body), None, billing, headers)?, Pipe::Direct));
                         }
                         self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
                         self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same
@@ -2501,7 +2548,7 @@ impl Flow {
                         } else {
                             body
                         };
-                        let body = self.send_body(Some(body), None, billing)?;
+                        let body = self.send_body(Some(body), None, billing, headers)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
                     Err(why) if !same || chat_request => return Err(Unsendable::Convert(why.into())),
@@ -2517,7 +2564,7 @@ impl Flow {
             }
         }
         if self.protocol == Protocol::Gemini {
-            let body = self.send_body(adapted, None, billing)?;
+            let body = self.send_body(adapted, None, billing, headers)?;
             return Ok((path, body, Pipe::Direct));
         }
         let edited = if self.rewritten {
@@ -2569,7 +2616,7 @@ impl Flow {
             edited
         };
         let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
-        let body = self.send_body(edited, rename, billing)?;
+        let body = self.send_body(edited, rename, billing, headers)?;
         Ok((path, body, Pipe::Direct))
     }
 
@@ -2617,11 +2664,27 @@ impl Flow {
 
     fn send_body(
         &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>, billing: bool,
+        headers: &mut HeaderMap,
     ) -> Result<SendBody, Unsendable> {
         let edited = if self.codex_request.active() {
             let input = edited.clone().unwrap_or_else(|| self.upload.whole());
             self.codex_request.project(&input).map_err(Unsendable::PrivateMetadata)?.or(edited)
         } else {
+            edited
+        };
+        let edited = if self.guardian_wire && self.guardian_role == Some(guardian::Role::Reviewer) {
+            let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+            let stripped = scan::rewrite_member(&raw, "service_tier", |_| None)
+                .map_err(|_| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "service_tier")))?;
+            stripped.map(Bytes::from).or(edited)
+        } else {
+            if self.guardian_wire && self.guardian_role.is_none()
+                && (edited.is_some() || self.log.record().req.facts.tier.is_some())
+            {
+                let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+                self.guardian_tier = scan::member(&raw, "service_tier")
+                    .and_then(|tier| serde_json::from_slice(tier).ok());
+            }
             edited
         };
         let projected = if let Some(body) = &edited {
@@ -2633,7 +2696,8 @@ impl Flow {
             None
         };
         // 只有正文里可能带计费行、或已有改好的正文时才物化并封签；没有计费行的原样上传继续走下面的流式改名。
-        if billing && (edited.is_some() || projected.is_some() || self.upload.scan.billing_candidate()) {
+        let plugins = &self.snapshot.plugins;
+        if plugins.wire_enabled() || billing && (edited.is_some() || projected.is_some() || self.upload.scan.billing_candidate()) {
             // 计费行的 cch 按最终字节算：先把模型名换好，再封签，不再交给发送层延后替换。
             let body = projected.or(edited).unwrap_or_else(|| self.upload.whole());
             let swap = rename.and_then(|(original, name)| {
@@ -2649,7 +2713,12 @@ impl Flow {
                 Some((range, name)) => spliced(&body, range, &name),
                 None => body,
             };
-            return Ok(adapt::claude_billing(&body).unwrap_or(body).into());
+            let body = if plugins.wire_enabled() {
+                let account = self.log.this().account_id;
+                let scope = plugins.wire_key(&self.log.record().req, account, &self.engine.app.secrets);
+                plugins.wire(headers, &body, scope).map_err(|why| Unsendable::Reject(StatusCode::FORBIDDEN, why))?.unwrap_or(body)
+            } else { body };
+            return Ok(if billing { adapt::claude_billing(&body).unwrap_or(body) } else { body }.into());
         }
         let Some(body) = projected.or(edited) else { return Ok(self.upload.body(rename)) };
         let length = body.len() as u64;

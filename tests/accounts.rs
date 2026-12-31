@@ -98,7 +98,7 @@ fn many_requests_refresh_once_and_save_first() {
         secret: "secret:account.1".into(),
         enabled: true,
         priority: 0,
-        concurrency: 0,
+        concurrency: 1,
         rpm: 0,
         proxy: String::new(),
         headers: BTreeMap::new(),
@@ -133,6 +133,18 @@ fn many_requests_refresh_once_and_save_first() {
     };
     let pool = Arc::new(Pool::new(secrets.clone(), Arc::new(Upstreams::new())));
     pool.sync(std::slice::from_ref(&channel), "");
+    {
+        use base::accounts::InFlight;
+        let account = pool.get(1).expect("account");
+        let normal = InFlight::take(&account, 0, 0).expect("regular slot");
+        let review = InFlight::take(&account, 0, 1).expect("reserved slot");
+        assert!(InFlight::take(&account, 0, 0).is_none());
+        assert!(InFlight::take(&account, 0, 1).is_none());
+        drop(normal);
+        assert!(InFlight::take(&account, 0, 1).is_none());
+        drop(review);
+        assert_eq!(account.inflight(), 0);
+    }
     // 照数据库的做法收停用记录：disabled 为真是存，否则是删。
     let rows = Arc::new(Mutex::new(BTreeMap::new()));
     let kept = rows.clone();

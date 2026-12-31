@@ -895,6 +895,32 @@ fn codex_adaptation() {
     };
     check_reset(&off);
 
+    // 三处同时携带私有值；用管理页的设置接口启用规则，然后在假上游检查实际载荷。
+    let mut copies = ask.clone();
+    copies["turnMetadata"] = serde_json::from_str(&turn).expect("metadata object");
+    copies["turn_metadata"] = turn.clone().into();
+    let mut privacy_headers = unknown_headers.clone();
+    privacy_headers.push(("x-codex-turn-metadata", turn.as_str()));
+    for enabled in [false, true] {
+        if enabled {
+            api.set(&gateway, "/feature/privacy-rules/rules", &json!(json!([{
+                "scope":"turn_metadata", "path":"/request_kind", "action":"set_value", "value":"memory"
+            }]).to_string()));
+            api.admin(&gateway, "POST", "/api/plugins/privacy-rules/enable", json!({}));
+        }
+        let (status, _) = api.send("POST", &responses, &privacy_headers, copies.to_string());
+        assert_eq!(status, 200);
+        let sent = last(&seen);
+        let body: Value = serde_json::from_str(&sent.body).expect("outbound JSON");
+        let expected = json!({"request_kind": if enabled { "memory" } else { "turn" }});
+        assert_eq!(body["turnMetadata"], expected);
+        for raw in [header_of(&sent, "x-codex-turn-metadata"), body["turn_metadata"].as_str(),
+            body["client_metadata"]["x-codex-turn-metadata"].as_str()] {
+            assert_eq!(serde_json::from_str::<Value>(raw.expect("turn copy")).unwrap(), expected);
+        }
+    }
+    api.admin(&gateway, "POST", "/api/plugins/privacy-rules/disable", json!({}));
+
     // 打开开关。
     api.set(&gateway, "/feature/codex-fidelity/codex_adaptation", &json!(true));
     let mut headers = vec![
@@ -1024,6 +1050,98 @@ fn codex_adaptation() {
 
     let total = seen.lock().expect("lock").len();
     assert!(total >= 4 && total <= 10, "{total}");
+
+    let plugins = api.admin(&gateway, "GET", "/api/plugins", json!(null));
+    let guardian = plugins["items"].as_array().unwrap().iter().find(|p| p["id"] == "codex-guardian").unwrap();
+    assert_eq!(guardian["enabled"], true);
+    assert_eq!(guardian["settings"]["reserved_concurrency"], 5);
+    let send_guardian = |turn: &str, body_turn: Option<&str>| {
+        let mut body = plain.clone();
+        body["service_tier"] = json!("priority");
+        if let Some(turn) = body_turn {
+            body["client_metadata"] = json!({"x-openai-subagent":"guardian", "x-codex-turn-metadata":turn});
+        }
+        let (status, error) = api.send("POST", &responses, &[
+            ("authorization", &auth), ("user-agent", "codex_exec/0.180.0"),
+            ("x-codex-routing-hint", "spoofed"), ("x-openai-subagent", "guardian"), ("x-codex-turn-metadata", turn),
+        ], body.to_string());
+        assert_eq!(status, 200, "{error:?}");
+        let captured = last(&seen);
+        let body: Value = serde_json::from_str(&captured.body).unwrap();
+        (captured, body)
+    };
+    let review = r#"{"thread_source":"guardian_review"}"#;
+    let classifier = r#"{"thread_source":"guardian_classifier"}"#;
+    let (captured, body) = send_guardian(review, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("reviewer"));
+    assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
+    assert_eq!(body["model"], "codex-auto-review");
+    assert!(body.get("service_tier").is_none());
+    let (captured, body) = send_guardian(classifier, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("classifier"));
+    assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
+    assert_eq!(body["service_tier"], "priority");
+    let (captured, _) = send_guardian(r#"{"turn_trigger":"guardian_housekeeper"}"#, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+    assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
+    for (turn, body_turn) in [(review, Some(classifier)), ("[]", None)] {
+        let (captured, _) = send_guardian(turn, body_turn);
+        assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+        assert_eq!(header_of(&captured, "x-codex-routing-hint"), Some("model=gpt-6-sol;tier=priority"));
+    }
+    api.set(&gateway, "/feature/codex-guardian/replace_review_model", &json!(false));
+    let (_, body) = send_guardian(review, None);
+    assert_eq!(body["model"], "gpt-6-sol");
+    assert!(body.get("service_tier").is_none());
+    api.admin(&gateway, "POST", "/api/plugins/codex-guardian/disable", json!({}));
+    let (captured, body) = send_guardian(review, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+    assert_eq!(body["service_tier"], "priority");
+    api.admin(&gateway, "POST", "/api/plugins/codex-guardian/enable", json!({}));
+
+    // 同一连接三条原始帧，握手身份不能污染后续普通请求。
+    api.rt.block_on(async {
+        use base::forward::ws::{Decoder, TEXT, pack};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = Request::builder().uri(&responses).header("authorization", &auth)
+            .header("connection", "Upgrade").header("upgrade", "websocket")
+            .header("sec-websocket-version", "13").header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("x-openai-subagent", "guardian").header("x-codex-turn-metadata", review)
+            .body(Bytes::new().into()).unwrap();
+        let response = api.client.request(request).await.unwrap();
+        assert_eq!(response.status(), 101);
+        let mut socket = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+        let mut decoder = Decoder::default();
+        for (turn, expected) in [(Some(review), Some("reviewer")), (Some(classifier), Some("classifier")), (None, None)] {
+            let mut frame = plain.clone();
+            frame["type"] = json!("response.create");
+            if let Some(turn) = turn {
+                frame["client_metadata"] = json!({"x-openai-subagent":"guardian","x-codex-turn-metadata":turn});
+            }
+            let mut wire = bytes::BytesMut::new();
+            pack(&mut wire, true, TEXT, frame.to_string().as_bytes(), true).unwrap();
+            socket.write_all(&wire).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut done = false;
+                let mut buf = [0; 4096];
+                while !done {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    decoder.decode(&buf[..n], &mut |opcode, data| {
+                        if opcode == TEXT {
+                            let event: Value = serde_json::from_slice(data).unwrap();
+                            assert_ne!(event["type"], "error", "{event}");
+                            done |= event["type"] == "response.completed";
+                        }
+                        Ok(())
+                    }).unwrap();
+                }
+            }).await.expect("WS turn timed out");
+            let captured = last(&seen);
+            assert_eq!(header_of(&captured, "x-codex-guardian"), expected);
+            assert_eq!(header_of(&captured, "x-codex-routing-hint").is_some(), expected.is_none());
+        }
+    });
 
     // 握手收到 404 时退回 HTTP，两次出站各自使用对应的顺序。
     api.set(&gateway, &format!("/upstream/{first}/websocket"), &json!(true));
