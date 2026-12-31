@@ -120,8 +120,9 @@ export function DataTable<T extends { id: string | number }>(props: {
     return props.rows.map((row) => ({ row, by: by(row) })).sort(({ by: x }, { by: y }) => (x == null || y == null ? Number(x == null) - Number(y == null) : way * (typeof x === "string" ? x.localeCompare(String(y), "zh") : x - Number(y)))).map(({ row }) => row);
   });
   const count = computed(() => view().length);
-  /** 定宽只看这一页刚取到时的文字，之后不跟着行变：文字一变，表格会重画那一格。 */
-  const texts = computed(() => (props.fitPage == null ? [] : untracked(() => view().map((row) => Object.fromEntries(props.columns.map((one) => [one.key, (one.fit?.(row) ?? [one.text?.(row) ?? ""]).reduce((a, b) => (textWidth(b) > textWidth(a) ? b : a))]))))));
+  const filled = computed(() => count() > 0);
+  /** 定宽只看这一页刚有行时的文字，之后不跟着行变：文字一变，表格会重画那一格。 */
+  const texts = computed(() => (props.fitPage == null || !filled() ? [] : untracked(() => view().map((row) => Object.fromEntries(props.columns.map((one) => [one.key, (one.fit?.(row) ?? [one.text?.(row) ?? ""]).reduce((a, b) => (textWidth(b) > textWidth(a) ? b : a))]))))));
   const data = computed(() => Array.from({ length: count() }, (_, i) => texts()[i] ?? ROW));
   /** 页面每次刷新都可能给一个新数组。里面还是那几列就当没变，不然格子全部重建，开着的菜单会关，焦点会丢。O(列数)。 */
   const ordered = computed(() => props.layout?.arrange(props.columns) ?? props.columns, { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });

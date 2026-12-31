@@ -264,8 +264,8 @@ export async function reload() {
     if (latest.length) edge = latest[0].id;
     if (lost) return latest.length ? setQuery({ ...query(), upto: String(edge) }, "replace") : change({}, "replace");
     const keep = loadedPage() === page && mark() !== null;
-    batch(() => { loadedPage.set(page); showPage(items, keep, started); phase.set("ready"); problem.set(""); });
-    if (!keep) release();
+    // 停住的位置一起放开：分两步的话，中间会按旧位置滤掉新行，列宽就照残缺的一页定了。
+    batch(() => { loadedPage.set(page); showPage(items, keep, started); if (!keep) release(); phase.set("ready"); problem.set(""); });
     clamp();
   } catch (error) {
     if (mine !== turn) return;
