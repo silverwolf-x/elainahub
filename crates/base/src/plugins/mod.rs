@@ -404,6 +404,8 @@ pub fn safe_start() {
 pub struct CodexFidelity {
     pub claude_adaptation: bool,
     pub codex_adaptation: bool,
+    pub catalog_refresh_seconds: u64,
+    pub quota_warmup_seconds: u64,
     pub require_codex_client: bool,
     pub min_desktop: Option<semver::Version>,
     pub min_cli: Option<semver::Version>,
@@ -1103,6 +1105,8 @@ impl Plugins {
                 CodexFidelity {
                     claude_adaptation: flag("claude_adaptation"),
                     codex_adaptation: flag("codex_adaptation"),
+                    catalog_refresh_seconds: values["catalog_refresh_seconds"].as_u64().unwrap_or(0),
+                    quota_warmup_seconds: values["quota_warmup_seconds"].as_u64().unwrap_or(0),
                     require_codex_client: flag("require_codex_client"),
                     min_desktop: version("min_codex_desktop_version"),
                     min_cli: version("min_codex_cli_version"),
