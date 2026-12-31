@@ -371,8 +371,11 @@ impl Writer {
                 if shrunk { Step::Vacuum } else { Step::Finish }
             }
             Step::Finish => {
-                set_meta(db, "last_clean_ms", Some(now))?;
-                lock(&self.shared.status).last_clean_ms = now;
+                // 只为补算和重算跑的那一轮没清过期的，不算清理过。
+                if !self.cleaner.partial {
+                    set_meta(db, "last_clean_ms", Some(now))?;
+                    lock(&self.shared.status).last_clean_ms = now;
+                }
                 // 有读者占着时收不完，下次再收。
                 db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
                 self.measure();

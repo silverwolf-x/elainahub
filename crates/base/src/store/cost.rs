@@ -426,8 +426,8 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
             let search = op == operation::ALPHA_SEARCH;
             let billed = if !sent || r.int(22) == 0 {
                 false
-            } else if !r.is_null(19) && r.int(23) != 0 {
-                // 计价输入覆盖所有尝试，且不随请求头一起过期。整个请求都没有的是旧请求，按状态判断。
+            } else if !r.is_null(19) && (r.int(23) != 0 || r.int(19) == CostState::Ok as i64) {
+                // 计价输入覆盖所有尝试，且不随请求头一起过期。整个请求都没有、又不是已结清的是旧请求，按状态判断。
                 !r.is_null(20)
             } else if search {
                 last && search_billable(status, rule, result, sent && (result != outcome::CANCELED || sent_cancel))
