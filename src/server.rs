@@ -399,7 +399,11 @@ pub(crate) fn plugin_reply(plugin: crate::plugins::Reply) -> Response<Body> {
 
 async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, local: SocketAddr, loopback: bool, alive: mpsc::Sender<()>) -> Response<Body> {
     let start = tokio::time::Instant::now();
-    let live = matches!(request.uri().path(), "/v1/realtime" | "/realtime")
+    let responses_ws = request.method() == Method::GET
+        && matches!(request.uri().path(), "/v1/responses" | "/responses")
+        && request.headers().get(hyper::header::UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let live = (responses_ws || matches!(request.uri().path(), "/v1/realtime" | "/realtime"))
         .then(|| hyper::upgrade::on(&mut request));
     let (parts, body) = request.into_parts();
     let (method, uri, mut headers) = (parts.method, parts.uri, parts.headers);
@@ -468,6 +472,9 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, lo
         return list_models(&engine.app, &snapshot, call).await;
     }
     if let Some(upgrade) = live {
+        if responses_ws {
+            return crate::forward::ws::responses::upgrade(engine, call, body, upgrade, alive);
+        }
         return session::realtime(engine, &snapshot, call, body, upgrade, alive).await;
     }
     if let Some(job) = job {

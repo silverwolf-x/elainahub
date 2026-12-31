@@ -125,6 +125,8 @@ tests/          公开接口测试
 
 支持的入口：`/v1/chat/completions`、`/v1/embeddings`、`/v1/images/generations`、`/v1/responses`（含子路径）、`/v1/messages`（含子路径）、`/v1/models`、`/v1beta/models/{模型}:…`。`/v1` 前缀可省。另有 `GET /images/<名字>` 取模型画出来的图，查 `Host`、不要密钥（名字是内容的哈希，猜不到），只认 64 位十六进制加 png、jpg、webp、gif，见 17 节。
 
+`GET /v1/responses` 可在客户端鉴权后升级为 WebSocket。每条 `response.create` 沿用 Responses 流式转发，已有事件作为文本消息发送。一条连接按顺序执行，最多排队 4 条消息，断开时取消正在执行的转发。见 [#259 方案](plans/259-responses-inbound-websocket.md)。
+
 ### 9.1 请求体
 
 不建 JSON 树，只找要改的字节区间。收到的块按引用计数保留到提交，换账号时重放。时间和空间 O(请求体)。

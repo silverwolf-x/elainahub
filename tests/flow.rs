@@ -404,6 +404,112 @@ fn start(dir: &Path) -> Gateway {
 }
 
 #[test]
+fn responses_inbound_websocket() {
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    async fn connect(address: &str, key: &str) -> (String, BufReader<TcpStream>) {
+        let mut socket = BufReader::new(TcpStream::connect(address).await.expect("connect"));
+        let request = format!("GET /v1/responses HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+        socket.get_mut().write_all(request.as_bytes()).await.expect("handshake");
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(socket.read_line(&mut line).await.expect("handshake line"), 0);
+            if line == "\r\n" { break; }
+            headers.push_str(&line);
+        }
+        (headers, socket)
+    }
+
+    fn masked(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let key = [1, 2, 3, 4];
+        assert!(payload.len() < 126);
+        let mut frame = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+        frame.extend(key);
+        frame.extend(payload.iter().enumerate().map(|(at, byte)| byte ^ key[at % 4]));
+        frame
+    }
+
+    async fn read(socket: &mut BufReader<TcpStream>) -> (u8, Vec<u8>) {
+        let opcode = socket.read_u8().await.expect("opcode");
+        let size = match socket.read_u8().await.expect("length") {
+            126 => socket.read_u16().await.expect("extended length") as usize,
+            127.. => panic!("unexpected frame length"),
+            len => usize::from(len),
+        };
+        let mut payload = vec![0; size];
+        socket.read_exact(&mut payload).await.expect("payload");
+        (opcode, payload)
+    }
+
+    let api = Api { rt: Runtime::new().expect("runtime"), client: http_client() };
+    let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind upstream");
+    let upstream_address = listener.local_addr().expect("upstream address");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    api.rt.spawn(upstream(seen.clone(), listener, Gate::default(), "unused"));
+    let dir = std::env::temp_dir().join(format!("elainahub-responses-ws-{}", std::process::id()));
+    let gateway = start(&dir);
+    let mut responses = channel(format!("http://{upstream_address}/early-answer/v1"));
+    responses["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+    api.admin(&gateway, "POST", "/api/upstreams", responses);
+    let key = api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"]
+        .as_str().expect("key").to_owned();
+    let url = gateway.url();
+    let address = url.split_once("/#t=").expect("url").0.trim_start_matches("http://");
+    api.rt.block_on(async {
+        timeout(Duration::from_secs(10), async {
+            let (denied, _) = connect(address, "invalid").await;
+            assert!(denied.starts_with("HTTP/1.1 401 "), "{denied}");
+            let (handshake, mut socket) = connect(address, &key).await;
+            assert!(handshake.starts_with("HTTP/1.1 101 "), "{handshake}");
+            assert!(handshake.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{handshake}");
+            socket.get_mut().write_all(&masked(9, b"ping")).await.expect("ping");
+            assert_eq!(read(&mut socket).await, (0x8a, b"ping".to_vec()));
+
+            for (payload, code) in [
+                (&b"{"[..], "invalid_json"),
+                (&br#"{"type":"response.create","stream":false}"#[..], "invalid_stream"),
+            ] {
+                socket.get_mut().write_all(&masked(1, payload)).await.expect("send invalid");
+                let (opcode, payload) = read(&mut socket).await;
+                assert_eq!(opcode, 0x81);
+                let error: Value = serde_json::from_slice(&payload).expect("error event");
+                assert_eq!(error["type"], "error");
+                assert_eq!(error["status"], 400);
+                assert_eq!(error["error"]["code"], code);
+            }
+
+            let one = masked(1, br#"{"type":"response.create","model":"real-model","input":"one"}"#);
+            let two = masked(1, br#"{"type":"response.create","model":"real-model","input":"two","stream":true}"#);
+            socket.get_mut().write_all(&[one, two].concat()).await.expect("send two turns");
+            for _ in 0..2 {
+                for kind in ["response.created", "response.output_text.delta", "response.completed"] {
+                    let (opcode, payload) = read(&mut socket).await;
+                    assert_eq!(opcode, 0x81);
+                    let event: Value = serde_json::from_slice(&payload).expect("Responses event");
+                    assert_eq!(event["type"], kind);
+                }
+            }
+            socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
+            assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
+        }).await.expect("Responses WebSocket timed out");
+    });
+    let seen = seen.lock().expect("seen");
+    let requests: Vec<Value> = seen.iter().filter(|call| call.path == "/early-answer/v1/responses")
+        .map(|call| {
+            assert!(!call.headers.contains("sec-websocket-"));
+            serde_json::from_str(&call.body).expect("upstream body")
+        }).collect();
+    assert_eq!(requests, [
+        json!({"model":"real-model","input":"one","stream":true}),
+        json!({"model":"real-model","input":"two","stream":true}),
+    ]);
+    drop(gateway);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn failover_stream_usage_and_restart() {
     let api = Api { rt: Runtime::new().expect("runtime"), client: http_client() };
     let seen = Arc::new(Mutex::new(Vec::new()));
