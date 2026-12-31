@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use elainahub::accounts::Pool;
-use elainahub::config::Channel;
-use elainahub::forward::upstream::Upstreams;
-use elainahub::secrets::Secrets;
-use elainahub::types::{
+use base::accounts::Pool;
+use base::config::Channel;
+use base::forward::upstream::Upstreams;
+use base::secrets::Secrets;
+use base::types::{
     AccountConfig, AccountKind, AccountStatus, Discovery, HealthRow, OAuthTokens, Protocol, Secret, Strategy,
 };
 use hyper::HeaderMap;
@@ -58,6 +58,7 @@ async fn token_server(listener: TcpListener, hits: Arc<AtomicUsize>, asked: Arc<
 
 #[test]
 fn many_requests_refresh_once_and_save_first() {
+    elainahub::init();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let address = listener.local_addr().expect("address");
@@ -125,6 +126,7 @@ fn many_requests_refresh_once_and_save_first() {
         accounts: vec![account],
         base_url: String::new(),
         discovery,
+        models_written: false,
         web_search: BTreeMap::new(),
         hidden: Vec::new(),
         spend: Default::default(),

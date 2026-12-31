@@ -218,6 +218,12 @@ function commit(set: Record<string, unknown>, text: string, revert: () => void, 
   queue = mine;
   return mine;
 }
+/** 改配置里的几项，不先改眼前的：值要网关遮住或整理过才能给人看，成了以后重读。 */
+export async function write(set: Record<string, unknown>, text: string) {
+  const done = await commit(set, text, () => void load());
+  if (done) await load();
+  return done;
+}
 /** 网关上这几项现在的值。删掉的行是 undefined。O(改的项数 × 账号数)。 */
 async function values(edits: Edit[]) {
   const got = await getState();

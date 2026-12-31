@@ -231,7 +231,7 @@ function Notes(props: { channel: Channel }) {
           {(icon) => <Mini icon={icon()} tone={one().tone} text={at() && size() !== "wide" ? "" : one().text} tip={one().tip} />}
         </If>
       )}</Each>
-      <View class="shrink-0 flex-row"><Label size="xs" tone="muted" text={url()} tip={url()} /></View>
+      <View class="min-w-16 flex-1 flex-row"><Label size="xs" tone="muted" text={url()} tip={url()} /></View>
     </View>
   );
 }
@@ -401,7 +401,7 @@ function ChannelRow(props: { id: number }) {
             <Front list={[one()]} today={spentOn(props.id)} />
             <View class="flex-row items-end gap-4 pl-13">
               <View class="w-16 shrink-0">{count()}</View>
-              <View class="min-w-0 grow"><Quota card accounts={one().accounts} balance={balance()} /></View>
+              <View class="min-w-0 flex-1"><Quota card accounts={one().accounts} balance={balance()} /></View>
             </View>
           </View>
         </If>
@@ -511,7 +511,7 @@ function SiteRow(props: { row: string }) {
           <View class={`gap-2 border-b border-line py-3 pl-3 pr-3 ${FOCUS} ${paint(every())}`}>
             <View class="flex-row items-center gap-2">{box()}{grip()}{lead()}<View class={`min-w-0 flex-1 gap-0.5 ${site().enabled ? "" : DIM}`}>{title()}</View>{tools()}</View>
             <Front list={part().list} today={<Today usd={used().usd} n={used().n} />} />
-            <View class="flex-row items-end justify-between gap-4 pl-13"><Groups part={part()} /><View class="min-w-0 grow"><Quota card accounts={part().list.flatMap((one) => one.accounts)} balance={balance()} /></View></View>
+            <View class="flex-row items-end justify-between gap-4 pl-13"><Groups part={part()} /><View class="min-w-0 flex-1"><Quota card accounts={part().list.flatMap((one) => one.accounts)} balance={balance()} /></View></View>
           </View>
         </If>
       )}
@@ -541,7 +541,7 @@ function GroupRow(props: { id: number }) {
             <If when={!inside}><CardRail /></If>
             <View class="flex-row items-center gap-2">{pickBox(one)}{grip()}<View class={`min-w-0 flex-1 flex-row items-center gap-2 ${inside ? "" : "pl-6"} ${off() ? DIM : ""}`}>{title()}</View><Tools channel={one()} /></View>
             <Front list={[one()]} today={spentOn(props.id)} inset={inside ? "pl-12" : "pl-18"} />
-            <View class={`flex-row items-end gap-4 ${inside ? "pl-12" : "pl-18"}`}><GroupState channel={one()} /><View class="min-w-0 grow"><Quota card accounts={one().accounts} balance={balance()} /></View></View>
+            <View class={`flex-row items-end gap-4 ${inside ? "pl-12" : "pl-18"}`}><GroupState channel={one()} /><View class="min-w-0 flex-1"><Quota card accounts={one().accounts} balance={balance()} /></View></View>
           </View>
         </If>
       )}

@@ -148,11 +148,11 @@ macro_rules! said {
 }
 
 /// 接口版本。边界上的结构或编号有任何改动就加一；主程序只加载版本和函数表大小都相同的插件。
-pub const ABI: u32 = 7;
+pub const ABI: u32 = 8;
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 /// DLL 文件里清单前面的标记。主程序不执行代码就能读到清单。
-pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-7\0";
+pub const MANIFEST_MAGIC: &[u8; 16] = b"ELAINA-PLUGIN-8\0";
 const _: () = assert!(MANIFEST_MAGIC[14] == b'0' + ABI as u8, "标记末尾的数字要和 ABI 一致");
 
 /// 借来的字节串。空指针表示“没有”。
@@ -671,7 +671,7 @@ pub mod op {
 pub mod convert_flags {
     /// 插件自动添加了顶层 cache_control，可以去掉后重试。
     pub const AUTO_CACHE: u64 = 1;
-    /// 请求可能触发单独计费的操作。只有确认未发送时可以再发。
+    /// 请求可能触发单独计费的操作。`retry_search` 关着时，只有确认未发送或上游直接拒绝才再发。
     pub const NO_REPLAY: u64 = 2;
 }
 
@@ -710,6 +710,10 @@ pub struct Host {
     pub query: extern "C" fn(ctx: *const c_void, sql: Str<'_>, args: List<'_, Value<'_>>, rows: Out) -> u8,
     /// 渠道列表，用 [`op::RESULT`] 或 [`op::ERROR`] 送回一次。只能在 record 和 task 里调用。
     pub channels: extern "C" fn(ctx: *const c_void, out: Out),
+    /// 把一张 data URL 图存进数据目录，`seal` 是随图的签名（可空）。用 [`op::RESULT`] 送回文件路径，或 [`op::ERROR`]。
+    pub keep_image: extern "C" fn(ctx: *const c_void, url: Str<'_>, seal: Str<'_>, out: Out),
+    /// 按文件名读回存过的图。[`op::RESULT`] 的 a 是 data URL，b 是签名；读不到是 [`op::ERROR`]。
+    pub load_image: extern "C" fn(ctx: *const c_void, name: Str<'_>, out: Out),
 }
 
 // SAFETY: 主程序保证 `ctx` 指向可在任意线程共享的数据。
@@ -777,7 +781,7 @@ pub struct Entry {
 
 /// 插件作者实现的接口。所有方法都可能被多个线程同时调用。
 ///
-/// 热路径钩子（request、pick、outbound、body、head、convert）里不做 IO，不等锁，不睡眠。
+/// 热路径钩子（request、pick、outbound、body、head、convert）里不做 IO，不等锁，不睡眠；存取图片走 [`Host`]，主程序负责不卡住别的请求。
 /// 没有配置项要更新的插件不必覆盖 `configure`。
 pub trait Plugin: Send + Sync + Sized + 'static {
     const HOOKS: u32;

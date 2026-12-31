@@ -1,10 +1,10 @@
 name: ci
 
-# 线上只编译，测试在本机（.github/scripts/test-local.mjs）。每种事件最多跑一个任务。见 docs/ci.md。
+# 线上只编译，测试在本机（.github/scripts/test-local.mjs）。见 docs/ci.md。
 on:
   # 开 PR 和推送都不建运行。转正式就是“现在要编”，由 land.mjs 发起，编一次。
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, "release/**"]
     types: [ready_for_review]
   push:
     branches: [main]
@@ -31,37 +31,75 @@ defaults:
     shell: bash
 
 jobs:
-  # PR 和手动运行编译并传产物。合进 main 后依赖或编译环境变了，编同样的 Rust，把缓存存给之后的 PR。
+  # PR 和手动运行编译 Rust、打包界面，传产物。合进 main 后依赖或编译环境变了，编同样的 Rust，把缓存存给之后的 PR。
   # PR 只读得到自己目标分支和 main 的缓存。
   # main 的分支规则按名字要求这个检查通过。改名要连仓库设置里的规则一起改；PR 不能加路径过滤，没跑就合不了。
+  # 在 Linux 上交叉编 Windows 程序，发布版在 Windows 上编，区别见 docs/ci.md。
   build:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_dispatch' && !inputs.test_build ||
       github.event_name == 'pull_request' ||
       github.ref == 'refs/heads/main'
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       actions: read
-    env: &env
+    env:
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
       # 编译警告判为失败。不用 RUSTFLAGS，它会盖掉 .cargo/config.toml。
       CARGO_BUILD_WARNINGS: deny
       # PR 分支的提交，别的事件里为空。版本号带的是它，见 check.sh 的 version。
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
-      # 版本号要完整历史和标签，组件键要检出和首父提交的树。旧文件内容按需取。
-      - uses: actions/checkout@v7
+      # 和检出、找旧产物同时做，所以写在检出前面，不能用仓库里的脚本。
+      # 直接用镜像自带的稳定版，镜像更新它就跟着更新。整套升级要 12 秒，所以只补目标的标准库，版本和自带的 rustc 一致。
+      # 依赖要求更新的 Rust 时，cargo 会报出是哪个包、要哪一版，编译失败。
+      # rust-mingw 是官方的 C 运行库和导入库（0.6 MB），rustup 不给 Linux 装，自己解到它该在的位置。
+      # 镜像的磁盘第一次读很慢，rustc 的库整个读完要十几秒。让它在后台先读着，步骤结束后也继续，不等它。
+      # 编译本来就要读这几个文件。没读完或出错，只是编译时自己去读。
+      - name: Rust toolchain
+        id: toolchain
+        background: true
+        run: |
+          set -euo pipefail
+          target=x86_64-pc-windows-gnullvm
+          root=$(rustc --print sysroot)
+          cat "$root"/lib/*.so* > /dev/null 2>&1 &
+          rustup target add $target
+          mingw=rust-mingw-$(rustc -vV | sed -n 's/^release: //p')-$target
+          cd "$RUNNER_TEMP"
+          curl -sSf --retry 3 --remote-name-all "https://static.rust-lang.org/dist/$mingw.tar.xz" "https://static.rust-lang.org/dist/$mingw.tar.xz.sha256"
+          sha256sum -c "$mingw.tar.xz.sha256"
+          tar -xJf "$mingw.tar.xz" -C "$root" --strip-components=2 "$mingw/rust-mingw/lib"
+      # 版本号要完整历史和标签，组件键要检出和首父提交的树。
+      # 整个历史才 9 MB，一次取全。只取用到的文件要多跑两趟：检出一趟，算组件键一趟，每趟约 1 秒。
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
-          filter: blob:none
+        background: true
+      - name: Identify rustc
+        id: rustc
+        run: echo "key=gnullvm-incremental-$(rustc -vV | sha256sum | cut -c1-16)-" >> "$GITHUB_OUTPUT"
+      # 本仓库 crate 的增量数据，rustc 按源码内容判断哪些能复用，和文件时间无关。
+      # 不等检出，所以不知道这次的 Cargo.lock，也不知道要不要编 Rust。取 rustc 相同的最新一份，不编时白取，不耽误别的。
+      # 放在仓库外面，检出会清空仓库目录，rust-cache 也会清 target。job_build 把它接进 target。
+      - name: Restore incremental data
+        id: incremental
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/incremental
+          key: ${{ steps.rustc.outputs.key }}${{ github.run_id }}
+          restore-keys: ${{ steps.rustc.outputs.key }}
+        background: true
+      - wait: checkout
       - name: Identify component inputs
         id: inputs
-        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' && !inputs.test_build
+        if: github.event_name != 'push'
         run: node .github/scripts/artifacts.mjs plan
       - name: Find matching builds
         id: sources
@@ -87,45 +125,41 @@ jobs:
           artifact-ids: ${{ steps.sources.outputs.ui_artifact }}
           path: dist/reuse/ui
           digest-mismatch: error
-      - &toolchain
-        if: steps.sources.outputs.rust_changed != 'false'
-        uses: dtolnay/rust-toolchain@stable
-      # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，合并后才会重存。
-      - &lock
-        name: Resolve dependencies
-        if: steps.sources.outputs.rust_changed != 'false'
-        run: cargo generate-lockfile
-      # 只缓存依赖。本仓库的 crate 每次重编（cache-workspace-crates 默认 false），改了的代码不会用到旧产物。
-      # shared-key 让两个任务用同一份缓存。
-      - &cache
-        if: steps.sources.outputs.rust_changed != 'false'
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: build
-          save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !inputs.test_build }}
-      - name: Build rust ${{ steps.inputs.outputs.rust_key }}
-        if: steps.sources.outputs.rust_changed != 'false' && !inputs.test_build
-        run: bash .github/scripts/check.sh job_build
-      - name: Test build
-        if: inputs.test_build
-        run: bash .github/scripts/check.sh job_exe
-      - uses: actions/upload-artifact@v7
-        if: inputs.test_build
-        with:
-          name: test-build
-          path: target/x86_64-pc-windows-msvc/release/elainahub.exe
-          retention-days: 7
-          overwrite: true
-          if-no-files-found: error
-      # 官方的安装动作：取最新正式版，校验 sha256，自带缓存。
-      # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
-      - &nsh
-        name: Install NSH
-        if: steps.sources.outputs.ui_changed == 'true' || github.ref_type == 'tag'
-        uses: native-shell/setup-nsh@v1
+      # 和取缓存、编 Rust 同时做。Rust 编得更久，nice 让它先用处理器，界面用剩下的。
+      # 步骤名带输入键，之后的运行靠它找能复用的产物。
       - name: Build ui ${{ steps.inputs.outputs.ui_key }}
         if: steps.sources.outputs.ui_changed == 'true'
-        run: bash .github/scripts/ui.sh
+        background: true
+        run: nice bash .github/scripts/ui.sh
+      # 下面解析依赖、取缓存只用镜像自带的 cargo 和 rustc，不等目标的标准库装完。
+      # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，合并后才会重存。
+      # 增量数据的名字里有 rustc 和 Cargo.lock 的摘要。
+      # rustc 变了，旧数据全用不上。只有 Cargo.lock 变了，cargo 只给依赖变了的 crate 换编号，别的还能用。
+      - name: Resolve dependencies
+        id: lock
+        if: steps.sources.outputs.rust_changed != 'false'
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile
+          echo "key=${{ steps.rustc.outputs.key }}$(sha256sum < Cargo.lock | cut -c1-16)-" >> "$GITHUB_OUTPUT"
+      # 这份只缓存依赖。本仓库的 crate 靠上面的增量数据。
+      # shared-key 是缓存名和回退名的开头。依赖或目标平台整批换过才改，旧缓存就不会再被取回。
+      # 跑到最后才存，编译失败不存；取到同名的就跳过。PR 存的只有它自己能取。
+      # release 不用：里面只有调试版的依赖。
+      - if: steps.sources.outputs.rust_changed != 'false'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gnullvm
+      # 不等界面。
+      - wait: [toolchain, incremental]
+      # 没取到依赖也相同的增量数据，编完就会存一份，所以总是开增量。rust-cache 会把 CARGO_INCREMENTAL 设成 0，要在这一步盖回来。
+      - name: Build rust ${{ steps.inputs.outputs.rust_key }}
+        if: steps.sources.outputs.rust_changed != 'false'
+        env:
+          CARGO_INCREMENTAL: "1"
+        run: bash .github/scripts/check.sh job_build
+      # 等界面打包完，它失败这里也失败。界面没改时那一步被跳过，没有要等的，马上过。
+      - wait-all:
       - name: Assemble build
         if: steps.inputs.outcome == 'success'
         run: node .github/scripts/artifacts.mjs assemble
@@ -134,12 +168,62 @@ jobs:
         with:
           name: build
           path: dist/bundle
+          compression-level: 1
           retention-days: 7
           include-hidden-files: true
           overwrite: true
           if-no-files-found: error
+      # 产物传完再存，编译或组包失败就不存。dev 和 main 每次都存。
+      # 别处只在没取到 Cargo.lock 也相同的那份时存，同一个 PR 第二次编就能用上。
+      - name: Save incremental data
+        if: >-
+          steps.sources.outputs.rust_changed != 'false' &&
+          (!startsWith(steps.incremental.outputs.cache-matched-key, steps.lock.outputs.key) || contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref))
+        uses: actions/cache/save@v6
+        with:
+          path: ~/incremental
+          key: ${{ steps.lock.outputs.key }}${{ github.run_id }}
 
-  # 打标签时从头编发布版，建成草稿。本机测过便携版再公开。
+  # 手动编一份和正式版编法相同的主程序，只供本机测试。
+  test_build:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env: &env
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+      CARGO_BUILD_WARNINGS: deny
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      # 工具链和依赖源码放 D 盘，C 盘慢。换了目录就是全新安装，只下 rustc、cargo 和标准库。
+      - &toolchain
+        name: Rust toolchain
+        run: |
+          set -euo pipefail
+          export RUSTUP_HOME="$RUNNER_TEMP\rustup" CARGO_HOME="$RUNNER_TEMP\cargo"
+          printf '%s\n' "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - &lock
+        name: Resolve dependencies
+        run: cargo generate-lockfile
+      - name: Test build
+        run: bash .github/scripts/check.sh job_exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-build
+          path: target/x86_64-pc-windows-msvc/release/elainahub.exe
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  # 打标签时从头编发布版。正式版建成草稿，本机测过便携版再公开；beta 传完附件直接公开为预发布版。见 docs/agents/release.md。
   # 不能并进 build：任务的权限不能按事件变，并了 PR 也会拿到 contents: write。
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -153,46 +237,62 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Release notes
-        uses: orhun/git-cliff-action@v4
+      # 官方的安装动作：取最新正式版，校验 sha256。
+      # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
+      # 不存 NSH 缓存：一份约 200 MB，会把 Rust 缓存挤掉。
+      - name: Install NSH
+        uses: native-shell/setup-nsh@v1
         with:
-          version: latest
-          config: .github/cliff.toml
-          args: --current
-        env:
-          OUTPUT: dist/notes.md
+          cache: false
+        background: true
       - *toolchain
       - *lock
-      - *cache
-      - name: The tag matches Cargo.toml
+      - name: Check the tag
         id: version
         run: |
           set -euo pipefail
           mkdir -p dist
           cargo metadata --no-deps --format-version 1 > dist/metadata.json
           version=$(jq -er '.packages[] | select(.name == "elainahub") | .version' dist/metadata.json | tr -d '\r')
-          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::标签是 $GITHUB_REF_NAME，Cargo.toml 里是 $version"; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          bash .github/scripts/check.sh job_tag "$version" >> "$GITHUB_OUTPUT"
           # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
           jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
             tr -d '\r' > dist/external.txt
           test -s dist/external.txt
-      - *nsh
+      - wait-all:
       - name: Package the UI
         run: bash .github/scripts/ui.sh
+        background: true
+      - name: Release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: latest
+          config: .github/cliff.toml
+          # 正式版的说明跳过 beta，从上一个正式版列起；beta 从上一个标签（含 beta）列起。
+          args: --current --use-branch-tags ${{ steps.version.outputs.prerelease == 'false' && '--tag-pattern ^v[0-9]+\.[0-9]+\.[0-9]+$' || '' }}
+        env:
+          OUTPUT: dist/notes.md
+        background: true
+      # 编译机自带的 Inno Setup 落后一个大版本，做不出 64 位安装程序。取官方最新正式版，免安装模式解到 dist/inno。
+      - name: Unpack Inno Setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download -R jrsoftware/issrc -p 'innosetup-*-x64.exe' -D dist/inno
+          MSYS_NO_PATHCONV=1 dist/inno/innosetup-*-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PORTABLE=1 /CURRENTUSER "/DIR=$(cygpath -w "$PWD/dist/inno/app")"
+        background: true
       - name: Program
         run: bash .github/scripts/check.sh job_exe
+      # job_dll 会临时改插件清单，不能和别的 cargo 命令同时跑。
+      - wait-all:
       - name: Plugin DLLs
         run: bash .github/scripts/check.sh job_dll
       - name: Portable zip and installer
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # 编译机自带的 Inno Setup 落后一个大版本，做不出 64 位安装程序。取官方最新正式版，免安装模式解到 dist/inno。
-          gh release download -R jrsoftware/issrc -p 'innosetup-*-x64.exe' -D dist/inno
-          MSYS_NO_PATHCONV=1 dist/inno/innosetup-*-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PORTABLE=1 /CURRENTUSER "/DIR=$(cygpath -w "$PWD/dist/inno/app")"
           cp target/x86_64-pc-windows-msvc/release/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
           cp -r dist/ui dist/tray dist/app/
           touch dist/app/portable.txt
@@ -206,11 +306,22 @@ jobs:
           cat dist/portable.log dist/installer.log
           if [ -n "$failed" ]; then echo "::error::打包失败：$failed"; exit 1; fi
           if grep -E '^\s*Warning' dist/installer.log; then echo "::error::Inno Setup 有警告"; exit 1; fi
+      - name: Mark the prerelease
+        if: steps.version.outputs.prerelease == 'true'
+        run: sed -i '1i > 这是预发布版，只通过了编译，没在本机测过。\n' dist/notes.md
+      # 一律先建草稿：softprops 建非草稿的预发布版时是先公开再传附件。
       - uses: softprops/action-gh-release@v3
         with:
           draft: true
+          prerelease: ${{ steps.version.outputs.prerelease }}
           body_path: dist/notes.md
           files: |
             dist/elainahub-portable-x64.zip
             dist/elainahub-setup-x64.exe
           fail_on_unmatched_files: true
+      # 到这里附件已经传完。
+      - name: Publish the prerelease
+        if: steps.version.outputs.prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

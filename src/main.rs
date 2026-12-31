@@ -1,22 +1,22 @@
 #![windows_subsystem = "windows"]
 
 mod shell;
+mod win;
 
-use elainahub::said::{self, Said};
-use elainahub::{Gateway, wide};
+use base::said::{self, Said};
+use base::wide;
+use elainahub::Gateway;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::io::IntoRawHandle;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, mpsc};
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Console::{
-    ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE,
-    STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
+use win::{
+    ATTACH_PARENT_PROCESS, AttachConsole, BOOL, CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, HANDLE,
+    INVALID_HANDLE_VALUE, OutputDebugStringW, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
+    SetStdHandle,
 };
-use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
-use windows_sys::core::BOOL;
 
 struct Args {
     headless: bool,
@@ -28,6 +28,7 @@ struct Args {
 static STOP: OnceLock<mpsc::Sender<()>> = OnceLock::new();
 
 fn main() {
+    elainahub::init();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let headless = args.iter().any(|a| a == "--headless");
     let console = if headless { attach_console() } else { Ok(()) };
@@ -36,7 +37,7 @@ fn main() {
     std::panic::set_hook(Box::new(move |info| {
         // 只有主线程恐慌才会结束进程。别的线程有外壳接住，弹窗会一直卡住它们。
         if std::thread::current().id() != main_thread {
-            elainahub::notice::report_panic(info);
+            base::notice::report_panic(info);
         } else if !headless {
             return shell::message_box(&format!("程序内部错误：{info}"));
         }
@@ -63,7 +64,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             let dir = args.next().ok_or("--data 后面需要一个目录。")?;
             parsed.data = Some(PathBuf::from(dir));
         } else if arg == "--safe" {
-            elainahub::plugins::safe_start();
+            base::plugins::safe_start();
         } else {
             return Err(format!("无法识别的参数：{}", arg.to_string_lossy()));
         }
@@ -119,7 +120,17 @@ fn autostart(data: Option<&PathBuf>) -> Result<String, String> {
     Ok(command)
 }
 
+/// 加密库 graviola 缺指令集时要到第一次建 TLS 才恐慌，而且不查 BMI2，所以启动时先查。
+fn check_cpu() -> Result<(), String> {
+    if graviola::util::is_cpu_supported() && is_x86_feature_detected!("bmi2") {
+        return Ok(());
+    }
+    Err("这台电脑的处理器缺少 elainahub 需要的指令（AES、PCLMULQDQ、AVX2、BMI1、BMI2、ADX）。\
+        需要英特尔第 5 代酷睿或 AMD 锐龙及更新的型号，奔腾和赛扬多数不行。虚拟机要把处理器设成和主机一致。".into())
+}
+
 fn run(args: Args) -> Result<(), String> {
+    check_cpu()?;
     let autostart = autostart(args.data.as_ref())?;
     let (dir, problem) = match data_dir(args.data) {
         Ok(dir) => (dir, None),

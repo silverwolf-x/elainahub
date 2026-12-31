@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { computed, List, signal, View, windowSize } from "nsh";
-import { type Channel, firstOf, paceOf, rateOf } from "../../api";
+import { type Channel, firstOf, paceOf, pointer, rateOf } from "../../api";
 import { Jump } from "../../shell/Jump";
 import { FAILURES, toRequests } from "../../shell/routes";
 import { HOUR, midnight } from "../../span";
@@ -14,7 +14,8 @@ import { FacesDialog } from "./Faces";
 import { redetect, redetectable } from "./List";
 import { Setup } from "./Setup";
 import { Spend } from "./Spend";
-import { busy, save, today } from "./state";
+import { searching, WebSearchDialog } from "./WebSearch";
+import { busy, save, today, write } from "./state";
 import { keyOf, runOf, test, testable, testing, VERDICT } from "./test";
 
 const narrow = () => windowSize().width < 760;
@@ -37,7 +38,7 @@ function numbers(channel: Channel): StatItem[] {
       note: now ? <CostBreakdown counts={now.cost_counts} listed={now.cost_listed} onPick={(state) =>
         toRequests({ ...mine, since: String(Math.floor(midnight() / HOUR) * HOUR), cost_state: state })} /> : undefined },
     { key: "rate", ...see(t("common.see_today")), label: t("common.cache_rate"), icon: "cache", ...(rate == null ? none : { value: (rate * 100).toFixed(1), unit: "%", tone: T.level.cache(rate) }), note: now?.usage.cache_read ? <Mini icon="cache" text={T.tokens(now.usage.cache_read)} tip={t("common.cache_read")} /> : undefined },
-    { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.ttft"), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: now?.requests ? <If when={pace != null}><Mini icon="speed" tone={T.level.speed(pace!)} text={T.speed(pace!)} tip={t("channels.speed")} /></If> : undefined },
+    { key: "first", ...see(t("common.see_slow"), "ttft"), label: t("common.upstream_ttft"), tip: T.bands("first", t("common.upstream_ttft_note")), icon: "firstToken", ...(first == null ? none : { ...split(T.duration(first)), tone: T.level.first(first) }), note: now?.requests ? <If when={pace != null}><Mini icon="speed" tone={T.level.speed(pace!)} text={T.speed(pace!)} tip={t("channels.speed")} /></If> : undefined },
     { key: "ok", label: t("channels.usable_accounts"), icon: "account", value: String(good), unit: `/${channel.accounts.length}`, tone: good ? undefined : "red", note: channel.accounts.length ? <View class="flex-1"><Fleet accounts={channel.accounts} /></View> : undefined },
     ...pursesOf(sharingSite(channel.id) === undefined ? channel.accounts : []).slice(0, 2).map((one): StatItem => {
       const checked = Math.max(0, ...channel.accounts.map((account) => account.balance?.checked_ms ?? 0));
@@ -85,6 +86,10 @@ const tagWidth = (one: Tag) => 40 + widthOf(one.name, 14) + (one.to === undefine
 function Models(props: { channel: Channel }) {
   const word = signal("");
   const adding = signal(false);
+  const marking = signal(false);
+  /** 编辑模型列表：上游模型可删，多一行添加。 */
+  const editing = signal(false);
+  const more = signal("");
   const from = signal("");
   const to = signal("");
   const room = signal(0);
@@ -110,13 +115,34 @@ function Models(props: { channel: Channel }) {
     if (await put({ ...props.channel.aliases, [from().trim()]: to().trim() }, t("channels.alias_added", { name: from().trim() }))) { from.set(""); to.set(""); adding.set(false); }
   };
   const drop = (name: string) => void put(Object.fromEntries(Object.entries(props.channel.aliases).filter(([one]) => one !== name)), t("channels.alias_removed", { name }));
+  /** 手写的列表盖过自动发现；null 是删掉手写的，空列表同样按恢复处理。 */
+  const list = (next: string[] | null, text: string) => write({ [pointer("upstream", String(props.channel.id), "models")]: next?.length ? next : null }, text);
+  const append = async () => {
+    const names = [...new Set(more().split(/[\s,，]+/).filter((name) => name && !models().includes(name)))];
+    if (names.length && await list([...models(), ...names], t("channels.model_added", { name: names.join(", ") }))) more.set("");
+  };
+  const remove = (name: string) => void list(models().filter((one) => one !== name), t("channels.model_removed", { name }));
   return (
     <Card title={t("channels.models_title", { n: models().length })} icon="models" actions={
       <>
         <If when={models().length > 12}><SearchField class={narrow() ? "w-28" : "w-48"} label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} /></If>
+        <If when={searching(props.channel).length}><Button size="sm" text={t("channels.web_search")} onPress={() => marking.set(true)} /></If>
+        <Button size="sm" text={t(editing() ? "channels.model_done" : "channels.model_edit")} onPress={() => editing.update((now) => !now)} />
         <Button size="sm" icon="plus" text={t("channels.add_alias")} onPress={() => adding.update((now) => !now)} />
       </>
     }>
+      <If when={props.channel.models_written || editing()}>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Label size="xs" tone="muted" grow wrap text={t(props.channel.models_written ? "channels.model_written" : "channels.model_auto")} />
+          <If when={props.channel.models_written}><Button size="sm" icon="undo" text={t("channels.model_restore")} onPress={() => void list(null, t("channels.model_restored"))} /></If>
+        </View>
+      </If>
+      <If when={editing()}>
+        <View class="flex-row items-center gap-2">
+          <TextField mono class="min-w-0 flex-1" label={t("channels.model_new")} placeholder={t("channels.model_new")} value={more()} onChange={more.set} onSubmit={append} />
+          <Button text={t("common.add")} disabled={!more().trim()} onPress={append} />
+        </View>
+      </If>
       <If when={adding()}>
         <View class="flex-row flex-wrap items-center gap-2">
           <TextField mono class="min-w-40 flex-1" label={t("channels.alias_from")} placeholder={t("channels.alias_from")} value={from()} onChange={from.set} onSubmit={add} />
@@ -128,15 +154,16 @@ function Models(props: { channel: Channel }) {
       <If when={tags().length} else={<Label tone="muted" text={models().length ? t("common.no_match") : redetectable(props.channel) ? t("channels.not_read") : t("channels.no_models")} />}>
         <View onLayout={({ bounds }) => room.set(bounds.size.width)} style={{ height: Math.min(TALL, Math.max(1, rows().length) * STEP) }}>
           <List each={rows()} keyExtractor={(row) => idOf(row[0])} estimatedItemSize={STEP} accessibilityLabel={t("nav.models")} class="flex-1">
-            {(row) => <View class="h-8.5 flex-row items-start gap-1.5"><Each of={row()} key={idOf}>{(one) => <Chip channel={props.channel} tag={one()} onDrop={drop} />}</Each></View>}
+            {(row) => <View class="h-8.5 flex-row items-start gap-1.5"><Each of={row()} key={idOf}>{(one) => <Chip channel={props.channel} tag={one()} editing={editing()} onDrop={drop} onRemove={remove} />}</Each></View>}
           </List>
         </View>
       </If>
+      <WebSearchDialog channel={props.channel} open={marking()} onClose={() => marking.set(false)} />
     </Card>
   );
 }
 /** 点名字看这个渠道这个模型的请求；模型右边是测试，测过后按钮换成结论。 */
-function Chip(props: { channel: Channel; tag: Tag; onDrop: (name: string) => void }) {
+function Chip(props: { channel: Channel; tag: Tag; editing: boolean; onDrop: (name: string) => void; onRemove: (name: string) => void }) {
   const hint = () => t("common.see_of", { name: `${props.channel.name} · ${props.tag.name}` });
   const key = () => keyOf(props.channel.id, undefined, props.tag.name);
   const found = (): { icon: IconName; tone?: Tone; text: string } => {
@@ -153,7 +180,9 @@ function Chip(props: { channel: Channel; tag: Tag; onDrop: (name: string) => voi
         <If when={props.tag.to}>{(to) => <><Icon name="to" size="xs" tone="muted" /><Label tone="muted" text={to()} tip={hint()} /></>}</If>
       </Jump>
       <If when={props.tag.to === undefined} else={<IconButton icon="close" label={t("channels.alias_remove", { name: props.tag.name })} onPress={() => props.onDrop(props.tag.name)} />}>
-        <IconButton icon={found().icon} tone={found().tone} disabled={!testable(props.channel)} busy={testing(key())} label={[found().text, t("channels.test_model", { name: props.tag.name })].filter(Boolean).join("\n")} onPress={() => void test(props.channel, undefined, props.tag.name)} />
+        <If when={!props.editing} else={<IconButton icon="close" label={t("channels.model_remove", { name: props.tag.name })} onPress={() => props.onRemove(props.tag.name)} />}>
+          <IconButton icon={found().icon} tone={found().tone} disabled={!testable(props.channel)} busy={testing(key())} label={[found().text, t("channels.test_model", { name: props.tag.name })].filter(Boolean).join("\n")} onPress={() => void test(props.channel, undefined, props.tag.name)} />
+        </If>
       </If>
     </View>
   );

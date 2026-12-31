@@ -470,7 +470,7 @@ export function Windows(props: { account: Account; compact?: boolean; narrow?: b
                 <Text class={`min-w-9 shrink-0 text-right text-xs font-semibold tabular-nums ${TEXT[one().tone]}`}>{quotaPercent(one().used)}</Text>
                 <If when={!narrow() && one().amount}><Text class="min-w-13 shrink-0 text-right text-xs tabular-nums text-muted-foreground">{one().amount}</Text></If>
               </View>
-              <If when={!props.stacked && !props.compact}><Text class={`${props.resetTime ? "min-w-21" : "w-6.5"} shrink-0 text-right text-xs tabular-nums text-muted-foreground`}>{one().left ? (props.resetTime ? resetTime(one().reset) : T.brief(one().left)) : "–"}</Text></If>
+              <If when={!props.stacked && !props.compact}><Text class={`${props.resetTime ? "min-w-21" : "w-8"} shrink-0 text-right text-xs tabular-nums text-muted-foreground`}>{one().left ? (props.resetTime ? resetTime(one().reset) : T.brief(one().left)) : "–"}</Text></If>
             </View>
             <If when={narrow() && one().source !== "pending" && one().amount}><Text class="h-4.5 text-right text-xs tabular-nums text-muted-foreground">{one().amount}</Text></If>
           </View>

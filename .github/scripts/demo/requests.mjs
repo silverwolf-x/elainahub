@@ -23,7 +23,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     const bodies = {responses:{model,input:prompt,stream},chat:{model,messages:message,stream},
       messages:{model,messages:message,max_tokens:1024,stream},gemini:{contents:[{role:'user',parts:[{text:prompt}]}]}};
     const res = await request(G+paths[protocol],{method:'POST',signal:signal??AbortSignal.timeout(8500),
-      headers:{authorization:'Bearer '+clientKey,'content-type':'application/json',
+      headers:{authorization:'Bearer '+clientKey,'content-type':'application/json','session-id':'demo-session-0001',
+        'x-client-request-id':'demo-client-request-0001','x-session-affinity':'demo-affinity-01',
         ...(kind?{'x-claude-code-request-class':kind}:{})},
       body:JSON.stringify({...bodies[protocol],...extra})});
     await res.arrayBuffer();
@@ -49,6 +50,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   });
   record('慢首字与生成速率','atlas-quarterly-reconciliation',{stream:true},r=>r.ttft_ms>=2000&&r.gen_ms>=2500,'slow');
   record('快首字与生成速率','atlas-live-settlement',{stream:true},r=>r.ttft_ms<200&&r.gen_ms>0,'fast-rate');
+  record('思考先于正文','atlas-variance-analysis',{stream:true},r=>r.result==='ok'&&r.ttft_ms<800&&r.duration_ms>=900,'thinking-first');
+  record('只有工具调用','atlas-ledger-lookup',{stream:true},r=>r.result==='ok'&&r.ttft_ms!==null,'tool-only');
   for(const [scenario,sent,used] of [['fast','fast','fast'],['downgrade','priority','default'],
     ['upgrade','default','priority'],['flex','flex','flex'],['unreported','priority',null]]){
     record('服务档位 '+sent+' → '+(used??'未回报'),'atlas-service-'+scenario,
@@ -91,6 +94,10 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   }
   const codes=[400,401,403,404,429,500,502,503,529];
   for(const status of codes)record('HTTP '+status,'atlas-incident-'+status,{},r=>r.result==='error'&&r.status===status,'http-'+status);
+  // 失败请求留存的正文是一行 JSON，约 10 万字节，中间没有能换行的空格。
+  record('超长单行请求内容','atlas-ledger-archive',{extra:{input:'[demo:http-400]'+
+    Array.from({length:1600},(_,i)=>JSON.stringify({invoice:'INV-2026-'+(10000+i),region:'taipei',amount:i*17.25})).join(',')}},
+    r=>r.result==='error'&&r.status===400,'http-400');
   for (const [name,model,scenario,options,expected] of [
     ['重试两次以上、换渠道后成功','invoice-close-failover','regional-retry',{},r=>r.result==='ok'&&r.attempts>=3],
     ['同渠道换账号','atlas-account-switch','account-switch',{},r=>r.result==='ok'&&r.attempts===2],
@@ -175,6 +182,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     const prefix = F+'/demo/'+protocol+'/v1';
     const {id}=await admin('POST','/api/upstreams',{name,base_url:prefix,keys,proxy:'direct',allow_private:true,
       discovery:{base_url:prefix,vendor:'other',models:[model,...(protocol==='messages'?['claude-sonnet-4-5']:[])],
+        ...(protocol==='messages'&&{messages_web_search:{prefix,models:{[model]:true}}}),
         quota:[],latency_ms:null,checked_at_ms:0,
         endpoints:[{protocol,status:'yes',prefix,reason:{key:'detect.manual',args:{}}}]}});
     if (websocket) await set({['upstream.'+id+'.websocket']:true});
@@ -187,6 +195,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   const websocket=await addSpecial('Atlas Compute · WebSocket','demo-ws,Streaming gateway','gpt-5.4','responses',true);
   const fastLimit=await addSpecial('Harbor AI · Fast tier cooldown','demo-fast-limit,Priority account','claude-sonnet-4-6','messages');
   const partialLimit=await addSpecial('Harbor AI · Model cooldown','demo-partial-limit,Research account','claude-sonnet-4-6','messages');
+  await set({['upstream.'+partialLimit+'.web_search']:{messages:{prefix:F+'/demo/messages/v1',models:{'claude-sonnet-4-5':false}}}});
   const flex=await addSpecial('Atlas Compute · Flex billing','demo-flex,Deferred jobs','gpt-4.1');
   await set({
     ...Object.fromEntries(checks.filter(c=>c.showcase&&!isolated.has(c)).map(c=>['model.'+c.model,{targets:[{upstream:tierChannel,model:c.scenario==='guard-combined-fast'?'gpt-6.3-astra':'gpt-5.4'}]}])),

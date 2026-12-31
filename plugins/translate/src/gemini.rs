@@ -634,8 +634,11 @@ impl Upstream {
                 && let Some(mime) = blob.str("mimeType").or_else(|| blob.str("mime_type"))
             {
                 if mime.starts_with("image/") && let Some(data) = blob.str("data") {
-                    flow.seal_from(Some("image"), seal, false);
-                    flow.image(&format!("data:{mime};base64,{data}"))?;
+                    // 给 Claude 的图：签名和图一起存，不另外交给客户端。
+                    if !flow.stores_seals() {
+                        flow.seal_from(Some("image"), seal, false);
+                    }
+                    flow.image(&format!("data:{mime};base64,{data}"), seal)?;
                     return Ok(());
                 }
                 if flow.is_complete_body() && mime.starts_with("image/") {
@@ -651,7 +654,7 @@ impl Upstream {
             {
                 let url = file.str("fileUri").or_else(|| file.str("file_uri")).ok_or("Gemini image file has no URI")?;
                 flow.seal_from(Some("image"), seal, false);
-                flow.image(url)?;
+                flow.image(url, seal)?;
                 return Ok(());
             }
             if let Kind::Object(fields) = &part.kind {

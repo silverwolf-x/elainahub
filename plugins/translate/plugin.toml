@@ -25,8 +25,8 @@ losses_bad = { zh = "丢失字段列表解析失败：%{detail}", en = "Cannot r
 search_limits = { zh = "该渠道的协议无法保留所需的联网搜索工具、选择或限制", en = "This channel's protocol cannot preserve the requested web search tool, choice, or limits" }
 search_version = { zh = "无法转换联网搜索工具版本 %{kind}，请使用原生渠道", en = "Cannot convert web search tool version %{kind}. Use a native route" }
 search_not_declared = { zh = "工具选择指定了联网搜索，但请求没有声明搜索工具", en = "Tool choice selects web search, but the request does not declare it" }
-search_payment = { zh = "当前目标的跨协议付费搜索许可未开启（%{setting}）", en = "Paid web search is disabled for this conversion (%{setting})" }
-search_unknown = { zh = "当前端点和模型的联网搜索能力未确认。请使用支持原生搜索的渠道，或在确认后填写该端点的 web_search 配置", en = "Web search support for this endpoint and model is unknown. Use a native search route or configure web_search after confirming support" }
+search_off_messages = { zh = "请求必须联网搜索，但 Claude 搜索未获许可。请到“插件 → 接口格式转换 → 设置”打开“允许跨协议请求使用 Claude 联网搜索”", en = "This request requires web search, but Claude search is not allowed. Turn on “Allow Claude web search for converted requests” in Plugins → API format conversion → Settings" }
+search_off_native = { zh = "请求必须联网搜索，但 Responses 和 Gemini 搜索未获许可。请到“插件 → 接口格式转换 → 设置”打开“允许跨协议请求使用 Responses 或 Gemini 联网搜索”", en = "This request requires web search, but Responses and Gemini search is not allowed. Turn on “Allow Responses or Gemini web search for converted requests” in Plugins → API format conversion → Settings" }
 search_denied = { zh = "当前端点和模型明确不支持联网搜索（来源 %{source}）", en = "Web search is explicitly unsupported for this endpoint and model (source %{source})" }
 tool_unrunnable = { zh = "工具 %{kind} 在格式转换后无法执行。请使用原生渠道，或在“接口格式转换”设置中选择“移除后继续”", en = "Tool %{kind} cannot run after conversion. Use a native channel, or select “Remove tools” in the API format conversion settings" }
 quirk_bad = { zh = "渠道兼容性规则：%{detail}", en = "Channel quirk: %{detail}" }
@@ -54,6 +54,8 @@ tool_names = { zh = "两个工具拼出来的名字相同：%{name}", en = "Two 
 no_contents = { zh = "缺少 contents", en = "contents is missing" }
 gemini_blocked = { zh = "Gemini 拒绝了该输入：%{reason}", en = "Gemini rejected this input: %{reason}" }
 gemini_bad_call = { zh = "Gemini 返回的工具调用格式错误：%{reason}", en = "Gemini returned a malformed tool call: %{reason}" }
+image_lost = { zh = "图片没能保存：%{detail}", en = "The image could not be saved: %{detail}" }
+convert_image_gone = { zh = "图片已过期", en = "Image expired" }
 no_candidates = { zh = "上游响应缺少 candidates", en = "The upstream response has no candidates" }
 n_above_one = { zh = "格式转换不支持 n 大于 1", en = "n above 1 cannot be converted" }
 old_functions = { zh = "不支持转换旧版 functions 字段，请改用 tools", en = "The old functions field cannot be converted; use tools" }
@@ -126,7 +128,7 @@ label = { zh = "推理签名按来源厂商回传（禁用后转换时丢弃签�
 key = "reasoning_carry"
 type = "bool"
 default = true
-label = { zh = "向 DeepSeek、Kimi、GLM 回传历史推理内容（禁用后其工具调用对话将报错）", en = "Send earlier reasoning back to DeepSeek, Kimi and GLM. Off: their tool conversations fail" }
+label = { zh = "把历史推理回传给要求它的厂商（DeepSeek、Kimi、GLM、MiMo、MiniMax），直通和转换都算（禁用后其工具调用对话将报错）", en = "Send earlier reasoning back to the vendors that require it (DeepSeek, Kimi, GLM, MiMo, MiniMax), both direct and converted. Off: their tool conversations fail" }
 
 [[setting]]
 key = "custom_tools"
@@ -156,13 +158,13 @@ label = { zh = "记录转换丢失字段", en = "Record fields lost in conversio
 key = "claude_search"
 type = "bool"
 default = false
-label = { zh = "允许跨协议请求使用 Claude 联网搜索（每千次 10 美元，另计 Token）", en = "Allow Claude web search for converted requests ($10 per 1,000 searches plus tokens)" }
+label = { zh = "允许跨协议请求使用 Claude 联网搜索（每千次 10 美元，另计 Token；关闭时去掉搜索，请求照常发送）", en = "Allow Claude web search for converted requests ($10 per 1,000 searches plus tokens. Off: search is removed and the request is still sent)" }
 
 [[setting]]
 key = "paid_search"
 type = "bool"
 default = false
-label = { zh = "允许跨协议请求在 Responses 或 Gemini 上游使用可能按次收费的原生联网搜索", en = "Allow native web search that may incur per-search charges when converting to Responses or Gemini" }
+label = { zh = "允许跨协议请求使用 Responses 或 Gemini 联网搜索（可能按次收费；关闭时去掉搜索，请求照常发送）", en = "Allow Responses or Gemini web search for converted requests (may be charged per search. Off: search is removed and the request is still sent)" }
 
 [[setting]]
 key = "strict"

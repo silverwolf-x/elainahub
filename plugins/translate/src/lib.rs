@@ -2,7 +2,7 @@
 //! 先读成中间表示（`ir`），再按目标协议写出。每个协议一个读取函数、一个写出函数。
 //!
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
 use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
@@ -14,6 +14,7 @@ mod chat;
 mod custom_tools;
 mod flow;
 mod gemini;
+mod images;
 mod ir;
 mod json;
 mod logprobs;
@@ -26,7 +27,7 @@ mod search;
 mod signature;
 mod token_details;
 
-use flow::{Collector, Flow, Ids, Reader, Setup, Writer};
+use flow::{Collector, Flow, Ids, Links, Reader, Setup, Writer};
 use ir::{Choice, Effort, Field, Losses, Part, Reasoning, Request};
 use json::Node;
 
@@ -69,6 +70,7 @@ impl Settings {
 
 /// 一次请求转换要知道的事。
 struct Context<'c> {
+    history: carry::Policy,
     client: u8,
     /// 上游的模型名。
     model: &'c str,
@@ -143,18 +145,18 @@ fn reader(upstream: u8) -> Box<dyn Reader> {
     }
 }
 
-fn writer(client: u8, ids: Ids, usage_chunk: bool) -> Box<dyn Writer> {
+fn writer(client: u8, ids: Ids, usage_chunk: bool, tools: Option<Arc<responses::ToolSettings>>) -> Box<dyn Writer> {
     match client {
-        protocol::RESPONSES => Box::new(responses::Client::new(ids)),
+        protocol::RESPONSES => Box::new(responses::Client::new(ids, tools)),
         protocol::MESSAGES => Box::new(messages::Client::new(ids)),
         protocol::GEMINI => Box::new(gemini::Client::new(ids)),
         _ => Box::new(chat::Client::new(ids, usage_chunk)),
     }
 }
 
-fn collector(client: u8, ids: Ids) -> Box<dyn Writer> {
+fn collector(client: u8, ids: Ids, tools: Option<Arc<responses::ToolSettings>>) -> Box<dyn Writer> {
     Box::new(Collector::new(
-        ids,
+        ids, tools,
         match client {
             protocol::RESPONSES => responses::answer,
             protocol::MESSAGES => messages::answer,
@@ -175,10 +177,12 @@ fn error(client: u8, message: &str, out: &mut String) {
 }
 
 struct Translate {
+    host: Host,
     settings: Live<Settings>,
 }
 
 struct Turn {
+    tools: Option<Arc<responses::ToolSettings>>,
     client: u8,
     upstream: u8,
     seed: u64,
@@ -209,7 +213,7 @@ impl Turn {
                     return Err("Protocol conversion exceeds 32 MiB of stream events".into());
                 }
                 let ai_sdk = self.client == aisdk::CLIENT;
-                if ai_sdk && name == "error" {
+                if self.upstream == protocol::CHAT && name == "error" {
                     let parsed = json::parse(data.trim_ascii());
                     let message = match &parsed {
                         Ok(node) => Cow::Borrowed(
@@ -243,7 +247,7 @@ impl Turn {
             }
             event::BODY if self.client == aisdk::CLIENT => return Err("Expected a Chat Completions event stream".into()),
             event::BODY => {
-                flow.whole(collector(self.client, Ids::new(self.seed)));
+                flow.whole(collector(self.client, Ids::new(self.seed), self.tools.take()));
                 self.reader.body(&json::parse(data)?, flow)?;
                 if self.strict {
                     refuse_losses(&flow.losses)?;
@@ -535,8 +539,8 @@ impl Plugin for Translate {
     const HOOKS: u32 = hook::CONVERT | hook::RECORD;
     type Convert = Convert;
 
-    fn create(_host: Host, settings: &str) -> Result<Self, String> {
-        Ok(Translate { settings: Live::new(Settings::parse(settings)?) })
+    fn create(host: Host, settings: &str) -> Result<Self, String> {
+        Ok(Translate { host, settings: Live::new(Settings::parse(settings)?) })
     }
 
     fn configure(&self, settings: &str) -> Result<(), String> {
@@ -582,10 +586,12 @@ impl Plugin for Translate {
                     carry: settings.reasoning_carry,
                     losses,
                     hide: false,
+                    links: None,
                 },
                 Box::new(aisdk::Client::new(Ids::new(seed))),
             );
             let turn = Turn {
+                tools: None,
                 client: aisdk::CLIENT,
                 upstream: protocol::CHAT,
                 seed,
@@ -605,6 +611,8 @@ impl Plugin for Translate {
         let model = view.model.text().unwrap_or_default();
         let model_lower = if client == upstream { String::new() } else { model.to_ascii_lowercase() };
         let mut context = Context {
+            history: carry::Policy::new(settings.reasoning_carry, &body, &quirks,
+                upstream == protocol::CHAT && quirks.str("vendor") == Some("mistral")),
             client,
             model,
             model_lower: &model_lower,
@@ -627,8 +635,8 @@ impl Plugin for Translate {
                 }
                 return Ok(Convert::Same(client));
             }
-            let Context { model, vendor, mut losses, .. } = context;
-            let clean = signature::scrub(body.raw, &body, client, model, &vendor, &mut losses);
+            let Context { model, vendor, history, mut losses, .. } = context;
+            let clean = signature::scrub(body.raw, &body, client, model, &vendor, history, &mut losses);
             out.bytes(clean.as_bytes());
             report(&mut losses, settings.loss_report, out);
             return Ok(Convert::Same(client));
@@ -644,14 +652,24 @@ impl Plugin for Translate {
         if audio_output {
             return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
         }
+        let tools = (client == protocol::RESPONSES).then(|| Arc::new(responses::ToolSettings::read(&body)));
         let mut request = match client {
             protocol::RESPONSES => responses::read(body, &mut context),
             protocol::MESSAGES => messages::read(body, &mut context),
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
+        if request.reasoning.is_some_and(|r| r.off()) {
+            context.history = Default::default();
+        }
         if request.logprobs.is_some() && (context.stream || !logprobs::supported(client, upstream)) {
             return Err(logprobs::UNSUPPORTED.to_owned());
+        }
+        let links = links(self.host, view, &context);
+        if client == protocol::MESSAGES && let Some(links) = &links {
+            let budget = if quirks.get("image_budget").is_some() { quirks.number("image_budget") } else { 32 << 20 };
+            images::restore(&mut request, links, upstream, budget, settings.signature,
+                quirks.str("image_gone").unwrap_or("图片已过期"));
         }
         signature::bind(&mut request, &mut context.losses);
         pairs::apply(&mut request, client, &mut context.losses);
@@ -711,14 +729,16 @@ impl Plugin for Translate {
                 carry: settings.reasoning_carry,
                 losses,
                 hide: request.hide_thoughts,
+                links,
             },
             // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
             match view.stream {
-                0 => collector(client, Ids::new(seed)),
-                _ => writer(client, Ids::new(seed), request.usage_chunk),
+                0 => collector(client, Ids::new(seed), tools.clone()),
+                _ => writer(client, Ids::new(seed), request.usage_chunk, tools.clone()),
             },
         );
         let turn = Turn {
+            tools,
             client,
             upstream,
             seed,
@@ -761,6 +781,18 @@ impl Plugin for Translate {
         }
         Ok(())
     }
+}
+
+/// Claude 和 Codex 客户端要链接：Messages 回复放不下图，Codex 不把 `image_generation_call` 存盘。
+fn links(host: Host, view: &ConvertView<'_>, context: &Context<'_>) -> Option<Links> {
+    let headers = &view.request.headers;
+    let wants = view.from == protocol::MESSAGES
+        || view.from == protocol::RESPONSES && headers.find("user-agent").is_some_and(|a| a.to_ascii_lowercase().contains("codex"));
+    let at = headers.find("x-elaina-image-base").filter(|_| wants)?;
+    let (local, base) = at.strip_prefix("local ").map_or((false, at), |base| (true, base));
+    let source = serde_json::json!([view.to, context.vendor, context.model, context.quirks.number("image_channel")]).to_string();
+    let client = view.request.client.text().unwrap_or_default().to_owned();
+    Some(Links { host, base: base.to_owned(), local, source, client })
 }
 
 /// 编号的种子。两次请求不同就行，不用随机。

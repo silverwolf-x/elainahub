@@ -172,7 +172,7 @@ export interface Row {
   gen_reason: "non_stream" | "failed" | "canceled" | "incomplete" | "reasoning" | "unknown_window" | "single_chunk" | "short_window" | "usage_unknown" | null;
   usage: Usage;
   /** 实时快照才有：已收字节和等待数据库行的状态。 */
-  flying?: boolean; bytes?: number; awaiting_record?: boolean;
+  flying?: boolean; bytes?: number; awaiting_record?: boolean; model_names?: string[]; handed_ms?: number | null;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string;
   cost_usd: number | null; cost_state: CostState; cost_pending: boolean;
   /** 只有该计价因素让这次请求变贵时才提供：高峰时段、长上下文门槛。 */
@@ -191,7 +191,8 @@ export type CostState = "ok" | "partial" | "unpriced" | "unknown" | "off" | "pen
 export type CostCounts = Partial<Record<CostState, number>>;
 export interface Totals {
   count: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
-  ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; first_ms: number | null; last_ms: number | null;
+  /** 首字和总耗时各自只加成功且有数据的，次数分开给。 */
+  ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; duration_n: number; first_ms: number | null; last_ms: number | null;
   gen_ms: number; gen_tokens: number;
   account_changes: number; compactions: number; compaction_cost_usd: number | null;
 }
@@ -229,7 +230,8 @@ export interface Bill {
   pending?: boolean;
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
-export interface Detail extends Row { req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean }
+/** first_text_ms 是首段正文交给客户端的时间，没有正文和旧记录是 null。 */
+export interface Detail extends Row { first_text_ms: number | null; req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean }
 
 /** 能排序的列。 */
 export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
@@ -279,7 +281,12 @@ export async function learn(ids: number[], signal?: AbortSignal) {
 /** 请求记录里只有账号的编号和名字。没名字的从渠道状态里查，页面直接用；账号删了才剩编号。 */
 async function named<T extends { account: string; account_id: number }>(rows: T[], signal?: AbortSignal): Promise<T[]> {
   await learn(rows.filter((row) => !row.account && row.account_id).map((row) => row.account_id), signal);
-  return rows.map((row) => (row.account || !row.account_id ? row : { ...row, account: accountName(known.get(row.account_id)!.account) }));
+  return rows.map(nameRow);
+}
+/** 记录和实时行同一处取名。还没见过的账号原样返回，先 `learn`。 */
+export function nameRow<T extends { account: string; account_id: number }>(row: T): T {
+  const found = !row.account && row.account_id ? known.get(row.account_id) : undefined;
+  return found ? { ...row, account: accountName(found.account) } : row;
 }
 export const getRequest = (id: number) => readRequestLog(async (signal) => {
   const got = await readAdmin<Detail>(`requests/${id}`, signal);
@@ -468,12 +475,19 @@ export interface Account {
   plan_expires_ms: number | null; reset_credits: { available: number; expires_ms: number | null } | null;
   inflight: number; token_expires_at_ms: number | null; last_error: Said | null; last_used_ms: number;
   recent: boolean[];
+  /** 请求头覆盖，值已遮住。 */
+  headers: Record<string, string>;
 }
 export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: Said; manual: boolean }
-export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; latency_ms: number | null; checked_at_ms: number }
+export interface Discovery { messages_web_search?: WebSearchModels; base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; latency_ms: number | null; checked_at_ms: number }
 export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
 export interface Spent { spent: number; today: number; estimated: boolean; unpriced_tokens: number; start: string; resets: string | null; price_error: Said | null }
+/** 一个地址下哪些上游模型能联网搜索。 */
+export interface WebSearchModels { prefix: string; models: Record<string, boolean> }
 export interface Channel {
+  web_search: Partial<Record<Protocol, WebSearchModels>>;
+  /** discovery.models 是手写的列表。 */
+  models_written: boolean;
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
   own_strategy: Strategy | null; own_sticky: boolean | null;  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   websocket: boolean;
@@ -564,6 +578,7 @@ export interface UsageRow {
   /** 分钟或小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
   requests: number; errors: number; usage: Usage;
+  /** 按渠道和账号分时是上游首字，其余是请求首字。 */
   ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number; cost_usd: number | null;
   cost_counts: CostCounts; cost_listed: CostCounts;
 }
@@ -593,9 +608,11 @@ export interface PluginList { items: Plugin[]; paused: Said | null; events: Plug
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
-  sticky_minutes: number; quota_percent: number; retry_empty: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean; retry_search: boolean; claude_adaptation: boolean; codex_adaptation: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
+  require_codex_client: boolean; min_codex_desktop_version: string; min_codex_cli_version: string;
   stream_header_after: number; stream_keepalive: number; stream_preamble_idle: number; stream_progress_timeout: number;
-  storage: { detail_days: number; finding_days: number; max_mb: number }; data_dir: string; clients: ClientKey[];
+  image_base_url: string;
+  storage: { detail_days: number; finding_days: number; max_mb: number; image_days: number; image_max_mb: number }; data_dir: string; clients: ClientKey[];
   headers: { enabled: boolean; keep_days: number };
 }
 export interface Phone { key: string | null; addresses: string[]; error: Said | null }

@@ -4,6 +4,8 @@ body = """
 
 [![Setup x64](https://img.shields.io/badge/Setup-x64-0078D4?style=flat&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAgMGgxMS40djExLjRIMHpNMTIuNiAwSDI0djExLjRIMTIuNnpNMCAxMi42aDExLjRWMjRIMHpNMTIuNiAxMi42SDI0VjI0SDEyLjZ6Ii8%2BPC9zdmc%2B&logoColor=white)](https://github.com/silverwolf-x/elainahub/releases/download/{{ version }}/elainahub-setup-x64.exe) [![Portable x64](https://img.shields.io/badge/Portable-x64-4BA3D9?style=flat&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAgMGgxMS40djExLjRIMHpNMTIuNiAwSDI0djExLjRIMTIuNnpNMCAxMi42aDExLjRWMjRIMHpNMTIuNiAxMi42SDI0VjI0SDEyLjZ6Ii8%2BPC9zdmc%2B&logoColor=white)](https://github.com/silverwolf-x/elainahub/releases/download/{{ version }}/elainahub-portable-x64.zip)
 
+**最低处理器要求**：要支持 AVX2 和 ADX 指令，也就是英特尔第 5 代酷睿、AMD 锐龙或更新的型号。第 4 代及更早的酷睿、第 10 代及更早的奔腾和赛扬，以及 N4000、N5105 这类低功耗型号都不能运行。
+
 ## 全部提交
 {% for group, commits in commits | group_by(attribute="group") %}
 ### {{ group | striptags | trim }}

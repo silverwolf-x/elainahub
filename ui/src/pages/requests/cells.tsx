@@ -229,7 +229,7 @@ export const columns: Column<Row>[] = [
     // 流式的没等到首字就失败了、还在进行的，仍写“–”。
     cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={2} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label size="xs" tone="muted" text={t("ui.sync")} /></If>,
     second: (row) => <If when={row().class === "subagent" && !layout.isShown(session)}><Subagent /></If> },
-  { key: "duration", get title() { return t("requests.total"); }, get note() { return t("common.pair", { name: t("requests.speed"), value: T.bands("speed") }); }, get width() { return T.wide(80, 86); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => row.flying || speedOf(row) != null ? t("requests.see_tries") : speedNote(row.gen_reason),
+  { key: "duration", get title() { return t("requests.total"); }, get note() { return `${t("requests.total_note")}\n${t("common.pair", { name: t("requests.speed"), value: T.bands("speed") })}`; }, get width() { return T.wide(80, 86); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => row.flying || speedOf(row) != null ? t("requests.see_tries") : speedNote(row.gen_reason),
     amount: { kind: "time", digits: 2, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];

@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use elaina_plugin::protocol;
 
+use crate::carry;
 use crate::gemini::NO_SIGNATURE;
 use crate::ir::{Losses, Part, Request, Seal, Text, Thinking};
 use crate::json::{self, Kind, Node};
@@ -145,7 +146,7 @@ pub fn plain_id(id: &str) -> Text<'_> {
 
 /// 同协议直通前的清洗：本厂的签名去掉标记，别家的连推理一起去掉。其余字节不动。
 /// 时间 O(正文)，只复制一次。
-pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, losses: &mut Losses) -> String {
+pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, history: carry::Policy, losses: &mut Losses) -> String {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     // Gemini 的模型名在路径里。
     if let Some(old) = root.get("model").filter(|_| client != protocol::GEMINI) {
@@ -161,12 +162,42 @@ pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str,
     let items = root.list(key);
     let mut kept: Vec<Option<String>> = Vec::with_capacity(items.len());
     let mut bare_tools = false;
+    let mut has_reasoning = false;
+    // 这一步里已经有助手的正文或调用。
+    let mut begun = false;
     for item in items {
-        let cleaned = match client {
-            protocol::RESPONSES => reasoning_item(item, vendor),
+        let mut cleaned = match client {
+            protocol::RESPONSES => reasoning_item(item, vendor, history),
             protocol::GEMINI => content(item, vendor),
-            _ => message(item, vendor, &mut bare_tools),
+            _ => message(item, vendor, history, &mut bare_tools),
         };
+        if client == protocol::RESPONSES && history.plain {
+            let kind = item.str("type").unwrap_or_default();
+            let call = matches!(kind, "function_call" | "custom_tool_call");
+            if kind == "reasoning" {
+                // 别的项目实测 DeepSeek 官方不认排在正文后面的思考，我们没测过。改写过的去掉并记丢失，原生的不动。
+                if begun && history.unsealed && matches!(cleaned, Cleaned::Changed(_)) {
+                    cleaned = Cleaned::Dropped;
+                }
+                has_reasoning |= !matches!(cleaned, Cleaned::Dropped);
+            } else if call || item.str("role") == Some("assistant") || history.every && kind.ends_with("_call") {
+                begun = true;
+                if !has_reasoning && history.pad(call) {
+                    let mut text = String::new();
+                    json::object(&mut text, |o| {
+                        o.str("type", "reasoning");
+                        carry::reasoning(o, history, "");
+                    });
+                    text.push(',');
+                    text.push_str(if let Cleaned::Changed(new) = &cleaned { new } else { item.raw });
+                    cleaned = Cleaned::Changed(text);
+                    has_reasoning = true;
+                }
+            } else {
+                has_reasoning = false;
+                begun = false;
+            }
+        }
         kept.push(match cleaned {
             Cleaned::Same => Some(String::new()),
             Cleaned::Changed(text) => Some(text),
@@ -238,7 +269,7 @@ fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
     }
 }
 
-fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
+fn reasoning_item(item: &Node<'_>, vendor: &str, history: carry::Policy) -> Cleaned {
     if item.str("type") == Some("web_search_call") && item.str("id").is_some_and(|id| id.starts_with("ws_elaina:")) {
         let mut text = String::new();
         json::object(&mut text, |o| {
@@ -249,6 +280,46 @@ fn reasoning_item(item: &Node<'_>, vendor: &str) -> Cleaned {
     }
     if item.str("type") != Some("reasoning") {
         return Cleaned::Same;
+    }
+    // 我们自己标的无签名推理：去掉标记留着文字。别家标过的推理照旧整条去掉。
+    let sealed = item.str("encrypted_content").unwrap_or_default();
+    let carried = history.plain
+        && sealed.strip_prefix(TAG).and_then(|rest| rest.strip_suffix(':')).is_some_and(|vendor| vendor == carry::VENDOR);
+    // 官方地址不认密文时，没标记的也是换渠道前别家留下的。中转站的密文可能是它自己的，不动。
+    let foreign = history.unsealed && !sealed.is_empty() && !sealed.starts_with(TAG);
+    if carried || foreign || history.content && sealed.is_empty() {
+        let words = |key| {
+            let texts = item.list(key).iter().filter_map(|part| part.str("text")).filter(|text| !text.is_empty());
+            texts.collect::<Vec<_>>().join("\n\n")
+        };
+        let mut text = if history.content { words("content") } else { String::new() };
+        if sealed.is_empty() && !text.is_empty() {
+            return Cleaned::Same;
+        }
+        if history.content && text.is_empty() {
+            text = words("summary");
+        }
+        // 只剩密文：整条去掉并记丢失，由调用处补占位。
+        if foreign && text.is_empty() {
+            return Cleaned::Dropped;
+        }
+        let mut new = String::new();
+        json::object(&mut new, |o| {
+            if let Kind::Object(fields) = &item.kind {
+                for (name, value) in &fields.0 {
+                    if name != "encrypted_content" && !(history.content && matches!(name.as_ref(), "content" | "summary")) {
+                        o.raw(name, value.raw);
+                    }
+                }
+            }
+            if history.content {
+                carry::reasoning(o, history, &text);
+            }
+        });
+        return Cleaned::Changed(new);
+    }
+    if history.unsealed {
+        return Cleaned::Dropped;
     }
     unsealed(item, "encrypted_content", vendor)
 }
@@ -298,17 +369,36 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
 }
 
 /// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。
-fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
+fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &mut bool) -> Cleaned {
     let anthropic = vendor == "anthropic";
     let Some(content) = item.get("content") else { return Cleaned::Same };
+    if item.str("role") == Some("assistant") && history.every && let Some(words) = content.text() {
+        let mut text = String::new();
+        json::list(&mut text, |l| {
+            l.item().push_str(r#"{"type":"thinking","thinking":""}"#);
+            l.object(|o| {
+                o.str("type", "text");
+                o.str("text", words);
+            });
+        });
+        return Cleaned::Changed(replaced(item.raw, content.raw, &text));
+    }
     let Kind::List(blocks) = &content.kind else { return Cleaned::Same };
     let (mut changed, mut lost, mut thinks, mut tools) = (false, false, false, false);
     let mut text = String::new();
     json::list(&mut text, |l| {
         for block in blocks {
             let cleaned = match block.str("type").unwrap_or_default() {
+                "thinking" if history.plain && matches!(block.str("signature"), None | Some("" | "elaina:carry:")) => {
+                    let mut new = String::new();
+                    json::object(&mut new, |o| {
+                        o.str("type", "thinking");
+                        o.str("thinking", block.str("thinking").unwrap_or_default());
+                    });
+                    Cleaned::Changed(new)
+                }
                 // 没有签名的推理原厂也不收。
-                "thinking" if block.str("signature").is_none() => Cleaned::Dropped,
+                "thinking" if block.str("signature").is_none_or(str::is_empty) => Cleaned::Dropped,
                 "thinking" => unsealed(block, "signature", vendor),
                 "tool_use" => {
                     tools = true;
@@ -357,6 +447,11 @@ fn message(item: &Node<'_>, vendor: &str, bare_tools: &mut bool) -> Cleaned {
         }
     });
     if item.str("role") == Some("assistant") {
+        if history.pad(tools) && !thinks && text != "[]" {
+            text.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
+            changed = true;
+            thinks = true;
+        }
         *bare_tools = lost && tools && !thinks;
     }
     match text.as_str() {

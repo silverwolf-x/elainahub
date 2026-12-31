@@ -12,17 +12,17 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use elaina_plugin::{operation, outcome, uncertain};
 use elainahub::Gateway;
-use elainahub::config::FeatureConfig;
-use elainahub::forward::tap::Tap;
-use elainahub::forward::upstream::http_client;
-use elainahub::plugins::Plugins;
-use elainahub::said::Said;
-use elainahub::secrets::Secrets;
-use elainahub::store::Store;
-use elainahub::store::cost::{self, CostState};
-use elainahub::store::parse::{Parsed, parse};
-use elainahub::store::sqlite::{Db, DbError};
-use elainahub::types::{
+use base::config::FeatureConfig;
+use base::forward::tap::Tap;
+use base::forward::upstream::http_client;
+use base::plugins::Plugins;
+use base::said::Said;
+use base::secrets::Secrets;
+use base::store::Store;
+use base::store::cost::{self, CostState};
+use base::store::parse::{Parsed, parse};
+use base::store::sqlite::{Db, DbError};
+use base::types::{
     CompactKind, HeaderSend, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestSort, RequestState, RequestView, StorageConfig,
     Transport, Try, Usage, UsageBy, UsageState,
 };
@@ -376,6 +376,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
 
 #[test]
 fn cost_of_every_protocol_matches_hand_arithmetic() {
+    elainahub::init();
     let site = Arc::new(Mutex::new(Vec::new()));
     let base = serve(site.clone());
     // SAFETY: CI 让每个测试各占一个进程，这时还没有别的线程读环境变量。
@@ -388,7 +389,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     std::fs::create_dir_all(&dir).expect("dir");
     let load = |feature: &FeatureConfig| {
         let all = BTreeMap::from([("cost".to_owned(), feature.clone())]);
-        let plugins = Plugins::load(&dir, &all);
+        let plugins = Plugins::load(&dir, elainahub::BUILTIN, &all);
         plugins.attach(secrets.clone());
         plugins
     };
@@ -833,6 +834,17 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         "step_usage":{"total_input_tokens":9999,"total_output_tokens":99}}));
     let delta = sse("step.delta", json!({"delta":{"type":"text","text":"hi"},
         "metadata":{"total_usage":{"total_input_tokens":1000,"total_output_tokens":9,"total_thought_tokens":1}}}));
+    // 事件的形状照官方 OpenAPI。这几种都不是模型的内容，标注里的 text 也不是。
+    let blank = [
+        sse("step.start", json!({"index":0,"step":{"type":"user_input","content":[{"type":"text","text":"hi"}]}})),
+        sse("step.start", json!({"index":1,"step":{"type":"model_output"}})),
+        sse("step.delta", json!({"index":1,"delta":{"type":"thought_signature","signature":"c2ln"}})),
+        sse("step.delta", json!({"index":1,"delta":{"type":"text_annotation_delta","annotations":[{"type":"word_info","text":"hi"}]}})),
+        delta.replace("\"hi\"", "\"\""),
+    ].concat();
+    let thought = sse("step.delta", json!({"index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"hm"}}}));
+    let opening = sse("step.start", json!({"index":0,"step":{"type":"model_output","content":[{"type":"text","text":"hi"}]}}));
+    let call = sse("step.start", json!({"index":0,"step":{"type":"function_call","id":"call-1","name":"now","arguments":{}}}));
     let completed = sse("interaction.completed", json!({"event_type":"interaction.completed", "interaction":{
         "id":"i-complete", "status":"requires_action", "steps":[{"type":"model_output","text":"x".repeat(300_000)}], "usage":usage}}));
     let canceled = sse("interaction.cancelled", json!({"event_type":"interaction.cancelled", "interaction_id":"i-canceled", "usage":usage}));
@@ -846,6 +858,11 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         (true, true, format!("{}{status}{stop}{delta}{completed}", created("i-complete")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
         (true, true, format!("{}{status}{stop}", created("i-stop")), UsageState::Partial, CostState::Partial, (1200, 0, 4, 0), Some(3_660_000)),
         (true, true, format!("{}{status}{stop}{delta}", created("i-delta")), UsageState::Partial, CostState::Partial, (1000, 0, 10, 1), Some(3_150_000)),
+        // 空增量照样记用量和费用，只是没有首字。
+        (true, true, format!("{}{status}{stop}{blank}", created("i-blank")), UsageState::Partial, CostState::Partial, (1000, 0, 10, 1), Some(3_150_000)),
+        (true, true, format!("{}{call}{completed}", created("i-call")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (true, true, format!("{}{thought}{completed}", created("i-thought")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
+        (true, true, format!("{}{opening}{completed}", created("i-opening")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
         (true, true, format!("{}{canceled}", created("i-canceled")), UsageState::Complete, CostState::Ok, full, Some(4_581_000)),
         (false, true, background, UsageState::Missing, CostState::Unknown, (0, 0, 0, 0), None),
     ];
@@ -938,6 +955,10 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         assert_eq!(detail["usage"], json!({"input":input,"cache_read":cache_read,"cache_write":0,
             "cache_write_1h":0,"output":output,"reasoning":reasoning}));
         assert_eq!(detail["tries"][0]["usage_state"], json!(state));
+        // 文字、思考和无参数的工具调用有首字，空增量、标注、累计用量和结束事件没有。
+        let text = reply.contains(&delta) || reply.contains(&opening);
+        let first = text || reply.contains(&call) || reply.contains(&thought);
+        assert_eq!((detail["ttft_ms"].is_number(), detail["first_text_ms"].is_number()), (first, text), "{detail}");
         assert_eq!((detail["cost_state"].clone(), detail["cost_usd"].as_f64().map(nano)), (json!(price), amount));
     }
     if !fixture_finished {

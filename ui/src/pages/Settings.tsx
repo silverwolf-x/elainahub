@@ -71,12 +71,26 @@ const Forward = () => (
       <Amounts path="/server/first_timeout" value={state()!.first_timeout} title={t("settings.first_timeout")} note={t("settings.first_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
       <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={timeouts.stream_timeout} unit={timeoutLabel} />
       <Flag path="/server/retry_empty" value={state()!.retry_empty} title={t("settings.retry_empty")} note={t("settings.retry_empty_note")} />
+      <Flag path="/server/retry_search" value={state()!.retry_search} title={t("settings.retry_search")} note={t("settings.retry_search_note")} />
     </Card>
     <Card title={t("settings.stream_timing")} flush>
       <Amounts path="/server/stream_header_after" value={state()!.stream_header_after} title={t("settings.stream_header_after")} note={t("settings.stream_header_after_note")} options={[0, 30, 60, 120, 300]} unit={timeoutLabel} />
       <Amounts path="/server/stream_keepalive" value={state()!.stream_keepalive} title={t("settings.stream_keepalive")} note={t("settings.stream_keepalive_note")} options={[0, 15, 30, 60, 120]} unit={timeoutLabel} />
       <Amounts path="/server/stream_preamble_idle" value={state()!.stream_preamble_idle} title={t("settings.stream_preamble_idle")} note={t("settings.stream_preamble_idle_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
       <Amounts path="/server/stream_progress_timeout" value={state()!.stream_progress_timeout} title={t("settings.stream_progress_timeout")} note={t("settings.stream_progress_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
+    </Card>
+    <Card title={t("settings.official_accounts")} flush>
+      <Flag path="/server/claude_adaptation" value={state()!.claude_adaptation} title={t("settings.claude_adaptation")} note={t("settings.claude_adaptation_note")} />
+      <Flag path="/server/codex_adaptation" value={state()!.codex_adaptation} title={t("settings.codex_adaptation")} note={t("settings.codex_adaptation_note")} />
+    </Card>
+    <Card title={t("settings.codex_client")} flush>
+      <Flag path="/server/require_codex_client" value={state()!.require_codex_client} title={t("settings.require_codex_client")} note={t("settings.require_codex_client_note")} />
+      <Row title={t("settings.min_codex_desktop_version")} note={t("settings.min_codex_desktop_version_note")}>
+        <Typed label={t("settings.min_codex_desktop_version")} placeholder={t("settings.turned_off")} value={state()!.min_codex_desktop_version} onSave={(value) => put("/server/min_codex_desktop_version", value, state()!.min_codex_desktop_version, t("settings.min_codex_desktop_version"))} />
+      </Row>
+      <Row title={t("settings.min_codex_cli_version")} note={t("settings.min_codex_cli_version_note")}>
+        <Typed label={t("settings.min_codex_cli_version")} placeholder={t("settings.turned_off")} value={state()!.min_codex_cli_version} onSave={(value) => put("/server/min_codex_cli_version", value, state()!.min_codex_cli_version, t("settings.min_codex_cli_version"))} />
+      </Row>
     </Card>
   </>
 );

@@ -6,6 +6,8 @@ license-file = "../../LICENSE"
 description = "样例插件：用到全部钩子"
 
 [lib]
+# tests/plugin.rs 要拿 DLL 和内置的对比。只有这个插件写 cdylib，别的发版时由 check.sh 临时加。
+crate-type = ["lib", "cdylib"]
 doctest = false
 test = false
 bench = false

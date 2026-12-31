@@ -31,53 +31,135 @@ fn write_mistral_thought(list: &mut List<'_>, text: &str) {
     });
 }
 
-fn mistral_assistant(item: &Node<'_>) -> Option<String> {
+/// 把一条消息改成 Mistral 认的形状：没有 developer 角色，name 只在 tool 消息上，
+/// 推理放进 thinking 块，reasoning 和 reasoning_content 一律删掉。
+fn mistral_message(item: &Node<'_>, carry: bool) -> Option<String> {
     let Kind::Object(fields) = &item.kind else { return None };
-    if item.str("role") != Some("assistant") {
-        return None;
-    }
+    let role = item.str("role").unwrap_or_default();
     let legacy = ["reasoning_content", "reasoning"];
-    if legacy.iter().all(|key| item.get(key).is_none()) {
-        return None;
-    }
     let content = item.get("content");
     let content_kind = content.map(|node| &node.kind);
     let native = matches!(content_kind, Some(Kind::List(parts)) if parts.iter().any(|p| p.str("type") == Some("thinking")));
-    let reasoning = if native {
-        // SDK 原生块可能带签名、引用或工具引用。整段回放，交给官方接口校验。
-        None
-    } else {
-        if !matches!(content_kind, None | Some(Kind::Null | Kind::Text(_) | Kind::List(_)))
-            || item.get(DETAILS).is_some_and(|details| !matches!(details.kind, Kind::Null))
-            || legacy.iter().filter_map(|key| item.get(key))
-                .any(|field| !matches!(field.kind, Kind::Null | Kind::Text(_)))
-        {
-            return None;
-        }
+    // 只有兼容明文推理、正文和推理都是简单形状时，才把 reasoning_content 换成 thinking 块。
+    let thought = if role == "assistant" && carry && !native
+        && matches!(content_kind, None | Some(Kind::Null | Kind::Text(_) | Kind::List(_)))
+        && item.get(DETAILS).is_none()
+        && legacy.iter().filter_map(|key| item.get(key)).all(|field| matches!(field.kind, Kind::Null | Kind::Text(_)))
+    {
         legacy.iter().filter_map(|key| item.str(key)).find(|text| !text.is_empty())
+    } else {
+        None
     };
+    let rename = role == "developer";
+    let has_name = role != "tool" && fields.0.iter().any(|(key, _)| key == "name");
+    let has_legacy = fields.0.iter().any(|(key, _)| legacy.contains(&key.as_ref()));
+    if !rename && !has_name && !has_legacy && thought.is_none() {
+        return None;
+    }
+    let mut wrote = false;
     let mut out = String::with_capacity(item.raw.len());
     json::object(&mut out, |o| {
         for (key, value) in &fields.0 {
-            if !legacy.contains(&key.as_ref()) && (reasoning.is_none() || key != "content") {
-                o.raw(key, value.raw);
+            if legacy.contains(&key.as_ref()) || (role != "tool" && key == "name") {
+                continue;
+            }
+            match key.as_ref() {
+                "role" if rename => o.str("role", "system"),
+                "content" if thought.is_some() => {
+                    if let Some(text) = thought {
+                        write_mistral_content(o, text, content_kind);
+                        wrote = true;
+                    }
+                }
+                _ => o.raw(key, value.raw),
             }
         }
-        if let Some(reasoning) = reasoning {
-            o.list("content", |l| {
-                write_mistral_thought(l, reasoning);
-                match content_kind {
-                    Some(Kind::List(parts)) => parts.iter().for_each(|part| l.item().push_str(part.raw)),
-                    Some(Kind::Text(text)) if !text.is_empty() => l.object(|o| {
-                        o.str("type", "text");
-                        o.str("text", text);
-                    }),
-                    _ => {}
-                }
-            });
+        if !wrote && let Some(text) = thought {
+            write_mistral_content(o, text, content_kind);
         }
     });
     Some(out)
+}
+
+/// 直通时给助手消息补 reasoning_content。原来就有字面量的留着（空串也算），`null` 换成空串；
+/// 没有的补上，文字写在 `reasoning` 里的照抄过去。`every` 表示每条回复都要带，否则只补带工具调用的。
+fn reasoning_pad(item: &Node<'_>, every: bool) -> Option<String> {
+    let Kind::Object(fields) = &item.kind else { return None };
+    if item.str("role") != Some("assistant") || !every && item.list("tool_calls").is_empty() {
+        return None;
+    }
+    let text = match fields.0.iter().find(|(key, _)| key.as_ref() == "reasoning_content") {
+        Some((_, value)) if matches!(value.kind, Kind::Text(_)) => return None,
+        Some(_) => "",
+        None => item.str("reasoning").unwrap_or_default(),
+    };
+    let mut out = String::with_capacity(item.raw.len() + 24);
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            if key.as_ref() != "reasoning_content" {
+                o.raw(key, value.raw);
+            }
+        }
+        o.str("reasoning_content", text);
+    });
+    Some(out)
+}
+/// 把一段推理和原来的正文一起写成 Mistral 的 content 块数组。
+fn write_mistral_content(o: &mut Object<'_>, thought: &str, content: Option<&Kind<'_>>) {
+    o.list("content", |l| {
+        write_mistral_thought(l, thought);
+        match content {
+            Some(Kind::List(parts)) => parts.iter().for_each(|part| l.item().push_str(part.raw)),
+            Some(Kind::Text(text)) if !text.is_empty() => l.object(|o| {
+                o.str("type", "text");
+                o.str("text", text);
+            }),
+            _ => {}
+        }
+    });
+}
+
+/// 助手消息的正文：有推理时写成 [thinking, text] 块数组。
+fn write_mistral_blocks(o: &mut Object<'_>, thought: &str, text: &str) {
+    o.list("content", |l| {
+        write_mistral_thought(l, thought);
+        l.object(|o| {
+            o.str("type", "text");
+            o.str("text", text);
+        });
+    });
+}
+
+/// Mistral 的 thinking 内容块：字符串，或带 text 的块（type 可以不写）。
+fn mistral_thought<'n>(item: &'n Node<'_>) -> Option<&'n str> {
+    item.text().or_else(|| match item.str("type") {
+        None | Some("text") => item.get("text").and_then(Node::text),
+        Some(_) => None,
+    })
+}
+
+/// Mistral 不收的顶层字段，来自 OpenAI 的兼容写法。
+const MISTRAL_DROP: [&str; 8] = [
+    "user", "logit_bias", "store", "safety_identifier", "verbosity", "thinking", "reasoning_budget", "reasoning_summary",
+];
+
+/// Mistral 认的 service_tier 档位。
+fn mistral_tier_ok(tier: &str) -> bool {
+    matches!(tier, "auto" | "standard_only" | "priority" | "fast")
+}
+
+/// Mistral 的 metadata 只收非空字符串的条目；一条不剩时整个键去掉。
+fn write_mistral_metadata(o: &mut Object<'_>, value: &Node<'_>) {
+    let Kind::Object(meta) = &value.kind else { return };
+    let kept: Vec<_> = meta.0.iter().filter(|(_, item)| item.text().is_some_and(|text| !text.is_empty())).collect();
+    if kept.is_empty() {
+        return;
+    }
+    o.object("metadata", |o| {
+        for (key, item) in kept {
+            o.raw(key, item.raw);
+        }
+    });
 }
 
 pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<String> {
@@ -85,36 +167,68 @@ pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<Stri
     let off = context.vendor == "bailian"
         && body.str("reasoning_effort").is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
         && bailian_can_disable(context);
+    let mistral = context.vendor == "mistral";
+    let drop_stream_options = mistral && context.quirk("stream_options") == Some(false);
     let messages = body.list("messages");
-    let changed: Vec<_> = if context.vendor == "mistral" && context.settings.reasoning_carry {
-        messages.iter().map(mistral_assistant).collect()
+    let changed: Vec<Option<String>> = if mistral {
+        messages.iter().map(|item| mistral_message(item, context.history.plain)).collect()
+    } else if context.history.plain {
+        // 要求回传历史思考的厂商，同协议直通也按转发的写法补。
+        messages.iter().map(|message| reasoning_pad(message, context.history.every)).collect()
     } else {
         Vec::new()
     };
     let history = changed.iter().any(Option::is_some);
     let rename = body.get("model").and_then(Node::text).is_some_and(|model| model != context.model);
-    if !off && !history && !rename {
+    if !off && !mistral && !history && !rename {
         return None;
     }
     if off {
         context.send("none");
     }
-    let mut out = String::with_capacity(body.raw.len());
+    let greedy = mistral && body.get("temperature").and_then(Node::as_f64) == Some(0.0);
+    let has_max_tokens = body.get("max_tokens").is_some();
+    let has_random_seed = body.get("random_seed").is_some();
+    let has_top_p = body.get("top_p").is_some();
+    let mut out = String::with_capacity(body.raw.len() + 64);
     json::object(&mut out, |o| {
         for (key, value) in &fields.0 {
-            match key.as_ref() {
-                "reasoning_effort" | "enable_thinking" if off => {}
+            let name: &str = key.as_ref();
+            if off && matches!(name, "reasoning_effort" | "enable_thinking") {
+                continue;
+            }
+            if mistral && MISTRAL_DROP.contains(&name) {
+                continue;
+            }
+            match name {
                 "model" if rename => o.str("model", context.model),
                 "messages" if history => o.list("messages", |l| {
                     for (item, changed) in messages.iter().zip(&changed) {
                         l.item().push_str(changed.as_deref().unwrap_or(item.raw));
                     }
                 }),
+                "stream_options" if drop_stream_options => {}
+                "service_tier" if mistral && !value.text().is_some_and(mistral_tier_ok) => {}
+                "max_completion_tokens" if mistral => {
+                    if !has_max_tokens {
+                        o.raw("max_tokens", value.raw);
+                    }
+                }
+                "seed" if mistral => {
+                    if !has_random_seed {
+                        o.raw("random_seed", value.raw);
+                    }
+                }
+                "top_p" if greedy => o.raw("top_p", "1"),
+                "metadata" if mistral => write_mistral_metadata(o, value),
                 _ => o.raw(key, value.raw),
             }
         }
         if off {
             o.put("enable_thinking", false);
+        }
+        if greedy && !has_top_p {
+            o.put("top_p", 1);
         }
     });
     Some(out)
@@ -481,7 +595,9 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
         return;
     }
     list.object(|o| {
-        o.str("role", message.role.name());
+        // Mistral 没有 developer 角色，只有 system。
+        let role = if context.vendor == "mistral" && message.role == Role::Developer { "system" } else { message.role.name() };
+        o.str("role", role);
         if media.is_empty() {
             return o.str("content", &joined(texts.into_iter(), "\n"));
         }
@@ -497,7 +613,7 @@ fn write_user(list: &mut List<'_>, message: &Message<'_>, context: &mut Context<
     });
 }
 
-fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pad: bool, google: Option<bool>, context: &mut Context<'_>) {
+fn write_assistant(list: &mut List<'_>, message: &Message<'_>, google: Option<bool>, context: &mut Context<'_>) {
     let path = Field::Thinking.path(context.client);
     let keep = context.settings.signature;
     let has_calls = message.parts.iter().any(|p| matches!(p, Part::Call(_)));
@@ -518,10 +634,12 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
         }
     }
     let details = (!kept.is_empty()).then(|| format!("[{}]", kept.join(",")));
+    let mistral = context.vendor == "mistral";
     let mut reasoning = None;
-    if details.is_none() && carries && context.settings.reasoning_carry {
+    if details.is_none() && context.history.plain {
         let text = carry::restored(&message.parts, &mut context.losses, path);
-        reasoning = (has_calls || !text.is_empty()).then_some(text);
+        // Mistral 没有 reasoning_content，只有真有一段推理才写 thinking 块。
+        reasoning = (context.history.pad(has_calls) || !text.is_empty()).then_some(text);
     } else if details.is_none() && message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
         context.losses.add(path);
     }
@@ -538,18 +656,20 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, carries: bool, pa
     if text.is_empty() && refusal.is_none() && !has_calls && reasoning.is_none() && details.is_none() {
         return;
     }
-    if reasoning.is_none() && details.is_none() && pad {
-        reasoning = Some(Default::default());
-    }
     list.object(|o| {
         o.str("role", "assistant");
-        // 有的兼容站要求 content 在且不是 null，空串所有实现都收。
-        o.str("content", &text);
+        if mistral && reasoning.is_some() {
+            // Mistral 只认思考块，content 写成块数组。
+            write_mistral_blocks(o, reasoning.as_deref().unwrap_or_default(), &text);
+        } else {
+            // 有的兼容站要求 content 在且不是 null，空串所有实现都收。
+            o.str("content", &text);
+        }
         if let Some(refusal) = refusal {
             o.str("refusal", &refusal);
         }
-        if let Some(reasoning) = reasoning {
-            o.str("reasoning_content", &reasoning);
+        if !mistral && let Some(reasoning) = &reasoning {
+            o.str("reasoning_content", reasoning.as_ref());
         }
         if let Some(details) = &details {
             o.raw(DETAILS, details);
@@ -642,11 +762,6 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     let google = (context.vendor == signature::vendor_of(protocol::GEMINI) || name.contains("gemini"))
         .then(|| !context.gemini_budget());
     let reasoner = context.quirk("max_completion_tokens").unwrap_or(false) || models::openai_reasoner(context.model);
-    let carries = carry::wanted(context.quirks, context.model);
-    let pad = carries
-        && context.settings.reasoning_carry
-        && name.contains("deepseek")
-        && !request.reasoning.is_some_and(|r| r.off());
     json::object(out, |o| {
         o.str("model", context.model);
         o.list("messages", |l| {
@@ -659,7 +774,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             for message in &request.messages {
                 match message.role {
                     Role::User | Role::System | Role::Developer => write_user(l, message, context),
-                    Role::Assistant => write_assistant(l, message, carries, pad, google, context),
+                    Role::Assistant => write_assistant(l, message, google, context),
                 }
             }
         });
@@ -706,7 +821,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             }
         }
         if let Some(limit) = request.max_tokens {
-            o.put(if reasoner { "max_completion_tokens" } else { "max_tokens" }, limit);
+            // Mistral 只收 max_tokens。
+            let key = if reasoner && context.vendor != "mistral" { "max_completion_tokens" } else { "max_tokens" };
+            o.put(key, limit);
         }
         write_sampling(o, request, reasoner, context);
         if let Some(top) = request.logprobs {
@@ -750,8 +867,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             } else {
                 context.lose(Field::Reasoning);
             }
-        } else if carries && !forced && !name.contains("minimax") && effort == Some(Effort::None) {
-            // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
+        } else if effort == Some(Effort::None) && !forced && !name.contains("minimax") && context.quirks.get("reasoning_field").is_some() {
+            // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `crates/admin/src/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {
             o.str("reasoning_effort", context.send("low"));
@@ -784,7 +901,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             None => {}
         }
         if let Some(verbosity) = &request.verbosity {
-            if reasoner { o.str("verbosity", verbosity) } else { context.lose(Field::Verbosity) }
+            if reasoner && context.vendor != "mistral" { o.str("verbosity", verbosity) } else { context.lose(Field::Verbosity) }
         }
         if let Some(tier) = &request.tier {
             write_tier(o, tier, context);
@@ -823,22 +940,32 @@ pub fn write_tier(o: &mut Object<'_>, tier: &str, context: &mut Context<'_>) {
     // Messages 客户端只有要快速模式时这里是 `priority`，它自己的档位名和 OpenAI 的对不上。
     if context.client == elaina_plugin::protocol::MESSAGES && tier != "priority" {
         context.lose(Field::Tier);
+    } else if context.vendor == "mistral" && !mistral_tier_ok(tier) {
+        context.lose(Field::Tier);
     } else {
         o.str("service_tier", tier);
     }
 }
 
 pub fn write_sampling(o: &mut Object<'_>, request: &Request<'_>, reasoner: bool, context: &mut Context<'_>) {
+    // Mistral 不接受 temperature=0 搭配 top_p 不是 1 的贪心采样。
+    let greedy = context.vendor == "mistral" && request.temperature.and_then(|raw| raw.parse::<f64>().ok()) == Some(0.0);
     for (key, value, field) in
         [("temperature", request.temperature, Field::Temperature), ("top_p", request.top_p, Field::TopP)]
     {
         let Some(raw) = value else { continue };
+        if key == "top_p" && greedy {
+            continue;
+        }
         // OpenAI 的推理模型只收默认值 1。
         if !reasoner {
             o.raw(key, raw);
         } else if raw.parse::<f64>() != Ok(1.0) {
             context.lose(field);
         }
+    }
+    if greedy {
+        o.put("top_p", 1);
     }
     if request.top_k.is_some() {
         context.lose(Field::TopK);
@@ -912,17 +1039,37 @@ fn stop_text(stop: Stop) -> &'static str {
 pub const NO_ERROR_REASON: &str = "The upstream reported an error without a reason";
 
 pub fn message_of<'n>(data: &'n Node<'_>) -> Option<&'n str> {
-    let error = data.get("error")?;
-    Some(error_reason(data, error).unwrap_or(NO_ERROR_REASON))
+    if let Some(error) = data.get("error").filter(|e| matches!(e.kind, Kind::Text(_) | Kind::Object(_))) {
+        return Some(error_reason(data, error).unwrap_or(NO_ERROR_REASON));
+    }
+    // Mistral 和 FastAPI 的错误没有 `error` 键：object/type 写着 error，或者只有 detail。
+    let detail_only = matches!(&data.kind, Kind::Object(fields) if fields.0.len() == 1)
+        && data.get("detail").is_some_and(|d| matches!(d.kind, Kind::Text(_) | Kind::List(_)));
+    let explicit = data.str("object") == Some("error") || data.str("type") == Some("error") || detail_only;
+    if !explicit {
+        return None;
+    }
+    Some(error_reason(data, data).unwrap_or(NO_ERROR_REASON))
+}
+
+/// FastAPI 的 `detail`：字符串，或数组里第一条的 `msg`。
+fn detail_message<'n>(node: &'n Node<'_>) -> Option<&'n str> {
+    let nonblank = |text: &&str| !text.trim().is_empty();
+    if let Some(text) = node.str("detail").filter(nonblank) {
+        return Some(text);
+    }
+    node.list("detail").iter().find_map(|item| item.str("msg").or_else(|| item.text()).filter(nonblank))
 }
 
 pub fn error_reason<'n>(data: &'n Node<'_>, error: &'n Node<'_>) -> Option<&'n str> {
     let nonblank = |text: &&str| !text.trim().is_empty();
     error.text().filter(nonblank)
         .or_else(|| error.str("message").filter(nonblank))
+        .or_else(|| error.get("message").and_then(detail_message))
         .or_else(|| error.at(&["error", "message"]).and_then(Node::text).filter(nonblank))
         .or_else(|| error.str("msg").filter(nonblank))
         .or_else(|| data.at(&["errors", "message"]).and_then(Node::text).filter(nonblank))
+        .or_else(|| detail_message(data))
 }
 
 /// 有的上游把推理写进正文开头的 `<think>` 里。
@@ -1147,10 +1294,9 @@ impl Upstream {
                                 continue;
                             };
                             for chunk in chunks {
-                                let text = chunk.get("text").and_then(Node::text);
-                                match (chunk.str("type"), text) {
-                                    (Some("text"), Some(text)) => flow.thinking(text),
-                                    _ => flow.losses.add("response.content[].thinking"),
+                                match mistral_thought(chunk) {
+                                    Some(text) => flow.thinking(text),
+                                    None => flow.losses.add("response.content[].thinking"),
                                 }
                             }
                         }
@@ -1191,7 +1337,7 @@ impl Upstream {
         // OpenRouter 画的图。
         for image in message.list("images") {
             match image.at(&["image_url", "url"]).and_then(Node::text).filter(|url| !url.is_empty()) {
-                Some(url) => flow.image(url)?,
+                Some(url) => flow.image(url, "")?,
                 None if flow.is_complete_body() => return Err("Chat image entry has no URL".to_owned()),
                 None => {}
             }
@@ -1226,8 +1372,12 @@ impl Reader for Upstream {
         }
     }
 
-    fn event(&mut self, _name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
-        if let Some(message) = message_of(data) {
+    fn event(&mut self, name: &str, data: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
+        // Mistral 和 FastAPI 还会把错误放在名为 error 的事件里。
+        let told = message_of(data).or_else(|| {
+            (name == "error").then(|| error_reason(data, data).unwrap_or(NO_ERROR_REASON))
+        });
+        if let Some(message) = told {
             flow.code_from(data);
             flow.fail(message);
             return Ok(());

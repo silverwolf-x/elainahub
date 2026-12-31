@@ -2,16 +2,16 @@ import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
 import { type Bill, type Detail as Full, Failure, getRequest, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
-import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Tap, type StatItem, type Tone, transportPill } from "../../ui";
+import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Switch, Tap, type StatItem, type Tone, transportPill } from "../../ui";
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
 import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
-import { all, change, flying, type Kind, merged, open, opened, type Part, reload, rows, sum } from "./state";
+import { all, change, flying, type Kind, merged, open, opened, type Part, RECORD_GRACE_MS, reload, rows, sum } from "./state";
 import { costName } from "./Cost";
 
 const TIMES = [
   ["sent_ms", "requests.timing_sent"], ["first_byte_ms", "requests.timing_byte"],
-  ["first_content_ms", "common.ttft"], ["first_text_ms", "requests.timing_text"],
+  ["first_content_ms", "requests.timing_content"], ["first_text_ms", "requests.timing_text"],
   ["last_output_ms", "requests.timing_last"], ["upstream_end_ms", "requests.timing_end"],
   ["cleanup_ms", "requests.timing_cleanup"],
 ] as const;
@@ -46,7 +46,13 @@ const DIFF = {
   changed: { sign: "~", label: "requests.headers_changed", box: "bg-warning-soft", tone: "yellow" },
   added: { sign: "+", label: "requests.headers_added", box: "bg-success-soft", tone: "green" },
   removed: { sign: "−", label: "requests.headers_removed", box: "bg-destructive-soft", tone: "red" },
+  same: { sign: "=", label: "requests.headers_same", box: "", tone: "muted" },
 } as const;
+/** 编号类的头：请求、会话、跟踪、组织和账号编号，还有来源地址。密钥在网关里就遮住了，不归它管。 */
+const ID_HEADER = /[-_]id$|session|thread|trace|affinity|organization|workspace|-project$|^cf-ray$|^cf-connecting-ip$|^x-real-ip$|^x-forwarded-for$|^baggage$/i;
+/** 截图和分享时不想露出编号就打开，复制的内容跟着变。只在这次打开的页面里有效。 */
+const hideIds = signal(false);
+const shown = (name: string, value: string) => hideIds() && ID_HEADER.test(name) ? "••••" : value;
 type Change = { name: string; before: string | null; after: string | null; kind: keyof typeof DIFF };
 
 function compare(before: Pair[], after: Pair[] | null) {
@@ -61,19 +67,19 @@ function compare(before: Pair[], after: Pair[] | null) {
     return entries;
   };
   const left = collect(before), right = collect(after ?? []);
-  const changed: Change[] = [];
-  const counts = { changed: 0, added: 0, removed: 0 };
+  const list: Change[] = [], same: Change[] = [];
+  const counts = { changed: 0, added: 0, removed: 0, same: 0 };
   for (const key of new Set([...left.keys(), ...right.keys()])) {
     const a = left.get(key), b = right.get(key);
     const oldValue = a?.values.join(", ") ?? null;
     const newValue = b?.values.join(", ") ?? null;
-    const kind = after === null || oldValue === newValue ? null
+    const kind = after === null || oldValue === newValue ? "same"
       : oldValue === null ? "added" : newValue === null ? "removed" : "changed";
-    if (!kind) continue;
-    counts[kind]++;
-    changed.push({ name: (a ?? b)!.name, before: oldValue, after: newValue, kind });
+    // 没送出就没有对照，只列不计数。
+    if (after !== null) counts[kind]++;
+    (kind === "same" ? same : list).push({ name: (a ?? b)!.name, before: oldValue, after: newValue, kind });
   }
-  return { list: changed, counts };
+  return { list: [...list, ...same], counts };
 }
 
 function changes(full: Full, attempt?: Try) {
@@ -98,7 +104,7 @@ function changes(full: Full, attempt?: Try) {
 type HeaderBlock = ReturnType<typeof changes>[number];
 
 function HeaderDiff(props: { block: HeaderBlock }) {
-  const counts = () => (["changed", "added", "removed"] as const).filter((key) => props.block.counts[key]);
+  const counts = () => (["changed", "added", "removed", "same"] as const).filter((key) => props.block.counts[key]);
   return (
     <View class="overflow-hidden rounded-lg border border-border">
       <View class="min-h-8 flex-row flex-wrap items-center gap-x-2 border-b border-line bg-head px-2.5 py-1">
@@ -112,9 +118,11 @@ function HeaderDiff(props: { block: HeaderBlock }) {
         <View class={`gap-1 px-2.5 py-1 ${windowSize().width < 520 ? "" : "flex-row items-start gap-2"} ${DIFF[row().kind].box}`}>
           <View class={windowSize().width < 520 ? "" : "w-36 shrink-0"}><Label text={row().name} size="xs" mono wrap /></View>
           <View class="min-w-0 flex-1 flex-row items-start gap-1.5">
-            <Label text={row().before ?? "–"} size="xs" mono tone="muted" wrap grow />
-            <Label text="→" size="xs" tone={DIFF[row().kind].tone} />
-            <Label text={row().after ?? "–"} size="xs" mono wrap grow strong />
+            <Label text={row().before === null ? "–" : shown(row().name, row().before!)} size="xs" mono tone="muted" wrap grow />
+            <If when={row().kind !== "same"}>
+              <Label text="→" size="xs" tone={DIFF[row().kind].tone} />
+              <Label text={row().after === null ? "–" : shown(row().name, row().after!)} size="xs" mono wrap grow strong />
+            </If>
           </View>
         </View>
       )}</Each>
@@ -229,7 +237,7 @@ function Comparison(props: { full: Full; attempt: Try; evidence: Evidence }) {
 }
 
 function asText(full: Full) {
-  const headers = (label: string, pairs: Pair[]) => [label, ...pairs.map(([key, value]) => key + ": " + value)].join("\n");
+  const headers = (label: string, pairs: Pair[]) => [label, ...pairs.map(([key, value]) => key + ": " + shown(key, value))].join("\n");
   return [
     `#${full.id}`, say(full.error),
     headers(t("requests.compare_client"), full.req_headers),
@@ -249,26 +257,27 @@ function asText(full: Full) {
   ].filter(Boolean).join("\n\n");
 }
 
+/** 一次尝试在上游各阶段用了多久。 */
 function phases(one: Try, stream: boolean) {
-  const timing = one.timing;
   const duration = Math.max(0, one.duration_ms ?? 0);
-  const sent = timing?.sent_ms;
-  const firstContent = sent != null && timing?.first_content_ms != null ? timing.first_content_ms - sent : one.ttft_ms ?? 0;
-  const lastOutput = sent != null && timing?.last_output_ms != null ? timing.last_output_ms - sent : duration;
-  const first = stream ? Math.min(duration, Math.max(0, firstContent)) : 0;
-  const end = stream ? Math.min(duration, Math.max(first, lastOutput)) : duration;
-  return { duration, first, output: end - first, tail: duration - end };
+  const { sent_ms: sent, first_content_ms: content, last_output_ms: last } = one.timing ?? {};
+  // 缺一个时间就是不知道，不补 0，也不拿整段顶替。
+  if (!stream || sent == null || content == null || last == null) return { duration, parts: null };
+  const first = Math.min(duration, Math.max(0, content - sent));
+  const end = Math.min(duration, Math.max(first, last - sent));
+  return { duration, parts: { first, output: end - first, tail: duration - end } };
 }
 
-function summary(row: Row, attempt?: Try): StatItem[] {
+function summary(row: Row & { first_text_ms?: number | null }, attempt?: Try): StatItem[] {
   const speed = speedOf(row);
   const first: StatItem = { key: "first", label: t("common.ttft"), icon: "firstToken",
     value: row.ttft_ms == null ? "–" : T.duration(row.ttft_ms),
-    tone: row.ttft_ms == null ? "faint" : T.level.first(row.ttft_ms), tip: whole(row) ? t("requests.no_ttft") : T.bands("first") };
-  const duration: StatItem = { key: "duration", label: t("requests.total"), icon: "duration", value: T.duration(row.duration_ms) };
+    tone: row.ttft_ms == null ? "faint" : T.level.first(row.ttft_ms), tip: whole(row) ? t("requests.no_ttft") : T.bands("first"),
+    ...(row.first_text_ms == null ? {} : { note: <Label size="xs" tone="muted" text={t("requests.first_text", { time: T.duration(row.first_text_ms) })} tip={t("requests.first_text_note")} /> }) };
+  const duration: StatItem = { key: "duration", label: t("requests.total"), icon: "duration", value: T.duration(row.duration_ms), tip: t("requests.total_note") };
   if (row.flying) return [...(row.ttft_ms == null ? [] : [first]), duration,
     ...(row.bytes ? [{ key: "bytes", label: t("requests.bytes_received"), icon: "input" as const, value: `${Math.ceil(row.bytes / 1024)} KB` }] : [])];
-  const output = row.stream && (attempt ? phases(attempt, true).output : row.gen_ms);
+  const output = row.stream && (row.gen_ms || (attempt && phases(attempt, true).parts?.output));
   return [first, { key: "output", label: t("common.output"), icon: "output", value: output ? T.duration(output) : "–",
     ...(speed == null ? {} : { note: <Label size="xs" tone={T.level.speed(speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
     duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd) }];
@@ -282,12 +291,12 @@ function timeline(full: Full, evidence?: Evidence) {
     const last = one === full.tries.at(-1);
     const ok = last && full.result === "ok";
     const start = one.started_ms == null ? cursor : Math.max(0, one.started_ms - origin);
-    const { duration, first, output, tail } = phases(one, full.stream);
+    const { duration, parts: known } = phases(one, full.stream);
     const end = start + duration;
     cursor = end;
     const check = evidence?.get(one.seq)?.get("model");
-    const known = check?.value;
-    const model = last ? "" : !one.model_matches_sent && one.model_last !== one.model_sent ? one.model_last ?? known ?? "" : known ?? "";
+    const reported = check?.value;
+    const model = last ? "" : !one.model_matches_sent && one.model_last !== one.model_sent ? one.model_last ?? reported ?? "" : reported ?? "";
     const error = last && full.error ? "" : errorText(one.error || one.rule || "");
     const fallback = one.ws_fallback ? wsLine(one) : "";
     const previous = groups.at(-1);
@@ -299,11 +308,11 @@ function timeline(full: Full, evidence?: Evidence) {
     if (check?.hint && !group.modelHint.includes(check.hint)) group.modelHint = [group.modelHint, check.hint].filter(Boolean).join("\n");
     if (group !== previous) groups.push(group);
     span = Math.max(span, end);
-    const parts: Parameters<typeof Segments>[0]["parts"] = ok ? [
-      { key: "first", size: first, tone: "default" }, { key: "output", size: output, tone: "blue" }, { key: "tail", size: tail, tone: "default" },
-    ].filter((part) => part.size > 0) as Parameters<typeof Segments>[0]["parts"]
-      : [{ key: "failed", size: duration, tone: one.status >= 500 ? "red" : "yellow" }];
-    const hint = ok && full.stream ? t("requests.timeline_parts", { first: T.duration(first), output: T.duration(output), tail: T.duration(tail) }) : T.duration(duration);
+    const parts: Parameters<typeof Segments>[0]["parts"] = !ok ? [{ key: "failed", size: duration, tone: one.status >= 500 ? "red" : "yellow" }]
+      : !known ? [{ key: "whole", size: duration, tone: full.stream ? "default" : "blue" }]
+      : ([{ key: "first", size: known.first, tone: "default" }, { key: "output", size: known.output, tone: "blue" }, { key: "tail", size: known.tail, tone: "default" }] as const).filter((part) => part.size > 0);
+    const hint = known ? t("requests.timeline_parts", { first: T.duration(known.first), output: T.duration(known.output), tail: T.duration(known.tail) })
+      : full.stream ? t("requests.timeline_unknown", { time: T.duration(duration) }) : T.duration(duration);
     if (end > start) group.runs.push({ start, end, parts, hint });
   }
   return { groups, span };
@@ -441,7 +450,7 @@ export function Detail() {
     }
   };
   // 切换记录或实时行结束时读取详情，加载过程中的信号不触发重取。
-  effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); if (now && !busy) void load(now.id, now.part, inflight() ? 6 : 0); }); });
+  effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); if (now && !busy) void load(now.id, now.part, inflight() ? RECORD_GRACE_MS / 500 : 0); }); });
   const row = (): Row | null => full() ?? merged().find((one) => one.id === opened()?.id) ?? inflight()?.row ?? null;
   const beside = (by: number) => { const at = rows().findIndex((one) => one.id === opened()?.id); return at < 0 ? undefined : rows()[at + by]; };
   const step = (by: number) => { const next = beside(by); if (next) open(next.id); };
@@ -449,7 +458,7 @@ export function Detail() {
   return (
     <Drawer open={!!opened()} onClose={() => opened.set(null)} title={t("requests.detail")} note={opened() ? `#${opened()!.id}` : ""} contentClass="gap-3 px-5 pb-4"
       footer={<>
-        <If when={full()}>{(detail) => <CopyButton label={t("requests.copy_masked")} text={() => asText(detail())} />}</If>
+        <If when={full()}>{(detail) => <CopyButton label={t(hideIds() ? "requests.copy_no_ids" : "requests.copy_masked")} text={() => asText(detail())} />}</If>
         <If when={full()?.can_reprice}><Button size="sm" variant="ghost" icon="refresh" text={t("requests.reprice")} busy={repricing().has(full()!.id)} onPress={() => void reprice(full()!.id)} /></If>
         <View class="flex-1" />
         <Button size="sm" icon="up" text={t("requests.prev")} disabled={!beside(-1)} onPress={() => step(-1)} />
@@ -470,7 +479,7 @@ export function Detail() {
               <If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If>
               <If when={guardTip(row())}>{(hint) => <Pill text={t("channels.guard_badge")} tip={hint()} tone="yellow" />}</If>
               <If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If>
-              <If when={!row().flying && transportOf(row()) !== "stream"}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If>
+              <If when={transportOf(row()) !== "stream"}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If>
             </View>
             <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
               <Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} />
@@ -495,6 +504,10 @@ export function Detail() {
           <If when={detail().compact}>{(one) => <Mini icon="reasoning" tip={t("requests.compaction")} text={`${t("requests.compaction")} ${T.tokens(one().before)} → ${one().after == null ? "–" : T.tokens(one().after!)}`} />}</If>
           <If when={detail().cost_peak || detail().cost_over || !detail().bill.length || detail().bill.some((bill) => bill.usd !== 0)}><View class="gap-1" ref={(view: ViewRef) => (places.cost = view)}><Costs full={detail()} /></View></If>
           <If when={blocks().length}><View class="gap-3" style={{ minHeight: Math.max(0, windowSize().height - 150) }} ref={(view: ViewRef) => (places.head = view)}>
+            <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
+              <Label size="xs" tone="muted" wrap grow text={t("requests.headers_note")} />
+              <Switch on={hideIds()} label={t("requests.hide_ids_tip")} text={t("requests.hide_ids")} onChange={(on) => hideIds.set(on)} />
+            </View>
             <Each of={blocks()} key={(one) => one.id}>{(one) => <HeaderDiff block={one()} />}</Each>
           </View></If>
         </>

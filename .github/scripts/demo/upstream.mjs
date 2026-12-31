@@ -80,7 +80,8 @@ function rich(req,res,path,body,token){
   const status=Number(/^http-(\d+)$/.exec(scenario)?.[1]??0);
   if(status){json(res,status,{error:{type:'api_error',code:'demo_upstream_'+status,message:'Demo incident at the regional inference endpoint'}});return true;}
   const replyText='The settlement report reconciles 48 invoices across three regions.';
-  const item={type:'message',id:'msg_atlas',role:'assistant',status:'completed',content:[{type:'output_text',text:replyText,annotations:[]}]};
+  const item=scenario==='tool-only'?{type:'function_call',id:'fc_atlas',call_id:'call_atlas',name:'lookup_invoice',arguments:'{"region":"taipei"}',status:'completed'}:
+    {type:'message',id:'msg_atlas',role:'assistant',status:'completed',content:[{type:'output_text',text:replyText,annotations:[]}]};
   const guard=['guard-top-p','guard-safety','guard-model','guard-combined','guard-combined-fast'].includes(scenario);
   const safety=['guard-safety','guard-combined','guard-combined-fast'].includes(scenario);
   const reported=['guard-model','guard-combined','guard-combined-fast'].includes(scenario)?'gpt-6.3-astra-mini':model;
@@ -124,7 +125,14 @@ function rich(req,res,path,body,token){
     res.once('close',()=>clearInterval(beat));
     return true;
   }
-  if(scenario!=='empty'){
+  if(scenario==='tool-only'){
+    timers.push(setTimeout(()=>ev('response.function_call_arguments.delta',{item_id:item.id,output_index:0,delta:'{"region":'}),5));
+    timers.push(setTimeout(()=>ev('response.function_call_arguments.delta',{item_id:item.id,output_index:0,delta:'"taipei"}'}),145));
+  }else if(scenario==='thinking-first'){
+    timers.push(setTimeout(()=>ev('response.reasoning_summary_text.delta',{item_id:'rs_atlas',output_index:0,summary_index:0,delta:'Comparing regional totals'}),5));
+    timers.push(setTimeout(()=>delta('The settlement report '),900));
+    timers.push(setTimeout(()=>delta('reconciles 48 invoices.'),1100));
+  }else if(scenario!=='empty'){
     timers.push(setTimeout(()=>delta('The settlement report '),scenario==='slow'?2300:5));
     timers.push(setTimeout(()=>delta('reconciles 48 invoices.'),scenario==='slow'?5300:145));
   }
@@ -132,7 +140,7 @@ function rich(req,res,path,body,token){
     if(scenario!=='empty')ev('response.output_item.done',{output_index:0,item});
     if(!['incomplete','partial-usage'].includes(scenario))ev('response.completed',{response:answer});
     res.end();
-  },scenario==='slow'?5400:regionalRetry?1500:text.includes('[demo-live]')?1200:180));
+  },scenario==='slow'?5400:scenario==='thinking-first'?1200:regionalRetry?1500:text.includes('[demo-live]')?1200:180));
   res.once('close',()=>timers.forEach(clearTimeout));
   return true;
 }
@@ -145,49 +153,66 @@ export function upgrade(req, socket, head, stop) {
   stop.addEventListener('abort', close, {once:true});
   socket.once('close', () => stop.removeEventListener('abort', close));
   socket.on('error', error => console.error('演示 WebSocket', error.message));
-  let pending = head;
+  // 网关会在一条连接上接连发多个请求，每一帧都要应答。
+  let pending = Buffer.alloc(0);
+  const timers = new Set();
+  socket.once('close', () => timers.forEach(clearTimeout));
+  const write = (opcode, bytes) => {
+    const header=bytes.length<126?Buffer.from([0x80|opcode,bytes.length]):Buffer.from([0x80|opcode,126,bytes.length>>8,bytes.length&255]);
+    socket.write(Buffer.concat([header,bytes]));
+  };
+  const send = event => write(1, Buffer.from(JSON.stringify(event)));
+  function reply(payload) {
+    const {type,model}=JSON.parse(payload);
+    if (type!=='response.create') throw new Error('预期 response.create');
+    const item={id:'msg_demo',type:'message',role:'assistant',status:'completed',
+      content:[{type:'output_text',text:'Settlement confirmed.',annotations:[]}]};
+    const response={id:'resp_demo_ws',object:'response',model,created_at:Math.floor(Date.now()/1000),
+      status:'completed',output:[item],usage:{input_tokens:1200,output_tokens:40,total_tokens:1240}};
+    send({type:'response.created',response:{...response,status:'in_progress',output:[],usage:null}});
+    send({type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:item.content[0].text});
+    const complete = () => send({type:'response.completed',response});
+    if (!payload.includes('[demo-live]')) return complete();
+    const timer = setTimeout(() => { timers.delete(timer); complete(); }, 1200);
+    timers.add(timer);
+  }
   function read(chunk) {
     pending = Buffer.concat([pending,chunk]);
-    if (pending.length<6) return;
-    const short = pending[1]&127;
-    if (pending[0]!==0x81 || !(pending[1]&128) || short===127) return close();
-    const offset = short===126 ? 4 : 2;
-    const size = offset===4 ? pending.readUInt16BE(2) : short;
-    if (pending.length<offset+4+size) return;
-    socket.off('data', read);
-    const payload = pending.subarray(offset+4,offset+4+size);
-    for (let i=0;i<size;i++) payload[i]^=pending[offset+(i%4)];
-    try {
-      const {type,model}=JSON.parse(payload);
-      if (type!=='response.create') throw new Error('预期 response.create');
-      const item={id:'msg_demo',type:'message',role:'assistant',status:'completed',
-        content:[{type:'output_text',text:'Settlement confirmed.',annotations:[]}]};
-      const response={id:'resp_demo_ws',object:'response',model,created_at:Math.floor(Date.now()/1000),
-        status:'completed',output:[item],usage:{input_tokens:1200,output_tokens:40,total_tokens:1240}};
-      const send = event => {
-        const bytes=Buffer.from(JSON.stringify(event));
-        const header=bytes.length<126?Buffer.from([0x81,bytes.length]):Buffer.from([0x81,126,bytes.length>>8,bytes.length&255]);
-        socket.write(Buffer.concat([header,bytes]));
-      };
-      for (const event of [
-        {type:'response.created',response:{...response,status:'in_progress',output:[],usage:null}},
-        {type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:item.content[0].text},
-      ]) send(event);
-      const complete = () => send({type:'response.completed',response});
-      if (payload.includes('[demo-live]')) {
-        const timer = setTimeout(complete, 1200);
-        socket.once('close', () => clearTimeout(timer));
-      } else complete();
-    } catch (error) {
-      console.error('演示 WebSocket',error.message);
-      close();
+    while (pending.length>=2) {
+      const opcode = pending[0]&15, short = pending[1]&127;
+      if (!(pending[0]&128) || !(pending[1]&128) || short===127) return close();
+      const offset = short===126 ? 4 : 2;
+      if (pending.length<offset+4) return;
+      const size = offset===4 ? pending.readUInt16BE(2) : short;
+      if (pending.length<offset+4+size) return;
+      const payload = pending.subarray(offset+4,offset+4+size);
+      for (let i=0;i<size;i++) payload[i]^=pending[offset+(i%4)];
+      pending = pending.subarray(offset+4+size);
+      if (opcode===8) return close();
+      if (opcode===9) write(10, payload);
+      else if (opcode===1) {
+        try { reply(payload); }
+        catch (error) {
+          console.error('演示 WebSocket',error.message);
+          return close();
+        }
+      }
     }
   }
   socket.on('data', read);
-  if (head.length) read(Buffer.alloc(0));
+  if (head.length) read(head);
 }
 
+// 详情里要看到的几类头，值全是编的：公开说明、编号、长到会截断的策略、会遮住的凭据。
+const HEADERS={'x-robots-tag':'none','strict-transport-security':'max-age=31536000; includeSubDomains',vary:'Accept-Encoding',
+  'server-timing':'demo;dur=12','cf-cache-status':'DYNAMIC','anthropic-thinking-prefix-mismatch':'false',
+  'anthropic-organization-id':'demo-organization-01','anthropic-workspace-id':'demo-workspace-01',
+  traceresponse:'00-00000000000000000000000000000d00-000000000000d001-00',
+  'content-security-policy':"default-src 'self'; img-src "+Array.from({length:60},(_,i)=>'https://img'+i+'.example.com').join(' '),
+  'set-cookie':'demo=not-a-real-cookie'};
+
 export async function handle(req, res) {
+  for (const [name,value] of Object.entries(HEADERS)) res.setHeader(name,value);
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const body = Buffer.concat(chunks).toString();
