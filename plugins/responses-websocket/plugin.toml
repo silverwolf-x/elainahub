@@ -23,6 +23,22 @@ license = "Apache-2.0"
 how = { zh = "基于 codex-proxy-rs v3.71.0。复用本地客户密钥和会话作用域，在插件设置中提供冻结阈值。", en = "Based on codex-proxy-rs v3.71.0. Scoped session protection to the local client key and session with configurable thresholds." }
 
 [[setting]]
+key = "inbound_idle_seconds"
+type = "int"
+default = 300
+min = 1
+max = 86400
+label = { zh = "入站 WS 等待下一次请求的空闲时限（秒，新连接生效）", en = "Inbound WebSocket idle timeout between requests (seconds, new connections)" }
+
+[[setting]]
+key = "inbound_lifetime_seconds"
+type = "int"
+default = 3600
+min = 1
+max = 86400
+label = { zh = "入站 WS 连接续用时限（秒，当前请求完成后关闭，新连接生效）", en = "Inbound WebSocket reuse lifetime (seconds, closes between requests, new connections)" }
+
+[[setting]]
 key = "interrupt"
 type = "bool"
 default = true

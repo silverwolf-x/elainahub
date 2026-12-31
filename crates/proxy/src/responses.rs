@@ -151,7 +151,12 @@ impl Session {
         mut pending: mpsc::Receiver<(Bytes, OwnedSemaphorePermit)>,
         output: mpsc::Sender<Output>,
     ) -> Option<u16> {
-        let expires = Instant::now() + LIFETIME;
+        let (idle, lifetime) = engine.app.snapshot().plugins.active_settings("responses-websocket", |settings| {
+            let seconds = |key: &str, fallback: Duration| settings[key].as_u64()
+                .map(Duration::from_secs).unwrap_or(fallback);
+            (seconds("inbound_idle_seconds", IDLE), seconds("inbound_lifetime_seconds", LIFETIME))
+        }).unwrap_or((IDLE, LIFETIME));
+        let expires = Instant::now() + lifetime;
         let mut history: Option<History> = None;
         let secrets = &engine.app.secrets;
         let scope = base::forward::scan::session_header(&self.headers)
@@ -167,7 +172,7 @@ impl Session {
                     rx.await.ok()?;
                     return Some(1000);
                 }
-                result = timeout(IDLE, pending.recv()) => match result {
+                result = timeout(idle, pending.recv()) => match result {
                     Ok(Some((message, _permit))) => message,
                     Ok(None) => return None,
                     Err(_) => return Some(1000),
