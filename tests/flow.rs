@@ -256,7 +256,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         // 前两个账号限流，第三个余额不足。
                         if parts.headers["authorization"] == "Bearer sk-drain-3" {
                             *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
-                            *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"code":"insufficient_balance","message":"Insufficient balance"}}"#));
+                            *response.body_mut() = Full::new(Bytes::from_static(br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#));
                         } else {
                             *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
                             response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
@@ -659,7 +659,8 @@ fn responses_inbound_websocket() {
                 .header("host", address)
                 .header("x-elaina-admin", token)
                 .body(Bytes::new().into()).unwrap();
-            assert_ne!(ok(http("drain")).await, 200);
+            // 限流过会儿能好，不能被最后一个账号的欠费 400 盖住，否则客户端不会重试。
+            assert_eq!(ok(http("drain")).await, 429);
             for account in &accounts {
                 assert_eq!(ok(reset(account)).await, 200);
             }
