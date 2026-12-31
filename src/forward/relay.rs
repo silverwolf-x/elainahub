@@ -257,7 +257,9 @@ impl Log {
 
     /// 刚交出一段响应，后面不会再有内容。再交一段就往后挪。
     fn handed_last(&mut self) {
-        self.handed = Some(millis(self.start));
+        let now = millis(self.start);
+        self.handed = Some(now);
+        self.flight.handed(now);
     }
 
     /// 流到头、失败或取消。已经交完最后一段的不动。

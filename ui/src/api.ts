@@ -172,7 +172,7 @@ export interface Row {
   gen_reason: "non_stream" | "failed" | "canceled" | "incomplete" | "reasoning" | "unknown_window" | "single_chunk" | "short_window" | "usage_unknown" | null;
   usage: Usage;
   /** 实时快照才有：已收字节和等待数据库行的状态。 */
-  flying?: boolean; bytes?: number; awaiting_record?: boolean; model_names?: string[];
+  flying?: boolean; bytes?: number; awaiting_record?: boolean; model_names?: string[]; handed_ms?: number | null;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string;
   cost_usd: number | null; cost_state: CostState; cost_pending: boolean;
   /** 只有该计价因素让这次请求变贵时才提供：高峰时段、长上下文门槛。 */

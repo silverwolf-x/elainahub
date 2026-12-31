@@ -51,6 +51,8 @@ pub(crate) struct Flight {
     route: Mutex<Routed>,
     /// `u32::MAX` 表示首字还没到。
     ttft_ms: AtomicU32,
+    /// 最后一段响应交出的时间，记录里的总用时就是它。`u32::MAX` 表示还没交。
+    handed_ms: AtomicU32,
     bytes: AtomicU64,
     visible: AtomicBool,
     /// 上次推送之后变过。
@@ -114,6 +116,7 @@ impl Flights {
             start,
             route: Mutex::new(route),
             ttft_ms: AtomicU32::new(u32::MAX),
+            handed_ms: AtomicU32::new(u32::MAX),
             bytes: AtomicU64::new(0),
             visible: AtomicBool::new(tried.is_some()),
             dirty: AtomicBool::new(true),
@@ -214,6 +217,12 @@ impl Flight {
         }
     }
 
+    /// 再交一段就往后挪。交完后还可能等上游关流，界面照这个数停表。
+    pub(crate) fn handed(&self, ms: u32) {
+        self.handed_ms.store(ms, Relaxed);
+        self.dirty.store(true, Relaxed);
+    }
+
     pub(crate) fn received(&self, bytes: usize) {
         self.bytes.fetch_add(bytes as u64, Relaxed);
         self.dirty.store(true, Relaxed);
@@ -224,6 +233,7 @@ impl Flight {
         let config = app.config();
         let channel = config.channels.iter().find(|c| c.id == route.channel);
         let ttft = self.ttft_ms.load(Relaxed);
+        let handed = self.handed_ms.load(Relaxed);
         // 按模型筛选时还认这几个名字：和 `query::same_model` 一样，发出去或要的名字归到官方名也算。
         let snapshot = app.snapshot();
         let official = |name: &str| snapshot.routes.index.official(name).map(|name| name.to_string());
@@ -257,6 +267,7 @@ impl Flight {
             "attempts": route.attempts,
             "ttft_ms": (ttft != u32::MAX).then_some(ttft),
             "duration_ms": crate::forward::relay::millis(self.start),
+            "handed_ms": (handed != u32::MAX).then_some(handed),
             "bytes": self.bytes.load(Relaxed),
         })
     }

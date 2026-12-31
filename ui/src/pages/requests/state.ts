@@ -197,7 +197,7 @@ export const merged = computed(() => {
   const live = [...flying().values()].filter((one) => !saved().has(one.row.id) && matches(one.row)).sort((a, b) => a.row.id - b.row.id);
   if (!live.length) return list;
   const out: Row[] = [];
-  const next = () => { const one = live.pop()!; out.push({ ...one.row, duration_ms: (one.ended || now()) - one.since }); };
+  const next = () => { const one = live.pop()!; out.push({ ...one.row, duration_ms: one.row.handed_ms ?? (one.ended || now()) - one.since }); };
   for (const row of list) { while (live.length && live.at(-1)!.row.id > row.id) next(); out.push(row); }
   while (live.length) next();
   return out;
