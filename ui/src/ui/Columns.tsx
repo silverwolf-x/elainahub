@@ -13,22 +13,25 @@ export type Layout = ReturnType<typeof createLayout>;
 export function createLayout(name: string) {
   const key = `columns:${name}`;
   const folded = signal<ReadonlySet<string>>(new Set());
-  const revision = signal(0);
   const order = signal<string[]>([]);
   const shown = signal<Record<string, boolean>>({});
-  // 不是信号：拖边时每一步都报，表格自己已经是新的宽度了，不用再告诉它。
+  // 拖边时每一步都报，表格自己已经是新的宽度，先只记在这里。停手 300 毫秒后和存盘一起交给 settled，别的列那时才重新排。
   let widths: Record<string, number> = {};
+  const settled = signal(widths);
   /** 变了就整张表重建：表格记着用户拖过的宽度，只能这样忘掉。 */
   const epoch = signal(0);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const save = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => void Storage.setItem(key, JSON.stringify({ order: order(), shown: shown(), widths } satisfies Saved)).catch(complain), 300);
+    timer = setTimeout(() => {
+      settled.set(widths);
+      void Storage.setItem(key, JSON.stringify({ order: order(), shown: shown(), widths } satisfies Saved)).catch(complain);
+    }, 300);
   };
-  const apply = (saved: Saved) => batch(() => { widths = saved.widths; order.set(saved.order); shown.set(saved.shown); epoch.update((n) => n + 1); });
+  const apply = (saved: Saved) => batch(() => { widths = saved.widths; settled.set(widths); order.set(saved.order); shown.set(saved.shown); epoch.update((n) => n + 1); });
   Storage.getItem(key).then((text) => { if (text) apply(JSON.parse(text)); }).catch(complain);
   return {
-    epoch, folded, revision,
+    epoch, folded, settled,
     explicit: (column: string) => shown()[column] === true,
     width: (column: string): number | undefined => widths[column],
     isShown: (column: Pick<Column<never>, "key" | "hidden">) => shown()[column.key] ?? !column.hidden,
@@ -41,7 +44,7 @@ export function createLayout(name: string) {
       return out;
     },
     move: (next: string[]) => { order.set(next); save(); },
-    resize: (column: string, width: number) => { widths = { ...widths, [column]: Math.round(width) }; revision.update((n) => n + 1); save(); },
+    resize: (column: string, width: number) => { widths = { ...widths, [column]: Math.round(width) }; save(); },
     show: (column: string, on: boolean) => { shown.update((old) => ({ ...old, [column]: on })); save(); },
     reset: () => { apply({ order: [], shown: {}, widths: {} }); save(); },
   };

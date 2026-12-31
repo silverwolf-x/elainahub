@@ -25,6 +25,7 @@ export interface TableColumn<T> {
   measure?: (row: T, visible: ReadonlySet<string>) => number;
   dependsOn?: string;
   shrinkTo?: number;
+  /** 放不下时小的先收起。Infinity 和手动定过宽的不收，再放不下就横向滚动。 */
   priority?: number;
   /** 多出来的宽度分几份，默认一份。名称列多分。 */
   share?: number;
@@ -129,23 +130,23 @@ export function DataTable<T extends { id: string | number }>(props: {
   let lastContext = "";
   const fitted = computed(() => {
     if (props.fitPage == null) return;
-    props.layout?.revision();
+    const manual = props.layout?.settled() ?? {};
     const selected = ordered().filter(wanted);
     const visible = new Set(selected.map(c => c.key));
     const folded = new Set<string>();
     const rank = (c: TableColumn<T>) => (props.layout?.explicit(c.key) ? 100 : 0) + (c.priority ?? 0);
-    const drop = [...selected].sort((a,b) => rank(a) - rank(b));
+    const drop = selected.filter(c => manual[c.key] == null && c.priority !== Infinity).sort((a,b) => rank(a) - rank(b));
     const widths = new Map<string, number>();
     const available = room() || Infinity;
     const context = JSON.stringify([props.fitPage, ...visible]);
     if (context !== lastContext) { maxima.clear(); lastContext = context; }
     const measured = new Set<string>();
-    for (const candidate of drop) {
+    for (const candidate of [...drop, undefined]) {
       const list = selected.filter(c => visible.has(c.key));
       let total = 0, slack = 0;
       const flex = new Map<string, number>();
       list.forEach((c,i) => {
-        const fixed = props.layout?.width(c.key);
+        const fixed = manual[c.key];
         const pad = centered(c) && (i === 0 || i === list.length - 1) ? 32 : 12 + (i === 0 ? 10 : 0) + (i === list.length - 1 ? 10 : 0);
         const id = c.dependsOn && !visible.has(c.dependsOn) ? c.key + ":inline" : c.key;
         let w = Math.max(maxima.get(id) ?? 0, widthOf(c.title, 12) + (c.sort && sort().key === c.key ? centered(c) ? 32 : 16 : 0));
@@ -154,7 +155,7 @@ export function DataTable<T extends { id: string | number }>(props: {
           maxima.set(id, w);
           measured.add(id);
         }
-        const width = fixed ?? (w + pad);
+        const width = fixed ?? Math.max(48, w + pad);
         widths.set(c.key,width);
         total += width;
         if (fixed == null && c.shrinkTo) {
@@ -162,10 +163,10 @@ export function DataTable<T extends { id: string | number }>(props: {
           flex.set(c.key,spare); slack += spare;
         }
       });
-      if (total - slack <= available || list.length === 1) {
+      if (total - slack <= available || !candidate) {
         // NSH 将 grow 整除后的余数留在末列。先把这几像素摊给各列，整份仍由 grow 分。
         if (total < available && Number.isFinite(available)) {
-          const auto = list.filter(c => props.layout?.width(c.key) == null);
+          const auto = list.filter(c => manual[c.key] == null);
           const extra = auto.length ? (available - total) % auto.length : 0;
           for (let i = 0; i < extra; i++) {
             const key = auto[i].key;
@@ -233,7 +234,7 @@ export function DataTable<T extends { id: string | number }>(props: {
     const end = isEnd(one);
     const wide = untracked(() => props.layout?.width(one.key));
     return {
-      key: one.key, title: one.title, width: wide ?? fitted()?.widths.get(one.key) ?? one.width, minWidth: fitted() ? 24 : props.layout ? 48 : one.width, grow: wide === undefined ? (fitted() ? 1 : shares().get(one.key)) : undefined, hidden: !isShown(one), align: center ? "center" as const : end ? "end" as const : "start" as const,
+      key: one.key, title: one.title, width: wide ?? fitted()?.widths.get(one.key) ?? one.width, minWidth: props.layout ? 48 : one.width, grow: wide === undefined ? (fitted() ? 1 : shares().get(one.key)) : undefined, hidden: !isShown(one), align: center ? "center" as const : end ? "end" as const : "start" as const,
       renderCell: (cell: { row: number }) => {
         // 行数变少的那一刻，旧格子还会读一次，留住上一行。行没换就不往下传，只重画真变了的格子。
         const row = computed<T>((last: T | undefined) => view()[cell.row] ?? last!);

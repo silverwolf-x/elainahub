@@ -233,14 +233,14 @@ const session: Column<Row> = {
 
 /** 一列只放一件事，列名就是它的名字；相关的小字在第二行。宽度不足时 priority 小的先收起。 */
 export const columns: Column<Row>[] = [
-  { key: "time", priority: 10, measure: (r) => Math.max(widthOf(when(r.time_ms),14), 18 + small(statusText(r)) + (triesText(r) ? 3 + small(triesText(r)) : 0)), get title() { return t("requests.time"); }, get note() { return t("requests.time_note"); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
+  { key: "time", priority: Infinity, measure: (r) => Math.max(widthOf(when(r.time_ms),14), 18 + small(statusText(r)) + (triesText(r) ? 3 + small(triesText(r)) : 0)), get title() { return t("requests.time"); }, get note() { return t("requests.time_note"); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
       <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
   session,
-  { key: "channel", priority: 8, shrinkTo: 88, measure: (r) => Math.min(240, Math.max(widthOf(channelOf(r),14), r.account ? 18 + small(r.account) : 0)), get title() { return t("common.channel"); }, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", priority: Infinity, shrinkTo: 88, measure: (r) => Math.min(240, Math.max(widthOf(channelOf(r),14), r.account ? 18 + small(r.account) : 0)), get title() { return t("common.channel"); }, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" center text={row().account} /></Tap></If> },
-  { key: "model", priority: 11, dependsOn: "effort", shrinkTo: 132, measure: modelWidth, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
+  { key: "model", priority: Infinity, dependsOn: "effort", shrinkTo: 132, measure: modelWidth, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong center text={row().model} tip={row().model} /></View>,
     second: (row) => <ModelNotes row={row()} /> },
   { key: "effort", hidden: true, measure: (r) => Math.max(...efforts(r).map(p => badge(p.text)), small("–")), get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
@@ -267,12 +267,12 @@ export const columns: Column<Row>[] = [
     // 进行中的还没有用量，写收到了多少。
     cell: (row) => <If when={row().flying && row().bytes ? `${Math.ceil(row().bytes! / 1024)} KB` : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(size) => <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />}</If>,
     second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
-  { key: "cost", priority: 9, measure: costWidth, get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <CostNotes row={row()} /> },
+  { key: "cost", priority: Infinity, measure: costWidth, get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <CostNotes row={row()} /> },
   { key: "ttft", priority: 3, dependsOn: "session", measure: (r, visible) => Math.max(whole(r) ? small(t("ui.sync")) : amountWidth("time",r.ttft_ms,2), visible.has("session") ? 0 : subagentWidth(r)), get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
     // 流式的没等到首字就失败了、还在进行的，仍写“–”。
     cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={2} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label size="xs" tone="muted" text={t("ui.sync")} /></If>,
     second: (row) => <If when={row().class === "subagent" && !visibleColumn("session")}><Subagent /></If> },
-  { key: "duration", priority: 7, measure: (r) => Math.max(amountWidth("time",r.duration_ms,2), speedOf(r) ? 18 + small(T.speed(speedOf(r)!)) : 0), get title() { return t("requests.total"); }, get note() { return `${t("requests.total_note")}\n${t("common.pair", { name: t("requests.speed"), value: T.bands("speed") })}`; }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
+  { key: "duration", priority: Infinity, measure: (r) => Math.max(amountWidth("time",r.duration_ms,2), speedOf(r) ? 18 + small(T.speed(speedOf(r)!)) : 0), get title() { return t("requests.total"); }, get note() { return `${t("requests.total_note")}\n${t("common.pair", { name: t("requests.speed"), value: T.bands("speed") })}`; }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 2, value: (row) => row.duration_ms },
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={speedTone(row(), speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];
