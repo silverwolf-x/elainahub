@@ -1,6 +1,6 @@
 import { widthOf } from "../ui/tokens";
 import { t } from "nsh/i18n";
-import { batch, cleanup, computed, effect, type JSX, signal, untracked, View, windowSize } from "nsh";
+import { batch, cleanup, computed, effect, type JSX, locale, signal, untracked, View, windowSize } from "nsh";
 import { firstOf, getState, getValues, inputOf, listen, online, paceOf, rateOf } from "../api";
 import * as T from "../text";
 import { route, setQuery } from "../shell/routes";
@@ -236,7 +236,7 @@ export function Requests() {
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
         <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>
-        <DataTable align="center" fitPage={loadedPage()} label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={(y) => { if (front() && !restoring()) kept.save(y); }} jump={jump()} empty={<Blank />} />
+        <DataTable align="center" fitPage={`${locale()} ${loadedPage()}`} label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={(y) => { if (front() && !restoring()) kept.save(y); }} jump={jump()} empty={<Blank />} />
         </View>
         <Foot />
       </View>

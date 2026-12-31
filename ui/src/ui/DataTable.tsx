@@ -10,7 +10,7 @@ import { Icon, type IconName } from "./Icon";
 import { Tap } from "./Line";
 import { pressed } from "./opener";
 import { tip } from "./Tip";
-import { widthOf, RING, type Tone as IconTone } from "./tokens";
+import { RING, textWidth, type Tone as IconTone } from "./tokens";
 
 export type Column<T> = TableColumn<T> & { width: number };
 export interface TableColumn<T> {
@@ -22,13 +22,12 @@ export interface TableColumn<T> {
   /** 悬停在标题上时说明这一列。 */
   note?: string;
   width?: number;
-  measure?: (row: T, visible: ReadonlySet<string>) => number;
-  /** 数字列两行各自的内容宽，0 表示不是数字。单位长短不一的，第一行不算单位，单位宽放第三个，缺的补在右边，小数点才对齐。本页最宽的作槽：槽在列里居中，数字在槽里靠右；不是数字的按列居中。 */
-  slots?: (row: T) => [number, number, number?];
-  dependsOn?: string;
-  shrinkTo?: number;
-  /** 放不下时小的先收起。Infinity、手动定过宽和最后一个手动打开的不收，再放不下就横向滚动。 */
-  priority?: number;
+  /** 给表格定宽用的文字，两行各一条，只取宽的那条。不给就用 text。 */
+  fit?: (row: T) => string[];
+  /** 定宽时给图标、药丸留的地方。 */
+  fitPadding?: number;
+  /** 定宽和拖动最宽到多少，超出的写省略号。 */
+  maxWidth?: number;
   /** 多出来的宽度分几份，默认一份。名称列多分。 */
   share?: number;
   /** 表头与两行内容使用同一对齐方式。 */
@@ -94,7 +93,7 @@ export function DataTable<T extends { id: string | number }>(props: {
   onSort?: (sort: Sort | null) => void;
   /** 给了就能拖表头换先后、拖边改宽度，都记住。 */
   layout?: Layout;
-  /** 同页实时更新只增加内容宽度，换页或筛选时重新测量。 */
+  /** 给了就按内容定宽，换一个就整张表重建、重新定。同页实时更新不动列宽。 */
   fitPage?: string;
   align?: "center";
 }) {
@@ -121,84 +120,13 @@ export function DataTable<T extends { id: string | number }>(props: {
     return props.rows.map((row) => ({ row, by: by(row) })).sort(({ by: x }, { by: y }) => (x == null || y == null ? Number(x == null) - Number(y == null) : way * (typeof x === "string" ? x.localeCompare(String(y), "zh") : x - Number(y)))).map(({ row }) => row);
   });
   const count = computed(() => view().length);
-  const data = computed(() => Array.from({ length: count() }, () => ROW));
+  /** 定宽只看这一页刚取到时的文字，之后不跟着行变：文字一变，表格会重画那一格。 */
+  const texts = computed(() => (props.fitPage == null ? [] : untracked(() => view().map((row) => Object.fromEntries(props.columns.map((one) => [one.key, (one.fit?.(row) ?? [one.text?.(row) ?? ""]).reduce((a, b) => (textWidth(b) > textWidth(a) ? b : a))]))))));
+  const data = computed(() => Array.from({ length: count() }, (_, i) => texts()[i] ?? ROW));
   /** 页面每次刷新都可能给一个新数组。里面还是那几列就当没变，不然格子全部重建，开着的菜单会关，焦点会丢。O(列数)。 */
   const ordered = computed(() => props.layout?.arrange(props.columns) ?? props.columns, { equals: (a, b) => a.length === b.length && a.every((one, i) => one === b[i]) });
   const centered = (c: TableColumn<T>) => (props.align ?? c.align) === "center";
-  const room = signal(0);
-  const wanted = (one: TableColumn<T>) => props.layout?.isShown(one) ?? !one.hidden;
-  // NSH autoFit 只量首次的纯文字行；这里的 ROW 没有文字，两个自绘行分别量，余量交给 grow。
-  const maxima = new Map<string,number>();
-  let lastContext = "";
-  const fitted = computed(() => {
-    if (props.fitPage == null) return;
-    const manual = props.layout?.settled() ?? {};
-    const selected = ordered().filter(wanted);
-    const visible = new Set(selected.map(c => c.key));
-    const folded = new Set<string>();
-    const picked = (c: TableColumn<T>) => props.layout?.explicit(c.key) ?? 0;
-    const last = Math.max(1, ...selected.map(picked));
-    const rank = (c: TableColumn<T>) => picked(c) * 100 + (c.priority ?? 0);
-    const drop = selected.filter(c => manual[c.key] == null && picked(c) !== last && c.priority !== Infinity).sort((a,b) => rank(a) - rank(b));
-    const widths = new Map<string, number>();
-    const available = room() || Infinity;
-    const context = JSON.stringify([props.fitPage, ...visible]);
-    if (context !== lastContext) { maxima.clear(); lastContext = context; }
-    const measured = new Set<string>();
-    for (const candidate of [...drop, undefined]) {
-      const list = selected.filter(c => visible.has(c.key));
-      let total = 0, slack = 0;
-      const flex = new Map<string, number>();
-      list.forEach((c,i) => {
-        const fixed = manual[c.key];
-        const pad = centered(c) && (i === 0 || i === list.length - 1) ? 32 : 12 + (i === 0 ? 10 : 0) + (i === list.length - 1 ? 10 : 0);
-        const id = c.dependsOn && !visible.has(c.dependsOn) ? c.key + ":inline" : c.key;
-        let w = Math.max(maxima.get(id) ?? 0, widthOf(c.title, 12) + (c.sort && sort().key === c.key ? centered(c) ? 32 : 16 : 0));
-        if (!measured.has(id)) {
-          const most = [0, 1, 2].map(at => maxima.get(`${c.key}:${at}`) ?? 0);
-          for (const row of props.rows) {
-            c.slots?.(row).forEach((slot, at) => { most[at] = Math.max(most[at], slot ?? 0); });
-            w = Math.max(w, c.measure?.(row, visible) ?? (c.slots ? 0 : widthOf(c.text?.(row) ?? "–", 14)));
-          }
-          if (c.slots) {
-            w = Math.max(w, most[0] + most[2], most[1]);
-            most.forEach((slot, at) => { maxima.set(`${c.key}:${at}`, slot); widths.set(`${c.key}:${at}`, slot); });
-          }
-          maxima.set(id, w);
-          measured.add(id);
-        }
-        const width = fixed ?? Math.max(48, w + pad);
-        widths.set(c.key,width);
-        total += width;
-        if (fixed == null && c.shrinkTo) {
-          const spare = Math.max(0,width - c.shrinkTo);
-          flex.set(c.key,spare); slack += spare;
-        }
-      });
-      if (total - slack <= available || !candidate) {
-        // NSH 将 grow 整除后的余数留在末列。先把这几像素摊给各列，整份仍由 grow 分。
-        if (total < available && Number.isFinite(available)) {
-          const auto = list.filter(c => manual[c.key] == null);
-          const extra = auto.length ? (available - total) % auto.length : 0;
-          for (let i = 0; i < extra; i++) {
-            const key = auto[i].key;
-            widths.set(key, widths.get(key)! + 1);
-          }
-        }
-        // 余量不够补满时平分，缺得少的先补满，一条超长的名称不会把别的列挤短。
-        let give = Math.max(0, Math.min(slack, available - total + slack)), left = flex.size;
-        for (const [key, spare] of [...flex].sort((a, b) => a[1] - b[1])) {
-          const got = Math.min(spare, Math.floor(give / left--));
-          widths.set(key,widths.get(key)! - spare + got); give -= got;
-        }
-        break;
-      }
-      visible.delete(candidate.key); folded.add(candidate.key);
-    }
-    return { widths, folded };
-  }, { equals: (a, b) => a === b || !!a && !!b && a.widths.size === b.widths.size && a.folded.size === b.folded.size && [...a.widths].every(([key,w]) => b.widths.get(key) === w && a.folded.has(key) === b.folded.has(key)) });
-  effect(() => { const fit = fitted(); if (fit) props.layout?.folded.set(fit.folded); });
-  const isShown = (one: TableColumn<T>) => wanted(one) && !fitted()?.folded.has(one.key);
+  const isShown = (one: TableColumn<T>) => props.layout?.isShown(one) ?? !one.hidden;
   /** 两头的格子多空一点，和卡片标题对齐。 */
   const pads = computed(() => {
     const shown = ordered().filter(isShown);
@@ -247,7 +175,7 @@ export function DataTable<T extends { id: string | number }>(props: {
     const end = isEnd(one);
     const wide = untracked(() => props.layout?.width(one.key));
     return {
-      key: one.key, title: one.title, width: wide ?? fitted()?.widths.get(one.key) ?? one.width, minWidth: props.layout ? 48 : one.width, grow: wide === undefined ? (fitted() ? 1 : shares().get(one.key)) : undefined, hidden: !isShown(one), align: center ? "center" as const : end ? "end" as const : "start" as const,
+      key: one.key, title: one.title, width: wide ?? one.width, minWidth: props.layout ? 48 : one.width, maxWidth: one.maxWidth, autoFit: props.fitPage != null && wide === undefined, fitPadding: (pad === "px-4" ? 32 : 12) + (one.fitPadding ?? 0), grow: wide === undefined ? (props.fitPage != null ? 1 : shares().get(one.key)) : undefined, hidden: !isShown(one), align: center ? "center" as const : end ? "end" as const : "start" as const,
       renderCell: (cell: { row: number }) => {
         // 行数变少的那一刻，旧格子还会读一次，留住上一行。行没换就不往下传，只重画真变了的格子。
         const row = computed<T>((last: T | undefined) => view()[cell.row] ?? last!);
@@ -257,20 +185,10 @@ export function DataTable<T extends { id: string | number }>(props: {
           if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} strong={one.amount.strong} tone={one.amount.tone?.(row())} value={one.amount.value(row())} />;
           return <Text class={`truncate min-w-0 shrink text-sm text-card-foreground ${center ? "text-center" : ""}`}>{one.text?.(row()) ?? ""}</Text>;
         };
-        const slot = (one: TableColumn<T>, at: 0 | 1, content: JSX.Element) => {
-          if (!one.slots) return content;
-          const most = (at: number) => fitted()?.widths.get(`${one.key}:${at}`) ?? 0;
-          const style = () => {
-            const own = one.slots!(row());
-            if (!own[at]) return { width: undefined, paddingRight: 0 };
-            return at ? { width: most(1), paddingRight: 0 } : { width: most(0) + most(2), paddingRight: most(2) - (own[2] ?? 0) };
-          };
-          return <View style={style()} class="max-w-full flex-row items-center justify-end">{content}</View>;
-        };
         const lines = (one: TableColumn<T>) => (!props.twoLines || one.whole ? first(one) : (
           <View class={`w-full ${center ? "items-center" : isEnd(one) ? "items-end" : ""}`}>
-            <View class={center ? "w-full h-5 flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{slot(one, 0, first(one))}</View>
-            <View class={center ? "w-full flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{slot(one, 1, one.second?.(row))}</View>
+            <View class={center ? "w-full h-5 flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{first(one)}</View>
+            <View class={center ? "w-full flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{one.second?.(row)}</View>
           </View>
         ));
         const box = `size-full justify-center ${pad} ${center ? "items-center" : end ? "items-end" : "items-start"}`;
@@ -298,9 +216,8 @@ export function DataTable<T extends { id: string | number }>(props: {
   const card = (row: () => T) => <Door row={row} onPress={() => props.onRow?.(row())} class="border-b border-line bg-card px-4 py-3 hover:bg-accent active:bg-muted">{props.card(row)}</Door>;
   return (
     <If when={props.cards ?? windowSize().width < 760} else={
-      <Each of={[`${props.layout?.epoch() ?? 0} ${props.fitPage == null ? props.columns.map((one) => one.width).join() : "fit"}`]} key={(made) => made}>
+      <Each of={[`${props.layout?.epoch() ?? 0} ${props.fitPage ?? props.columns.map((one) => one.width).join()}`]} key={(made) => made}>
         {() => (
-          <View class="min-h-0 flex-1" onLayout={({ bounds }) => { if (props.fitPage != null) room.set(Math.floor(bounds.size.width)); }}>
           <BaseTable
             ref={(ref: DataTableRef) => (table = ref)} onScroll={({ offset }) => props.onOffset?.(offset.y)}
             columnSelectable={false} movableColumns={!!props.layout} resizableColumns={!!props.layout}
@@ -315,7 +232,6 @@ export function DataTable<T extends { id: string | number }>(props: {
               row: "border-b border-line bg-card", rowHover: "bg-accent", cell: "px-0 text-sm text-card-foreground",
             }}
           />
-          </View>
         )}
       </Each>
     }>

@@ -246,7 +246,7 @@ function clamp() {
 }
 
 let turn = 0;
-/** 表里现在这些行是按哪组条件取的。和行一起换，列宽按它重新量。 */
+/** 表里现在这些行是按哪组条件取的。和行一起换，列宽按它重新定。 */
 export const loadedPage = signal("");
 let refreshAfterReload = false;
 /** 条件或页变了：重新取这一页。旧的行留着，取到了再换。 */
