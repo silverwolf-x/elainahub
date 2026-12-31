@@ -182,6 +182,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     const prefix = F+'/demo/'+protocol+'/v1';
     const {id}=await admin('POST','/api/upstreams',{name,base_url:prefix,keys,proxy:'direct',allow_private:true,
       discovery:{base_url:prefix,vendor:'other',models:[model,...(protocol==='messages'?['claude-sonnet-4-5']:[])],
+        ...(protocol==='messages'&&{messages_web_search:{prefix,models:{[model]:true}}}),
         quota:[],latency_ms:null,checked_at_ms:0,
         endpoints:[{protocol,status:'yes',prefix,reason:{key:'detect.manual',args:{}}}]}});
     if (websocket) await set({['upstream.'+id+'.websocket']:true});
@@ -194,6 +195,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   const websocket=await addSpecial('Atlas Compute · WebSocket','demo-ws,Streaming gateway','gpt-5.4','responses',true);
   const fastLimit=await addSpecial('Harbor AI · Fast tier cooldown','demo-fast-limit,Priority account','claude-sonnet-4-6','messages');
   const partialLimit=await addSpecial('Harbor AI · Model cooldown','demo-partial-limit,Research account','claude-sonnet-4-6','messages');
+  await set({['upstream.'+partialLimit+'.web_search']:{messages:{prefix:F+'/demo/messages/v1',models:{'claude-sonnet-4-5':false}}}});
   const flex=await addSpecial('Atlas Compute · Flex billing','demo-flex,Deferred jobs','gpt-4.1');
   await set({
     ...Object.fromEntries(checks.filter(c=>c.showcase&&!isolated.has(c)).map(c=>['model.'+c.model,{targets:[{upstream:tierChannel,model:c.scenario==='guard-combined-fast'?'gpt-6.3-astra':'gpt-5.4'}]}])),

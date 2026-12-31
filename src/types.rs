@@ -222,6 +222,8 @@ pub struct ChannelView {
     /// 官方 Anthropic 渠道才有。
     pub spend: Option<SpendView>,
     pub discovery: Discovery,
+    /// 配置里手动标明的联网搜索能力；自动发现的那份在 `discovery.messages_web_search`。
+    pub web_search: std::collections::BTreeMap<Protocol, WebSearchModels>,
     /// 客户端模型名到上游模型名。
     pub aliases: std::collections::BTreeMap<String, String>,
     pub base_url: String,

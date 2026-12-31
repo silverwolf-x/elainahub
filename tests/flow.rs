@@ -743,11 +743,11 @@ fn failover_stream_usage_and_restart() {
         let [limited, down, good] = ["limited", "down", "good"].map(|name| {
             let prefix = format!("{mock}/{name}/search/v1");
             let mut one = channel(prefix.clone());
-            one["discovery"]["models"] = json!(["search-origin", "search-late"]);
+            one["discovery"]["models"] = json!(["search-origin", "search-late", "search-forced"]);
             one["aliases"] = json!({"search-alias": "search-origin"});
             one["discovery"]["messages_web_search"] = json!({
                 "prefix": prefix,
-                "models": {"search-origin": true, "search-late": true}
+                "models": {"search-origin": true, "search-late": true, "search-forced": false}
             });
             api.admin(&gateway, "POST", "/api/upstreams", one)["id"].clone()
         });
@@ -783,6 +783,18 @@ fn failover_stream_usage_and_restart() {
                 assert_eq!(body["tools"][0]["name"], "run");
                 assert_eq!(body["tools"][1]["type"], search);
             }
+        }
+        // 自动发现说不支持、手动写了支持，按手动的发。
+        api.set(&gateway, &good_search, &json!({
+            "messages": {"prefix": format!("{mock}/good/search/v1"), "models": {"search-forced": true}}
+        }));
+        ask["model"] = json!("search-forced");
+        let before = seen.lock().expect("lock").len();
+        assert_eq!(api.send("POST", &responses, &talk, ask.to_string()).0, 200);
+        {
+            let seen = seen.lock().expect("lock");
+            let body: Value = serde_json::from_str(&seen[before].body).expect("json");
+            assert_eq!(body["tools"][1]["type"], "web_search_20250305");
         }
         for id in [&limited, &down] {
             api.set(&gateway, &format!("/upstream/{id}/enabled"), &json!(true));
