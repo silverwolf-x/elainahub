@@ -475,6 +475,8 @@ export interface Account {
   plan_expires_ms: number | null; reset_credits: { available: number; expires_ms: number | null } | null;
   inflight: number; token_expires_at_ms: number | null; last_error: Said | null; last_used_ms: number;
   recent: boolean[];
+  /** 请求头覆盖，值已遮住。 */
+  headers: Record<string, string>;
 }
 export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: Said; manual: boolean }
 export interface Discovery { messages_web_search?: WebSearchModels; base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; latency_ms: number | null; checked_at_ms: number }
@@ -484,6 +486,8 @@ export interface Spent { spent: number; today: number; estimated: boolean; unpri
 export interface WebSearchModels { prefix: string; models: Record<string, boolean> }
 export interface Channel {
   web_search: Partial<Record<Protocol, WebSearchModels>>;
+  /** discovery.models 是手写的列表。 */
+  models_written: boolean;
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
   own_strategy: Strategy | null; own_sticky: boolean | null;  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   websocket: boolean;
