@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::StatusCode;
-use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
@@ -179,7 +179,9 @@ impl Upload {
     }
 
     async fn receive(
-        &mut self, source: &mut (impl HttpBody<Data = Bytes, Error: std::error::Error> + Unpin),
+        &mut self,
+        source: &mut (impl HttpBody<Data = Bytes, Error: std::error::Error> + Unpin),
+        multipart: Option<Multipart>,
         config: &crate::config::Config, left: &mut Option<Duration>,
     ) -> Result<(), Unread> {
         let total = source.size_hint().exact();

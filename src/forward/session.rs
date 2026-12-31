@@ -6,7 +6,7 @@ use std::time::Duration;
 use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 use bytes::Bytes;
 use elaina_plugin::{class, operation, outcome};
-use hyper::body::{Body as _, Incoming};
+use hyper::body::Incoming;
 use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, HeaderValue, LOCATION, UPGRADE};
 use hyper::upgrade::OnUpgrade;
 use hyper::{Method, Request, Response, StatusCode};
