@@ -204,6 +204,7 @@ impl Gateway {
             notices,
             live: Live::default(),
             flights: Default::default(),
+            resends: Default::default(),
             changed: Notify::new(),
             checks: Mutex::default(),
             importing: Mutex::default(),

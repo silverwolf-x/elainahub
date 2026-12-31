@@ -112,6 +112,7 @@ impl Engine {
     pub fn sweep(&self) {
         self.references.sweep();
         self.sessions.sweep();
+        self.app.resends.sweep();
     }
 }
 
@@ -299,6 +300,10 @@ async fn forward_turn(
         }
         None => client.allows_all(),
     };
+    // 放在权限检查之前，被拒的重发也接得上。
+    let asked = log.record().req.model.clone();
+    log.record().resends = app.resends.claim(&log.record().req, &asked, &upload, start);
+    log.asked = Some(asked);
     if !allowed {
         let message = match model {
             Some((name, _)) => Said::new("error.model_denied").with("model", name.as_str()),

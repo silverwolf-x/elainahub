@@ -165,7 +165,7 @@ pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
     all.reasoning = all.reasoning.saturating_add(u.reasoning);
 }
 
-fn failed(status: u16, outcome: u8) -> bool {
+pub(crate) fn failed(status: u16, outcome: u8) -> bool {
     outcome != elaina_plugin::outcome::OK || status == 0 || status >= 400
 }
 

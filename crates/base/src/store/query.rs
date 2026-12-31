@@ -52,7 +52,10 @@ const PAGE: &str = concat!("SELECT r.id, r.protocol, i.channel, r.model, i.repor
             - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
         FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
             AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws,
-    r.cost_nano, c.state, c.pending, g.gen_ms, g.gen_tokens, r.operation
+    r.cost_nano, c.state, c.pending, g.gen_ms, g.gen_tokens, r.operation,
+    CASE WHEN EXISTS (SELECT 1 FROM request p WHERE p.resent_by = r.id) THEN (
+        WITH RECURSIVE s(id) AS (SELECT r.id UNION ALL SELECT p.id FROM s JOIN request p ON p.resent_by = s.id)
+        SELECT sum(max(n.attempts, 1)) FROM s JOIN request_info n ON n.id = s.id) ELSE i.attempts END
     FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value CROSS JOIN request_info i ON i.id = r.id
     LEFT JOIN request_cost c ON c.request_id = r.id
     LEFT JOIN request_timing d ON d.request_id = r.id
@@ -217,8 +220,8 @@ fn compact(row: &Stmt<'_>, at: i32) -> Option<Compact> {
 /// `priced` 是花费插件开着。关掉就不显示花费。
 fn view(row: &Stmt<'_>) -> RequestView {
     let model = row.text(3);
-    let attempts: u32 = small(row, 7);
-    let sent = maybe_text(row, 27).unwrap_or_else(|| if attempts > 0 { model.clone() } else { String::new() });
+    let own: u32 = small(row, 7);
+    let sent = maybe_text(row, 27).unwrap_or_else(|| if own > 0 { model.clone() } else { String::new() });
     let cost = cost::cost(row, 41);
     RequestView {
         id: small(row, 0),
@@ -230,7 +233,8 @@ fn view(row: &Stmt<'_>) -> RequestView {
         reported_model: row.text(4),
         model_mismatch: row.int(5) != 0,
         status: small(row, 6),
-        attempts,
+        // 含并进这一行的更早几次请求。
+        attempts: small(row, 47),
         stream: row.int(8) != 0,
         aborted: [outcome::CANCELED, outcome::INCOMPLETE].map(i64::from).contains(&row.int(9)),
         gw_us: small(row, 10),
@@ -454,6 +458,16 @@ fn sort_key(sort: RequestSort) -> &'static str {
     }
 }
 
+/// 并进别的行的不单独列。翻页钉住时，重发它的那条还没算进来，它就照常列，不会丢行。
+fn shown(q: &RequestQuery) -> String {
+    let until = q.until.map(|ms| id_at(ms.min(i64::MAX >> 10)) - 1);
+    let upto = q.upto.map(|id| i64::try_from(id).unwrap_or(i64::MAX));
+    match until.into_iter().chain(upto).min() {
+        Some(last) => format!("(r.resent_by IS NULL OR r.resent_by > {last})"),
+        None => "r.resent_by IS NULL".to_owned(),
+    }
+}
+
 /// 一页。先在 `request` 上挑出编号，再按编号取要显示的。没有数的排最后，一样的新的在前。
 fn search(db: &Db, q: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
     let mut filter = conditions(q);
@@ -462,7 +476,7 @@ fn search(db: &Db, q: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
     let order = if q.sort == RequestSort::Time { format!("r.id {way}") } else { format!("{key} IS NULL, {key} {way}, r.id DESC") };
     filter.values.extend([Bound::Int(i64::try_from(q.limit).unwrap_or(i64::MAX)), Bound::Int(q.offset.into())]);
     let source = if !q.cost_states.is_empty() { "request_cost c JOIN request r ON r.id = c.request_id" } else { "request r" };
-    let sql = format!("SELECT r.id FROM {source} WHERE {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
+    let sql = format!("SELECT r.id FROM {source} WHERE {} AND {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql, shown(q));
     let ids = db.rows(&sql, &filter.values(), |r| r.int(0))?;
     by_ids(db, &ids)
 }
@@ -486,10 +500,12 @@ fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
          sum(CASE WHEN NOT {FAILED} THEN ttft_ms END), count(CASE WHEN NOT {FAILED} THEN ttft_ms END),
          sum(CASE WHEN NOT {FAILED} THEN coalesce(d.total_ms, r.duration_ms) END), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
          count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
-         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(g.gen_ms), sum(g.gen_tokens), sum(NOT {FAILED}), {states}
+         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(g.gen_ms), sum(g.gen_tokens), sum(NOT {FAILED}), {states},
+         sum({shown})
          FROM request r LEFT JOIN request_cost c ON c.request_id = r.id
          LEFT JOIN request_timing d ON d.request_id = r.id {RATED} WHERE {}",
-        filter.sql
+        filter.sql,
+        shown = shown(q)
     );
     let row = |r: &Stmt<'_>| {
         let count: u64 = small(r, 0);
@@ -500,6 +516,7 @@ fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
         costs.add(CostState::Unclassified, count.saturating_sub(costs.total()));
         RequestTotals {
             count,
+            rows: small(r, 21 + CostState::ALL.len() as i32),
             failed: small(r, 1),
             usage: usage(r, 2),
             ttft_sum_ms: small(r, 8),
@@ -530,11 +547,7 @@ fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
     Ok(all)
 }
 
-fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, DbError> {
-    let key = i64::try_from(id).unwrap_or(i64::MAX);
-    let mut views = by_ids(db, &[key])?;
-    let Some(view) = views.pop() else { return Ok(None) };
-    let mut all = headers(db, &mut Pairs::new(db, secrets)?, key)?;
+fn tries(db: &Db, id: i64, heads: &mut HashMap<u32, Heads>) -> Result<Vec<TryView>, DbError> {
     let sql = format!(
         "SELECT a.seq, coalesce(c.name, (SELECT channel FROM request_info WHERE id = a.request_id)), k.name, a.model_sent, a.status, a.duration_ms, a.rule, a.why, a.usage_state,
          a.channel_id, a.account_id, a.body_bytes, {TOKENS}, a.protocol, a.official,
@@ -549,9 +562,9 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
          LEFT JOIN label k ON k.kind = 1 AND k.id = a.account_id
          WHERE a.request_id = ?1 ORDER BY a.seq"
     );
-    let tries = db.rows(&sql, &[Value::Int(key)], |r| {
+    db.rows(&sql, &[Value::Int(id)], |r| {
         let seq = small(r, 0);
-        let heads = all.remove(&seq).unwrap_or_default();
+        let heads = heads.remove(&seq).unwrap_or_default();
         let timing = (!r.is_null(24)).then(|| AttemptTiming {
             sent_ms: maybe(r, 25),
             first_byte_ms: maybe(r, 26),
@@ -608,7 +621,76 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
             top_p_sent: (!r.is_null(40)).then(|| cost::real(r, 40)),
             top_p_reported: (!r.is_null(41)).then(|| cost::real(r, 41)),
         }
-    })?;
+    })
+}
+
+/// 并进这一行的更早几次请求里的尝试，按时间排，不带请求头。没有尝试的那条（选路前就被拒）用请求自己的结果补一项。
+/// 走 `request_resent` 索引，O(并进来的条数 + 尝试数)。
+fn earlier(db: &Db, id: i64) -> Result<Vec<TryView>, DbError> {
+    let found = db.rows(
+        "WITH RECURSIVE s(id) AS (SELECT id FROM request WHERE resent_by = ?1
+           UNION ALL SELECT p.id FROM s JOIN request p ON p.resent_by = s.id)
+         SELECT s.id, i.attempts, r.status, coalesce(d.total_ms, r.duration_ms), i.error, r.channel_id, r.account_id,
+           i.channel, i.account, i.body_bytes
+         FROM s JOIN request r ON r.id = s.id JOIN request_info i ON i.id = s.id
+         LEFT JOIN request_timing d ON d.request_id = s.id ORDER BY s.id",
+        &[Value::Int(id)],
+        |r| (r.int(0), r.int(1), TryView {
+            seq: 0,
+            status: small(r, 2),
+            started_ms: Some(r.int(0) >> 10),
+            duration_ms: small(r, 3),
+            error: maybe_text(r, 4).map(said),
+            channel_id: small(r, 5),
+            account_id: small(r, 6),
+            channel: r.text(7),
+            account: r.text(8),
+            body_bytes: small(r, 9),
+            model_sent: String::new(),
+            official: None,
+            ttft_ms: None,
+            timing: None,
+            rule: 0.into(),
+            why: said(String::new()),
+            usage: Usage::default(),
+            usage_state: UsageState::Missing,
+            req_headers: Vec::new(),
+            res_headers: Vec::new(),
+            stream_headers: Vec::new(),
+            header_trace: None,
+            protocol: None,
+            upstream_ws: false,
+            ws_conn: 0,
+            ws_fallback: 0,
+            ws_error: None,
+            effort_sent: None,
+            effort_reported: None,
+            model_last: None,
+            model_matches_sent: true,
+            tier_sent: None,
+            tier_reported: None,
+            top_p_sent: None,
+            top_p_reported: None,
+        }),
+    )?;
+    let mut all = Vec::with_capacity(found.len());
+    for (request, attempts, ended) in found {
+        let got = if attempts > 0 { tries(db, request, &mut HashMap::new())? } else { Vec::new() };
+        if got.is_empty() {
+            all.push(ended);
+        } else {
+            all.extend(got);
+        }
+    }
+    Ok(all)
+}
+
+fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, DbError> {
+    let key = i64::try_from(id).unwrap_or(i64::MAX);
+    let mut views = by_ids(db, &[key])?;
+    let Some(view) = views.pop() else { return Ok(None) };
+    let mut all = headers(db, &mut Pairs::new(db, secrets)?, key)?;
+    let tries = tries(db, key, &mut all)?;
     let client = all.remove(&0).unwrap_or_default();
     let mut rest =
         db.prepare("SELECT r.operation, i.agent, r.outcome, i.body_bytes, i.skipped,
@@ -632,6 +714,7 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
         outcome: small(&rest, 2),
         body_bytes: small(&rest, 3),
         skipped,
+        earlier: earlier(db, key)?,
         tries,
     }))
 }

@@ -908,6 +908,8 @@ pub struct RequestRecord {
     /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
     pub efforts: Vec<(u32, Option<Box<str>>)>,
     pub body_rules: Vec<(u32, Box<str>)>,
+    /// 这个请求在重发哪一条失败的，见 `resends`。
+    pub resends: Option<u64>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -936,6 +938,7 @@ impl RequestRecord {
             error_identifiers: None,
             efforts: Vec::new(),
             body_rules: Vec::new(),
+            resends: None,
             plugins,
         }
     }
@@ -1070,6 +1073,8 @@ pub struct RequestQuery {
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct RequestTotals {
     pub count: u64,
+    /// 列表里有几行：重发并进一行的只算一行，翻页用它。别的数都按原始条数。
+    pub rows: u64,
     /// 口径和小时汇总的 `errors` 相同。
     pub failed: u64,
     pub usage: Usage,
@@ -1114,6 +1119,8 @@ pub struct RequestDetail {
     pub body_bytes: u64,
     /// 跳过的账号和原因。
     pub skipped: Vec<(u32, Said)>,
+    /// 并进这一行的更早几次请求里的尝试，按时间排，不带请求头。不和 `tries` 混：账单和插件按 `seq` 对。
+    pub earlier: Vec<TryView>,
     pub tries: Vec<TryView>,
 }
 

@@ -55,6 +55,8 @@ const TIMING: &str = "CREATE TABLE IF NOT EXISTS attempt_timing (
   first_content_ms INTEGER, first_text_ms INTEGER, last_output_ms INTEGER, upstream_end_ms INTEGER,
   cleanup_ms INTEGER, unknown_event TEXT, PRIMARY KEY (request_id, seq)) WITHOUT ROWID";
 /// 算进输出速率的尝试用时和输出，见 `super::rate`。
+const DELIVERY: &str = "CREATE TABLE IF NOT EXISTS request_timing (
+  request_id INTEGER PRIMARY KEY, total_ms INTEGER NOT NULL, first_text_ms INTEGER)";
 const RATE: &str = "CREATE TABLE IF NOT EXISTS usage_rate_hourly (
   hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
   model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
@@ -69,6 +71,7 @@ const RATE: &str = "CREATE TABLE IF NOT EXISTS usage_rate_hourly (
 /// `origin` 见 `Origin::name`，`plugin` 只有插件代发的才有。
 /// `compact` 见 `CompactKind`，NULL 是没有压缩。`compact_before` 和 `compact_out` 是压缩那一轮的输入和输出。
 /// `cost_nano` 是十亿分之一美元，NULL 是没算出来，原因在 `cost_state`，见 `CostState`。
+/// `resent_by` 是重发它的那条请求，有值的在列表里并进那一行，见 `crate::resends`。
 /// `usage_hourly` 的 `own` 是网关自己发的（见 `Origin::is_own`）。`unbilled` 见 `owed.rs`。
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -82,7 +85,7 @@ CREATE TABLE request (
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
   usage_state INTEGER NOT NULL, origin TEXT NOT NULL, compact INTEGER, compact_before INTEGER,
-  cost_nano INTEGER, cost_state INTEGER NOT NULL);
+  cost_nano INTEGER, cost_state INTEGER NOT NULL, resent_by INTEGER);
 CREATE INDEX request_account ON request (account_id);
 CREATE INDEX request_session ON request (session) WHERE session IS NOT NULL;
 CREATE TABLE request_info (
@@ -207,17 +210,16 @@ fn open(path: &Path) -> Result<Db, DbError> {
         db.transaction(migrate).map_err(|e| if e.is_corrupt() { DbError::new(1, e.say()) } else { e })?;
     }
     db.exec(TIMING)?;
+    db.exec(DELIVERY)?;
     db.exec(RATE)?;
     // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
     db.exec(
         "CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1;
+         CREATE INDEX IF NOT EXISTS request_resent ON request (resent_by) WHERE resent_by IS NOT NULL;
          CREATE TABLE IF NOT EXISTS attempt_result (
             request_id INTEGER NOT NULL, seq INTEGER NOT NULL, started_ms INTEGER NOT NULL, error TEXT,
             PRIMARY KEY (request_id, seq)
          ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS request_timing (
-            request_id INTEGER PRIMARY KEY, total_ms INTEGER NOT NULL, first_text_ms INTEGER
-         );
          CREATE TABLE IF NOT EXISTS usage_upstream_hourly (
             hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
             model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
@@ -234,7 +236,33 @@ fn open(path: &Path) -> Result<Db, DbError> {
     Ok(db)
 }
 
-/// 版本 7 原地搬到 8：`attempt_timing` 去掉三列，按现有明细补出输出速率的小时汇总。别的表不动。
+/// 旧记录按正文插件留的哈希认重发：同一会话、模型、字节数、访问密钥里相邻两条，前一条失败、正文哈希相同、
+/// 结束到后一条开始不超过 15 秒。没装过正文插件的库没有哈希，只加列。O(请求数 × log 请求数)。
+fn mark_resends(tx: &Tx<'_>) -> Result<(), DbError> {
+    tx.exec("ALTER TABLE request ADD COLUMN resent_by INTEGER")?;
+    if tx.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_bodies_ref'", &[])? == 0 {
+        return Ok(());
+    }
+    // 很早的版本 7 库没有这张表。
+    tx.exec(DELIVERY)?;
+    tx.exec(
+        "WITH sent AS (
+           SELECT r.id, (r.outcome <> 0 OR r.status = 0 OR r.status >= 400) AS bad, f.hash,
+             (r.id >> 10) + coalesce(d.total_ms, r.duration_ms) AS ended,
+             lead(r.id) OVER w AS next, lead(f.hash) OVER w AS next_hash
+           FROM request r JOIN request_info i ON i.id = r.id
+           LEFT JOIN request_timing d ON d.request_id = r.id
+           LEFT JOIN ft_bodies_ref f ON f.time_ms = (r.id >> 10) AND f.request_id = r.id AND f.kind = 0
+           WHERE r.session IS NOT NULL AND r.origin = 'client'
+           WINDOW w AS (PARTITION BY r.session, r.model, i.body_bytes, r.key ORDER BY r.id)),
+         pair AS (SELECT id, next FROM sent
+           WHERE bad AND hash = next_hash AND (next >> 10) - ended BETWEEN 0 AND 15000)
+         UPDATE request SET resent_by = (SELECT next FROM pair WHERE pair.id = request.id)
+         WHERE id IN (SELECT id FROM pair)",
+    )
+}
+
+/// 版本 7 原地搬到 8：`attempt_timing` 去掉三列，按现有明细补出输出速率的小时汇总，`request` 加 `resent_by`。
 /// 不用 `DROP COLUMN`，系统的 SQLite 可能太旧。分组的键和 `hour_of` 一样。O(请求数)，只跑一次。
 fn migrate(tx: &Tx<'_>) -> Result<(), DbError> {
     // 拿到写锁后再看一次，别的进程可能刚搬完。
@@ -258,6 +286,7 @@ fn migrate(tx: &Tx<'_>) -> Result<(), DbError> {
          FROM request r {RATED} WHERE g.gen_ms IS NOT NULL GROUP BY 1, 2, 3, 4, 5, 6, 7"
     ))?;
     tx.exec("DROP TABLE IF EXISTS usage_timing_hourly")?;
+    mark_resends(tx)?;
     tx.exec(&format!("PRAGMA user_version = {VERSION}"))
 }
 
@@ -516,11 +545,13 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         request_body: String::new(),
         error_body: String::new(),
         unread: 0,
+        resends: None,
     }
 }
 
 struct Inserts<'a> {
     request: Stmt<'a>,
+    resent: Stmt<'a>,
     info: Stmt<'a>,
     attempt: Stmt<'a>,
     timing: Stmt<'a>,
@@ -536,8 +567,9 @@ impl<'a> Inserts<'a> {
         Ok(Inserts {
             request: tx.cached(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,NULL)",
             )?,
+            resent: tx.cached("UPDATE request SET resent_by = ?1 WHERE id = ?2 AND resent_by IS NULL")?,
             info: tx.cached(
                 "INSERT INTO request_info VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             )?,
@@ -591,6 +623,12 @@ impl<'a> Inserts<'a> {
             cost.nano.map_or(Value::Null, Value::Int),
             Value::Int(cost.state as i64),
         ])?;
+        if let Some(old) = p.resends {
+            self.resent.run(&[Value::Int(id), int(old)])?;
+            if tx.changes() != 1 {
+                log::warn!("请求 {old} 没能并入重发它的 {id}：原记录不在库里，或已经并过");
+            }
+        }
         self.info.run(&[
             Value::Int(id),
             Value::Int(p.gw_us.into()),

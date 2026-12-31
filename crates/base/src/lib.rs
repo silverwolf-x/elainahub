@@ -8,6 +8,7 @@ pub mod images;
 pub mod notice;
 pub mod plugins;
 pub mod reply;
+pub mod resends;
 pub mod routing;
 pub mod said;
 pub mod secrets;
@@ -174,6 +175,7 @@ pub struct App {
     pub notices: Arc<Notices>,
     pub live: Live,
     pub flights: flights::Flights,
+    pub resends: resends::Resends,
     /// 配置变了，看看有没有渠道还没探测过。
     pub changed: Notify,
     /// 还没检测完的渠道。

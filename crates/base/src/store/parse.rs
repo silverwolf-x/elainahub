@@ -121,6 +121,8 @@ pub struct Parsed {
     pub error_body: String,
     /// 读不懂的事件数。
     pub unread: u32,
+    /// 这个请求在重发哪一条。
+    pub resends: Option<u64>,
 }
 
 impl Parsed {
@@ -1159,6 +1161,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
         error_body,
         unread,
         tries,
+        resends: r.resends,
     }
 }
 

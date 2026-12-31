@@ -90,6 +90,8 @@ pub struct Log {
     pub early: Option<Arc<AtomicBool>>,
     pub skip_request_body: bool,
     pub skip_record: bool,
+    /// 客户端写的模型名，请求体收完才有。失败了按它认重发；插件之后可能改 `req.model`。
+    pub asked: Option<String>,
     failure_counted: bool,
     pub upstream_failure: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 这个请求已经按猜测冷却过几次。
@@ -105,7 +107,7 @@ impl Log {
         let record = Some(Box::new(record));
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None, handed: None, reached: [false; 2],
-            committed: false, early: None, skip_request_body: false, skip_record: false, guesses: 0,
+            committed: false, early: None, skip_request_body: false, skip_record: false, asked: None, guesses: 0,
             failure_counted: false, upstream_failure: None,
         }
     }
@@ -493,6 +495,12 @@ impl Drop for Log {
         }
         if record.error_body.is_empty() && record.error.is_none() {
             record.error_identifiers = None;
+        }
+        // 在客户端拿到结果之前记好，它紧接着重发时才认得出。
+        if store::failed(record.status, record.outcome)
+            && let (Some(model), Some(upload)) = (self.asked.take(), &self.upload)
+        {
+            self.app.resends.failed(&record.req, model, upload);
         }
         let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。
