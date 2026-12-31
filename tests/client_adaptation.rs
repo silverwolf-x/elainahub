@@ -903,6 +903,8 @@ fn codex_adaptation() {
     assert_eq!(native_context(), 96000);
     let off = last(&seen);
     assert_eq!(off.path, "/codex/v1/responses");
+    assert_eq!(header_of(&off, "x-codex-exclude"), None);
+    assert_eq!(header_of(&off, "x-codex-exclude-stream-fields"), None);
     for (name, _) in ATTRIBUTION {
         assert_eq!(header_of(&off, &name.to_ascii_lowercase()), None);
     }
@@ -1242,11 +1244,18 @@ fn codex_adaptation() {
 
     // 握手收到 404 时退回 HTTP，两次出站各自使用对应的顺序。
     api.set(&gateway, &format!("/upstream/{first}/websocket"), &json!(true));
-    let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
+    let mut explicit = headers.to_vec();
+    explicit.extend([("x-codex-exclude", "field-a"), ("x-codex-exclude-stream-fields", "field-b")]);
+    let (status, _) = api.send("POST", &responses, &explicit, ask.to_string());
     assert_eq!(status, 200);
     let history = seen.lock().expect("lock");
     let [opening, http] = &history[history.len() - 2..] else { unreachable!() };
     assert_eq!(opening.path, "websocket");
+    assert_eq!(header_of(opening, "openai-beta"), Some("responses_websockets=2026-02-06"));
+    for request in [opening, http] {
+        assert_eq!(header_of(request, "x-codex-exclude"), Some("field-a"));
+        assert_eq!(header_of(request, "x-codex-exclude-stream-fields"), Some("field-b"));
+    }
     assert_header_order(opening, &[
         "host", "connection", "upgrade", "sec-websocket-version", "sec-websocket-key",
         "x-codex-beta-features", "x-client-request-id", "session-id", "thread-id",
@@ -1254,6 +1263,31 @@ fn codex_adaptation() {
         "oai-did", "x-openai-codex-desktop-version", "authorization",
     ]);
     assert_header_order(http, &["x-codex-window-id", "session-id", "authorization", "user-agent"]);
+    drop(history);
+
+    // 直连同一个假上游，逐项检查握手，不受账号退回 HTTP 后的冷却影响。
+    let beta = "responses_websockets=2026-02-06";
+    for (lines, expected) in [
+        (vec![""], vec![beta]),
+        (vec![beta], vec![beta]),
+        (vec!["other=v1", "other=v2"], vec!["other=v1", "other=v2", beta]),
+        (vec!["other=v1, responses_websockets=2026-02-06", beta, "other=v1"], vec!["other=v1", beta, "other=v1"]),
+    ] {
+        let mut request = Request::builder().uri(format!("http://{address}/codex/v1/responses"));
+        for line in lines {
+            request = request.header("openai-beta", line);
+        }
+        let request = request.body(Bytes::new().into()).unwrap();
+        let result = api.rt.block_on(base::forward::ws::open(&api.client, request, true, &mut None));
+        assert!(matches!(result, Err(base::forward::ws::Unopened::Refused(response)) if response.status() == 404));
+        let captured = last(&seen);
+        assert_eq!(captured.path, "websocket");
+        let tokens: Vec<_> = captured.headers.lines().filter_map(|line| line.strip_prefix("openai-beta="))
+            .flat_map(|value| value.split(',').map(str::trim)).collect();
+        assert_eq!(tokens, expected);
+        assert_eq!(header_of(&captured, "x-codex-exclude"), None);
+        assert_eq!(header_of(&captured, "x-codex-exclude-stream-fields"), None);
+    }
 }
 
 #[test]

@@ -74,7 +74,32 @@ pub const CLOSE: u8 = 8;
 pub const PING: u8 = 9;
 pub const PONG: u8 = 10;
 
-/// 把请求头改成握手头，返回用来核对回应的键。下游带了 `OpenAI-Beta` 就用下游的。
+const RESPONSES_BETA: &str = "responses_websockets=2026-02-06";
+
+/// 把所有 OpenAI-Beta 行按列表顺序合并，只对握手需要的标记去重。
+fn responses_beta(headers: &mut HeaderMap) {
+    if !headers.contains_key("openai-beta") {
+        headers.insert("openai-beta", HeaderValue::from_static(RESPONSES_BETA));
+        return;
+    }
+    let mut merged = Vec::new();
+    let mut found = false;
+    let values = headers.get_all("openai-beta");
+    let tokens = values.iter().flat_map(|v| v.as_bytes().split(|&b| b == b',')).map(<[u8]>::trim_ascii);
+    for token in tokens.chain(std::iter::once(RESPONSES_BETA.as_bytes())) {
+        if token.is_empty() || (token == RESPONSES_BETA.as_bytes() && found) {
+            continue;
+        }
+        found |= token == RESPONSES_BETA.as_bytes();
+        if !merged.is_empty() {
+            merged.extend_from_slice(b", ");
+        }
+        merged.extend_from_slice(token);
+    }
+    headers.insert("openai-beta", HeaderValue::from_maybe_shared(merged).expect("tokens from valid headers"));
+}
+
+/// 把请求头改成握手头，返回用来核对回应的键。
 fn handshake(headers: &mut HeaderMap) -> io::Result<String> {
     let mut nonce = [0; 16];
     random::fill(&mut nonce).map_err(|_| io::Error::other("random"))?;
@@ -87,9 +112,7 @@ fn handshake(headers: &mut HeaderMap) -> io::Result<String> {
     ));
     let value = HeaderValue::from_str(&key).map_err(io::Error::other)?;
     headers.insert(HeaderName::from_static("sec-websocket-key"), value);
-    headers
-        .entry(HeaderName::from_static("openai-beta"))
-        .or_insert(HeaderValue::from_static("responses_websockets=2026-02-06"));
+    responses_beta(headers);
     Ok(key)
 }
 
