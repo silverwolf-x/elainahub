@@ -51,10 +51,13 @@ impl Plugin for Codex {
     fn configure(&self, settings: &str) -> Result<(), String> {
         let values: Json = serde_json::from_str(settings)
             .map_err(|error| elaina_plugin::said!("settings_bad", detail = error.to_string()).to_string())?;
-        for key in ["min_codex_desktop_version", "min_codex_cli_version"] {
+        for key in ["min_codex_desktop_version", "min_codex_cli_version", "desktop_app_version", "desktop_core_version", "cli_version"] {
             let text = values[key].as_str().unwrap_or_default();
             if !text.is_empty() && text.parse::<semver::Version>().is_err() {
-                return Err(elaina_plugin::said!("invalid_minimum_version", field = key).to_string());
+                if key.starts_with("min_") {
+                    return Err(elaina_plugin::said!("invalid_minimum_version", field = key).to_string());
+                }
+                return Err(elaina_plugin::said!("invalid_recorded_version", field = key).to_string());
             }
         }
         Ok(())

@@ -1195,6 +1195,20 @@ fn codex_client_version_gate() {
     assert_eq!(defaults["require_codex_client"], false);
     assert_eq!(defaults["min_codex_desktop_version"], "");
     assert_eq!(defaults["min_codex_cli_version"], "");
+    for key in ["desktop_app_version", "desktop_core_version", "cli_version"] {
+        assert_eq!(defaults[key], "");
+        let path = format!("/feature/codex-fidelity/{key}");
+        api.set(&gateway, &path, &json!("1.2.3+local"));
+        assert_eq!(plugin()["settings"][key], "1.2.3+local");
+        let state = api.admin(&gateway, "GET", "/api/state", json!(null));
+        let (status, _) = api.try_admin(&gateway, "PATCH", "/api/config", json!({
+            "revision": state["revision"], "set": {(path.as_str()): "v1.2.3"},
+        }));
+        assert_eq!(status, 400);
+        assert_eq!(plugin()["settings"][key], "1.2.3+local");
+        api.set(&gateway, &path, &json!(""));
+        assert_eq!(plugin()["settings"][key], "");
+    }
     assert_eq!(models("third-party/1.0", &[]).0, 200);
 
     api.set(&gateway, "/feature/codex-fidelity/min_codex_cli_version", &json!("1.2.3+configured"));

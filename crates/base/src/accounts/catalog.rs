@@ -88,7 +88,7 @@ impl Pool {
     }
 
     // 只有一个后台调度器。同批次中排在后面的账号可能已被停用或换了凭据。
-    pub async fn refresh_catalog(&self, account: &Arc<Account>, seconds: u64) {
+    pub async fn refresh_catalog(&self, account: &Arc<Account>, seconds: u64, cli_version: Option<&semver::Version>) {
         if !self.0.current(account) || !account.active.load(Relaxed) || account.stopped.load(Relaxed) { return; }
         {
             let mut state = account.state();
@@ -104,7 +104,8 @@ impl Pool {
             self.auth(account).await?.apply(Protocol::Responses, &mut headers);
             let prefix = oauth::official(AccountKind::Codex, Protocol::Responses).ok_or_else(|| Said::new("login.address"))?;
             privacy::upstream_headers(&mut headers, &prefix, true);
-            let uri = format!("{prefix}/models?client_version=0.180.0").parse().map_err(|_| Said::new("login.address"))?;
+            let version = cli_version.map_or_else(|| "0.180.0".to_owned(), |v| v.to_string().replace('+', "%2B"));
+            let uri = format!("{prefix}/models?client_version={version}").parse().map_err(|_| Said::new("login.address"))?;
             let wait = Duration::from_secs(30);
             let (mut models, _) = tokio::time::timeout(wait, fetch(&client, uri, headers)).await
                 .map_err(|_| oauth::no_reply(wait))??;

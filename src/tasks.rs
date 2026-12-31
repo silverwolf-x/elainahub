@@ -175,8 +175,12 @@ async fn watch_catalogs(app: &Arc<App>) {
             let mut reads = JoinSet::new();
             for account in batch.iter().cloned() {
                 let app = app.clone();
-                let seconds = interval();
-                reads.spawn(async move { app.pool.refresh_catalog(&account, seconds).await });
+                reads.spawn(async move {
+                    let snapshot = app.snapshot();
+                    if let Some(settings) = snapshot.plugins.codex_fidelity() {
+                        app.pool.refresh_catalog(&account, settings.catalog_refresh_seconds, settings.cli_version.as_ref()).await;
+                    }
+                });
             }
             while let Some(done) = reads.join_next().await {
                 if let Err(error) = done { log::warn!("模型目录刷新任务异常：{error}"); }

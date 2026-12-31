@@ -405,6 +405,7 @@ pub struct CodexFidelity {
     pub claude_adaptation: bool,
     pub codex_adaptation: bool,
     pub catalog_refresh_seconds: u64,
+    pub cli_version: Option<semver::Version>,
     pub quota_warmup_seconds: u64,
     pub require_codex_client: bool,
     pub min_desktop: Option<semver::Version>,
@@ -1110,6 +1111,7 @@ impl Plugins {
                     require_codex_client: flag("require_codex_client"),
                     min_desktop: version("min_codex_desktop_version"),
                     min_cli: version("min_codex_cli_version"),
+                    cli_version: version("cli_version"),
                 }
             };
             (plugin, settings)
