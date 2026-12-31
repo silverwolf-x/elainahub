@@ -321,7 +321,6 @@ fn codex_rejection(config: &Config, protocol: Protocol, client: Option<(codex_cl
         Some(_) => return None,
         None => ("client_version_unavailable", "The Codex client did not provide a valid version.", None),
     };
-    };
     Some(json_reply(StatusCode::BAD_REQUEST, &json!({"error": {
         "message": message, "type": "invalid_request_error", "param": null, "code": code,
         "client": client, "current_version": current, "min_version": minimum,
