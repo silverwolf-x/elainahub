@@ -23,7 +23,6 @@ use crate::types::{
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
-/// 按页中编号取请求。压缩后多大，看同一个会话里下一条正常的主对话。
 macro_rules! failed {
     () => {
         "(r.outcome <> 0 OR r.status = 0 OR r.status >= 400)"
@@ -43,6 +42,7 @@ macro_rules! rated_join {
     };
 }
 pub(super) const RATED: &str = rated_join!();
+/// 按页中编号取请求。压缩后多大，看同一个会话里下一条正常的主对话。
 const PAGE: &str = concat!("SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mismatch, r.status, i.attempts, r.stream,
     r.outcome, i.gw_us, r.ttft_ms, coalesce(d.total_ms, r.duration_ms), i.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
     r.in_cache_write_1h, r.out_tokens, r.out_reasoning, i.plugin, r.origin, r.key, r.client, r.channel_id,
