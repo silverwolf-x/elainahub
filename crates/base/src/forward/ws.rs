@@ -1014,6 +1014,7 @@ pub struct Live {
     over: Option<bool>,
     /// 这一轮发出去的输入。
     sent: Option<Sent>,
+    interrupt: Option<tokio::sync::oneshot::Receiver<Bytes>>,
 }
 
 impl Live {
@@ -1022,7 +1023,13 @@ impl Live {
         let Message { text, sent, .. } = message;
         let mut turn = Turn::new(io, text, inflate)?;
         turn.decoder.record = sent.is_some().then(Record::default);
-        Ok(Live { turn: Some(turn), pool, key, id, born, early: None, over: None, sent })
+        Ok(Live { turn: Some(turn), pool, key, id, born, early: None, over: None, sent, interrupt: None })
+    }
+
+    pub fn interrupt_handle(&mut self) -> tokio::sync::oneshot::Sender<Bytes> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.interrupt = Some(rx);
+        tx
     }
 
     /// 第一条消息说上游找不到要续的回复。
@@ -1042,8 +1049,7 @@ impl Live {
             data
         };
         let Ok(event) = serde_json::from_slice::<Value>(json) else { return false };
-        const LOST: &str = "previous_response_not_found";
-        event["type"] == "error" && (event["code"] == LOST || event["error"]["code"] == LOST)
+        matches!(event["type"].as_str(), Some("error" | "response.failed")) && previous_missing(&event)
     }
 
     /// 发出请求。`reused` 的连接先探一下是不是已经被关了：返回 `false` 表示已经关了，一个字节都没写，可以换连接发。
@@ -1124,6 +1130,12 @@ impl Live {
     }
 }
 
+pub fn previous_missing(event: &Value) -> bool {
+    let lost = "previous_response_not_found";
+    event["code"] == lost || event["error"]["code"] == lost || event["response"]["error"]["code"] == lost
+}
+
+
 impl Body for Live {
     type Data = Bytes;
     type Error = io::Error;
@@ -1134,7 +1146,22 @@ impl Body for Live {
             return Poll::Ready(Some(Ok(Frame::data(early))));
         }
         match &mut this.turn {
-            Some(turn) if this.over.is_none() => Pin::new(turn).poll_frame(cx),
+            Some(turn) if this.over.is_none() => {
+                if let Some(rx) = &mut this.interrupt {
+                    match Pin::new(rx).poll(cx) {
+                        Poll::Ready(Ok(bytes)) => {
+                            this.interrupt = None;
+                            this.key = None;
+                            if let Err(e) = frame(&mut turn.out, TEXT, &bytes) {
+                                return Poll::Ready(Some(Err(e)));
+                            }
+                        }
+                        Poll::Ready(Err(_)) => this.interrupt = None,
+                        Poll::Pending => {}
+                    }
+                }
+                Pin::new(turn).poll_frame(cx)
+            }
             _ => Poll::Ready(None),
         }
     }

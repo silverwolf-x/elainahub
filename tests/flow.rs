@@ -202,6 +202,12 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         *response.body_mut() = Full::new(Bytes::from_static(reply.as_bytes()));
                     } else if path.ends_with("/responses/compact") {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                    } else if path == "/early-answer/v1/responses" && body.windows(b"\"previous_response_id\"".len()).any(|v| v == b"\"previous_response_id\"") {
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"code":"previous_response_not_found","message":"Missing continuation"}}"#));
+                    } else if path == "/early-answer/v1/responses" && body.windows(12).any(|v| v == br#""bad-prompt""#) {
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"code":"invalid_input","message":"Bad input"}}"#));
                     } else if path == "/early-answer/v1/responses" {
                         *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -431,7 +437,7 @@ fn responses_inbound_websocket() {
 
     async fn connect(address: &str, key: &str) -> (String, BufReader<TcpStream>) {
         let mut socket = BufReader::new(TcpStream::connect(address).await.expect("connect"));
-        let request = format!("GET /v1/responses HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+        let request = format!("GET /v1/responses HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nSession-Id: flow-session\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
         socket.get_mut().write_all(request.as_bytes()).await.expect("handshake");
         let mut headers = String::new();
         loop {
@@ -501,6 +507,11 @@ fn responses_inbound_websocket() {
                 assert_eq!(error["error"]["code"], code);
             }
 
+            let interrupt = masked(1, br#"{"type":"response.interrupt","mode":"discard_partial_items","response_id":"unknown"}"#);
+            socket.get_mut().write_all(&interrupt).await.expect("interrupt");
+            let (_, bytes) = read(&mut socket).await;
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"type":"response.interrupt.failed","response_id":"unknown"}));
+
             let one = masked(1, br#"{"type":"response.create","model":"real-model","input":"one"}"#);
             let two = masked(1, br#"{"type":"response.create","model":"real-model","input":"two","stream":true}"#);
             socket.get_mut().write_all(&[one, two].concat()).await.expect("send two turns");
@@ -512,6 +523,24 @@ fn responses_inbound_websocket() {
                     assert_eq!(event["type"], kind);
                 }
             }
+            let follow = br#"{"type":"response.create","model":"real-model","input":"three","previous_response_id":"resp_answer"}"#;
+            socket.get_mut().write_all(&masked(1, follow)).await.expect("continue");
+            for kind in ["response.created", "response.output_text.delta", "response.completed"] {
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
+            }
+            let bad = masked(1, br#"{"type":"response.create","model":"real-model","input":"bad-prompt"}"#);
+            for _ in 0..3 {
+                socket.get_mut().write_all(&bad).await.expect("send rejected prompt");
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["status"], 400);
+            }
+            let (_, mut reconnect) = connect(address, &key).await;
+            reconnect.get_mut().write_all(&bad).await.expect("frozen session");
+            let (_, bytes) = read(&mut reconnect).await;
+            let frozen: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(frozen["error"]["code"], "session_frozen");
+            assert!(frozen["error"]["remaining_seconds"].as_u64().unwrap() > 0);
             socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
             assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
         }).await.expect("Responses WebSocket timed out");
@@ -522,10 +551,16 @@ fn responses_inbound_websocket() {
             assert!(!call.headers.contains("sec-websocket-"));
             serde_json::from_str(&call.body).expect("upstream body")
         }).collect();
-    assert_eq!(requests, [
+    assert_eq!(requests.len(), 7);
+    assert_eq!(requests[..2], [
         json!({"model":"real-model","input":"one","stream":true}),
         json!({"model":"real-model","input":"two","stream":true}),
     ]);
+    assert_eq!(requests[2]["previous_response_id"], "resp_answer");
+    assert!(requests[3].get("previous_response_id").is_none());
+    assert_eq!(requests[3]["input"][0]["content"], "two");
+    assert_eq!(requests[3]["input"][1]["content"][0]["text"], "hello");
+    assert_eq!(requests[3]["input"][2]["content"], "three");
     drop(gateway);
     let _ = std::fs::remove_dir_all(dir);
 }
