@@ -11,17 +11,18 @@ use tokio::time::Instant;
 use base::forward::ws::{Interrupt, MAX_MESSAGE};
 use base::store::next_id;
 
-type Key = (u64, u64, Limits);
+type Key = (u64, Limits);
+const MAX_FAILURES_PER_CLIENT: usize = 4096;
 
 #[derive(Clone, Copy, Default, serde::Deserialize, Eq, PartialEq, Hash)]
-pub(super) struct Limits {
+pub(crate) struct Limits {
     failure_threshold: u16,
     window_seconds: u32,
     freeze_seconds: u32,
 }
 
 #[derive(Default, serde::Deserialize)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     pub interrupt: bool,
     pub replay: bool,
     pub session_protection: bool,
@@ -38,24 +39,51 @@ struct Failure {
 
 
 #[derive(Default)]
-pub(crate) struct Protection(Mutex<HashMap<Key, Failure>>);
+pub(crate) struct Protection(Mutex<HashMap<u64, HashMap<Key, Failure>>>);
+
+pub(crate) enum Denied {
+    Frozen(u64),
+    Capacity,
+}
+
+impl Denied {
+    pub(crate) fn seconds(&self) -> u64 {
+        match self { Self::Frozen(seconds) => *seconds, Self::Capacity => 1 }
+    }
+
+    pub(crate) fn error(&self) -> Value {
+        let seconds = self.seconds();
+        let (code, message) = match self {
+            Self::Frozen(_) => ("session_frozen", format!("This session is frozen. Try again in {seconds} seconds")),
+            Self::Capacity => ("session_capacity_exceeded", "Session protection is at capacity. Retry later".to_owned()),
+        };
+        json!({"type":"rate_limit_error","code":code,"remaining_seconds":seconds,"message":message})
+    }
+}
 
 impl Protection {
     pub(crate) fn sweep(&self) {
         let now = Instant::now();
-        self.0.lock().unwrap().retain(|_, failure| failure.expires > now);
+        self.0.lock().unwrap().retain(|_, client| {
+            client.retain(|_, failure| failure.expires > now);
+            !client.is_empty()
+        });
     }
 
-    pub(super) fn admit(self: &Arc<Self>, scope: (u64, u64), limits: Limits) -> Result<Arc<Guard>, u64> {
-        let key = (scope.0, scope.1, limits);
+    pub(crate) fn admit(self: &Arc<Self>, scope: (u64, u64), limits: Limits) -> Result<Arc<Guard>, Denied> {
+        let key = (scope.1, limits);
         let now = Instant::now();
         let states = self.0.lock().unwrap();
-        let active = states.get(&key).filter(|entry| entry.expires > now);
+        let client = states.get(&scope.0);
+        if client.is_some_and(|entries| entries.len() >= MAX_FAILURES_PER_CLIENT && !entries.contains_key(&key)) {
+            return Err(Denied::Capacity);
+        }
+        let active = client.and_then(|entries| entries.get(&key)).filter(|entry| entry.expires > now);
         if let Some(entry) = active.filter(|entry| entry.count == limits.failure_threshold) {
-            return Err((entry.expires - now).as_nanos().div_ceil(1_000_000_000) as u64);
+            return Err(Denied::Frozen((entry.expires - now).as_nanos().div_ceil(1_000_000_000) as u64));
         }
         Ok(Arc::new(Guard {
-            store: self.clone(), key,
+            store: self.clone(), client: scope.0, key,
             expected: AtomicU64::new(active.map_or(0, |entry| entry.version)),
         }))
     }
@@ -63,6 +91,7 @@ impl Protection {
 
 pub(crate) struct Guard {
     store: Arc<Protection>,
+    client: u64,
     key: Key,
     expected: AtomicU64,
 }
@@ -71,8 +100,10 @@ impl Guard {
     pub(crate) fn failure(&self) {
         let now = Instant::now();
         let mut store = self.store.0.lock().unwrap();
-        let limits = self.key.2;
+        let store = store.entry(self.client).or_default();
+        let limits = self.key.1;
         let fresh = || Failure { count: 0, version: 0, expires: now + Duration::from_secs(limits.window_seconds.into()) };
+        if store.len() >= MAX_FAILURES_PER_CLIENT && !store.contains_key(&self.key) { return; }
         let entry = store.entry(self.key).or_insert_with(fresh);
         if entry.expires <= now {
             *entry = fresh();
@@ -87,12 +118,14 @@ impl Guard {
         }
     }
 
-    pub(super) fn success(&self) {
+    pub(crate) fn success(&self) {
         let mut store = self.store.0.lock().unwrap();
-        if store.get(&self.key).is_some_and(|entry|
-            entry.count < self.key.2.failure_threshold && entry.version == self.expected.load(Relaxed))
+        let Some(entries) = store.get_mut(&self.client) else { return };
+        if entries.get(&self.key).is_some_and(|entry|
+            entry.count < self.key.1.failure_threshold && entry.version == self.expected.load(Relaxed))
         {
-            store.remove(&self.key);
+            entries.remove(&self.key);
+            if entries.is_empty() { store.remove(&self.client); }
         }
     }
 }

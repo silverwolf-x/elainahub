@@ -695,7 +695,7 @@ async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, usag
                     if parts.method == Method::GET && path == "/codex/v1/models" {
                         let generated = seen.lock().expect("lock").iter().any(|one| one.path == "/codex/v1/responses");
                         let slug = if generated { "gpt-catalog-v2" } else { "gpt-catalog-v1" };
-                        let models = json!({"models":[{"slug":slug, "visibility":"list"}, {"slug":"gpt-catalog-stable", "visibility":"list", "context_window":if generated { 96000 } else { 32000 }}, {"slug":"hidden-catalog","visibility":"hide"}]});
+                        let models = json!({"models":[{"slug":slug, "visibility":"list"}, {"slug":"gpt-6-sol","available_access_programs":{"cyber":["standard"]}}, {"slug":"gpt-catalog-stable", "visibility":"list", "context_window":if generated { 96000 } else { 32000 }}, {"slug":"hidden-catalog","visibility":"hide"}]});
                         return Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(models.to_string()))));
                     }
                     if parts.method != Method::POST || path != "/codex/v1/responses" {
@@ -707,6 +707,10 @@ async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, usag
                         return Ok::<_, Infallible>(response);
                     }
                     let stream = CODEX_SSE.replacen(r#""delta":"hi""#, r#""delta":"hi","headers":{"X-Model-Etag":"single","keep":"untouched"}"#, 1);
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    let stream = request.pointer("/input/0/content/3/text").and_then(Value::as_str)
+                        .or_else(|| request.pointer("/input/0/content/1/text").and_then(Value::as_str))
+                        .map_or_else(|| stream.clone(), |path| stream.replace(r#""hi""#, &json!(path).to_string()));
                     let mut response = Response::new(Full::new(Bytes::from(stream)));
                     response.headers_mut().insert("x-models-etag", "catalog".parse().unwrap());
                     response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -767,6 +771,44 @@ fn installation_of(seen: &Seen) -> String {
 
 #[test]
 fn codex_adaptation() {
+    let mut restore = base::forward::adapt::Restore::default();
+    let alias = "/workspace/0123456789abcdef0123456789abcdef";
+    restore.path(alias.into(), "/local/project".into());
+    let event = |delta: &str| format!("data: {}\n\n", json!({"delta": delta}));
+    assert_eq!(restore.events(event(alias).as_bytes()).unwrap(), event("/local/project").as_bytes());
+    for split in 1..alias.len() {
+        let events = event(&alias[..split]) + &event(&alias[split..]);
+        assert!(restore.events(events.as_bytes()).is_none());
+    }
+    let translated = base::forward::adapt::CodexRequest { translated: true, ..Default::default() };
+    for (tier, omitted) in [("auto", true), ("default", true), ("priority", false)] {
+        let raw = serde_json::to_vec(&json!({"service_tier": tier, "input": "hello"})).unwrap();
+        let projected = translated.project(&raw, false).unwrap();
+        assert_eq!(projected.is_some(), omitted);
+        if let Some(body) = projected {
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"input":"hello"}));
+        }
+    }
+    let replay = json!({"tools":[],"input":[{"type":"web_search_call"},
+        {"type":"message","role":"user","id":"item_kept","content":"hi"},
+        {"type":"item_reference","id":"item_kept"},{"type":"configuration_update","reasoning":{"effort":"none"}},
+        {"type":"compaction_trigger"}],"reasoning":{"effort":"none"}});
+    let projection = base::forward::adapt::CodexRequest { normalize:true, low_for_none:true, ..Default::default() };
+    for lite in [false, true] {
+        let sent = projection.project(&serde_json::to_vec(&replay).unwrap(), lite).unwrap().unwrap();
+        let body: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(body["tool_choice"], "none");
+        assert_eq!(body["input"][1]["id"], "item_kept");
+        assert_eq!(body["input"][3]["reasoning"]["effort"], "low");
+        assert_eq!(body["reasoning"]["effort"], "low");
+        let declaration = if lite {
+            assert_eq!(body["input"][4]["type"], "additional_tools");
+            assert_eq!(body["input"][5]["type"], "compaction_trigger");
+            &body["input"][4]["tools"][0]
+        } else { &body["tools"][0] };
+        assert_eq!(declaration, &json!({"type":"web_search","external_web_access":false}));
+        assert!(projection.project(&sent, lite).unwrap().is_none());
+    }
     let api = Api { rt: Runtime::new().expect("runtime"), client: http_client() };
     let seen = Arc::new(Mutex::new(Vec::new()));
     let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
@@ -799,7 +841,7 @@ fn codex_adaptation() {
         "tools": [{"type": "web_search_preview"}, {"type": "web_search_preview_2025_03_11"}],
         "tool_choice": {"type": "web_search_preview"},
         "input": [
-            {"role": "system", "prompt_cache_breakpoint": true, "content": [
+            {"type": "message", "role": "system", "id": "item_unused", "prompt_cache_breakpoint": true, "content": [
                 {"type": "input_text", "text": "hi", "prompt_cache_breakpoint": true}
             ]},
             {"type": "reasoning", "id": "rs_drop", "encrypted_content": "old-seal"},
@@ -861,6 +903,8 @@ fn codex_adaptation() {
     assert_eq!(native_context(), 96000);
     let off = last(&seen);
     assert_eq!(off.path, "/codex/v1/responses");
+    assert_eq!(header_of(&off, "x-codex-exclude"), None);
+    assert_eq!(header_of(&off, "x-codex-exclude-stream-fields"), None);
     for (name, _) in ATTRIBUTION {
         assert_eq!(header_of(&off, &name.to_ascii_lowercase()), None);
     }
@@ -878,6 +922,7 @@ fn codex_adaptation() {
             assert!(body.get(key).is_none(), "{key}: {body}");
         }
         assert_eq!(body["input"][0]["role"], "developer");
+        assert!(body["input"][0].get("id").is_none());
         assert!(body["input"][0].get("prompt_cache_breakpoint").is_none());
         assert!(body["input"][0]["content"][0].get("prompt_cache_breakpoint").is_none());
         assert_eq!(body["input"][1]["encrypted_content"], "referenced-seal");
@@ -896,6 +941,7 @@ fn codex_adaptation() {
     check_reset(&off);
 
     // 三处同时携带私有值；用管理页的设置接口启用规则，然后在假上游检查实际载荷。
+    let privacy_start = seen.lock().unwrap().len();
     let mut copies = ask.clone();
     copies["turnMetadata"] = serde_json::from_str(&turn).expect("metadata object");
     copies["turn_metadata"] = turn.clone().into();
@@ -919,7 +965,68 @@ fn codex_adaptation() {
             assert_eq!(serde_json::from_str::<Value>(raw.expect("turn copy")).unwrap(), expected);
         }
     }
+    let rules = json!([
+        {"scope":"request_body", "path":"/prompt_cache_key", "action":"isolate_cache_key"},
+        {"scope":"request_body", "path":"/input/0/content/1/text", "action":"anonymize_project"},
+        {"scope":"request_body", "path":"/input/0/content/2/text", "action":"isolate_session"},
+        {"scope":"desktop_git_context", "selector":"$.repos[*].remote", "action":"remove_field"},
+        {"scope":"desktop_git_context", "path":"/repos/*/branch", "action":"regex_replace",
+         "pattern":"(?P<team>dev)-(.*)", "replacement":"${2}-${team}-$$"}
+    ]);
+    api.set(&gateway, "/feature/privacy-rules/rules", &json!(rules.to_string()));
+    let mut private = ask.clone();
+    private["input"] = json!([{"role":"user","content":[{"type":"input_text",
+        "text":r#"<external_codex_git_state><environment_context><git>{"repos":[{"remote":"private-origin","branch":"dev-next"}]}</git></environment_context></external_codex_git_state>"#}]}]);
+    private["input"][0]["content"].as_array_mut().unwrap().extend([
+        json!({"type":"input_text","text":"/local/example"}), json!({"type":"input_text","text":"sample"}),
+    ]);
+    private["prompt_cache_key"] = json!("sample");
+    let send_private = |request: &Value| {
+        let (status, reply) = api.send("POST", &responses, &privacy_headers, request.to_string());
+        assert_eq!(status, 200);
+        let wire: Value = serde_json::from_str(&last(&seen).body).unwrap();
+        (wire, String::from_utf8(reply.to_vec()).unwrap())
+    };
+    let mut malformed = private.clone();
+    malformed["input"] = json!([{"type":"function_call_output", "namespace":"agent",
+        "name":"codex_git_state", "output":"<environment_context><git>broken"}]);
+    let before = seen.lock().unwrap().len();
+    let (status, _) = api.send("POST", &responses, &privacy_headers, malformed.to_string());
+    assert_eq!(status, 403);
+    assert_eq!(before, seen.lock().unwrap().len());
+    // 带 call_id 的同名工具结果属于用户，内容应原样保留。
+    let mut actual_tool = malformed["input"][0].clone();
+    actual_tool["call_id"] = json!("real");
+    private["input"].as_array_mut().unwrap().push(actual_tool.clone());
+    let (wire, reply) = send_private(&private);
+    assert_eq!(wire["input"][1]["output"], actual_tool["output"]);
+    let alias = wire.pointer("/input/0/content/1/text").unwrap().as_str().unwrap();
+    assert!(alias.starts_with("/workspace/"));
+    assert!(reply.contains("/local/example") && !reply.contains(alias));
+    let git = wire["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(git.contains("next-dev-$") && !git.contains("private-origin"));
+    let session = "/input/0/content/2/text";
+    assert!(wire.pointer(session).unwrap().as_str().unwrap().starts_with("session-"));
+    assert!(wire["prompt_cache_key"].as_str().unwrap().starts_with("cache-"));
+    // 下一请求只回显前一请求的别名，不应持有它的逆映射。
+    private["input"][0]["content"][1]["text"] = json!("/local/other");
+    private["input"][0]["content"].as_array_mut().unwrap().push(json!({"type":"input_text","text":alias}));
+    let (again, reply) = send_private(&private);
+    assert!(reply.contains(alias) && !reply.contains("/local/example"));
+    assert_eq!(wire.pointer(session), again.pointer(session));
+    assert_eq!(wire["prompt_cache_key"], again["prompt_cache_key"]);
+    api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(true));
+    api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(false));
+    let (other, _) = send_private(&private);
+    assert_ne!(wire.pointer(session), other.pointer(session));
+    assert_ne!(wire["prompt_cache_key"], other["prompt_cache_key"]);
+    api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
+    api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
     api.admin(&gateway, "POST", "/api/plugins/privacy-rules/disable", json!({}));
+
+    assert_eq!(seen.lock().unwrap().len() - privacy_start, 5);
+
+
 
     // 打开开关。
     api.set(&gateway, "/feature/codex-fidelity/codex_adaptation", &json!(true));
@@ -976,15 +1083,25 @@ fn codex_adaptation() {
     assert!(!on.body.contains("/secret/workspace"), "{}", on.body);
     assert!(!on.body.contains("client-turn"), "{}", on.body);
 
+    api.set(&gateway, "/feature/codex-fidelity/account_request_fields", &json!(true));
     let mut matching = ask.clone();
+    matching["access_programs"] = json!({"cyber":"client-claim"});
+    matching["request_country"] = json!("client-country");
     matching["client_metadata"]["originator"] = json!("codex_exec");
     let mut explicit_device = headers.clone();
     explicit_device.push(("oai-did", "explicit-device"));
+    let private_headers = ["x-openai-fedramp", "x-openai-internal-codex-residency",
+        "x-openai-account-routing-override", "x-openai-memgen-request"];
+    explicit_device.extend(private_headers.map(|name| (name, "client-claim")));
     let (status, _) = api.send("POST", &responses, &explicit_device, matching.to_string());
     assert_eq!(status, 200);
     let same = last(&seen);
     assert_eq!(header_of(&same, "oai-did"), Some("explicit-device"));
     let kept: Value = serde_json::from_str(&same.body).unwrap();
+    assert_eq!(header_of(&same, "x-codex-installation-id"), Some(installation.as_str()));
+    for name in private_headers { assert_eq!(header_of(&same, name), None); }
+    assert!(kept.get("access_programs").is_none());
+    assert!(kept.get("request_country").is_none());
     assert_eq!(kept["client_metadata"]["originator"], "codex_exec");
     assert_eq!(kept["response_id"], "resp_old");
     assert_eq!(kept["conversation"]["id"], "conv_old");
@@ -1011,10 +1128,12 @@ fn codex_adaptation() {
     assert_ne!(header_of(&other, "session-id"), Some(session.as_str()));
     assert_ne!(installation_of(&other), installation);
     assert_ne!(header_of(&other, "oai-did"), Some(installation.as_str()));
+    assert_eq!(header_of(&other, "x-codex-installation-id"), Some(installation_of(&other).as_str()));
     check_reset(&other);
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
 
+    api.set(&gateway, "/feature/codex-fidelity/account_request_fields", &json!(false));
     // 官方 Codex 客户端保留自己的身份头。
     let plain = json!({"model": "gpt-6-sol", "stream": true, "input": [{"role": "user", "content": "hi"}]});
     let (status, _) = api.send(
@@ -1030,11 +1149,15 @@ fn codex_adaptation() {
     assert_eq!(header_of(&native, "x-codex-turn-metadata"), None);
     assert_eq!(header_of(&native, "oai-did"), None);
     assert_eq!(header_of(&native, "version"), None);
+    assert_eq!(header_of(&native, "x-codex-installation-id"), None);
+    assert!(serde_json::from_str::<Value>(&native.body).unwrap().get("access_programs").is_none());
+    api.set(&gateway, "/feature/codex-fidelity/account_request_fields", &json!(true));
 
     api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/disable", json!({}));
     let mut disabled_headers = headers.clone();
+    disabled_headers.extend(private_headers.map(|name| (name, "client-claim")));
     disabled_headers.extend(ATTRIBUTION);
-    let (status, _) = api.send("POST", &responses, &disabled_headers, ask.to_string());
+    let (status, _) = api.send("POST", &responses, &disabled_headers, matching.to_string());
     assert_eq!(status, 200);
     let disabled = last(&seen);
     for (name, value) in ATTRIBUTION {
@@ -1044,12 +1167,37 @@ fn codex_adaptation() {
         assert_eq!(header_of(&disabled, name), None);
     }
     let disabled_body: Value = serde_json::from_str(&disabled.body).unwrap();
+    for name in private_headers { assert_eq!(header_of(&disabled, name), None); }
+    assert!(disabled_body.get("request_country").is_none());
+    assert!(disabled_body.get("access_programs").is_none());
     assert_eq!(disabled_body["input"][0]["role"], "system");
     assert!(disabled_body["client_metadata"].get("parent_response_id").is_none());
     api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/enable", json!({}));
 
     let total = seen.lock().expect("lock").len();
-    assert!(total >= 4 && total <= 10, "{total}");
+    assert!((4..=10).contains(&(total - 5)), "{total}");
+
+    api.admin(&gateway, "POST", "/api/clients", json!({"id":"profile-two","models":["*"]}));
+    let other_key = api.admin(&gateway, "GET", "/api/clients/profile-two/key", json!(null));
+    let second_auth = format!("Bearer {}", other_key["key"].as_str().unwrap());
+    api.set(&gateway, "/feature/codex-fidelity/cli_history", &json!("1.3.0,1.2.0"));
+    api.set(&gateway, "/feature/codex-fidelity/default_profile", &json!("cli/latest"));
+    let check_version = |authorization: &str, version: Option<&str>| {
+        let (status, _) = api.send("POST", &responses, &[("authorization", authorization)], plain.to_string());
+        assert_eq!(status, 200);
+        let sent = last(&seen);
+        assert_eq!(header_of(&sent, "authorization"), Some("Bearer codex-access-one"));
+        assert_eq!(header_of(&sent, "version"), version);
+    };
+    for (profile, expected) in [("desktop/2.0.1", Some("2.0.1")), ("cli/lag-1", Some("1.2.0")), ("cli/lag-2", None), ("off", None), ("", Some("1.3.0"))] {
+        api.set(&gateway, "/client/profile-two/codex_profile", &json!(profile));
+        check_version(&second_auth, expected);
+        check_version(&auth, Some("1.3.0"));
+    }
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/disable", json!({}));
+    check_version(&auth, None);
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/enable", json!({}));
+    api.set(&gateway, "/feature/codex-fidelity/default_profile", &json!("off"));
 
     let plugins = api.admin(&gateway, "GET", "/api/plugins", json!(null));
     let guardian = plugins["items"].as_array().unwrap().iter().find(|p| p["id"] == "codex-guardian").unwrap();
@@ -1073,12 +1221,12 @@ fn codex_adaptation() {
     let review = r#"{"thread_source":"guardian_review"}"#;
     let classifier = r#"{"thread_source":"guardian_classifier"}"#;
     let (captured, body) = send_guardian(review, None);
-    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("reviewer"));
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
     assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
     assert_eq!(body["model"], "codex-auto-review");
     assert!(body.get("service_tier").is_none());
     let (captured, body) = send_guardian(classifier, None);
-    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("classifier"));
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
     assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
     assert_eq!(body["service_tier"], "priority");
     let (captured, _) = send_guardian(r#"{"turn_trigger":"guardian_housekeeper"}"#, None);
@@ -1115,6 +1263,8 @@ fn codex_adaptation() {
         for (turn, expected) in [(Some(review), Some("reviewer")), (Some(classifier), Some("classifier")), (None, None)] {
             let mut frame = plain.clone();
             frame["type"] = json!("response.create");
+            frame["request_country"] = json!("client-country");
+            frame["access_programs"] = json!({"cyber":"client-claim"});
             if let Some(turn) = turn {
                 frame["client_metadata"] = json!({"x-openai-subagent":"guardian","x-codex-turn-metadata":turn});
             }
@@ -1138,18 +1288,33 @@ fn codex_adaptation() {
                 }
             }).await.expect("WS turn timed out");
             let captured = last(&seen);
-            assert_eq!(header_of(&captured, "x-codex-guardian"), expected);
+            assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+            assert_eq!(header_of(&captured, "x-openai-subagent"), None);
+            let sent: Value = serde_json::from_str(&captured.body).unwrap();
+            assert!(sent.get("request_country").is_none());
+            assert!(sent.get("access_programs").is_none());
+            assert!(sent["client_metadata"].get("x-openai-subagent").is_none());
             assert_eq!(header_of(&captured, "x-codex-routing-hint").is_some(), expected.is_none());
         }
     });
 
     // 握手收到 404 时退回 HTTP，两次出站各自使用对应的顺序。
     api.set(&gateway, &format!("/upstream/{first}/websocket"), &json!(true));
-    let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
+    let mut explicit = headers.to_vec();
+    explicit.extend(private_headers.map(|name| (name, "client-claim")));
+    explicit.extend([("x-codex-exclude", "field-a"), ("x-codex-exclude-stream-fields", "field-b")]);
+    let (status, _) = api.send("POST", &responses, &explicit, ask.to_string());
     assert_eq!(status, 200);
     let history = seen.lock().expect("lock");
     let [opening, http] = &history[history.len() - 2..] else { unreachable!() };
     assert_eq!(opening.path, "websocket");
+    assert_eq!(header_of(opening, "openai-beta"), Some("responses_websockets=2026-02-06"));
+    for request in [opening, http] {
+        for name in private_headers { assert_eq!(header_of(request, name), None); }
+        assert_eq!(header_of(request, "x-codex-installation-id"), Some(installation.as_str()));
+        assert_eq!(header_of(request, "x-codex-exclude"), Some("field-a"));
+        assert_eq!(header_of(request, "x-codex-exclude-stream-fields"), Some("field-b"));
+    }
     assert_header_order(opening, &[
         "host", "connection", "upgrade", "sec-websocket-version", "sec-websocket-key",
         "x-codex-beta-features", "x-client-request-id", "session-id", "thread-id",
@@ -1157,6 +1322,69 @@ fn codex_adaptation() {
         "oai-did", "x-openai-codex-desktop-version", "authorization",
     ]);
     assert_header_order(http, &["x-codex-window-id", "session-id", "authorization", "user-agent"]);
+    drop(history);
+
+    let create = base::forward::ws::create(br#"{"input":[9007199254740993],"type":"unused","stream":true}"#, false).unwrap();
+    assert_eq!(&create.message(None).unwrap().text[..], br#"{"type":"response.create","input":[9007199254740993]}"#);
+
+    // 直连同一个假上游，逐项检查握手，不受账号退回 HTTP 后的冷却影响。
+    // 直接读取 HTTP/1 字节，保留重复行及次序；未声明扩展时拒绝上游擅自选用压缩。
+    api.rt.block_on(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/responses", listener.local_addr().unwrap());
+        let receive = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(stream);
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" { break; }
+                lines.push(line);
+            }
+            let values = |name: &str| lines.iter().filter_map(|line| line.split_once(':'))
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim().to_owned()).collect::<Vec<_>>();
+            assert_eq!(values("x-wire-value"), ["one", "one", "two"]);
+            assert!(values("sec-websocket-extensions").is_empty());
+            let key = &values("sec-websocket-key")[0];
+            let accept = base::forward::ws::accept_key(key);
+            let response = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+            socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+        };
+        let request = Request::builder().uri(uri).header("x-wire-value", "one")
+            .header("x-wire-value", "one").header("x-wire-value", "two").body(Bytes::new().into()).unwrap();
+        let mut trace = None;
+        let ((), result) = tokio::join!(receive, base::forward::ws::open(&api.client, request, false, false, &mut trace));
+        assert!(matches!(result, Err(base::forward::ws::Unopened::Upgrade(_))));
+    });
+    let beta = "responses_websockets=2026-02-06";
+    for (compression, lines, expected) in [
+        (false, vec![""], vec![beta]),
+        (true, vec![beta], vec![beta]),
+        (false, vec!["other=v1", "other=v2"], vec!["other=v1", "other=v2", beta]),
+        (true, vec!["other=v1, responses_websockets=2026-02-06", beta, "other=v1"], vec!["other=v1", beta, "other=v1"]),
+    ] {
+        let mut request = Request::builder().uri(format!("http://{address}/codex/v1/responses"));
+        request = request.header("sec-websocket-extensions", "unrequested").header("sec-websocket-protocol", "unrequested");
+        for line in lines {
+            request = request.header("openai-beta", line);
+        }
+        let request = request.body(Bytes::new().into()).unwrap();
+        let result = api.rt.block_on(base::forward::ws::open(&api.client, request, true, compression, &mut None));
+        assert!(matches!(result, Err(base::forward::ws::Unopened::Refused(response)) if response.status() == 404));
+        let captured = last(&seen);
+        assert_eq!(captured.path, "websocket");
+        let tokens: Vec<_> = captured.headers.lines().filter_map(|line| line.strip_prefix("openai-beta="))
+            .flat_map(|value| value.split(',').map(str::trim)).collect();
+        assert_eq!(tokens, expected);
+        assert_eq!(header_of(&captured, "sec-websocket-protocol"), None);
+        assert_eq!(header_of(&captured, "sec-websocket-extensions"), compression.then_some(
+            "permessage-deflate; server_no_context_takeover; client_no_context_takeover"));
+        assert_eq!(header_of(&captured, "x-codex-exclude"), None);
+        assert_eq!(header_of(&captured, "x-codex-exclude-stream-fields"), None);
+    }
 }
 
 #[test]
@@ -1190,11 +1418,26 @@ fn codex_client_version_gate() {
     let defaults = plugin();
     assert_eq!(defaults["enabled"], true);
     let defaults = &defaults["settings"];
+    assert_eq!(defaults["account_request_fields"], false);
     assert_eq!(defaults["catalog_refresh_seconds"], 1800);
     assert_eq!(defaults["quota_warmup_seconds"], 900);
     assert_eq!(defaults["require_codex_client"], false);
     assert_eq!(defaults["min_codex_desktop_version"], "");
     assert_eq!(defaults["min_codex_cli_version"], "");
+    for key in ["desktop_app_version", "desktop_core_version", "cli_version"] {
+        assert_eq!(defaults[key], "");
+        let path = format!("/feature/codex-fidelity/{key}");
+        api.set(&gateway, &path, &json!("1.2.3+local"));
+        assert_eq!(plugin()["settings"][key], "1.2.3+local");
+        let state = api.admin(&gateway, "GET", "/api/state", json!(null));
+        let (status, _) = api.try_admin(&gateway, "PATCH", "/api/config", json!({
+            "revision": state["revision"], "set": {(path.as_str()): "v1.2.3"},
+        }));
+        assert_eq!(status, 400);
+        assert_eq!(plugin()["settings"][key], "1.2.3+local");
+        api.set(&gateway, &path, &json!(""));
+        assert_eq!(plugin()["settings"][key], "");
+    }
     assert_eq!(models("third-party/1.0", &[]).0, 200);
 
     api.set(&gateway, "/feature/codex-fidelity/min_codex_cli_version", &json!("1.2.3+configured"));

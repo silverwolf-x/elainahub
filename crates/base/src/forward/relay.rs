@@ -97,6 +97,7 @@ pub struct Log {
     hashed: Option<u64>,
     failure_counted: bool,
     pub upstream_failure: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub upstream_success: Option<Box<dyn Fn() + Send + Sync>>,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -111,7 +112,7 @@ impl Log {
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None, handed: None, reached: [false; 2],
             committed: false, early: None, skip_request_body: false, skip_record: false, asked: None, hashed: None, guesses: 0,
-            failure_counted: false, upstream_failure: None,
+            failure_counted: false, upstream_failure: None, upstream_success: None,
         }
     }
 
@@ -455,6 +456,9 @@ impl Log {
         this.duration_ms = stopped.saturating_sub(this.timing.sent_ms.unwrap_or(live.began_ms));
         let took_ms = this.duration_ms;
         // 用户中途按停的，上游已经建好了缓存。数 token 走单独的限流，不说明这个账号能用。
+        if outcome == outcome::OK && let Some(success) = &self.upstream_success {
+            success();
+        }
         let served = outcome == outcome::OK || outcome == outcome::CANCELED && committed;
         if let Some(record) = self.record.as_deref().filter(|_| served)
             && matches!(record.req.operation, operation::GENERATE | operation::COMPACT)

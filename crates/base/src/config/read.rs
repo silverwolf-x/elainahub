@@ -512,12 +512,17 @@ fn web_search(node: &Node<'_>) -> Result<BTreeMap<Protocol, WebSearchModels>, Pr
 }
 
 fn client(node: &Node<'_>) -> Result<ClientConfig, Problem> {
-    node.known(&["id", "key", "models", "enabled", "role"]);
+    node.known(&["id", "key", "models", "enabled", "role", "codex_profile"]);
     let id = node.required("id")?;
     if id.chars().count() > 64 || id.chars().any(char::is_control) {
         return Err(node.wrong("id", Said::new("config.client_id")));
     }
+    let codex_profile = node.text("codex_profile")?;
+    if !super::profile::valid_selection(&codex_profile) {
+        return Err(node.wrong("codex_profile", Said::new("config.codex_profile")));
+    }
     Ok(ClientConfig {
+        codex_profile,
         id,
         key: node.text("key")?,
         models: node.list("models")?.unwrap_or_else(|| vec!["*".into()]),

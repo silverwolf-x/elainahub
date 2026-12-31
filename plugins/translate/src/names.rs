@@ -1,6 +1,6 @@
 //! 工具名。Codex 把 MCP 工具按 `namespace` 分组，别的协议只有一层名字，还有长度上限。
 //! 拼接规则来自 CLIProxyAPI `internal/util/responses_tools.go`（MIT，提交 41c5a70）。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use elaina_plugin::protocol;
 
@@ -42,6 +42,74 @@ fn shorten(name: &mut Text<'_>, limit: usize) {
     let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
     let keep = name.floor_char_boundary(limit - 9);
     *name = format!("{}_{hash:08x}", &name[..keep]).into();
+}
+
+/// Reserve legal originals before allocating aliases so a later declaration cannot collide.
+fn aliases<'a>(values: impl Iterator<Item = &'a str>, tool: bool) -> HashMap<String, String> {
+    let legal = |s: &str| if tool {
+        s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    } else {
+        s.len() <= 64 || s.chars().count() <= 64
+    };
+    let mut used = HashSet::new();
+    let mut pending = Vec::new();
+    for value in values {
+        if legal(value) {
+            used.insert(value.to_owned());
+        } else {
+            pending.push(value);
+        }
+    }
+    let mut result = HashMap::new();
+    for value in pending {
+        result.entry(value.to_owned()).or_insert_with(|| {
+            let prefix = if tool { "tool" } else { "call" };
+            let hash = value.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+            let base = format!("{prefix}_{hash:08x}");
+            let mut alias = base.clone();
+            for suffix in 1u64.. {
+                if used.insert(alias.clone()) { break; }
+                alias = format!("{base}_{suffix}");
+            }
+            alias
+        });
+    }
+    result
+}
+
+pub fn chat_responses(request: &mut Request<'_>) -> Names {
+    let parts = || request.messages.iter().flat_map(|m| &m.parts);
+    let chosen = match &request.tool_choice { Some(Choice::Tool(n)) => Some(n.as_ref()), _ => None };
+    let names = aliases(request.tools.iter().map(|t| t.name.as_ref()).chain(chosen)
+        .chain(parts().filter_map(|p| match p { Part::Call(c) => Some(c.name.as_ref()), _ => None })), true);
+    let ids = aliases(parts().filter_map(|p| match p {
+        Part::Call(c) => Some(c.id.as_ref()), Part::Result(r) => Some(r.id.as_ref()), _ => None,
+    }), false);
+    let replace = |s: &mut Text<'_>, map: &HashMap<String, String>| {
+        if let Some(alias) = map.get(s.as_ref()) { *s = alias.clone().into(); }
+    };
+    let mut reverse = Names::default();
+    for tool in &mut request.tools {
+        let original = tool.name.clone().into_owned();
+        replace(&mut tool.name, &names);
+        if tool.name != original || tool.form != Form::Function {
+            reverse.0.insert(tool.name.clone().into_owned(), Name { name: original, namespace: None, form: tool.form });
+        }
+    }
+    for (original, alias) in &names {
+        reverse.0.entry(alias.clone()).or_insert_with(|| Name {
+            name: original.clone(), namespace: None, form: Form::Function,
+        });
+    }
+    if let Some(Choice::Tool(n)) = &mut request.tool_choice { replace(n, &names); }
+    for part in request.messages.iter_mut().flat_map(|m| &mut m.parts) {
+        match part {
+            Part::Call(c) => { replace(&mut c.name, &names); replace(&mut c.id, &ids); }
+            Part::Result(r) => replace(&mut r.id, &ids),
+            _ => {}
+        }
+    }
+    reverse
 }
 
 /// 把所有工具名换成上游收得下的，返回怎么换回来。

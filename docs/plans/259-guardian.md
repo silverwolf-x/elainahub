@@ -6,4 +6,4 @@ AxonHub 的 `llm/transformer/openai/codex/constants.go` 和 new-api 的 `relay/c
 
 同一议题中的 `codex-fidelity` 客户端识别与头适配、`responses-websocket` 中断与重放同样基于 codex-proxy-rs v3.71.0。各插件清单按功能列出参考路径和本地差异。
 
-本期不缓存父响应路由。已有 Responses 引用绑定要求确认账号和连接，不能把父响应提示当作续接引用。CPR 的 4096 项、30 分钟路由快照需要独立的按客户密钥和账号隔离的实现。
+父响应通过已认证客户密钥作用域的 Responses 引用表查找。选路和鉴权完成后，再核对所选账号、登录、上游身份、协议和签发端点，仅沿用有效负载均衡 Cookie。客户端角色仅作分类，出站清理角色声明。详见 [父路由约束](259-routing.md)。

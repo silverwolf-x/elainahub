@@ -19,7 +19,7 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
 }
 
 /// `open` 指向开引号，返回闭引号下标。
-fn string_end(b: &[u8], open: usize) -> Option<usize> {
+pub(super) fn string_end(b: &[u8], open: usize) -> Option<usize> {
     let mut i = open + 1;
     loop {
         i += memchr2(b'"', b'\\', b.get(i..)?)?;
@@ -213,7 +213,7 @@ impl Slot {
             (Slot::Root, b"top_p") => Slot::TopP,
             (Slot::Root, b"prompt_cache_key") => Slot::CacheKey,
             (Slot::Root, b"metadata") => Slot::Metadata,
-            (Slot::Root, b"client_metadata" | b"turnMetadata" | b"turn_metadata" | b"x-codex-turn-metadata") => Slot::ClientMetadata,
+            (Slot::Root, b"client_metadata" | b"turnMetadata" | b"turn_metadata" | b"x-codex-turn-metadata" | b"request_country" | b"access_programs") => Slot::ClientMetadata,
             (Slot::Root, b"reasoning" | b"output_config") => Slot::Reasoning,
             (Slot::Root, b"generationConfig" | b"generation_config") => Slot::Generation,
             (Slot::Root, b"system" | b"instructions" | b"systemInstruction" | b"system_instruction") => Slot::System,

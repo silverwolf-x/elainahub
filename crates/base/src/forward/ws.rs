@@ -61,6 +61,11 @@ const MAX_IDLE: usize = 256;
 /// 握手退回 HTTP 后这么久不再试。
 const COOLDOWN: Duration = Duration::from_secs(30);
 pub const READ: usize = 16 * 1024;
+pub fn official_responses_endpoint(uri: &hyper::Uri) -> bool {
+    uri.host().is_some_and(|host| host.trim_end_matches('.').eq_ignore_ascii_case("api.openai.com"))
+        && uri.port_u16().is_none_or(|port| port == 443) && uri.path().trim_end_matches('/') == "/v1/responses"
+}
+
 pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// 一条连接最多记这么多上一轮的输出，超过就不记，下一轮发全量。最多 `MAX_IDLE` 条连接。
 const KEPT_OUTPUT: usize = 1024 * 1024;
@@ -74,22 +79,50 @@ pub const CLOSE: u8 = 8;
 pub const PING: u8 = 9;
 pub const PONG: u8 = 10;
 
-/// 把请求头改成握手头，返回用来核对回应的键。下游带了 `OpenAI-Beta` 就用下游的。
-fn handshake(headers: &mut HeaderMap) -> io::Result<String> {
+const RESPONSES_BETA: &str = "responses_websockets=2026-02-06";
+
+/// 把所有 OpenAI-Beta 行按列表顺序合并，只对握手需要的标记去重。
+fn responses_beta(headers: &mut HeaderMap) {
+    if !headers.contains_key("openai-beta") {
+        headers.insert("openai-beta", HeaderValue::from_static(RESPONSES_BETA));
+        return;
+    }
+    let mut merged = Vec::new();
+    let mut found = false;
+    let values = headers.get_all("openai-beta");
+    let tokens = values.iter().flat_map(|v| v.as_bytes().split(|&b| b == b',')).map(<[u8]>::trim_ascii);
+    for token in tokens.chain(std::iter::once(RESPONSES_BETA.as_bytes())) {
+        if token.is_empty() || (token == RESPONSES_BETA.as_bytes() && found) {
+            continue;
+        }
+        found |= token == RESPONSES_BETA.as_bytes();
+        if !merged.is_empty() {
+            merged.extend_from_slice(b", ");
+        }
+        merged.extend_from_slice(token);
+    }
+    headers.insert("openai-beta", HeaderValue::from_maybe_shared(merged).expect("tokens from valid headers"));
+}
+
+/// 把请求头改成握手头，返回用来核对回应的键。
+fn handshake(headers: &mut HeaderMap, compression: bool) -> io::Result<String> {
     let mut nonce = [0; 16];
     random::fill(&mut nonce).map_err(|_| io::Error::other("random"))?;
     let key = STANDARD.encode(nonce);
     headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert(HeaderName::from_static("sec-websocket-version"), HeaderValue::from_static("13"));
-    headers.insert(HeaderName::from_static("sec-websocket-extensions"), HeaderValue::from_static(
-        "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
-    ));
+    if compression {
+        headers.insert(HeaderName::from_static("sec-websocket-extensions"), HeaderValue::from_static(
+            "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
+        ));
+    } else {
+        headers.remove("sec-websocket-extensions");
+    }
+    headers.remove("sec-websocket-protocol");
     let value = HeaderValue::from_str(&key).map_err(io::Error::other)?;
     headers.insert(HeaderName::from_static("sec-websocket-key"), value);
-    headers
-        .entry(HeaderName::from_static("openai-beta"))
-        .or_insert(HeaderValue::from_static("responses_websockets=2026-02-06"));
+    responses_beta(headers);
     Ok(key)
 }
 
@@ -176,7 +209,9 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 /// 101 回应里的 `sec-websocket-accept` 对不对。
 pub fn accepted(headers: &HeaderMap, key: &str) -> bool {
     let want = accept_key(key);
-    headers.get("sec-websocket-accept").is_some_and(|v| v.as_bytes() == want.as_bytes())
+    let values = headers.get_all("sec-websocket-accept");
+    let mut values = values.iter();
+    values.next().is_some_and(|v| v.as_bytes() == want.as_bytes()) && values.next().is_none()
 }
 
 pub fn accept_key(key: &str) -> String {
@@ -204,26 +239,35 @@ pub async fn open(
     client: &HttpClient,
     mut request: Request<SendBody>,
     official_order: bool,
+    compression: bool,
     trace: &mut Option<(HeaderMap, HeaderMap)>,
 ) -> Result<(HeaderMap, Socket), Unopened> {
     *request.method_mut() = Method::GET;
-    let key = handshake(request.headers_mut()).map_err(Unopened::Upgrade)?;
+    let key = handshake(request.headers_mut(), compression).map_err(Unopened::Upgrade)?;
     if official_order {
         order_headers(request.headers_mut(), CODEX_WS_ORDER);
     }
-    let sent = request.headers().clone();
+    let mut sent = request.headers().clone();
+    sent.remove(hyper::header::COOKIE);
     let upgrade = async {
         let mut response = client.request(request).await.map_err(Unopened::Transport)?;
-        *trace = Some((sent, response.headers().clone()));
+        let mut received = response.headers().clone();
+        received.remove(hyper::header::SET_COOKIE);
+        *trace = Some((sent, received));
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(Unopened::Refused(Box::new(response)));
+        }
+        if !offers_upgrade(response.headers()) || response.headers().contains_key("sec-websocket-protocol")
+            || (!compression && response.headers().contains_key("sec-websocket-extensions"))
+        {
+            return Err(Unopened::Upgrade(io::Error::other("websocket: unsolicited handshake selection")));
         }
         if !accepted(response.headers(), &key) {
             return Err(Unopened::Upgrade(io::Error::other("websocket: bad accept")));
         }
         let inflate = Inflate::negotiated(response.headers()).map_err(Unopened::Upgrade)?;
         let io = hyper::upgrade::on(&mut response).await.map_err(|e| Unopened::Upgrade(io::Error::other(e)))?;
-        Ok::<_, Unopened>((std::mem::take(response.headers_mut()), Socket { io: TokioIo::new(io), inflate }))
+        Ok::<_, Unopened>((std::mem::take(response.headers_mut()), Socket { io: TokioIo::new(io), inflate, affinity: None }))
     };
     timeout(HANDSHAKE, upgrade).await.unwrap_or(Err(Unopened::Timeout))
 }
@@ -240,7 +284,7 @@ pub fn create(body: &[u8], track: bool) -> Option<Create> {
     let mut all: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
     all.remove("stream");
     all.remove("background");
-    all.insert("type".to_owned(), RawValue::from_string(r#""response.create""#.to_owned()).ok()?);
+    all.remove("type");
     // 上游那边另有历史的请求，单看输入核对不了：不记，下一轮也就发全量。
     let elsewhere = ["previous_response_id", "conversation", "prompt", "context_management"];
     let track = track && !elsewhere.iter().any(|key| all.get(*key).is_some_and(|v| v.get() != "null"));
@@ -275,12 +319,24 @@ pub struct Message {
     pub sent: Option<Sent>,
 }
 
+#[derive(serde::Serialize)]
+struct CreateEnvelope<'a, T> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    fields: &'a T,
+}
+
+fn create_text<T: serde::Serialize>(fields: &T) -> Option<Vec<u8>> {
+    serde_json::to_vec(&CreateEnvelope { kind: "response.create", fields }).ok()
+}
+
 impl Create {
     /// 这条连接记着上一轮、别的参数都没变、历史原样带着上一轮的输入和输出时，只发新增的项和
     /// `previous_response_id`；有一样对不上就发全量。输入按原文字节累加哈希，一遍同时核对旧前缀和算出新值。
     /// 时间 O(请求体)，空间 O(消息)。
     pub fn message(&self, last: Option<&Last>) -> Option<Message> {
-        let full = || serde_json::to_vec(&self.all).ok();
+        let full = || create_text(&self.all);
         let input = self.all.get("input").filter(|_| self.track).map(|raw| items(raw.get().as_bytes()));
         let Some(input) = input.filter(|input| !input.is_empty()) else {
             return Some(Message { text: full()?.into(), delta: false, sent: None });
@@ -327,7 +383,7 @@ impl Create {
         let mut all: BTreeMap<&str, &RawValue> = self.all.iter().map(|(k, v)| (k.as_str(), &**v)).collect();
         all.insert("input", &suffix);
         all.insert("previous_response_id", &id);
-        serde_json::to_vec(&all).ok()
+        create_text(&all)
     }
 }
 
@@ -987,6 +1043,7 @@ impl<T> Pool<T> {
 }
 
 pub struct Socket {
+    pub affinity: Option<Arc<super::references::Affinity>>,
     io: TokioIo<Upgraded>,
     inflate: Option<Inflate>,
 }
@@ -1025,6 +1082,7 @@ impl Unopened {
 
 /// 一轮进行中的回答。何时结束由调用方的旁路解析决定；丢掉时完好的连接还回池。
 pub struct Live {
+    pub affinity: Option<Arc<super::references::Affinity>>,
     turn: Option<Turn<TokioIo<Upgraded>>>,
     pool: Arc<Pool<Socket>>,
     key: Option<Key>,
@@ -1041,11 +1099,11 @@ pub struct Live {
 
 impl Live {
     pub fn new(pool: Arc<Pool<Socket>>, key: Option<Key>, conn: Conn<Socket>, message: Message) -> io::Result<Live> {
-        let Conn { io: Socket { io, inflate }, id, born, .. } = conn;
+        let Conn { io: Socket { io, inflate, affinity }, id, born, .. } = conn;
         let Message { text, sent, .. } = message;
         let mut turn = Turn::new(io, text, inflate)?;
         turn.decoder.record = sent.is_some().then(Record::default);
-        Ok(Live { turn: Some(turn), pool, key, id, born, early: None, over: None, sent, interrupt: None })
+        Ok(Live { affinity, turn: Some(turn), pool, key, id, born, early: None, over: None, sent, interrupt: None })
     }
 
     pub fn interrupt_handle(&mut self) -> oneshot::Sender<Interrupt> {
@@ -1146,7 +1204,7 @@ impl Live {
                 Some(Last(Turned { id, sent, output: record.output.into_boxed_slice(), bytes }))
             });
             if let Some((io, inflate)) = turn.reusable() {
-                self.pool.put(key, Conn { io: Socket { io, inflate }, id: self.id, born: self.born, last });
+                self.pool.put(key, Conn { io: Socket { io, inflate, affinity: self.affinity.clone() }, id: self.id, born: self.born, last });
             }
         }
     }

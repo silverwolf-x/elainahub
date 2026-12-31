@@ -227,11 +227,10 @@ pub const fn embed<const N: usize>(manifest: &str) -> [u8; N] {
     let mut all = [0; N];
     let mut at = 0;
     while at < N {
-        all[at] = match at {
-            0..16 => MANIFEST_MAGIC[at],
-            16..20 => len[at - 16],
-            _ => text[at - 20],
-        };
+        let prefix = MANIFEST_MAGIC.len();
+        all[at] = if at < prefix { MANIFEST_MAGIC[at] }
+            else if at < prefix + 4 { len[at - prefix] }
+            else { text[at - prefix - 4] };
         at += 1;
     }
     all

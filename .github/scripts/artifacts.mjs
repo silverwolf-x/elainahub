@@ -64,7 +64,8 @@ function snapshot(ref) {
     const tab = entry.indexOf("\t");
     return [entry.slice(tab + 1), entry.slice(0, tab)];
   }));
-  const abi = Number(command("git", "show", `${sha}:sdk/src/lib.rs`).match(/^pub const ABI: u32 = (\d+);$/m)?.[1]);
+  const sdk = command("git", "show", `${sha}:sdk/src/lib.rs`);
+  const abi = Number((sdk.match(/^plugin_abi!\((\d+)\);$/m) ?? sdk.match(/^pub const ABI: u32 = (\d+);$/m))?.[1]);
   if (!Number.isSafeInteger(abi)) throw new Error(`无法读取 ${sha} 的 SDK ABI`);
   const fingerprint = (filter, compatibility = null) =>
     sha256(JSON.stringify([schema, compatibility, [...tree].filter(([path]) => filter(path))]));

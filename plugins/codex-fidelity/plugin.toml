@@ -68,8 +68,39 @@ path = "backend/crates/providers/openai/src/transport/headers.rs"
 license = "Apache-2.0"
 how = { zh = "基于 codex-proxy-rs v3.71.0。参考桌面请求头和顺序；网关在隐私过滤后按账号派生标识。", en = "Based on codex-proxy-rs v3.71.0. Adapted desktop headers and ordering with account-scoped identifiers after privacy filtering." }
 
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/providers/openai/src/profile/selection.rs"
+license = "Apache-2.0"
+how = { zh = "参考按 Key 选择预设与滞后版本。版本由管理员手工登记。", en = "Referenced per-key presets and version lag. Administrators maintain version history manually." }
+
+[[setting]]
+key = "default_profile"
+type = "text"
+default = "off"
+label = { zh = "默认 Codex 协议版本", en = "Default Codex protocol version" }
+note = { zh = "仅对 Codex Responses 生成请求设置 version。默认 off，留空也关闭。示例 cli/latest、desktop/lag-1 或 cli/1.2.3。滞后可填 1 至 10。", en = "Set the version header on Codex Responses generation requests. Defaults to off. Blank also disables it. Examples include cli/latest, desktop/lag-1 and cli/1.2.3. Lag accepts 1 through 10." }
+
+[[setting]]
+key = "cli_history"
+type = "text"
+default = ""
+label = { zh = "CLI 手动版本历史", en = "CLI manual version history" }
+note = { zh = "按登记时间从新到旧填写不重复的 SemVer，以逗号分隔。默认空；缺少选定位置时不覆盖请求版本。", en = "List distinct SemVer versions in registration order, newest first, separated by commas. Defaults to empty. A missing entry leaves the request version unchanged." }
+
+[[setting]]
+key = "desktop_history"
+type = "text"
+default = ""
+label = { zh = "Desktop Core 手动版本历史", en = "Desktop Core manual version history" }
+note = { zh = "按登记时间从新到旧填写不重复的 SemVer，以逗号分隔。默认空；缺少选定位置时不覆盖请求版本。", en = "List distinct SemVer versions in registration order, newest first, separated by commas. Defaults to empty. A missing entry leaves the request version unchanged." }
+
 [text]
+invalid_profile = { zh = "默认版本格式无效，请使用设置说明中的格式。", en = "Invalid default version selection. Use a format shown in the setting description." }
+invalid_history = { zh = "%{field} 需要以逗号分隔且不重复的 SemVer。", en = "Enter distinct comma-separated SemVer versions for %{field}." }
 settings_bad = { zh = "无法读取设置：%{detail}", en = "Cannot read settings: %{detail}" }
+invalid_recorded_version = { zh = "%{field} 需要填写 SemVer，未知可留空。", en = "Enter a SemVer for %{field}, or leave it blank if unknown." }
 invalid_minimum_version = { zh = "%{field} 需要 SemVer 版本号（如 1.2.3），留空关闭检查。", en = "Enter a SemVer such as 1.2.3 for %{field}, or leave it blank to disable the check." }
 
 [[setting]]
@@ -85,6 +116,13 @@ type = "bool"
 default = false
 label = { zh = "Codex 请求改写", en = "Codex request rewriting" }
 note = { zh = "对官方 Codex 登录账号的生成请求补客户端特征、桌面头和按账号派生的标识。使用此功能可能违反厂商条款，导致封号。", en = "Add client traits, desktop headers, and account-derived identifiers to generation requests sent with an official Codex login. Use may violate provider terms and lead to account suspension." }
+
+[[setting]]
+key = "account_request_fields"
+type = "bool"
+default = false
+label = { zh = "Codex 账号请求字段", en = "Codex account request fields" }
+note = { zh = "向官方端点发送已存账号的生成请求时补按账号派生的安装号。始终清理客户端自报的国家和访问权限。", en = "Send an account-derived installation ID on generation requests from saved accounts to the official endpoint. Client country and access program claims are always removed." }
 
 [[setting]]
 key = "require_codex_client"
@@ -106,3 +144,24 @@ type = "text"
 default = ""
 label = { zh = "Codex CLI 最低版本", en = "Minimum Codex CLI version" }
 note = { zh = "填写 SemVer（如 0.180.0）以检查 Codex CLI、IDE 和 SDK 的 Core 版本。留空关闭检查。", en = "Enter a SemVer such as 0.180.0 to check the Core version of Codex CLI, IDE, and SDK clients. Leave blank to disable the check." }
+
+[[setting]]
+key = "desktop_app_version"
+type = "text"
+default = ""
+label = { zh = "Codex Desktop App 版本", en = "Codex Desktop App version" }
+note = { zh = "从 Desktop 关于页核对 App 版本。此值仅供本地登记。三个版本均可留空或填写 SemVer；按回车或离开输入框保存，页面提示结果并回读。手动维护无需后台联网查版本，升级后需自行更新。", en = "Check About in Desktop. The app version is a local record. For all three fields, enter a SemVer or leave blank. Press Enter or leave the field to save. The page shows the result and reloads the values. Manual maintenance avoids background version checks and requires an update after each upgrade." }
+
+[[setting]]
+key = "desktop_core_version"
+type = "text"
+default = ""
+label = { zh = "Codex Desktop Core 版本", en = "Codex Desktop Core version" }
+note = { zh = "登记此 Desktop 自带的 Core 版本，查不到就留空。App 和 Core 均不参与出站协商。Agent 可用已授权管理连接 GET /api/state 取 revision，再 PATCH /api/config，正文示例为 {\"revision\":12,\"set\":{\"/feature/codex-fidelity/desktop_core_version\":\"1.2.3\"}}。替换为当前 revision 和实测版本；同级键为 desktop_app_version 和 cli_version。", en = "Record the Core version bundled with this Desktop installation. Leave blank if unknown. App and Core are local records only. Using an authorized admin connection, GET /api/state for revision, then PATCH /api/config with e.g. {\"revision\":12,\"set\":{\"/feature/codex-fidelity/desktop_core_version\":\"1.2.3\"}}. Substitute the current revision and verified version. The sibling keys are desktop_app_version and cli_version." }
+
+[[setting]]
+key = "cli_version"
+type = "text"
+default = ""
+label = { zh = "Codex CLI 版本", en = "Codex CLI version" }
+note = { zh = "用 codex --version 核对。下次账号模型目录查询使用此值作为 client_version，留空沿用 0.180.0。Agent 保存后 GET /api/plugins，在 items 中找到 id 为 codex-fidelity 的项，核对 settings。遇 400 查看错误并修正输入；遇 409 先回读最新值和 revision，确认后再提交。", en = "Check codex --version. The next account model catalogue query uses this client_version, defaulting to 0.180.0 when blank. After saving, GET /api/plugins and verify settings in the items entry with id codex-fidelity. On 400, inspect the error and correct the input. On 409, read the latest settings and revision before retrying." }

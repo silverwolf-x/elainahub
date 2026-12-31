@@ -162,6 +162,7 @@ async fn interrupt_upstream(upgraded: hyper::upgrade::OnUpgrade) {
             assert_eq!(opcode, TEXT);
             let event: Value = serde_json::from_slice(data).unwrap();
             if event["type"] == "response.create" {
+                assert!(data.starts_with(br#"{"type":"response.create","#));
                 for line in ANSWER.lines().filter_map(|line| line.strip_prefix("data: ")).take(2) {
                     pack(&mut frames, true, TEXT, line.as_bytes(), false)?;
                 }
@@ -472,6 +473,34 @@ fn start(dir: &Path) -> Gateway {
 
 #[test]
 fn responses_inbound_websocket() {
+    let url = "https://relay.example/v1/responses";
+    let mut cookies = hyper::HeaderMap::new();
+    cookies.append("set-cookie", "__oailb=test-route; Secure; Path=/v1".parse().unwrap());
+    cookies.append("set-cookie", "other=test-ignore".parse().unwrap());
+    let mut request = hyper::HeaderMap::new();
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    request.insert("authorization", "Bearer fixture-a".parse().unwrap());
+    let pin = base::forward::references::Affinity::capture(url, &request, &cookies).unwrap();
+    assert_eq!(pin.cookie(&url.parse().unwrap(), &request).unwrap(), "__oailb=test-route");
+    for foreign in ["https://other.example/v1/responses", "https://relay.example/other", "http://relay.example/v1/responses", "https://relay.example/v1/responses?tenant=other"] {
+        assert!(pin.cookie(&foreign.parse().unwrap(), &request).is_none());
+    }
+    request.insert("authorization", "Bearer fixture-b".parse().unwrap());
+    assert!(pin.cookie(&url.parse().unwrap(), &request).is_none());
+    request.append("authorization", "Bearer fixture-a".parse().unwrap());
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    request.insert("authorization", "Bearer fixture-a".parse().unwrap());
+    cookies.append("set-cookie", "__oailb=test-conflict".parse().unwrap());
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    for (url, official) in [
+        ("https://api.openai.com/v1/responses", true),
+        ("https://API.OPENAI.COM.:443/v1/responses/?x=1", true),
+        ("https://api.openai.com.example/v1/responses", false),
+        ("https://api.openai.com:8443/v1/responses", false),
+        ("https://api.openai.com/custom/responses", false),
+    ] {
+        assert_eq!(base::forward::ws::official_responses_endpoint(&url.parse().unwrap()), official, "{url}");
+    }
     use tokio::net::TcpStream;
     use tokio::time::timeout;
 
@@ -597,6 +626,16 @@ fn responses_inbound_websocket() {
             let frozen: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(frozen["error"]["code"], "session_frozen");
             assert!(frozen["error"]["remaining_seconds"].as_u64().unwrap() > 0);
+            let http = Request::post(format!("http://{address}/v1/responses"))
+                .header("authorization", format!("Bearer {key}"))
+                .header("session-id", "flow-session")
+                .header("content-type", "application/json")
+                .body(Bytes::from_static(br#"{"model":"real-model","input":"blocked"}"#).into()).unwrap();
+            let response = api.client.request(http).await.unwrap();
+            assert_eq!(response.status(), 429);
+            assert!(response.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap() > 0);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"], "session_frozen");
             socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
             assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
         }).await.expect("Responses WebSocket timed out");

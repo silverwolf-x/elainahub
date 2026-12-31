@@ -1491,6 +1491,32 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     undeclared["tool_choice"] = json!({"type": "web_search"});
     same!(enabled.open(target, "m", false, &undeclared.to_string()).err(),
         Some(elaina_plugin::said!("search_not_declared").to_string()));
+    let priority = json!({"messages":[{"role":"user","content":"hi"}],"service_tier":"priority"});
+    let fast = kit.open((CHAT, MESSAGES), "claude-opus-4-6", false, &priority.to_string())?;
+    same!(fast.sent["speed"], json!("fast"));
+    let long_id = "c".repeat(65);
+    let replay = json!({
+        "tools": [{"type":"function","function":{"name":"inventory.lookup","parameters":{"type":"object"}}}],
+        "tool_choice":{"type":"function","function":{"name":"inventory.lookup"}},
+        "messages":[{"role":"assistant","tool_calls":[{"id":long_id,"type":"function",
+            "function":{"name":"inventory.lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":long_id,"content":"ok"}]
+    });
+    let mut turn = kit.open((CHAT, RESPONSES), "m", false, &replay.to_string())?;
+    let alias = turn.sent["tools"][0]["name"].clone();
+    holds!(alias != "inventory.lookup", "{}", turn.raw);
+    same!(turn.sent["tool_choice"]["name"], alias);
+    let history = turn.sent["input"].as_array().unwrap();
+    let call = history.iter().find(|item| item["type"] == "function_call").unwrap();
+    let result = history.iter().find(|item| item["type"] == "function_call_output").unwrap();
+    same!(call["name"], alias);
+    same!(call["call_id"], result["call_id"]);
+    holds!(call["call_id"].as_str().is_some_and(|id| id.len() <= 64), "{}", turn.raw);
+    let answer = turn.whole(&json!({"id":"resp_1","model":"m","status":"completed","output":[
+        {"type":"function_call","id":"fc_1","call_id":"call_new","name":alias,"arguments":"{}"}
+    ]}))?;
+    same!(answer["choices"][0]["message"]["tool_calls"][0]["function"]["name"], json!("inventory.lookup"));
+
     // 分了组的工具，点名时没写组。
     let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "function", "name": "add"},
         "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});
