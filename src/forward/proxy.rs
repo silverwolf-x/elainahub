@@ -1207,7 +1207,7 @@ impl Flow {
             }
         }
         self.codex_request = adapt::CodexRequest { normalize: codex_wire, reset_account };
-        let removed = privacy::headers(&mut headers);
+        let removed = privacy::upstream_headers(&mut headers, &prefix);
         self.log.this().losses.extend(removed);
         if claude {
             adapt::claude_headers(&mut headers);
@@ -1216,7 +1216,7 @@ impl Flow {
             self.adapt_codex_headers(&mut headers);
         }
         let prepared = apart(self.upload.size() as usize, || {
-            self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited, claude, codex)
+            self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited, &mut headers, claude, codex)
         });
         let (mut path, body, pipe) = match prepared {
             Ok(prepared) => prepared,
@@ -2292,6 +2292,7 @@ impl Flow {
         model: &str,
         forced: Option<&Forced>,
         mut adapted: Option<Bytes>,
+        headers: &mut HeaderMap,
         claude: bool,
         codex: bool,
     ) -> Result<(String, SendBody, Pipe), Unsendable> {
@@ -2311,7 +2312,7 @@ impl Flow {
             let (body, conversion) = converter.open(&opening)
                 .map_err(|why| Unsendable::Reject(StatusCode::BAD_REQUEST, why))?;
             let body = if claude {
-                match self.adapt_claude(&body) {
+                match self.adapt_claude(&body, headers) {
                     Some(adapted) => adapted,
                     None => body,
                 }
@@ -2439,7 +2440,7 @@ impl Flow {
                         let path = if same { path } else { native_path(target, model, stream) };
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
                         let body = if claude {
-                            match self.adapt_claude(&body) {
+                            match self.adapt_claude(&body, headers) {
                                 Some(adapted) => adapted,
                                 None => body,
                             }
@@ -2495,13 +2496,13 @@ impl Flow {
         };
         let edited = if claude {
             match edited {
-                Some(body) => Some(match self.adapt_claude(&body) {
+                Some(body) => Some(match self.adapt_claude(&body, headers) {
                     Some(adapted) => adapted,
                     None => body,
                 }),
                 None => {
                     let body = self.latest();
-                    self.adapt_claude(&body)
+                    self.adapt_claude(&body, headers)
                 }
             }
         } else {
@@ -2526,8 +2527,8 @@ impl Flow {
         Ok((path, body, Pipe::Direct))
     }
 
-    /// 给 Claude Code 适配改正文：system 身份句、按账号的 metadata.user_id、非官方客户端的工具名前缀。O(正文)。
-    fn adapt_claude(&mut self, body: &[u8]) -> Option<Bytes> {
+    /// 给 Claude Code 适配补会话头和正文身份，工具名加前缀。O(正文)。
+    fn adapt_claude(&mut self, body: &[u8], headers: &mut HeaderMap) -> Option<Bytes> {
         let carried = adapt::carried_session(body);
         let session = {
             let record = self.log.record();
@@ -2535,7 +2536,9 @@ impl Flow {
         };
         let account = self.log.account()?;
         let secrets = &self.engine.app.secrets;
-        let user_id = adapt::claude_user_id(secrets, account.id, session.as_deref(), carried.as_deref());
+        let session_id = adapt::claude_session_id(secrets, account.id, session.as_deref(), carried.as_deref());
+        let user_id = adapt::claude_user_id(secrets, account.id, &session_id);
+        headers.insert("x-claude-code-session-id", HeaderValue::from_str(&session_id).expect("session UUID"));
         let adapted = apart(body.len(), || adapt::claude_body(body, &user_id));
         self.restore_tools = adapted.restore;
         adapted.body
