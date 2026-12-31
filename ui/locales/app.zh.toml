@@ -126,6 +126,7 @@ light = "切换到浅色模式"
 dark = "切换到深色模式"
 
 banners_more = "另有 %{n} 条"
+banners_n = "%{n} 条提示"
 accounts_down = "有账号不可用"
 back_to = "返回 %{name}"
 

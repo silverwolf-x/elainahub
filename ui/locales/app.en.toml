@@ -126,6 +126,7 @@ light = "Switch to light mode"
 dark = "Switch to dark mode"
 
 banners_more = "%{n} more"
+banners_n = "%{n} notices"
 accounts_down = "some accounts are unavailable"
 back_to = "Back to %{name}"
 
