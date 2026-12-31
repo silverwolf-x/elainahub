@@ -47,8 +47,9 @@ export function WebSearchDialog(props: { channel: Channel; open: boolean; onClos
   };
   const choice = (model: string) => (written()[model] === undefined ? "auto" : written()[model] ? "yes" : "no");
   return (
-    <Dialog open={props.open} onClose={props.onClose} title={t("channels.web_search")} note={t("channels.web_search_note")}>
+    <Dialog open={props.open} onClose={props.onClose} title={t("channels.web_search")}>
       <If when={props.open}>
+        <Label size="xs" wrap tone="muted" text={t("channels.web_search_note")} />
         <If when={searching(props.channel).length > 1}>
           <Segmented label={t("common.api")} value={protocol()} options={searching(props.channel).map((id) => ({ value: id, text: protocolPill(id).text }))} onChange={(next) => picked.set(next)} />
         </If>
