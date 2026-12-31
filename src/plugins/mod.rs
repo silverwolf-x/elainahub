@@ -11,7 +11,7 @@ mod table;
 mod task;
 mod view;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -134,11 +134,10 @@ pub struct Reply {
     pub body: Bytes,
 }
 
-/// 对一批候选的意见。下标对应传进来的候选数组。
+/// 对一批候选的意见。
 #[derive(Clone, Default, Debug)]
 pub struct Advice {
-    /// 位图。第 64 个以后的候选不能被回避。全部都要回避时是 0。
-    pub avoid: u64,
+    pub avoid: HashSet<u32>,
     /// 账号编号和给人看的回避原因。
     pub reasons: Vec<(u32, Said)>,
 }
@@ -728,7 +727,7 @@ impl Plugins {
             request: &request,
             candidates: elaina_plugin::List::new(all),
         };
-        let at = |account: u64| all.iter().position(|c| u64::from(c.account) == account);
+        let mut candidates = None;
         for plugin in self.pick.iter().filter(|p| !p.stopped()) {
             let Some(hook) = plugin.vtable.pick else { continue };
             let mut sink = Sink::new(allow::PICK);
@@ -739,22 +738,18 @@ impl Plugins {
             }
             for op in sink.ops {
                 match op {
-                    Op::Avoid(account, why) => match at(account) {
-                        Some(index) if index < 64 => {
-                            advice.avoid |= 1 << index;
-                            advice.reasons.push((all[index].account, said(plugin.id(), &why)));
+                    Op::Avoid(account, why) => {
+                        let ids = candidates.get_or_insert_with(|| all.iter().map(|c| c.account).collect::<HashSet<_>>());
+                        if let Ok(account) = u32::try_from(account)
+                            && ids.contains(&account)
+                        {
+                            advice.avoid.insert(account);
+                            advice.reasons.push((account, said(plugin.id(), &why)));
                         }
-                        Some(_) => plugin.refuse(coded(Said::new("error.plugin.too_many"))),
-                        // 不在这一层的候选，回避不回避都一样。
-                        None => {}
-                    },
+                    }
                     _ => {}
                 }
             }
-        }
-        if !all.is_empty() && advice.avoid.count_ones() as usize == all.len() {
-            advice.avoid = 0;
-            advice.reasons.clear();
         }
         advice
     }

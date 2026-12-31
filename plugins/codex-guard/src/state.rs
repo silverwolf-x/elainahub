@@ -3,7 +3,7 @@ use serde_json::{Value as Json, json};
 
 /// 确认降智要连着几轮命中，放回要连着几轮正常。单次命中的可信度不够。
 const ROUNDS: u32 = 2;
-/// 可疑时连着这么多轮说不准，就不再花钱。
+/// 只有被动信号时，连着这么多轮说不准就停止检测。
 const GIVE_UP: u32 = 3;
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -74,6 +74,10 @@ pub struct Account {
 }
 
 impl Account {
+    pub fn avoided(&self) -> bool {
+        self.state == State::Degraded || self.state == State::Suspect && self.streak > 0
+    }
+
     pub fn step(&mut self, event: &Event, now: i64, pace: &Pace) {
         use State::{Clear, Degraded, Suspect, Unknown};
         let settle = |this: &mut Account, state| {
@@ -99,7 +103,7 @@ impl Account {
             }
             (Degraded, Event::Pass) => {
                 self.streak += 1;
-                self.next_ms = now + CONFIRM_AFTER;
+                self.next_ms = now + pace.recheck;
                 if self.streak >= ROUNDS {
                     settle(self, Clear);
                 }
@@ -108,12 +112,12 @@ impl Account {
             (Suspect, Event::Unsure) => {
                 self.unsure += 1;
                 self.next_ms = now + CONFIRM_AFTER;
-                if self.unsure >= GIVE_UP {
+                if !self.avoided() && self.unsure >= GIVE_UP {
                     settle(self, Unknown);
                 }
             }
             (Suspect, Event::Failed) => self.next_ms = now + CONFIRM_AFTER,
-            (Degraded, Event::Unsure | Event::Failed) => self.next_ms = now + pace.recheck,
+            (Degraded, Event::Unsure | Event::Failed) => (self.streak, self.next_ms) = (0, now + pace.recheck),
             (Unknown | Clear, Event::Unsure) => {}
             (_, Event::Failed) => self.next_ms = 0,
             (_, Event::Release) => settle(self, Unknown),

@@ -197,13 +197,13 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
     settings(&plugins, &mut chosen, "pick");
     let plugins = plugins.rebuild(&chosen);
     for _ in 0..3 {
-        assert_eq!(plugins.pick(&req, &[candidate(7, 0), candidate(8, 0)]).avoid, 0);
+        assert_eq!(plugins.pick(&req, &[candidate(7, 0), candidate(8, 0)]).avoid.len(), 0);
     }
     writeln!(seen, "{:?}", page(&plugins).stopped).expect("write");
     settings(&plugins, &mut chosen, "none");
     let plugins = plugins.rebuild(&chosen);
     assert_eq!(page(&plugins).stopped, None);
-    assert_eq!(plugins.pick(&req, &[candidate(7, 0), candidate(8, 0)]).avoid, 1);
+    assert_eq!(plugins.pick(&req, &[candidate(7, 0), candidate(8, 0)]).avoid, [7].into());
 
     assert_eq!(dir.join("plugins/.running").exists(), form == "dll");
     seen

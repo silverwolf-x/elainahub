@@ -337,6 +337,9 @@ export type GuardStatus = {
   signals: "model" | "top_p" | "safety" | null;
   signal_time: number | null;
   checked: number | null;
+  next_ms: number;
+  avoided: boolean;
+  still_used: boolean;
 };
 export const guardStatuses = signal<ReadonlyMap<number, GuardStatus>>(new Map());
 
@@ -355,6 +358,31 @@ async function accountView<T>(plugins: PluginList["items"], id: string, key: key
   return byAccount;
 }
 
+type GuardItem = Pick<GuardStatus, "state" | "next_ms" | "avoided" | "still_used"> & {
+  account_id: number;
+  checked_ms: number;
+  signals: Partial<Record<NonNullable<GuardStatus["signals"]>, { time_ms: number }>> | null;
+};
+async function guardView(plugins: PluginList["items"]): Promise<Map<number, GuardStatus>> {
+  if (!plugins.some((one) => one.id === "codex-guard" && one.enabled && !one.stopped)) return new Map();
+  const { items } = await call<{ items: GuardItem[] }>("GET", "guard");
+  return new Map(items.map((one) => {
+    let signals: GuardStatus["signals"] = null;
+    let signal_time = 0;
+    for (const key of ["model", "top_p", "safety"] as const) {
+      const time = one.signals?.[key]?.time_ms ?? 0;
+      if (time > signal_time) {
+        signals = key;
+        signal_time = time;
+      }
+    }
+    return [one.account_id, {
+      state: one.state, checked: one.checked_ms, signals, signal_time,
+      next_ms: one.next_ms, avoided: one.avoided, still_used: one.still_used,
+    }];
+  }));
+}
+
 let signTurn = 0;
 export async function loadPrints() {
   const mine = ++signTurn;
@@ -364,7 +392,7 @@ export async function loadPrints() {
       accountView<Print>(items, "model-fingerprint", "account").then((got) => {
         if (mine === signTurn) prints.set(got);
       }).catch((error) => console.warn("model-fingerprint", error)),
-      accountView<GuardStatus & { account_id: number }>(items, "codex-guard", "account_id").then((got) => {
+      guardView(items).then((got) => {
         if (mine === signTurn) guardStatuses.set(got);
       }).catch((error) => {
         if (mine === signTurn) guardStatuses.set(new Map());

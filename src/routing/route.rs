@@ -2,7 +2,7 @@
 //! 查表 O(1)，通配 O(通配数)。选一次 O(候选数)，没有人被跳过时不分配。
 //! 会话上次用的账号（`Sticky`）还能用就先用它，不管在第几个渠道；额度快用完的靠后。
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -556,25 +556,40 @@ impl Route {
         seat.account.full(ask.ticket, now_ms).map(Skip::Account)
     }
 
-    /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的渠道里只剩名单上的账号。
-    fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
+    /// 按选路轮次找可用渠道，只有整轮没有正常账号时才会使用暂停账号。
+    fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &HashSet<u32>, now_ms: i64, used: &mut BTreeSet<u32>) {
         let ask = Ask {
             req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, now_ms,
             converts: |to| plugins.converter(self.from, to).is_some(),
         };
-        for lane in &self.lanes {
-            let usable = |seat: &&Seat| self.skip(&ask, lane, seat, false).is_none();
-            let mut open: Vec<&Seat> = lane.seats.iter().filter(usable).collect();
-            if open.iter().any(|seat| seat.protocol == self.from) {
-                open.retain(|seat| seat.protocol == self.from);
+        let mut first = Vec::new();
+        for guess in [false, true] {
+            for lane in &self.lanes {
+                let mut native = false;
+                for (at, seat) in lane.seats.iter().enumerate() {
+                    if self.skip(&ask, lane, seat, guess).is_some() {
+                        continue;
+                    }
+                    if !avoid.contains(&seat.account.id) {
+                        return;
+                    }
+                    if first.first().is_some_and(|(other, _)| *other != lane.first) {
+                        continue;
+                    }
+                    if seat.protocol == self.from && !native {
+                        first.clear();
+                        native = true;
+                    }
+                    if !native || seat.protocol == self.from {
+                        first.push((lane.first, lane.candidate(at, now_ms)));
+                    }
+                }
             }
-            if open.is_empty() {
-                continue;
+            if !first.is_empty() {
+                let any_left = first.iter().any(|(_, c)| !self.nearly(c, now_ms));
+                used.extend(first.iter().filter(|(_, c)| !any_left || !self.nearly(c, now_ms)).map(|(_, c)| c.account));
+                return;
             }
-            if open.iter().all(|seat| avoid.contains(&seat.account.id)) {
-                used.extend(open.iter().map(|seat| seat.account.id));
-            }
-            return;
         }
     }
 
@@ -651,48 +666,68 @@ impl Route {
         if first && ask.owner.is_none() && self.only_login_model(ask.req, skipped, ask.now_ms) {
             return Err(PickError::LoginModel);
         }
+        let mut paused_sticky = None;
         if let Some((lane, at)) = kept {
             scratch.seen.clear();
             scratch.seen.push(lane.candidate(at, ask.now_ms));
-            if advise(&scratch.seen).avoid & 1 == 0
-                && !self.nearly(&scratch.seen[0], ask.now_ms)
-                && let Some(pick) = lane.take(at, ask, "attempt.sticky")
-            {
-                return Ok(pick);
+            let advice = advise(&scratch.seen);
+            if !self.nearly(&scratch.seen[0], ask.now_ms) {
+                if advice.avoid.contains(&scratch.seen[0].account) {
+                    paused_sticky = Some((lane, at));
+                } else if let Some(pick) = lane.take(at, ask, "attempt.sticky") {
+                    return Ok(pick);
+                }
+            }
             }
         }
         let mut soonest: Option<i64> = None;
         for guess in [false, true] {
-            for lane in &self.lanes {
-                scratch.spots.clear();
-                for (at, seat) in lane.seats.iter().enumerate() {
-                    if ask.tried.contains(lane.slot(at)) {
-                        continue;
+            let mut paused = false;
+            for fallback in [false, true] {
+                if fallback {
+                    if !paused && (guess || paused_sticky.is_none()) {
+                        break;
                     }
-                    match self.skip(ask, lane, seat, guess) {
-                        None => scratch.spots.push(at),
-                        Some(skip) => soonest = [soonest, skip.until_ms()].into_iter().flatten().min(),
+                    if !guess
+                        && let Some((lane, at)) = paused_sticky
+                        && let Some(pick) = lane.take(at, ask, "attempt.paused_fallback")
+                    {
+                        return Ok(pick);
                     }
                 }
-                while !scratch.spots.is_empty() {
-                    let reasons = if first { Some(&mut *skipped) } else { None };
-                    match self.settle(ask, lane, scratch, &advise, reasons) {
-                        Some(Ok(mut pick)) => {
-                            if guess {
-                                pick.why = "attempt.guess";
+                for lane in &self.lanes {
+                    scratch.spots.clear();
+                    for (at, seat) in lane.seats.iter().enumerate() {
+                        if ask.tried.contains(lane.slot(at)) {
+                            continue;
+                        }
+                        match self.skip(ask, lane, seat, guess) {
+                            None => scratch.spots.push(at),
+                            Some(skip) => soonest = [soonest, skip.until_ms()].into_iter().flatten().min(),
+                        }
+                    }
+                    while !scratch.spots.is_empty() {
+                        let reasons = if first { Some(&mut *skipped) } else { None };
+                        match self.settle(ask, lane, scratch, &advise, reasons, fallback, &mut paused) {
+                            Some(Ok(mut pick)) => {
+                                if fallback {
+                                    pick.why = "attempt.paused_fallback";
+                                } else if guess {
+                                    pick.why = "attempt.guess";
+                                }
+                                return Ok(pick);
                             }
-                            return Ok(pick);
+                            // 最后一轮也可能输掉竞争。登记满位或分钟截止时间，已经空了就尽快重试。
+                            Some(Err(spot)) => {
+                                let seat = &lane.seats[spot];
+                                let until = seat.account.full(ask.ticket, ask.now_ms)
+                                    .and_then(|why| Skip::Account(why).until_ms())
+                                    .unwrap_or(ask.now_ms);
+                                soonest = Some(soonest.map_or(until, |old| old.min(until)));
+                                scratch.spots.retain(|other| *other != spot);
+                            }
+                            None => break,
                         }
-                        // 最后一轮也可能输掉竞争。登记满位或分钟截止时间，已经空了就尽快重试。
-                        Some(Err(spot)) => {
-                            let seat = &lane.seats[spot];
-                            let until = seat.account.full(ask.ticket, ask.now_ms)
-                                .and_then(|why| Skip::Account(why).until_ms())
-                                .unwrap_or(ask.now_ms);
-                            soonest = Some(soonest.map_or(until, |old| old.min(until)));
-                            scratch.spots.retain(|other| *other != spot);
-                        }
-                        None => break,
                     }
                 }
             }
@@ -707,31 +742,43 @@ impl Route {
         lane: &Lane,
         scratch: &mut Scratch,
         advise: &impl Fn(&[Candidate]) -> Advice,
-        skipped: Option<&mut Vec<(u32, Said)>>,
+        mut skipped: Option<&mut Vec<(u32, Said)>>,
+        fallback: bool,
+        paused: &mut bool,
     ) -> Option<Result<Pick, usize>> {
         let now_ms = ask.now_ms;
         let Scratch { spots, seen } = scratch;
+        seen.clear();
+        seen.extend(spots.iter().map(|at| lane.candidate(*at, now_ms)));
+        let advice = advise(seen);
+        if !advice.avoid.is_empty() {
+            *paused = true;
+            if !fallback && let Some(skipped) = skipped.as_deref_mut() {
+                skipped.extend(advice.reasons);
+            }
+            spots.retain(|at| advice.avoid.contains(&lane.seats[*at].account.id) == fallback);
+        } else if fallback {
+            return None;
+        }
         let native = |at: &usize| lane.seats[*at].protocol == self.from;
         if spots.iter().any(native) {
             spots.retain(native);
         }
-        seen.clear();
-        seen.extend(spots.iter().map(|at| lane.candidate(*at, now_ms)));
-        let advice = advise(seen);
-        let nearly = |c: &Candidate| self.nearly(c, now_ms);
-        let avoided = |at: usize| at < 64 && (advice.avoid >> at) & 1 == 1 || nearly(&seen[at]);
-        // 回避只在还有别人可用时算数，不会因此换到下一个渠道。
-        let avoiding = (0..seen.len()).any(avoided) && (0..seen.len()).any(|at| !avoided(at));
-        if let Some(skipped) = skipped.filter(|_| avoiding) {
-            skipped.extend(advice.reasons.iter().cloned());
-            let say = |c: &Candidate| Said::new("attempt.quota").with("percent", c.used_permille / 10);
-            skipped.extend(seen.iter().filter(|c| nearly(c)).map(|c| (c.account, say(c))));
+        if seen.len() != spots.len() {
+            seen.clear();
+            seen.extend(spots.iter().map(|at| lane.candidate(*at, now_ms)));
         }
+        let nearly = |c: &Candidate| self.nearly(c, now_ms);
+        let avoiding = seen.iter().any(nearly) && seen.iter().any(|c| !nearly(c));
         if avoiding {
+            if let Some(skipped) = skipped {
+                let say = |c: &Candidate| Said::new("attempt.quota").with("percent", c.used_permille / 10);
+                skipped.extend(seen.iter().filter(|c| nearly(c)).map(|c| (c.account, say(c))));
+            }
             let mut at = 0;
             spots.retain(|_| {
                 at += 1;
-                !avoided(at - 1)
+                !nearly(&seen[at - 1])
             });
         }
         let (spot, why) = lane.choose(spots, now_ms)?;
@@ -876,6 +923,7 @@ impl Routes {
         if avoid.is_empty() {
             return used;
         }
+        let avoid: HashSet<_> = avoid.iter().copied().collect();
         for (from, table) in Protocol::ALL.into_iter().zip(&self.tables) {
             let mut req = RequestState {
                 id: 0,
@@ -904,7 +952,7 @@ impl Routes {
             for (model, route) in named.chain(patterns).chain(official) {
                 req.model.clear();
                 req.model.push_str(model);
-                route.still_used(&req, plugins, avoid, now_ms, &mut used);
+                route.still_used(&req, plugins, &avoid, now_ms, &mut used);
             }
         }
         used

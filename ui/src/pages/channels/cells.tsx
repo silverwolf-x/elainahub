@@ -204,6 +204,12 @@ export function AccountGuard(props: { account: Account; detail?: boolean }) {
     return t("channels.guard_signal", { signal: key && SIGNAL[key] ? t(SIGNAL[key]) : t("channels.guard_no_signal") }) + (time ? " · " + time : "");
   };
   const checked = () => t("channels.guard_checked", { time: timestamp(one()?.checked) || t("channels.never_checked") });
+  const pause = () => {
+    const guard = one();
+    if (!guard?.avoided) return "";
+    if (guard.still_used) return t("channels.guard_still_used");
+    return guard.next_ms ? t("channels.guard_paused_until", { time: timestamp(guard.next_ms) }) : t("channels.guard_paused");
+  };
   const hint = () => `${T.accountName(props.account)} · ${status()}`;
   return (
     <If when={visible()}>
@@ -212,6 +218,7 @@ export function AccountGuard(props: { account: Account; detail?: boolean }) {
           <Pill text={t("channels.guard_badge")} tone="yellow" tip={hint()} />
           <View class="min-w-0 flex-1 gap-0.5">
             <Label size="xs" tone={tone()} wrap text={[status(), signal(), checked()].join(" · ")} />
+            <If when={pause()}>{(text) => <Label size="xs" tone="muted" wrap text={text()} />}</If>
           </View>
         </View>
       </If>

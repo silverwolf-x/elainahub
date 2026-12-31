@@ -1,6 +1,6 @@
 [package]
 name = "codex-guard"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license-file = "../../LICENSE"
 description = "Codex 防降智"

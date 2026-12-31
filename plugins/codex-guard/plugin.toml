@@ -1,19 +1,19 @@
 id = "codex-guard"
-version = "0.2.1"
+version = "0.3.0"
 order = 1030
 group = "detect"
 icon = "reasoning"
 default = true
 tick = true
 name = { zh = "Codex 防降智", en = "Codex downgrade guard" }
-about = { zh = "Codex 账号疑似降智时自动复检，并优先使用其他账号。", en = "Rechecks a Codex account that looks downgraded and prefers other accounts." }
-off = { zh = "不再检测和自动规避降智账号", en = "Downgraded accounts are no longer detected or avoided" }
+about = { zh = "主动检测命中后暂停使用 Codex 账号，定时复检确认恢复后重新使用。", en = "Pauses Codex accounts after a positive check and resumes using them once scheduled rechecks confirm recovery." }
+off = { zh = "停止检测，恢复使用已暂停的账号", en = "Stops checks and resumes using paused accounts" }
 spends = true
 
 [text]
 no_result = { zh = "检测超时，未返回结果", en = "The check timed out with no result" }
 state_changed = { zh = "账号 %{id}：%{before} → %{after}", en = "Account %{id}: %{before} → %{after}" }
-released_now = { zh = "账号 %{id} 已解除规避", en = "Account %{id} released" }
+released_now = { zh = "账号 %{id} 已恢复使用", en = "Account %{id} resumed" }
 started = { zh = "检测已开始：最多 %{count} 个请求，单个超时 2 分钟", en = "Started: up to %{count} requests, up to 2 minutes each" }
 settings_bad = { zh = "设置解析失败：%{detail}", en = "Cannot read the settings: %{detail}" }
 setting_int = { zh = "设置项 %{key} 必须为整数", en = "Setting %{key} must be a whole number" }
@@ -36,10 +36,10 @@ not_codex = { zh = "非 Codex 登录账号，不自动检测", en = "Not a Codex
 account_why = { zh = "账号 %{id}：%{why}", en = "Account %{id}: %{why}" }
 args_bad = { zh = "参数解析失败：%{detail}", en = "Cannot read the arguments: %{detail}" }
 account_unnamed = { zh = "未指定账号", en = "No account was given" }
-released = { zh = "账号 %{id}：手动解除规避，%{before} → %{after}", en = "Account %{id}: manually released, %{before} → %{after}" }
+released = { zh = "账号 %{id}：手动恢复使用，%{before} → %{after}", en = "Account %{id}: manually resumed, %{before} → %{after}" }
 unknown_method = { zh = "不支持的检测方法 %{method}，可选 audio、top_p", en = "No check method %{method}, only audio and top_p" }
 pick_method = { zh = "请至少选择一种检测方法", en = "Choose at least one check method" }
-avoid_degraded = { zh = "两轮检测均出现降智特征，优先使用其他账号", en = "Two checks showed signs of degradation; using other accounts first" }
+avoid_degraded = { zh = "主动检测发现降智特征，已暂停使用", en = "An active check found signs of degradation. Account paused" }
 reply_empty = { zh = "响应为空", en = "The response is empty" }
 reply_is = { zh = "响应内容：%{reply}", en = "Response: %{reply}" }
 two_values = { zh = "不属于两个已知取值", en = "Neither of the two known values" }
@@ -54,13 +54,13 @@ repo = "https://github.com/Victor-Tau/cpr-jzjc"
 commit = "546e761cd95634f45738ecbde7007e637a4cce2b"
 path = "backend/src/host.rs, backend/src/manager.rs, backend/src/passive.rs, demo.wav"
 license = "MIT"
-how = { zh = "移植：音频与 top_p 检测的请求、提示词、音频及判定规则；被动信号参考其思路；状态机自行实现，不禁用账号、不调整分组", en = "Ported the requests, prompts, audio and rules of the audio and top_p checks; passive signals follow its idea. The state machine is our own; accounts are never disabled or moved" }
+how = { zh = "移植：音频与 top_p 检测的请求、提示词、音频及判定规则；被动信号参考其思路；暂停、复检和恢复使用的状态机自行实现", en = "Ported the requests, prompts, audio and rules of the audio and top_p checks; passive signals follow its idea. The state machine for pausing, rechecking and resuming accounts is our own" }
 
 [[setting]]
 key = "auto"
 type = "bool"
 default = true
-label = { zh = "出现可疑信号时自动检测 Codex 登录账号（禁用后仅支持手动检测和解除规避）", en = "Check Codex sign-in accounts automatically when a suspicious signal appears. When disabled, only manual checks and releases are available" }
+label = { zh = "出现可疑信号时自动检测 Codex 登录账号（禁用后仅支持手动检测和恢复使用）", en = "Check Codex sign-in accounts automatically when a suspicious signal appears. When disabled, only manual checks and releases are available" }
 
 [[setting]]
 key = "first"
@@ -82,7 +82,7 @@ type = "int"
 default = 12
 min = 1
 max = 168
-label = { zh = "信号静默期（小时，检测或解除规避后仅记录信号）", en = "Hours after a check or release during which signals are only recorded" }
+label = { zh = "信号静默期（小时，恢复使用或结束检测后仅记录信号）", en = "Hours after resuming use or ending checks during which passive signals are only recorded" }
 
 [[setting]]
 key = "recheck_hours"
@@ -90,7 +90,7 @@ type = "int"
 default = 6
 min = 1
 max = 168
-label = { zh = "规避账号复检间隔（小时）", en = "Hours between checks of an avoided account" }
+label = { zh = "已确认降智账号的复检间隔（小时）", en = "Hours between rechecks of confirmed downgraded accounts" }
 
 [[setting]]
 key = "daily"
@@ -131,7 +131,7 @@ confirm = { zh = "将按复检方法向该账号发送最多 2 个 gpt-6.3-astra
 [[action]]
 id = "release"
 slot = "account"
-label = { zh = "解除规避", en = "Release" }
+label = { zh = "恢复使用", en = "Resume use" }
 
 [[action]]
 id = "list"

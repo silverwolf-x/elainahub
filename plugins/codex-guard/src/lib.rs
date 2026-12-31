@@ -8,7 +8,7 @@ mod rules;
 mod same;
 mod state;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use elaina_plugin::{
@@ -76,7 +76,7 @@ struct Guard {
     settings: Live<Settings>,
     book: Mutex<Book>,
     /// 选路要看的名单，和 `book` 分开，免得请求等锁。
-    avoided: Live<Vec<u32>>,
+    avoided: Live<HashSet<u32>>,
 }
 
 const LOAD: &str = "SELECT account, channel, state, streak, unsure, checked_ms, next_ms, quiet_ms, day, sent,
@@ -196,7 +196,7 @@ impl Guard {
     }
 
     fn publish(&self, book: &Book) {
-        let bad = book.accounts.iter().filter(|(_, a)| a.state == State::Degraded);
+        let bad = book.accounts.iter().filter(|(_, a)| a.avoided());
         self.avoided.set(bad.map(|(id, _)| *id).collect());
     }
 
@@ -248,7 +248,7 @@ impl Guard {
         let hits = sure.iter().filter(|hit| **hit).count();
         let event = match (hits, sure.len()) {
             _ if error.is_some() => Event::Failed,
-            (_, 0) => Event::Unsure,
+            (_, count) if count == 0 || count != run.done.len() => Event::Unsure,
             (0, _) => Event::Pass,
             (hits, all) if hits == all => Event::Hit,
             _ => Event::Unsure,
@@ -348,8 +348,8 @@ impl Guard {
             if account.next_ms == 0 && found.is_some() {
                 continue;
             }
-            // 自动检测只用 Codex 登录的账号：别的渠道是按量付费的，要用户自己按。
-            let other = found.is_some_and(|(_, a)| a["kind"] != "codex");
+            // 非 Codex 登录账号从手动检测开始，暂停后继续自动复检。
+            let other = !account.avoided() && found.is_some_and(|(_, a)| a["kind"] != "codex");
             if let Some(why) = refuse(found).or_else(|| other.then(|| elaina_plugin::said!("not_codex").to_string())) {
                 self.host.note(0, &elaina_plugin::said!("account_why", id = id, why = serde_json::from_str::<Json>(&why).unwrap_or_else(|_| why.clone().into())).to_string());
                 if found.is_some() {
@@ -357,8 +357,8 @@ impl Guard {
                     account.next_ms = 0;
                 } else {
                     let before = account.state;
+                    avoided_changed |= account.avoided();
                     account.step(&Event::Release, now, &settings.pace);
-                    avoided_changed |= before == State::Degraded;
                     if account.state != before {
                         let text = elaina_plugin::said!("state_changed", id = id, before = before.name(), after = account.state.name()).to_string();
                         self.host.note(0, &text);
@@ -367,7 +367,7 @@ impl Guard {
                 save(id, account, now, out);
                 continue;
             }
-            let again = account.state == State::Degraded || account.streak > 0;
+            let again = account.avoided();
             let methods = if again { &settings.confirm } else { &settings.first };
             if let Some(why) = self.start(&mut book, id, methods, now, out) {
                 self.host.note(0, &elaina_plugin::said!("account_why", id = id, why = serde_json::from_str::<Json>(&why).unwrap_or_else(|_| why.clone().into())).to_string());
@@ -451,7 +451,7 @@ impl Guard {
                     continue;
                 }
                 items.push(json!({
-                    "account_id": id, "state": a.state.name(), "avoided": a.state == State::Degraded,
+                    "account_id": id, "state": a.state.name(), "avoided": a.avoided(),
                     "signals": a.signals, "checked_ms": a.checked_ms, "next_ms": a.next_ms, "last": a.last,
                     "checking": book.runs.contains_key(&id),
                     "blocked": refuse(Some((channel, account))),
@@ -471,7 +471,7 @@ impl Plugin for Guard {
 
     fn create(host: Host, settings: &str) -> Result<Self, String> {
         let settings = Live::new(Settings::parse(settings)?);
-        Ok(Guard { host, settings, book: Mutex::default(), avoided: Live::new(Vec::new()) })
+        Ok(Guard { host, settings, book: Mutex::default(), avoided: Live::new(HashSet::new()) })
     }
 
     fn configure(&self, settings: &str) -> Result<(), String> {

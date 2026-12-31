@@ -70,7 +70,8 @@ export async function seedAccounts({ F, admin, set, fail, request }) {
   }));
 
   const guardWork = (async () => {
-    for (const index of [0,1,2,1,1]) {
+    // 一次命中的可疑账号、确认降智的账号、检查正常的账号。
+    for (const index of [0,1,2,1]) {
       await optional('防降智 '+emails[index],()=>api('plugins/codex-guard/action/check',{account:report.added[index],methods:['top_p']}));
       await sleep(1100);
     }
