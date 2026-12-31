@@ -5,8 +5,22 @@ group = "client"
 icon = "client"
 default = true
 name = { zh = "Responses WebSocket", en = "Responses WebSocket" }
-about = { zh = "控制 Responses 入站连接的中断、历史重放和会话保护。", en = "Controls interrupts, history replay and session protection for incoming Responses connections." }
+about = { zh = "基于 codex-proxy-rs v3.71.0，控制 Responses 入站连接的中断、历史重放和会话保护。", en = "Based on codex-proxy-rs v3.71.0. Controls interrupts, history replay and session protection for incoming Responses connections." }
 off = { zh = "客户端仍可发起请求，中断、历史重放和会话保护关闭。", en = "Clients can still create responses. Interrupts, history replay and session protection are disabled." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/gateway-api/src/data_plane/responses/websocket"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。在现有转发任务中接入中断和单次历史重放，入站队列上限为四条。", en = "Based on codex-proxy-rs v3.71.0. Integrated interrupts and one history replay into the existing forwarding task with a four-request inbound queue." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/gateway-core/src/engine/session_protection.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。复用本地客户密钥和会话作用域，在插件设置中提供冻结阈值。", en = "Based on codex-proxy-rs v3.71.0. Scoped session protection to the local client key and session with configurable thresholds." }
 
 [[setting]]
 key = "interrupt"

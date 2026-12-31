@@ -54,6 +54,11 @@ struct Api {
 
 impl Api {
     fn send(&self, method: &str, url: &str, headers: &[(&str, &str)], body: String) -> (u16, Bytes) {
+        let (status, _, body) = self.send_with_headers(method, url, headers, body);
+        (status, body)
+    }
+
+    fn send_with_headers(&self, method: &str, url: &str, headers: &[(&str, &str)], body: String) -> (u16, hyper::HeaderMap, Bytes) {
         let mut request = Request::builder().method(method).uri(url);
         for (name, value) in headers {
             request = request.header(*name, *value);
@@ -62,7 +67,7 @@ impl Api {
         self.rt.block_on(async {
             let response = self.client.request(request).await.expect("send");
             let status = response.status().as_u16();
-            (status, response.into_body().collect().await.expect("read").to_bytes())
+            (status, response.headers().clone(), response.into_body().collect().await.expect("read").to_bytes())
         })
     }
 
@@ -661,13 +666,15 @@ data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n\
 event: response.completed\n\
 data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
 
-async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
+async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, usage: Arc<std::sync::atomic::AtomicU32>) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
         let seen = seen.clone();
+        let usage = usage.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request: Request<Incoming>| {
                 let seen = seen.clone();
+                let usage = usage.clone();
                 async move {
                     let (parts, body) = request.into_parts();
                     let body = body.collect().await.expect("body").to_bytes();
@@ -677,6 +684,20 @@ async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         .iter()
                         .map(|(name, value)| format!("{}={}\n", name.as_str(), String::from_utf8_lossy(value.as_bytes())))
                         .collect();
+                    if parts.method == Method::GET && path == "/codex/usage" {
+                        assert!(body.is_empty());
+                        if headers.contains("codex-access-one") {
+                            usage.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let reply = json!({"rate_limit":{"primary_window":{"used_percent":12.5}}});
+                        return Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(reply.to_string()))));
+                    }
+                    if parts.method == Method::GET && path == "/codex/v1/models" {
+                        let generated = seen.lock().expect("lock").iter().any(|one| one.path == "/codex/v1/responses");
+                        let slug = if generated { "gpt-catalog-v2" } else { "gpt-catalog-v1" };
+                        let models = json!({"models":[{"slug":slug, "visibility":"list"}, {"slug":"gpt-catalog-stable", "visibility":"list", "context_window":if generated { 96000 } else { 32000 }}, {"slug":"hidden-catalog","visibility":"hide"}]});
+                        return Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(models.to_string()))));
+                    }
                     if parts.method != Method::POST || path != "/codex/v1/responses" {
                         if parts.method == Method::GET && path == "/codex/v1/responses" {
                             seen.lock().expect("lock").push(Seen { path: "websocket".into(), headers, ..Seen::default() });
@@ -685,7 +706,9 @@ async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                         return Ok::<_, Infallible>(response);
                     }
-                    let mut response = Response::new(Full::new(Bytes::from_static(CODEX_SSE.as_bytes())));
+                    let stream = CODEX_SSE.replacen(r#""delta":"hi""#, r#""delta":"hi","headers":{"X-Model-Etag":"single","keep":"untouched"}"#, 1);
+                    let mut response = Response::new(Full::new(Bytes::from(stream)));
+                    response.headers_mut().insert("x-models-etag", "catalog".parse().unwrap());
                     response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
                     seen.lock().expect("lock").push(Seen {
@@ -750,7 +773,8 @@ fn codex_adaptation() {
     let address = listener.local_addr().expect("addr");
     // SAFETY: CI 让每个测试各占一个进程，运行时的线程都还没有读过环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", format!("http://{address}")) };
-    api.rt.spawn(upstream_codex(seen.clone(), listener));
+    let usage = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    api.rt.spawn(upstream_codex(seen.clone(), listener, usage.clone()));
     let dir = tmp().join(format!("client-adaptation-codex-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let gateway = Gateway::start(dir, Some("127.0.0.1:0".into())).expect("start");
@@ -797,8 +821,44 @@ fn codex_adaptation() {
     unknown_headers.extend(traces.map(|name| (name, "unknown-trace")));
     unknown_headers.extend(ATTRIBUTION);
     unknown_headers.push(("x-custom", "keep"));
-    let (status, _) = api.send("POST", &responses, &unknown_headers, ask.to_string());
+    let await_catalog = |expected: &str| {
+        let start = std::time::Instant::now();
+        loop {
+            let (_, body) = api.send("GET", &format!("{base}/v1/models"), &[("authorization", &auth)], String::new());
+            let list: Value = serde_json::from_slice(&body).unwrap();
+            if list["data"].as_array().is_some_and(|rows| rows.iter().any(|r| r["id"] == expected)) {
+                assert!(!list.to_string().contains("hidden-catalog"));
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 12, "目录未刷新到 {expected}: {list}");
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    };
+    let native_context = || {
+        let (_, body) = api.send("GET", &format!("{base}/v1/models"),
+            &[("authorization", &auth), ("user-agent", "codex_cli_rs/0.180.0")], String::new());
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        list["models"].as_array().unwrap().iter().find(|row| row["slug"] == "gpt-catalog-stable")
+            .expect("cached native model")["context_window"].as_u64().unwrap()
+    };
+    await_catalog("gpt-catalog-v1");
+    assert_eq!(native_context(), 32000);
+    let count = usage.load(std::sync::atomic::Ordering::Relaxed);
+    api.set(&gateway, "/feature/codex-fidelity/quota_warmup_seconds", &json!(1));
+    let started = std::time::Instant::now();
+    while usage.load(std::sync::atomic::Ordering::Relaxed) == count {
+        assert!(started.elapsed().as_secs() < 10, "空闲账号未查询官方额度");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    api.set(&gateway, "/feature/codex-fidelity/quota_warmup_seconds", &json!(0));
+    let (status, headers, body) = api.send_with_headers("POST", &responses, &unknown_headers, ask.to_string());
     assert_eq!(status, 200);
+    assert!(!headers.contains_key("x-models-etag"));
+    let stream = String::from_utf8_lossy(&body);
+    assert!(!stream.to_ascii_lowercase().contains("x-model-etag"));
+    assert!(stream.contains("untouched"));
+    await_catalog("gpt-catalog-v2");
+    assert_eq!(native_context(), 96000);
     let off = last(&seen);
     assert_eq!(off.path, "/codex/v1/responses");
     for (name, _) in ATTRIBUTION {
@@ -991,6 +1051,98 @@ fn codex_adaptation() {
     let total = seen.lock().expect("lock").len();
     assert!(total >= 4 && total <= 10, "{total}");
 
+    let plugins = api.admin(&gateway, "GET", "/api/plugins", json!(null));
+    let guardian = plugins["items"].as_array().unwrap().iter().find(|p| p["id"] == "codex-guardian").unwrap();
+    assert_eq!(guardian["enabled"], true);
+    assert_eq!(guardian["settings"]["reserved_concurrency"], 5);
+    let send_guardian = |turn: &str, body_turn: Option<&str>| {
+        let mut body = plain.clone();
+        body["service_tier"] = json!("priority");
+        if let Some(turn) = body_turn {
+            body["client_metadata"] = json!({"x-openai-subagent":"guardian", "x-codex-turn-metadata":turn});
+        }
+        let (status, error) = api.send("POST", &responses, &[
+            ("authorization", &auth), ("user-agent", "codex_exec/0.180.0"),
+            ("x-codex-routing-hint", "spoofed"), ("x-openai-subagent", "guardian"), ("x-codex-turn-metadata", turn),
+        ], body.to_string());
+        assert_eq!(status, 200, "{error:?}");
+        let captured = last(&seen);
+        let body: Value = serde_json::from_str(&captured.body).unwrap();
+        (captured, body)
+    };
+    let review = r#"{"thread_source":"guardian_review"}"#;
+    let classifier = r#"{"thread_source":"guardian_classifier"}"#;
+    let (captured, body) = send_guardian(review, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("reviewer"));
+    assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
+    assert_eq!(body["model"], "codex-auto-review");
+    assert!(body.get("service_tier").is_none());
+    let (captured, body) = send_guardian(classifier, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("classifier"));
+    assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
+    assert_eq!(body["service_tier"], "priority");
+    let (captured, _) = send_guardian(r#"{"turn_trigger":"guardian_housekeeper"}"#, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+    assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
+    for (turn, body_turn) in [(review, Some(classifier)), ("[]", None)] {
+        let (captured, _) = send_guardian(turn, body_turn);
+        assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+        assert_eq!(header_of(&captured, "x-codex-routing-hint"), Some("model=gpt-6-sol;tier=priority"));
+    }
+    api.set(&gateway, "/feature/codex-guardian/replace_review_model", &json!(false));
+    let (_, body) = send_guardian(review, None);
+    assert_eq!(body["model"], "gpt-6-sol");
+    assert!(body.get("service_tier").is_none());
+    api.admin(&gateway, "POST", "/api/plugins/codex-guardian/disable", json!({}));
+    let (captured, body) = send_guardian(review, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+    assert_eq!(body["service_tier"], "priority");
+    api.admin(&gateway, "POST", "/api/plugins/codex-guardian/enable", json!({}));
+
+    // 同一连接三条原始帧，握手身份不能污染后续普通请求。
+    api.rt.block_on(async {
+        use base::forward::ws::{Decoder, TEXT, pack};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = Request::builder().uri(&responses).header("authorization", &auth)
+            .header("connection", "Upgrade").header("upgrade", "websocket")
+            .header("sec-websocket-version", "13").header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("x-openai-subagent", "guardian").header("x-codex-turn-metadata", review)
+            .body(Bytes::new().into()).unwrap();
+        let response = api.client.request(request).await.unwrap();
+        assert_eq!(response.status(), 101);
+        let mut socket = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+        let mut decoder = Decoder::default();
+        for (turn, expected) in [(Some(review), Some("reviewer")), (Some(classifier), Some("classifier")), (None, None)] {
+            let mut frame = plain.clone();
+            frame["type"] = json!("response.create");
+            if let Some(turn) = turn {
+                frame["client_metadata"] = json!({"x-openai-subagent":"guardian","x-codex-turn-metadata":turn});
+            }
+            let mut wire = bytes::BytesMut::new();
+            pack(&mut wire, true, TEXT, frame.to_string().as_bytes(), true).unwrap();
+            socket.write_all(&wire).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut done = false;
+                let mut buf = [0; 4096];
+                while !done {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    decoder.decode(&buf[..n], &mut |opcode, data| {
+                        if opcode == TEXT {
+                            let event: Value = serde_json::from_slice(data).unwrap();
+                            assert_ne!(event["type"], "error", "{event}");
+                            done |= event["type"] == "response.completed";
+                        }
+                        Ok(())
+                    }).unwrap();
+                }
+            }).await.expect("WS turn timed out");
+            let captured = last(&seen);
+            assert_eq!(header_of(&captured, "x-codex-guardian"), expected);
+            assert_eq!(header_of(&captured, "x-codex-routing-hint").is_some(), expected.is_none());
+        }
+    });
+
     // 握手收到 404 时退回 HTTP，两次出站各自使用对应的顺序。
     api.set(&gateway, &format!("/upstream/{first}/websocket"), &json!(true));
     let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
@@ -1038,6 +1190,8 @@ fn codex_client_version_gate() {
     let defaults = plugin();
     assert_eq!(defaults["enabled"], true);
     let defaults = &defaults["settings"];
+    assert_eq!(defaults["catalog_refresh_seconds"], 1800);
+    assert_eq!(defaults["quota_warmup_seconds"], 900);
     assert_eq!(defaults["require_codex_client"], false);
     assert_eq!(defaults["min_codex_desktop_version"], "");
     assert_eq!(defaults["min_codex_cli_version"], "");

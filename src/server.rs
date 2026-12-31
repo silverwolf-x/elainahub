@@ -228,9 +228,15 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
         login: if login.fits(Protocol::Responses) { login.fingerprint(&app.secrets) } else { 0 },
         models: Vec::new(),
     };
-    let official = client_login::catalogue(app, snapshot, &login, &req, &query).await;
-    // 官方已经说了这个登录能用哪些，就不再列抄来的名字。
-    req.models = if official.is_some() { snapshot.routes.names.clone() } else { snapshot.routes.listed(&req) };
+    let mut official = client_login::catalogue(app, snapshot, &login, &req, &query).await;
+    if official.is_some() {
+        req.models = snapshot.routes.names.clone();
+    } else {
+        let use_catalog = snapshot.plugins.codex_fidelity().is_some_and(|p| p.catalog_refresh_seconds > 0);
+        let (names, native) = snapshot.routes.listed(&req, use_catalog);
+        req.models = names;
+        official = client_login::Catalogue::cached(native);
+    }
     req.models.retain(|name| client.allows(name));
     match (official, snapshot.plugins.request(&mut req, &|_| true)) {
         (Some(official), plugin) if plugin.as_ref().is_none_or(|reply| reply.status == 200) => official
