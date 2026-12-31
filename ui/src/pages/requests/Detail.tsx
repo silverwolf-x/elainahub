@@ -11,7 +11,7 @@ import { costName } from "./Cost";
 
 const TIMES = [
   ["sent_ms", "requests.timing_sent"], ["first_byte_ms", "requests.timing_byte"],
-  ["first_content_ms", "common.ttft"], ["first_text_ms", "requests.timing_text"],
+  ["first_content_ms", "requests.timing_content"], ["first_text_ms", "requests.timing_text"],
   ["last_output_ms", "requests.timing_last"], ["upstream_end_ms", "requests.timing_end"],
   ["cleanup_ms", "requests.timing_cleanup"],
 ] as const;
@@ -257,26 +257,27 @@ function asText(full: Full) {
   ].filter(Boolean).join("\n\n");
 }
 
+/** 一次尝试在上游各阶段用了多久。 */
 function phases(one: Try, stream: boolean) {
-  const timing = one.timing;
   const duration = Math.max(0, one.duration_ms ?? 0);
-  const sent = timing?.sent_ms;
-  const firstContent = sent != null && timing?.first_content_ms != null ? timing.first_content_ms - sent : one.ttft_ms ?? 0;
-  const lastOutput = sent != null && timing?.last_output_ms != null ? timing.last_output_ms - sent : duration;
-  const first = stream ? Math.min(duration, Math.max(0, firstContent)) : 0;
-  const end = stream ? Math.min(duration, Math.max(first, lastOutput)) : duration;
-  return { duration, first, output: end - first, tail: duration - end };
+  const { sent_ms: sent, first_content_ms: content, last_output_ms: last } = one.timing ?? {};
+  // 缺一个时间就是不知道，不补 0，也不拿整段顶替。
+  if (!stream || sent == null || content == null || last == null) return { duration, parts: null };
+  const first = Math.min(duration, Math.max(0, content - sent));
+  const end = Math.min(duration, Math.max(first, last - sent));
+  return { duration, parts: { first, output: end - first, tail: duration - end } };
 }
 
-function summary(row: Row, attempt?: Try): StatItem[] {
+function summary(row: Row & { first_text_ms?: number | null }, attempt?: Try): StatItem[] {
   const speed = speedOf(row);
   const first: StatItem = { key: "first", label: t("common.ttft"), icon: "firstToken",
     value: row.ttft_ms == null ? "–" : T.duration(row.ttft_ms),
-    tone: row.ttft_ms == null ? "faint" : T.level.first(row.ttft_ms), tip: whole(row) ? t("requests.no_ttft") : T.bands("first") };
-  const duration: StatItem = { key: "duration", label: t("requests.total"), icon: "duration", value: T.duration(row.duration_ms) };
+    tone: row.ttft_ms == null ? "faint" : T.level.first(row.ttft_ms), tip: whole(row) ? t("requests.no_ttft") : T.bands("first"),
+    ...(row.first_text_ms == null ? {} : { note: <Label size="xs" tone="muted" text={t("requests.first_text", { time: T.duration(row.first_text_ms) })} tip={t("requests.first_text_note")} /> }) };
+  const duration: StatItem = { key: "duration", label: t("requests.total"), icon: "duration", value: T.duration(row.duration_ms), tip: t("requests.total_note") };
   if (row.flying) return [...(row.ttft_ms == null ? [] : [first]), duration,
     ...(row.bytes ? [{ key: "bytes", label: t("requests.bytes_received"), icon: "input" as const, value: `${Math.ceil(row.bytes / 1024)} KB` }] : [])];
-  const output = row.stream && (row.gen_ms || (attempt ? phases(attempt, true).output : 0));
+  const output = row.stream && (row.gen_ms || (attempt && phases(attempt, true).parts?.output));
   return [first, { key: "output", label: t("common.output"), icon: "output", value: output ? T.duration(output) : "–",
     ...(speed == null ? {} : { note: <Label size="xs" tone={T.level.speed(speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
     duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd) }];
@@ -290,12 +291,12 @@ function timeline(full: Full, evidence?: Evidence) {
     const last = one === full.tries.at(-1);
     const ok = last && full.result === "ok";
     const start = one.started_ms == null ? cursor : Math.max(0, one.started_ms - origin);
-    const { duration, first, output, tail } = phases(one, full.stream);
+    const { duration, parts: known } = phases(one, full.stream);
     const end = start + duration;
     cursor = end;
     const check = evidence?.get(one.seq)?.get("model");
-    const known = check?.value;
-    const model = last ? "" : !one.model_matches_sent && one.model_last !== one.model_sent ? one.model_last ?? known ?? "" : known ?? "";
+    const reported = check?.value;
+    const model = last ? "" : !one.model_matches_sent && one.model_last !== one.model_sent ? one.model_last ?? reported ?? "" : reported ?? "";
     const error = last && full.error ? "" : errorText(one.error || one.rule || "");
     const fallback = one.ws_fallback ? wsLine(one) : "";
     const previous = groups.at(-1);
@@ -307,11 +308,11 @@ function timeline(full: Full, evidence?: Evidence) {
     if (check?.hint && !group.modelHint.includes(check.hint)) group.modelHint = [group.modelHint, check.hint].filter(Boolean).join("\n");
     if (group !== previous) groups.push(group);
     span = Math.max(span, end);
-    const parts: Parameters<typeof Segments>[0]["parts"] = ok ? [
-      { key: "first", size: first, tone: "default" }, { key: "output", size: output, tone: "blue" }, { key: "tail", size: tail, tone: "default" },
-    ].filter((part) => part.size > 0) as Parameters<typeof Segments>[0]["parts"]
-      : [{ key: "failed", size: duration, tone: one.status >= 500 ? "red" : "yellow" }];
-    const hint = ok && full.stream ? t("requests.timeline_parts", { first: T.duration(first), output: T.duration(output), tail: T.duration(tail) }) : T.duration(duration);
+    const parts: Parameters<typeof Segments>[0]["parts"] = !ok ? [{ key: "failed", size: duration, tone: one.status >= 500 ? "red" : "yellow" }]
+      : !known ? [{ key: "whole", size: duration, tone: full.stream ? "default" : "blue" }]
+      : ([{ key: "first", size: known.first, tone: "default" }, { key: "output", size: known.output, tone: "blue" }, { key: "tail", size: known.tail, tone: "default" }] as const).filter((part) => part.size > 0);
+    const hint = known ? t("requests.timeline_parts", { first: T.duration(known.first), output: T.duration(known.output), tail: T.duration(known.tail) })
+      : full.stream ? t("requests.timeline_unknown", { time: T.duration(duration) }) : T.duration(duration);
     if (end > start) group.runs.push({ start, end, parts, hint });
   }
   return { groups, span };

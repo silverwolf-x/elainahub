@@ -644,7 +644,7 @@ fn model_range(body: &[u8]) -> Option<Range<usize>> {
 fn plain(answer: &mut Answer, body: Bytes) {
     answer.source = None;
     answer.sse = false;
-    answer.ready = [body].into();
+    answer.replace(body);
     answer.head.headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 }
 

@@ -98,9 +98,9 @@ function Tally() {
       </Figure>
       <Figure name={t("common.output")} value={tokens(usage()?.output)}><If when={usage()?.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Figure>
       <Figure name={t("common.cache_rate")} value={rate() === null ? null : T.percent(rate()!, 1)} tone={T.level.cache(rate())} tip={T.bands("cache")} />
-      <Figure name={t("common.ttft")} value={first() == null ? null : T.duration(first()!)} tone={T.level.first(first())} tip={T.bands("first")} />
+      <Figure name={t("common.ttft")} value={first() == null ? null : T.duration(first()!)} tone={T.level.first(first())} tip={`${T.bands("first")}\n${t("requests.success_only")}`} />
       <Figure name={t("requests.speed")} value={speed() == null ? null : T.speed(speed()!)} tip={t("requests.speed_window")} />
-      <Figure name={t("requests.avg_time")} value={totals()?.count ? T.duration(totals()!.duration_sum_ms / totals()!.count) : null} />
+      <Figure name={t("requests.avg_time")} value={totals()?.duration_n ? T.duration(totals()!.duration_sum_ms / totals()!.duration_n) : null} tip={`${t("requests.total_note")}\n${t("requests.success_only")}`} />
     </View>
   );
 }

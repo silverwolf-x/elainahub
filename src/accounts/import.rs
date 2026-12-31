@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::accounts::header_value;
 use crate::accounts::oauth;
+use crate::now_ms;
 use crate::routing::rules::date_ms;
 use crate::said::Said;
 use crate::types::{AccountKind, OAuthTokens, Secret};
@@ -22,7 +23,7 @@ pub fn parse_import(text: &str) -> Vec<Result<(AccountKind, Secret), Said>> {
     if text.is_empty() {
         return vec![Err(Said::new("error.importing.empty"))];
     }
-    // 一行一个刷新令牌：导入后马上刷新换出访问令牌。
+    // 一行一个令牌。刷新令牌导入后马上换出访问令牌；Claude 的访问令牌直接用，不能续期。
     let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
     if lines().all(|line| line.starts_with("rt_") || line.starts_with("sk-ant-")) {
         return lines().take(MAX_ENTRIES).map(token_line).collect();
@@ -54,6 +55,9 @@ fn token_line(line: &str) -> Result<(AccountKind, Secret), Said> {
         AccountKind::Codex
     } else if line.starts_with("sk-ant-ort") {
         AccountKind::Claude
+    } else if oauth::claude_token(line) {
+        header_value(line)?;
+        return Ok((AccountKind::Claude, oauth::setup_token(line.to_owned())));
     } else {
         refuse_admin_key(line)?;
         return Err(Said::new("error.importing.kind"));
@@ -92,24 +96,39 @@ fn one(value: &Value) -> Result<(AccountKind, Secret), Said> {
         };
         (kind, text("/access_token"), text("/refresh_token"), time("/expired"))
     };
-    if refresh.is_empty() {
-        return Err(Said::new("error.importing.no_refresh"));
+    // 访问令牌的位置上放着刷新令牌：不能发出去，有刷新令牌就马上换一个新的。
+    let misplaced = oauth::refuse_refresh(access).err();
+    let access = if misplaced.is_some() { "" } else { access };
+    // 有没有刷新令牌只影响能不能续期。
+    let fixed = refresh.is_empty() && kind == AccountKind::Claude && oauth::claude_token(access);
+    if refresh.is_empty() && !fixed {
+        return Err(misplaced.unwrap_or_else(|| Said::new("error.importing.no_refresh")));
+    }
+    if fixed && expires_at_ms > 0 && expires_at_ms <= now_ms() {
+        return Err(Said::new("login.setup_token_dead"));
     }
     header_value(access)?;
     let mut tokens = OAuthTokens {
         access: access.to_owned(),
         refresh: refresh.to_owned(),
-        // 没写到期时间就当作已经过期，马上刷新一次。
         expires_at_ms,
         subject: first(&["/tokens/account_id", "/account_id", "/account_uuid", "/account/uuid"]).to_owned(),
         email: first(&["/email", "/account/email_address"]).to_owned(),
-        plan: first(&["/claudeAiOauth/subscriptionType", "/plan_type", "/organization_type"]).to_owned(),
-        origin: oauth::origin(refresh),
+        plan: if fixed {
+            oauth::SETUP_PLAN.to_owned()
+        } else {
+            first(&["/claudeAiOauth/subscriptionType", "/plan_type", "/organization_type"]).to_owned()
+        },
+        origin: oauth::origin(if fixed { access } else { refresh }),
     };
     if kind == AccountKind::Codex {
         oauth::fill_codex(&mut tokens, first(&["/tokens/id_token", "/id_token"]));
     }
-    if tokens.expires_at_ms <= 0 {
+    if fixed {
+        // 没写到期时间就是不知道，不编一个。
+        tokens.expires_at_ms = tokens.expires_at_ms.max(0);
+    } else if access.is_empty() || tokens.expires_at_ms <= 0 {
+        // 没写到期时间就当作已经过期，马上刷新一次。
         tokens.expires_at_ms = 1;
     }
     Ok((kind, Secret::OAuth(tokens)))

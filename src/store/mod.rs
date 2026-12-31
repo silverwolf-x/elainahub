@@ -87,9 +87,12 @@ struct Hour {
     /// 没算出价钱的条数。
     without_cost: u64,
     usage: Usage,
-    /// 只算流式的：不是流式的，首字和整段回答一起到。
+    /// 请求首字，只算成功的流式请求。
     ttft_sum: u64,
     ttft_n: u64,
+    /// 最后一次尝试的上游首字，从发送算，只算成功的。
+    upstream_sum: u64,
+    upstream_n: u64,
     /// 首字之后的毫秒数，和这段时间里的输出。
     gen_ms: u64,
     gen_tokens: u64,
@@ -105,6 +108,8 @@ impl Hour {
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;
         self.ttft_n += o.ttft_n;
+        self.upstream_sum += o.upstream_sum;
+        self.upstream_n += o.upstream_n;
         self.gen_ms += o.gen_ms;
         self.gen_tokens += o.gen_tokens;
         self.cost = self.cost.saturating_add(o.cost);

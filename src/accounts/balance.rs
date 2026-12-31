@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::KeyCheck;
+use crate::accounts::oauth::refuse_refresh;
 use crate::channels::discover::{PROBE_TIMEOUT, auth_headers, exchange};
 use crate::forward::upstream::HttpClient;
 use crate::now_ms;
@@ -153,6 +154,7 @@ fn new_api_rate(body: &Value) -> Result<f64, &'static str> {
 
 /// 先问读到余额的那种接口；认不出是哪种就两种都问。已知厂商和官方地址没有倍率接口。
 async fn rate(client: &HttpClient, base: &str, key: &str, host: &str, source: &str) -> Result<f64, Said> {
+    refuse_refresh(key)?;
     let mut why = Said::new("rate.unsupported");
     if official(host) || KINDS.iter().any(|k| k.host == host) {
         return Err(why);
@@ -244,6 +246,9 @@ pub(crate) async fn left(client: &HttpClient, base: &str, key: &str, last: &str)
     let host = host_of(base);
     let checked_ms = now_ms();
     let failed = |error: Said| Balance { checked_ms, error: Some(error), ..Balance::default() };
+    if let Err(why) = refuse_refresh(key) {
+        return (failed(why), KeyCheck::Unknown);
+    }
     if official(host) {
         return (failed(Said::new("balance.official")), KeyCheck::Unknown);
     }

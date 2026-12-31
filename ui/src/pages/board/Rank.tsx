@@ -30,6 +30,8 @@ const mark = (row: Group) => {
 };
 /** 没有名字的一行筛不出来，说一声，不带着空条件跳过去。 */
 const see = (row: Group, more: Record<string, string> = {}) => { if (row.id) toRequests({ range: range(), [dim()]: row.id, ...more }); else toast(t("board.no_filter")); };
+/** 渠道和账号看上游的首字，不把选路、排队和别家的重试算给它。 */
+const upstream = () => dim() === "channel" || dim() === "account";
 /** 三个快慢好坏的指标，只标差的，没有数据的不上色。 */
 const toned = (value: (row: Group) => number | null, level: (value: number) => Tone) => (row: Group) => { const now = value(row); return now === null ? undefined : calm(level(now)); };
 
@@ -62,7 +64,7 @@ const columns: Column<Group>[] = [
   { key: "cache", get title() { return t("common.cache_rate"); }, icon: "cache", width: 108, sort: cacheOf, amount: { kind: "percent", value: cacheOf, tone: toned(cacheOf, T.level.cache) } },
   { key: "ok", get title() { return t("board.success"); }, icon: "ok", width: 88, sort: okRate, amount: { kind: "percent", value: okRate, tone: (row) => { const rate = okRate(row) ?? 1; return rate < 0.8 ? "red" : rate < 0.9 ? "yellow" : "default"; } },
     press: (row) => see(row, row.errors ? FAILURES : {}), hint: (row) => (!row.id ? t("board.no_filter") : row.errors ? t("board.see_failed") : t("board.see_these")) },
-  { key: "first", get title() { return t("common.ttft"); }, icon: "firstToken", width: 88, sort: firstOf, amount: { kind: "time", digits: 1, value: firstOf, tone: toned(firstOf, T.level.first) } },
+  { key: "first", get title() { return t(upstream() ? "common.upstream_ttft" : "common.ttft"); }, get note() { return t(upstream() ? "common.upstream_ttft_note" : "common.ttft_note"); }, icon: "firstToken", width: 88, sort: firstOf, amount: { kind: "time", digits: 1, value: firstOf, tone: toned(firstOf, T.level.first) } },
   { key: "speed", get title() { return t("board.speed"); }, icon: "speed", width: 88, sort: paceOf, amount: { kind: "speed", value: paceOf, tone: toned(paceOf, T.level.speed) } },
 ];
 

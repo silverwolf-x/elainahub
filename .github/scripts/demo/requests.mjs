@@ -50,6 +50,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   });
   record('慢首字与生成速率','atlas-quarterly-reconciliation',{stream:true},r=>r.ttft_ms>=2000&&r.gen_ms>=2500,'slow');
   record('快首字与生成速率','atlas-live-settlement',{stream:true},r=>r.ttft_ms<200&&r.gen_ms>0,'fast-rate');
+  record('思考先于正文','atlas-variance-analysis',{stream:true},r=>r.result==='ok'&&r.ttft_ms<800&&r.duration_ms>=900,'thinking-first');
+  record('只有工具调用','atlas-ledger-lookup',{stream:true},r=>r.result==='ok'&&r.ttft_ms!==null,'tool-only');
   for(const [scenario,sent,used] of [['fast','fast','fast'],['downgrade','priority','default'],
     ['upgrade','default','priority'],['flex','flex','flex'],['unreported','priority',null]]){
     record('服务档位 '+sent+' → '+(used??'未回报'),'atlas-service-'+scenario,

@@ -25,7 +25,7 @@ use crate::types::{
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
 /// 按页中编号取请求。压缩后多大，看同一个会话里下一条正常的主对话。
 const PAGE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mismatch, r.status, i.attempts, r.stream,
-    r.outcome, i.gw_us, r.ttft_ms, r.duration_ms, i.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
+    r.outcome, i.gw_us, r.ttft_ms, coalesce(d.total_ms, r.duration_ms), i.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
     r.in_cache_write_1h, r.out_tokens, r.out_reasoning, i.plugin, r.origin, r.key, r.client, r.channel_id,
     r.account_id, i.account, r.sent, i.sent_protocol, i.transport, r.effort, i.effort_sent, i.tier, i.tier_used,
     r.session, r.class, r.compact, r.compact_before, i.compact_out, CASE WHEN r.compact IS NULL THEN NULL ELSE (
@@ -36,6 +36,7 @@ const PAGE: &str = "SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.m
     r.cost_nano, c.state, c.pending, t.gen_ms, t.gen_tokens, t.gen_reason, r.operation
     FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value CROSS JOIN request_info i ON i.id = r.id
     LEFT JOIN request_cost c ON c.request_id = r.id
+    LEFT JOIN request_timing d ON d.request_id = r.id
     LEFT JOIN attempt_timing t ON t.request_id = r.id AND t.seq = i.attempts ORDER BY j.key";
 const LAST_TIMING: &str = "LEFT JOIN attempt_timing t ON t.request_id = r.id
     AND t.seq = (SELECT attempts FROM request_info WHERE id = r.id)";
@@ -434,7 +435,7 @@ fn sort_key(sort: RequestSort) -> &'static str {
         // 没有输入时除以 0，得 NULL。
         RequestSort::CacheRate => "(r.in_cache_read * 1.0 / (r.in_uncached + r.in_cache_read + r.in_cache_write))",
         RequestSort::Cost => "r.cost_nano",
-        RequestSort::Duration => "r.duration_ms",
+        RequestSort::Duration => "coalesce((SELECT total_ms FROM request_timing WHERE request_id = r.id), r.duration_ms)",
         RequestSort::Ttft => "r.ttft_ms",
     }
 }
@@ -467,17 +468,19 @@ fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
     let states = CostState::ALL.map(|state| format!("sum(c.state = {})", state as i64)).join(", ");
     let sql = format!(
         "SELECT count(*), sum({FAILED}), sum(in_uncached), sum(in_cache_read),
-         sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning), sum(ttft_ms), count(ttft_ms),
-         sum(duration_ms), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
+         sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning),
+         sum(CASE WHEN NOT {FAILED} THEN ttft_ms END), count(CASE WHEN NOT {FAILED} THEN ttft_ms END),
+         sum(CASE WHEN NOT {FAILED} THEN coalesce(d.total_ms, r.duration_ms) END), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
          count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
-         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(t.gen_ms), sum(t.gen_tokens), {states}
-         FROM request r LEFT JOIN request_cost c ON c.request_id = r.id {LAST_TIMING} WHERE {}",
+         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(t.gen_ms), sum(t.gen_tokens), sum(NOT {FAILED}), {states}
+         FROM request r LEFT JOIN request_cost c ON c.request_id = r.id
+         LEFT JOIN request_timing d ON d.request_id = r.id {LAST_TIMING} WHERE {}",
         filter.sql
     );
     let row = |r: &Stmt<'_>| {
         let count: u64 = small(r, 0);
         let mut costs = CostCounts::default();
-        for (state, column) in CostState::ALL.into_iter().zip(20..) {
+        for (state, column) in CostState::ALL.into_iter().zip(21..) {
             costs.add(state, small(r, column));
         }
         costs.add(CostState::Unclassified, count.saturating_sub(costs.total()));
@@ -488,6 +491,7 @@ fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
             ttft_sum_ms: small(r, 8),
             ttft_n: small(r, 9),
             duration_sum_ms: small(r, 10),
+            duration_n: small(r, 20),
             gen_ms: small(r, 18),
             gen_tokens: small(r, 19),
             first_ms: (!r.is_null(11)).then(|| r.int(11)),
@@ -594,7 +598,8 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
     })?;
     let client = all.remove(&0).unwrap_or_default();
     let mut rest =
-        db.prepare("SELECT r.operation, i.agent, r.outcome, i.body_bytes, i.skipped
+        db.prepare("SELECT r.operation, i.agent, r.outcome, i.body_bytes, i.skipped,
+            (SELECT first_text_ms FROM request_timing WHERE request_id = r.id)
             FROM request r JOIN request_info i ON i.id = r.id WHERE r.id = ?1")?;
     rest.bind(1, Value::Int(key))?;
     if !rest.step()? {
@@ -605,6 +610,7 @@ fn detail(db: &Db, secrets: &Secrets, id: u64) -> Result<Option<RequestDetail>, 
     let skipped = if rest.is_null(4) { Vec::new() } else { serde_json::from_str(&rest.text(4)).map_err(bad)? };
     Ok(Some(RequestDetail {
         view,
+        first_text_ms: maybe(&rest, 5),
         req_headers: client.req,
         sent_headers: client.res,
         early_headers: client.early,
@@ -625,11 +631,15 @@ fn usage_rows(
     rename: &dyn Fn(String) -> String,
 ) -> Result<Vec<UsageRow>, DbError> {
     let ((key, name), group) = (by.columns(), by.group());
+    // 渠道和账号看上游的首字，不把选路、排队和别家的重试算给它。
+    let by_upstream = matches!(by, UsageBy::Upstream | UsageBy::Account);
+    let first = if by_upstream { "sum(upstream_sum_ms), sum(upstream_n)" } else { "sum(ttft_sum_ms), sum(ttft_n)" };
     let (source, charges, which) = if by == UsageBy::Minute {
         // 主键的高位就是开始时间，只碰这段里开始的行。列名照小时汇总。
         let rows = format!(
             "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
-              cost_nano IS NULL AS n_unpriced, {TOKENS}, ttft_ms AS ttft_sum_ms, ttft_ms IS NOT NULL AS ttft_n,
+              cost_nano IS NULL AS n_unpriced, {TOKENS},
+              CASE WHEN NOT {FAILED} THEN ttft_ms END AS ttft_sum_ms, ttft_ms IS NOT NULL AND NOT {FAILED} AS ttft_n,
               t.gen_ms AS window_ms, t.gen_tokens AS generated_tokens, cost_nano
               FROM request r {LAST_TIMING}
               WHERE r.id BETWEEN ?1 AND ?2 AND (origin IN ('probe', 'hidden', 'test')) = ?3)"
@@ -639,14 +649,16 @@ fn usage_rows(
             WHERE r.id BETWEEN ?1 AND ?2 AND (r.origin IN ('probe', 'hidden', 'test')) = ?3";
         (rows, format!("({charges})"), [id_at(from_ms), id_at(to_ms.min(i64::MAX >> 11)) | 1023, own.into()])
     } else {
-        let rows = "usage_hourly LEFT JOIN usage_timing_hourly USING (hour, channel_id, account_id, model, key, protocol, own)
-                    WHERE hour BETWEEN ?1 AND ?2 AND own = ?3";
+        const CELL: &str = "USING (hour, channel_id, account_id, model, key, protocol, own)";
+        let upstream = if by_upstream { format!("LEFT JOIN usage_upstream_hourly {CELL}") } else { String::new() };
+        let rows = format!("usage_hourly LEFT JOIN usage_timing_hourly {CELL} {upstream}
+                    WHERE hour BETWEEN ?1 AND ?2 AND own = ?3");
         let charges = "(SELECT * FROM usage_cost_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3)";
-        (rows.to_owned(), charges.to_owned(), [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()])
+        (rows, charges.to_owned(), [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()])
     };
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_unpriced), {},
-         sum(ttft_sum_ms), sum(ttft_n), sum(window_ms), sum(generated_tokens), total(cost_nano)
+         {first}, sum(window_ms), sum(generated_tokens), total(cost_nano)
          FROM {source} GROUP BY {group} ORDER BY {group}",
         TOKENS.split(", ").map(|column| format!("sum({column})")).collect::<Vec<_>>().join(", ")
     );
@@ -662,6 +674,8 @@ fn usage_rows(
             gen_ms: small(r, 13),
             gen_tokens: small(r, 14),
             cost: cost::real(r, 15) as i64,
+            // 按渠道和账号分时，上游首字已经放在 ttft 里。
+            ..Hour::default()
         };
         let (id, key, name) = by.merged(r.text(0), r.text(1), rename);
         (id, key, name, sums)
@@ -877,6 +891,7 @@ impl Store {
                         tx.run("DELETE FROM attempt_timing", &[])?;
                         tx.run("DELETE FROM attempt_result", &[])?;
                         tx.run("DELETE FROM attempt", &[])?;
+                        tx.run("DELETE FROM request_timing", &[])?;
                         tx.run("DELETE FROM request_info", &[])?;
                         tx.run("DELETE FROM request", &[])?;
                     }
