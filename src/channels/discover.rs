@@ -185,6 +185,29 @@ pub fn preset(id: &str) -> Option<&'static Preset> {
     by_id.get(id).copied()
 }
 
+/// `reasoning.toml` 里的一条：哪家要回传历史思考，和交给转换插件的写法。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Replay {
+    model: String,
+    pub(crate) preset: Option<String>,
+    pub(crate) quirks: Map<String, Value>,
+}
+
+/// 上游怎么收历史思考。先看渠道预设，再看型号名，都对不上就不用回传。时间 O(型号长度)。
+pub(crate) fn replay(provider: &str, model: &str) -> Option<&'static Replay> {
+    static ALL: OnceLock<Vec<Replay>> = OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        let mut file: HashMap<String, Vec<Replay>> = toml_edit::de::from_str(include_str!("reasoning.toml"))
+            .unwrap_or_else(|e| panic!("src/channels/reasoning.toml 写错了：{e}"));
+        file.remove("rule").expect("reasoning.toml 要有 rule")
+    });
+    all.iter().find(|rule| rule.preset.as_deref() == Some(provider)).or_else(|| {
+        let model = model.to_ascii_lowercase();
+        all.iter().find(|rule| model.contains(&rule.model))
+    })
+}
+
 const BODY_CAP: usize = 4 * 1024 * 1024;
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(60);

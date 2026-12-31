@@ -301,7 +301,7 @@ API 密钥；Codex 和 Claude 账号登录（`src/accounts/oauth.rs`，自动刷
 
 插件 `translate`。清单的 `converts` 列出支持的方向，每对只能有一个插件管。渠道有客户端用的接口就原样转发，没有才挑一个转换；渠道的 `endpoints` 写 `off` 可以关掉一个接口。转不了按 R14 换账号。签名、推理回传、自定义工具、缓存断点和丢失报告见 [plans/12](plans/12-translate-parts.md)。
 
-要求回传历史思考的厂商（DeepSeek、Kimi、GLM、MiMo、MiniMax，渠道 `carry_reasoning` 优先，没写按模型名认）由转换插件补齐历史里的思考字段：同协议 Chat 直通也补 `reasoning_content`，DeepSeek 每条助手消息都补，其余厂商只补带工具调用的回复，正文明确关掉思考时不补；发给 Responses 时（直通和跨协议），DeepSeek 的历史思考写成 `reasoning` 项 `content` 里的 `reasoning_text`，没有明文补一个空格，其余厂商写成 `reasoning.summary`。同协议 Messages 缺思考块仍靠 R47 重试时补空块。细节见 [PROTOCOLS.md](../PROTOCOLS.md)。
+要求回传历史思考的厂商（DeepSeek、Kimi、GLM、MiMo、MiniMax，规则在 `src/channels/reasoning.toml`，渠道预设优先，没有按型号名认，主程序查好交给插件）由转换插件补齐历史里的思考字段：同协议 Chat 直通也补 `reasoning_content`，DeepSeek 每条助手消息都补，其余厂商只补带工具调用的回复，正文明确关掉思考时不补；发给 Responses 时（直通和跨协议），DeepSeek 和 MiMo 的历史思考写成 `reasoning` 项 `content` 里的 `reasoning_text`，没有明文补一个空格，其余厂商写成 `reasoning.summary`。同协议 Messages 缺思考块仍靠 R47 重试时补空块。细节见 [PROTOCOLS.md](../PROTOCOLS.md)。
 
 跨协议使用原生联网搜索时，选路确定渠道、端点前缀、协议和最终上游模型。Messages API Key 候选可以使用同前缀 `/models` 中该模型的 `capabilities.server_tools.web_search.supported`。探测只读已有模型列表的能力字段。管理员也可在对应的 `[[upstream]]` 下填入已确认的能力。`prefix` 使用实际端点前缀，`models` 的键使用别名改写后的上游模型名。
 

@@ -371,7 +371,7 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Conte
     let pad = message.role == Role::Assistant && context.history.pad(calls);
     // 别的项目实测 DeepSeek 不认排在正文后面的思考：没有本厂签名的合成一条，放在正文和调用之前。
     // 官方地址不认密文，带签名的也不例外。
-    let merged = pad && context.history.pad(false) && (context.history.official || !message.parts.iter().any(|p| {
+    let merged = pad && context.history.every && (context.history.unsealed || !message.parts.iter().any(|p| {
         matches!(p, Part::Thinking(t) if context.settings.signature && t.own(&context.vendor).is_some_and(|s| !s.redacted))
     }));
     if merged || pad && !message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {

@@ -176,11 +176,11 @@ pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str,
             let call = matches!(kind, "function_call" | "custom_tool_call");
             if kind == "reasoning" {
                 // 别的项目实测 DeepSeek 官方不认排在正文后面的思考，我们没测过。改写过的去掉并记丢失，原生的不动。
-                if begun && history.official && matches!(cleaned, Cleaned::Changed(_)) {
+                if begun && history.unsealed && matches!(cleaned, Cleaned::Changed(_)) {
                     cleaned = Cleaned::Dropped;
                 }
                 has_reasoning |= !matches!(cleaned, Cleaned::Dropped);
-            } else if call || item.str("role") == Some("assistant") || history.pad(false) && kind.ends_with("_call") {
+            } else if call || item.str("role") == Some("assistant") || history.every && kind.ends_with("_call") {
                 begun = true;
                 if !has_reasoning && history.pad(call) {
                     let mut text = String::new();
@@ -285,19 +285,18 @@ fn reasoning_item(item: &Node<'_>, vendor: &str, history: carry::Policy) -> Clea
     let sealed = item.str("encrypted_content").unwrap_or_default();
     let carried = history.plain
         && sealed.strip_prefix(TAG).and_then(|rest| rest.strip_suffix(':')).is_some_and(|vendor| vendor == carry::VENDOR);
-    let deepseek = history.pad(false);
-    // DeepSeek 官方地址不认密文，没标记的也是换渠道前别家留下的。中转站的密文可能是它自己的，不动。
-    let foreign = history.official && !sealed.is_empty() && !sealed.starts_with(TAG);
-    if carried || foreign || deepseek && sealed.is_empty() {
+    // 官方地址不认密文时，没标记的也是换渠道前别家留下的。中转站的密文可能是它自己的，不动。
+    let foreign = history.unsealed && !sealed.is_empty() && !sealed.starts_with(TAG);
+    if carried || foreign || history.content && sealed.is_empty() {
         let words = |key| {
             let texts = item.list(key).iter().filter_map(|part| part.str("text")).filter(|text| !text.is_empty());
             texts.collect::<Vec<_>>().join("\n\n")
         };
-        let mut text = if deepseek { words("content") } else { String::new() };
+        let mut text = if history.content { words("content") } else { String::new() };
         if sealed.is_empty() && !text.is_empty() {
             return Cleaned::Same;
         }
-        if deepseek && text.is_empty() {
+        if history.content && text.is_empty() {
             text = words("summary");
         }
         // 只剩密文：整条去掉并记丢失，由调用处补占位。
@@ -308,18 +307,18 @@ fn reasoning_item(item: &Node<'_>, vendor: &str, history: carry::Policy) -> Clea
         json::object(&mut new, |o| {
             if let Kind::Object(fields) = &item.kind {
                 for (name, value) in &fields.0 {
-                    if name != "encrypted_content" && !(deepseek && matches!(name.as_ref(), "content" | "summary")) {
+                    if name != "encrypted_content" && !(history.content && matches!(name.as_ref(), "content" | "summary")) {
                         o.raw(name, value.raw);
                     }
                 }
             }
-            if deepseek {
+            if history.content {
                 carry::reasoning(o, history, &text);
             }
         });
         return Cleaned::Changed(new);
     }
-    if history.official {
+    if history.unsealed {
         return Cleaned::Dropped;
     }
     unsealed(item, "encrypted_content", vendor)
@@ -373,7 +372,7 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
 fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &mut bool) -> Cleaned {
     let anthropic = vendor == "anthropic";
     let Some(content) = item.get("content") else { return Cleaned::Same };
-    if item.str("role") == Some("assistant") && history.pad(false) && let Some(words) = content.text() {
+    if item.str("role") == Some("assistant") && history.every && let Some(words) = content.text() {
         let mut text = String::new();
         json::list(&mut text, |l| {
             l.item().push_str(r#"{"type":"thinking","thinking":""}"#);

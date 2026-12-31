@@ -53,21 +53,8 @@ pub(crate) fn provider_id(channel: &Channel) -> &str {
     if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset }
 }
 
-/// 上游要不要把历史思考放回去：渠道预设写了 `carry_reasoning` 就听它的，没写按模型名认，
-/// 中转站上的同款模型也要能用。和转换插件 `carry.rs` 的 `wanted` 是同一套规则，改一处得改两处。
-/// 时间 O(型号长度)。
-pub(crate) fn carries_reasoning(channel: &Channel, model: &str) -> bool {
-    let told = discover::preset(provider_id(channel))
-        .and_then(|preset| preset.quirks.get("carry_reasoning"))
-        .and_then(Value::as_bool);
-    told.unwrap_or_else(|| {
-        let model = model.to_ascii_lowercase();
-        ["deepseek", "kimi", "glm-", "mimo", "minimax"].iter().any(|name| model.contains(name))
-    })
-}
-
 /// 转换用的预设兼容规则及本次候选的联网搜索能力。O(规则数)。
-pub(crate) fn quirks(channel: &Channel, prefix: &str, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>, image_budget: usize) -> String {
+pub(crate) fn quirks(channel: &Channel, prefix: &str, replay: Option<&discover::Replay>, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>, image_budget: usize) -> String {
     let id = provider_id(channel);
     let mut all = match discover::preset(id) {
         Some(preset) => {
@@ -81,9 +68,13 @@ pub(crate) fn quirks(channel: &Channel, prefix: &str, auto_cache: bool, codex_lo
     };
     all.insert("image_budget".into(), image_budget.into());
     all.insert("image_channel".into(), channel.id.into());
-    // 只看实际地址：`vendor` 认不出域名时按模型名猜，中转站也会得到 `deepseek`。
-    if prefix.parse::<Uri>().is_ok_and(|uri| uri.host().is_some_and(|host| discover::vendor(host, &[]) == "deepseek")) {
-        all.insert("deepseek_official".into(), true.into());
+    if let Some(rule) = replay {
+        all.extend(rule.quirks.clone());
+        // 只看实际地址：`provider_id` 认不出域名时按模型名猜，中转站也会得到官方的名字。
+        let official = |uri: Uri| uri.host().is_some_and(|host| rule.preset.as_deref() == Some(discover::vendor(host, &[])));
+        if !prefix.parse::<Uri>().is_ok_and(official) {
+            all.remove("reasoning_sealed");
+        }
     }
     if codex_login {
         all.insert("codex_login".into(), true.into());
