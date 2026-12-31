@@ -681,10 +681,14 @@ pub struct CodexIds {
     pub started_ms: i64,
 }
 
+pub fn codex_installation(secrets: &Secrets, account: u32) -> String {
+    uuid(&secrets.derive(format!("elainahub:codex:installation:{account}").as_bytes()))
+}
+
 /// `seed` 是客户端声明的会话标识（不含被隐私规则删除的头）；没有就用客户端密钥编号。
 /// 同一个账号、同一个会话得到同一组值，换账号就变。O(会话长度)。
 pub fn codex_ids(secrets: &Secrets, account: u32, client: &str, seed: Option<&[u8]>, request: u64) -> CodexIds {
-    let installation = uuid(&secrets.derive(format!("elainahub:codex:installation:{account}").as_bytes()));
+    let installation = codex_installation(secrets, account);
     let mut input = format!("elainahub:codex:session:{account}:").into_bytes();
     match seed.filter(|seed| !seed.is_empty()) {
         Some(seed) => input.extend_from_slice(seed),

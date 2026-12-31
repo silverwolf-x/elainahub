@@ -695,7 +695,7 @@ async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, usag
                     if parts.method == Method::GET && path == "/codex/v1/models" {
                         let generated = seen.lock().expect("lock").iter().any(|one| one.path == "/codex/v1/responses");
                         let slug = if generated { "gpt-catalog-v2" } else { "gpt-catalog-v1" };
-                        let models = json!({"models":[{"slug":slug, "visibility":"list"}, {"slug":"gpt-catalog-stable", "visibility":"list", "context_window":if generated { 96000 } else { 32000 }}, {"slug":"hidden-catalog","visibility":"hide"}]});
+                        let models = json!({"models":[{"slug":slug, "visibility":"list"}, {"slug":"gpt-6-sol","available_access_programs":{"cyber":["standard"]}}, {"slug":"gpt-catalog-stable", "visibility":"list", "context_window":if generated { 96000 } else { 32000 }}, {"slug":"hidden-catalog","visibility":"hide"}]});
                         return Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(models.to_string()))));
                     }
                     if parts.method != Method::POST || path != "/codex/v1/responses" {
@@ -1083,15 +1083,25 @@ fn codex_adaptation() {
     assert!(!on.body.contains("/secret/workspace"), "{}", on.body);
     assert!(!on.body.contains("client-turn"), "{}", on.body);
 
+    api.set(&gateway, "/feature/codex-fidelity/account_request_fields", &json!(true));
     let mut matching = ask.clone();
+    matching["access_programs"] = json!({"cyber":"client-claim"});
+    matching["request_country"] = json!("client-country");
     matching["client_metadata"]["originator"] = json!("codex_exec");
     let mut explicit_device = headers.clone();
     explicit_device.push(("oai-did", "explicit-device"));
+    let private_headers = ["x-openai-fedramp", "x-openai-internal-codex-residency",
+        "x-openai-account-routing-override", "x-openai-memgen-request"];
+    explicit_device.extend(private_headers.map(|name| (name, "client-claim")));
     let (status, _) = api.send("POST", &responses, &explicit_device, matching.to_string());
     assert_eq!(status, 200);
     let same = last(&seen);
     assert_eq!(header_of(&same, "oai-did"), Some("explicit-device"));
     let kept: Value = serde_json::from_str(&same.body).unwrap();
+    assert_eq!(header_of(&same, "x-codex-installation-id"), Some(installation.as_str()));
+    for name in private_headers { assert_eq!(header_of(&same, name), None); }
+    assert!(kept.get("access_programs").is_none());
+    assert!(kept.get("request_country").is_none());
     assert_eq!(kept["client_metadata"]["originator"], "codex_exec");
     assert_eq!(kept["response_id"], "resp_old");
     assert_eq!(kept["conversation"]["id"], "conv_old");
@@ -1118,10 +1128,12 @@ fn codex_adaptation() {
     assert_ne!(header_of(&other, "session-id"), Some(session.as_str()));
     assert_ne!(installation_of(&other), installation);
     assert_ne!(header_of(&other, "oai-did"), Some(installation.as_str()));
+    assert_eq!(header_of(&other, "x-codex-installation-id"), Some(installation_of(&other).as_str()));
     check_reset(&other);
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
 
+    api.set(&gateway, "/feature/codex-fidelity/account_request_fields", &json!(false));
     // 官方 Codex 客户端保留自己的身份头。
     let plain = json!({"model": "gpt-6-sol", "stream": true, "input": [{"role": "user", "content": "hi"}]});
     let (status, _) = api.send(
@@ -1137,11 +1149,15 @@ fn codex_adaptation() {
     assert_eq!(header_of(&native, "x-codex-turn-metadata"), None);
     assert_eq!(header_of(&native, "oai-did"), None);
     assert_eq!(header_of(&native, "version"), None);
+    assert_eq!(header_of(&native, "x-codex-installation-id"), None);
+    assert!(serde_json::from_str::<Value>(&native.body).unwrap().get("access_programs").is_none());
+    api.set(&gateway, "/feature/codex-fidelity/account_request_fields", &json!(true));
 
     api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/disable", json!({}));
     let mut disabled_headers = headers.clone();
+    disabled_headers.extend(private_headers.map(|name| (name, "client-claim")));
     disabled_headers.extend(ATTRIBUTION);
-    let (status, _) = api.send("POST", &responses, &disabled_headers, ask.to_string());
+    let (status, _) = api.send("POST", &responses, &disabled_headers, matching.to_string());
     assert_eq!(status, 200);
     let disabled = last(&seen);
     for (name, value) in ATTRIBUTION {
@@ -1151,6 +1167,9 @@ fn codex_adaptation() {
         assert_eq!(header_of(&disabled, name), None);
     }
     let disabled_body: Value = serde_json::from_str(&disabled.body).unwrap();
+    for name in private_headers { assert_eq!(header_of(&disabled, name), None); }
+    assert!(disabled_body.get("request_country").is_none());
+    assert!(disabled_body.get("access_programs").is_none());
     assert_eq!(disabled_body["input"][0]["role"], "system");
     assert!(disabled_body["client_metadata"].get("parent_response_id").is_none());
     api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/enable", json!({}));
@@ -1244,6 +1263,8 @@ fn codex_adaptation() {
         for (turn, expected) in [(Some(review), Some("reviewer")), (Some(classifier), Some("classifier")), (None, None)] {
             let mut frame = plain.clone();
             frame["type"] = json!("response.create");
+            frame["request_country"] = json!("client-country");
+            frame["access_programs"] = json!({"cyber":"client-claim"});
             if let Some(turn) = turn {
                 frame["client_metadata"] = json!({"x-openai-subagent":"guardian","x-codex-turn-metadata":turn});
             }
@@ -1270,6 +1291,8 @@ fn codex_adaptation() {
             assert_eq!(header_of(&captured, "x-codex-guardian"), None);
             assert_eq!(header_of(&captured, "x-openai-subagent"), None);
             let sent: Value = serde_json::from_str(&captured.body).unwrap();
+            assert!(sent.get("request_country").is_none());
+            assert!(sent.get("access_programs").is_none());
             assert!(sent["client_metadata"].get("x-openai-subagent").is_none());
             assert_eq!(header_of(&captured, "x-codex-routing-hint").is_some(), expected.is_none());
         }
@@ -1278,6 +1301,7 @@ fn codex_adaptation() {
     // 握手收到 404 时退回 HTTP，两次出站各自使用对应的顺序。
     api.set(&gateway, &format!("/upstream/{first}/websocket"), &json!(true));
     let mut explicit = headers.to_vec();
+    explicit.extend(private_headers.map(|name| (name, "client-claim")));
     explicit.extend([("x-codex-exclude", "field-a"), ("x-codex-exclude-stream-fields", "field-b")]);
     let (status, _) = api.send("POST", &responses, &explicit, ask.to_string());
     assert_eq!(status, 200);
@@ -1286,6 +1310,8 @@ fn codex_adaptation() {
     assert_eq!(opening.path, "websocket");
     assert_eq!(header_of(opening, "openai-beta"), Some("responses_websockets=2026-02-06"));
     for request in [opening, http] {
+        for name in private_headers { assert_eq!(header_of(request, name), None); }
+        assert_eq!(header_of(request, "x-codex-installation-id"), Some(installation.as_str()));
         assert_eq!(header_of(request, "x-codex-exclude"), Some("field-a"));
         assert_eq!(header_of(request, "x-codex-exclude-stream-fields"), Some("field-b"));
     }
@@ -1392,6 +1418,7 @@ fn codex_client_version_gate() {
     let defaults = plugin();
     assert_eq!(defaults["enabled"], true);
     let defaults = &defaults["settings"];
+    assert_eq!(defaults["account_request_fields"], false);
     assert_eq!(defaults["catalog_refresh_seconds"], 1800);
     assert_eq!(defaults["quota_warmup_seconds"], 900);
     assert_eq!(defaults["require_codex_client"], false);

@@ -213,7 +213,7 @@ impl Slot {
             (Slot::Root, b"top_p") => Slot::TopP,
             (Slot::Root, b"prompt_cache_key") => Slot::CacheKey,
             (Slot::Root, b"metadata") => Slot::Metadata,
-            (Slot::Root, b"client_metadata" | b"turnMetadata" | b"turn_metadata" | b"x-codex-turn-metadata") => Slot::ClientMetadata,
+            (Slot::Root, b"client_metadata" | b"turnMetadata" | b"turn_metadata" | b"x-codex-turn-metadata" | b"request_country" | b"access_programs") => Slot::ClientMetadata,
             (Slot::Root, b"reasoning" | b"output_config") => Slot::Reasoning,
             (Slot::Root, b"generationConfig" | b"generation_config") => Slot::Generation,
             (Slot::Root, b"system" | b"instructions" | b"systemInstruction" | b"system_instruction") => Slot::System,

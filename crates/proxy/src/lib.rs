@@ -1086,6 +1086,9 @@ impl Flow {
         let codex = adapt::codex_applies(fidelity.is_some_and(|settings| settings.codex_adaptation), req, account.kind, target, &pick.prefix, self.generates);
         let responses = target == Protocol::Responses && self.method == Method::POST
             && self.generates && req.operation == operation::GENERATE;
+        let account_fields = responses && fidelity.is_some_and(|settings| settings.account_request_fields)
+            && account.kind == AccountKind::Codex && req.facts.compact.is_none()
+            && base::accounts::oauth::official(AccountKind::Codex, target).is_some_and(|url| url == pick.prefix);
         let codex_wire = responses && (account.kind == AccountKind::Codex || provider_id(&channel) == "codex");
         self.guardian_wire = codex_wire && self.guardian_settings.is_some();
         self.guardian_tier = None;
@@ -1321,6 +1324,10 @@ impl Flow {
         if fidelity_enabled && codex_wire && let Some(version) = &self.version {
             headers.insert("version", version.clone());
         }
+        if account_fields && self.guardian_role.is_none() {
+            let installation = adapt::codex_installation(&self.engine.app.secrets, account.id);
+            headers.insert("x-codex-installation-id", HeaderValue::from_str(&installation).expect("installation UUID"));
+        }
         let prepared = apart(self.upload.size() as usize, || {
             self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited, &mut headers, claude, codex)
         });
@@ -1518,7 +1525,7 @@ impl Flow {
             self.scope.hash(&mut hasher);
             parts.headers.get(hyper::header::COOKIE).hash(&mut hasher);
             let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
-                .chain(["chatgpt-account-id", "openai-beta", "version", "user-agent", "x-codex-guardian", "x-codex-routing-hint", "x-openai-subagent"]);
+                .chain(["chatgpt-account-id", "openai-beta", "version", "user-agent", "x-codex-guardian", "x-codex-routing-hint", "x-openai-subagent", "x-codex-installation-id"]);
             hash_headers(&parts.headers, names, &mut hasher);
             req.headers.get("session_id").hash(&mut hasher);
             req.headers.get("thread_id").hash(&mut hasher);

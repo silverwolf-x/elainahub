@@ -118,6 +118,13 @@ label = { zh = "Codex 请求改写", en = "Codex request rewriting" }
 note = { zh = "对官方 Codex 登录账号的生成请求补客户端特征、桌面头和按账号派生的标识。使用此功能可能违反厂商条款，导致封号。", en = "Add client traits, desktop headers, and account-derived identifiers to generation requests sent with an official Codex login. Use may violate provider terms and lead to account suspension." }
 
 [[setting]]
+key = "account_request_fields"
+type = "bool"
+default = false
+label = { zh = "Codex 账号请求字段", en = "Codex account request fields" }
+note = { zh = "向官方端点发送已存账号的生成请求时补按账号派生的安装号。始终清理客户端自报的国家和访问权限。", en = "Send an account-derived installation ID on generation requests from saved accounts to the official endpoint. Client country and access program claims are always removed." }
+
+[[setting]]
 key = "require_codex_client"
 type = "bool"
 default = false

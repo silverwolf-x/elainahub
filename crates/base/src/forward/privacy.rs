@@ -21,6 +21,11 @@ pub(super) const PRIVATE_HEADERS: &[&str] = &[
     "x-codex-window-id",
     "x-codex-guardian",
     "x-openai-subagent",
+    "x-codex-routing-hint",
+    "x-openai-memgen-request",
+    "x-openai-internal-codex-residency",
+    "x-openai-account-routing-override",
+    "x-openai-fedramp",
 ];
 const TURN_KEYS: [&str; 3] = ["turnMetadata", "turn_metadata", TURN_METADATA];
 const CLIENT_METADATA: &str = "client_metadata";
@@ -185,6 +190,7 @@ fn client_metadata(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
 pub fn may_have_client_metadata(raw: &[u8]) -> bool {
     raw.trim_ascii_start().first() == Some(&b'{')
         && (memchr::memmem::find(raw, CLIENT_METADATA.as_bytes()).is_some()
+            || ["request_country", "access_programs"].iter().any(|key| memchr::memmem::find(raw, key.as_bytes()).is_some())
             || TURN_KEYS.iter().any(|key| memchr::memmem::find(raw, key.as_bytes()).is_some())
             || memchr::memmem::find(raw, b"\\u").is_some())
 }
@@ -205,6 +211,13 @@ pub fn project_body(raw: &[u8]) -> Result<Option<(Bytes, &'static str)>, Said> {
         log::debug!("丢弃无效的 {CLIENT_METADATA}");
     }
     let mut edit = edit;
+    for key in ["request_country", "access_programs"] {
+        let current = edit.as_deref().unwrap_or(raw);
+        if let Some(next) = rewrite_member(current, key, |_| None).map_err(|_| bad(key))? {
+            loss = key;
+            edit = Some(next);
+        }
+    }
     for key in TURN_KEYS {
         let current = edit.as_deref().unwrap_or(raw);
         if let Some(next) = rewrite_member(current, key, |value| {
