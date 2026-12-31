@@ -401,6 +401,23 @@ fn seal_returns(kit: &Kit) -> Check {
     let body = json!({"model": "a", "input": input}).to_string();
     let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &body)?;
     same!(next.sent["messages"][1]["content"], json!([thinking, tool]));
+
+    // 历史搜索和正文排在调用后面：没结果的去掉，其余挪到第一个调用前面，思考和调用的次序不变。
+    let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "run", "arguments": "{}"});
+    let done = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "ok"});
+    let search = |status: &str, query: &str| json!({"type": "web_search_call", "status": status,
+        "action": {"type": "search", "query": query}});
+    let body = json!({"model": "a", "input": [input[0], input[1], call("c1"), input[1], call("c2"),
+        {"role": "assistant", "content": "后说"}, search("incomplete", "没查"), search("completed", "查过"),
+        done("c1"), done("c2")]}).to_string();
+    let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5-6", true, &body)?;
+    let used = |id: &str| json!({"type": "tool_use", "id": id, "name": "run", "input": {}});
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": [text("ok")]});
+    same!(next.sent["messages"].as_array().map(Vec::len), Some(3));
+    same!(next.sent["messages"][1]["content"],
+        json!([thinking, text("后说"), text("[Web search: 查过]"), used("c1"), thinking, used("c2")]));
+    same!(next.sent["messages"][2]["content"], json!([result("c1"), result("c2")]));
     Ok(())
 }
 
@@ -735,7 +752,22 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     ]}).to_string();
     let turn = kit.open((RESPONSES, MESSAGES), "m", false, &history)?;
     holds!(turn.sent.get("tools").is_none(), "{}", turn.raw);
-    holds!(turn.raw.contains("[Web search failed]") && turn.raw.contains("[Web search incomplete: 稍后查询]"), "{}", turn.raw);
+    holds!(turn.raw.contains("[Web search failed]") && !turn.raw.contains("稍后查询"), "{}", turn.raw);
+    holds!(turn.losses.iter().any(|path| path == "input[].web_search_call"), "{:?}", turn.losses);
+    let turn = kit.open((RESPONSES, CHAT), "m", false, &history)?;
+    holds!(turn.raw.contains("[Web search incomplete: 稍后查询]"), "{}", turn.raw);
+    // 拒绝预填的型号去掉末尾的助手消息；4.5 照发，去掉后没有消息的也照发。
+    let hi = json!({"role": "user", "content": "hi"});
+    let half = json!({"role": "assistant", "content": "半句"});
+    let tail = json!({"input": [hi, half, snapshot[1]]}).to_string();
+    let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-4-6", false, &tail)?;
+    same!(turn.sent["messages"], json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]));
+    holds!(turn.losses.iter().any(|path| path == "input[].prefill"), "{:?}", turn.losses);
+    let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-4-5", false, &tail)?;
+    same!(turn.sent["messages"][1]["role"], "assistant");
+    let alone = json!({"input": [half]}).to_string();
+    let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-5-6", false, &alone)?;
+    same!(turn.sent["messages"][0]["role"], "assistant");
     let turn = kit.open((RESPONSES, RESPONSES), "m", false, &history)?;
     same!(turn.sent["input"][1]["role"], "assistant");
 

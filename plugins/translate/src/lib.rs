@@ -298,6 +298,9 @@ fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
 /// 时间 O(消息数 + 内容长度)，除输出及文本解码外额外空间 O(1)。
 fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -> Result<bool, String> {
     use ir::Role;
+    if target == protocol::MESSAGES {
+        fit_claude(&mut request.messages, context);
+    }
     let messages = &mut request.messages;
     let instruction = |role| matches!(role, Role::System | Role::Developer);
     let path = if context.client == protocol::RESPONSES { "input[].role" } else { "messages[].role" };
@@ -360,6 +363,47 @@ fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -
     Ok(safe_tail)
 }
 
+/// Claude 的历史整理：去掉没有结果的搜索，助手的其余内容排到第一个调用前面（思考和调用的次序不变），
+/// 拒绝预填的型号去掉末尾的助手消息。要在判断缓存断点之前做。时间和空间 O(消息块数)。
+fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
+    use ir::Role;
+    messages.retain_mut(|message| {
+        let parts = &mut message.parts;
+        let before = parts.len();
+        parts.retain(|part| !matches!(part, Part::Search(_, true)));
+        let dropped = parts.len() != before;
+        if dropped {
+            context.losses.add("input[].web_search_call");
+        }
+        if message.role == Role::Assistant
+            && let Some(first) = parts.iter().position(|part| matches!(part, Part::Call(_)))
+        {
+            let (kept, said): (Vec<_>, Vec<_>) =
+                parts.split_off(first).into_iter().partition(|part| matches!(part, Part::Call(_) | Part::Thinking(_)));
+            parts.extend(said);
+            parts.extend(kept);
+        }
+        !(dropped && parts.is_empty())
+    });
+    // Anthropic 只有 4.5 及更早的型号收预填，认不出版本的按最新算：
+    // https://platform.claude.com/docs/en/build-with-claude/working-with-messages#putting-words-in-claudes-mouth
+    if models::claude(context.model).is_some_and(|v| v >= (4, 6))
+        && let Some(last) = messages.iter().rposition(|m| m.role != Role::Assistant)
+        && last + 1 < messages.len()
+        // 只剩开头的指令时，提出去以后就没有消息了。
+        && messages[..=last].iter().any(|m| !matches!(m.role, Role::System | Role::Developer))
+    {
+        for mut message in messages.drain(last + 1..) {
+            cache_marks::clear_parts(&mut message.parts, &mut context.losses);
+        }
+        context.losses.add(match context.client {
+            protocol::RESPONSES => "input[].prefill",
+            protocol::GEMINI => "contents[].prefill",
+            _ => "messages[].prefill",
+        });
+    }
+}
+
 /// 只有末条用户消息直接提供的附件不可替换。返回是否改写过块，供外层工具结果和缓存判断。
 fn fit_media(
     parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role: ir::Role, strict: bool,
@@ -367,6 +411,9 @@ fn fit_media(
     use ir::{Block, Role, Source, unsupported};
     let mut changed = false;
     for part in parts {
+        if let Part::Search(block, _) = part {
+            *part = Part::Text(block.clone());
+        }
         let seal = match &*part {
             Part::Text(block) => &block.seal,
             Part::Media(media) => &media.seal,

@@ -284,8 +284,9 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         }
         "web_search_call" => {
             let action = item.take("action");
-            let text = search::call_history(action.as_ref(), status.as_deref());
-            (Role::Assistant, vec![Part::Text(Block::new(text))])
+            let status = status.as_deref();
+            let text = Block::new(search::call_history(action.as_ref(), status));
+            (Role::Assistant, vec![Part::Search(text, search::unanswered(status))])
         }
         "compaction" | "compaction_summary" | "context_compaction" => {
             return Err(elaina_plugin::said!("encrypted_history").to_string());
@@ -384,7 +385,7 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Conte
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
         match &group[0] {
-            Part::Missing(_) => unreachable!("fit_media"),
+            Part::Missing(_) | Part::Search(..) => unreachable!("fit_media"),
             Part::Text(_) | Part::Refusal(_) | Part::Media(_) => list.object(|o| {
                 o.str("type", "message");
                 o.str("role", role);

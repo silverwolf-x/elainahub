@@ -76,7 +76,7 @@ pub fn bind(request: &mut Request<'_>, losses: &mut Losses) {
         message.parts.retain_mut(|part| {
             if let Some((image, seal)) = pending.take() {
                 match part {
-                    Part::Text(block) if !image => block.seal = Some(seal),
+                    Part::Text(block) | Part::Search(block, _) if !image => block.seal = Some(seal),
                     Part::Media(media) if image => media.seal = Some(seal),
                     _ => losses.add("thoughtSignature"),
                 }

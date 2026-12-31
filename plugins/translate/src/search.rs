@@ -314,11 +314,16 @@ pub fn history(block: &Node<'_>) -> Option<String> {
     }
 }
 
+/// `web_search_call` 的这些状态表示还没有结果。
+pub fn unanswered(status: Option<&str>) -> bool {
+    matches!(status, Some("incomplete" | "in_progress" | "searching"))
+}
+
 /// Codex 历史里的 `web_search_call`。
 pub fn call_history(action: Option<&Node<'_>>, status: Option<&str>) -> String {
     let label = match status {
         Some("failed") => "Web search failed",
-        Some("incomplete" | "in_progress" | "searching") => "Web search incomplete",
+        _ if unanswered(status) => "Web search incomplete",
         _ => "Web search",
     };
     let queries = action.map(|a| a.list("queries")).unwrap_or_default();

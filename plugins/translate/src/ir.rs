@@ -131,6 +131,8 @@ pub enum Part<'a> {
     Media(Media<'a>),
     /// 原厂的文件编号等无法跨协议读取的附件，留到知道所在轮次时再处理。
     Missing(&'static str),
+    /// 历史里的一次联网搜索，和它是否还没有结果。按目标适配时落成文字或去掉。
+    Search(Block<'a>, bool),
     Thinking(Thinking<'a>),
     Call(Call<'a>),
     Result(ToolResult<'a>),
