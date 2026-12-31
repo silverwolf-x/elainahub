@@ -437,6 +437,7 @@ pub(crate) async fn forward(
         edited: None,
         body_states: BodyStates::default(),
         private: BodyCache::default(),
+        codex_request: adapt::CodexRequest::default(),
         uncached: false,
         auto_cache: false,
         no_replay: false,
@@ -748,6 +749,7 @@ struct Flow {
     edited: Option<EditedBody>,
     body_states: BodyStates,
     private: BodyCache,
+    codex_request: adapt::CodexRequest,
     /// 上游不认自动缓存的顶层字段，重试和之后的尝试都不写。
     uncached: bool,
     /// 本次转换实际添加了自动缓存标记。
@@ -999,6 +1001,10 @@ impl Flow {
         let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
         let claude = adapt::claude_applies(&self.snapshot.config, req, account.kind, target, &pick.prefix, self.generates);
         let codex = adapt::codex_applies(&self.snapshot.config, req, account.kind, target, &pick.prefix, self.generates);
+        let responses = target == Protocol::Responses && self.method == Method::POST
+            && self.generates && req.operation == operation::GENERATE;
+        let codex_wire = responses && (account.kind == AccountKind::Codex || provider_id(&channel) == "codex");
+        let codex_state = codex_wire || responses && self.protocol == Protocol::Responses && req.agent == agent::CODEX;
         let mut entry = Try {
             seq,
             channel_id: channel.id,
@@ -1119,42 +1125,6 @@ impl Flow {
         } else {
             edited
         };
-        let prepared = apart(self.upload.size() as usize, || {
-            self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited, claude, codex)
-        });
-        let (mut path, body, pipe) = match prepared {
-            Ok(prepared) => prepared,
-            Err(Unsendable::NoThinkingChange) => {
-                self.log.this().error = Some(Said::rule(47));
-                return self.end(outcome::ERROR, 47).err().unwrap_or(Step::Stop);
-            }
-            Err(Unsendable::Convert(message)) => {
-                return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
-            }
-            Err(Unsendable::Reject(status, message)) => {
-                self.log.end(outcome::ERROR, 14);
-                return Step::Reject(status, message);
-            }
-            Err(Unsendable::PrivateMetadata(message)) => {
-                self.log.end(outcome::ERROR, 1);
-                return Step::Reject(StatusCode::BAD_REQUEST, message);
-            }
-            Err(Unsendable::Refused(message)) => return self.refuse(message),
-        };
-        if target == self.protocol && !self.query.is_empty() {
-            path.push('?');
-            if let Some((_, range)) = self.query_model.as_ref().filter(|(name, _)| *name != model_sent) {
-                use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-                path.push_str(&self.query[..range.start]);
-                path.extend(utf8_percent_encode(&model_sent, NON_ALPHANUMERIC));
-                path.push_str(&self.query[range.end..]);
-            } else {
-                path.push_str(&self.query);
-            }
-        }
-        if claude {
-            adapt::claude_beta_path(&mut path);
-        }
 
         let app = self.engine.app.clone();
         let sticky = app.pool.sticky();
@@ -1169,9 +1139,6 @@ impl Flow {
                 }
                 self.version = auth.version;
                 auth.apply(target, &mut headers);
-                if self.drops_thoughts {
-                    headers.append("anthropic-beta", HeaderValue::from_static(THINKING_BINDING_BETA));
-                }
             }
             Ok(Err(e)) => {
                 let message: Said = e.into();
@@ -1199,17 +1166,6 @@ impl Flow {
                 return Step::Reject(StatusCode::GATEWAY_TIMEOUT, Said::rule(12));
             }
         }
-        if self.progress_expired() {
-            self.log.this().error = Some(Said::rule(12));
-            self.log.end(outcome::ERROR, 12);
-            return Step::Reject(StatusCode::GATEWAY_TIMEOUT, Said::rule(12));
-        }
-        if let Some(bound) = &self.bound
-            && !bound.accepts(&account)
-        {
-            self.log.end(outcome::ERROR, 1);
-            return Step::MissingReference(bound.kind);
-        }
         if account.kind == AccountKind::ClientLogin {
             self.login.apply(&mut headers);
         }
@@ -1227,11 +1183,30 @@ impl Flow {
             return Step::MissingReference(bound.kind);
         }
         self.identity = identity;
-        if headers.get_all(TURN_STATE).iter().any(|value| {
+        let has_turn_state = headers.contains_key(TURN_STATE);
+        let stale_turn_state = headers.get_all(TURN_STATE).iter().any(|value| {
             moved || sticky.owner(self.header_scope, value.as_bytes()) != Some(identity)
-        }) {
+        });
+        if stale_turn_state {
             headers.remove(TURN_STATE);
         }
+        // 已绑定的引用或轮次令牌比会话粘性更能证明正文属于当前账号。
+        let reset_account = codex_state && (moved || !(self.bound.as_ref().is_some_and(|bound| bound.until.is_some())
+            || if has_turn_state {
+                !stale_turn_state
+            } else {
+                let req = &self.log.record().req;
+                account.kind != AccountKind::ClientLogin && req.facts.session_known
+                    && sticky.find(req, self.snapshot.config.sticky_minutes * 60) == Some(account.id)
+            }));
+        if reset_account {
+            for name in ["traceparent", "tracestate", "sentry-trace", "baggage"] {
+                if headers.remove(name).is_some() {
+                    self.log.this().losses.push(name.into());
+                }
+            }
+        }
+        self.codex_request = adapt::CodexRequest { normalize: codex_wire, reset_account };
         let removed = privacy::headers(&mut headers);
         self.log.this().losses.extend(removed);
         if claude {
@@ -1239,6 +1214,56 @@ impl Flow {
         }
         if codex {
             self.adapt_codex_headers(&mut headers);
+        }
+        let prepared = apart(self.upload.size() as usize, || {
+            self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited, claude, codex)
+        });
+        let (mut path, body, pipe) = match prepared {
+            Ok(prepared) => prepared,
+            Err(Unsendable::NoThinkingChange) => {
+                self.log.this().error = Some(Said::rule(47));
+                return self.end(outcome::ERROR, 47).err().unwrap_or(Step::Stop);
+            }
+            Err(Unsendable::Convert(message)) => {
+                return self.fail(Seen { lost: Some(Lost::Convert), ..self.seen() }, None, message).await;
+            }
+            Err(Unsendable::Reject(status, message)) => {
+                self.log.end(outcome::ERROR, 14);
+                return Step::Reject(status, message);
+            }
+            Err(Unsendable::PrivateMetadata(message)) => {
+                self.log.end(outcome::ERROR, 1);
+                return Step::Reject(StatusCode::BAD_REQUEST, message);
+            }
+            Err(Unsendable::Refused(message)) => return self.refuse(message),
+        };
+        if self.progress_expired() {
+            self.log.this().error = Some(Said::rule(12));
+            self.log.end(outcome::ERROR, 12);
+            return Step::Reject(StatusCode::GATEWAY_TIMEOUT, Said::rule(12));
+        }
+        if let Some(bound) = &self.bound
+            && !bound.accepts(&account)
+        {
+            self.log.end(outcome::ERROR, 1);
+            return Step::MissingReference(bound.kind);
+        }
+        if self.drops_thoughts {
+            headers.append("anthropic-beta", HeaderValue::from_static(THINKING_BINDING_BETA));
+        }
+        if target == self.protocol && !self.query.is_empty() {
+            path.push('?');
+            if let Some((_, range)) = self.query_model.as_ref().filter(|(name, _)| *name != model_sent) {
+                use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+                path.push_str(&self.query[..range.start]);
+                path.extend(utf8_percent_encode(&model_sent, NON_ALPHANUMERIC));
+                path.push_str(&self.query[range.end..]);
+            } else {
+                path.push_str(&self.query);
+            }
+        }
+        if claude {
+            adapt::claude_beta_path(&mut path);
         }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
@@ -1417,7 +1442,7 @@ impl Flow {
                 }
             };
             let failed = |e: std::io::Error| (Lost::Connect, Said::new("attempt.connect_failed").with("why", e.to_string()));
-            let last = conn.last.as_ref().filter(|_| !resend);
+            let last = conn.last.as_ref().filter(|_| !resend && !self.codex_request.reset_account);
             let Some(message) = apart(bytes.len(), || create.message(last)) else {
                 self.log.this().ws_fallback = ws::FALLBACK_BODY;
                 return Ok(Sent::Http(Request::from_parts(parts, bytes.into())));
@@ -2544,6 +2569,12 @@ impl Flow {
     fn send_body(
         &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>,
     ) -> Result<SendBody, Unsendable> {
+        let edited = if self.codex_request.active() {
+            let input = edited.clone().unwrap_or_else(|| self.upload.whole());
+            self.codex_request.project(&input).map_err(Unsendable::PrivateMetadata)?.or(edited)
+        } else {
+            edited
+        };
         let projected = if let Some(body) = &edited {
             self.project_client_metadata(body)?
         } else if self.upload.scan.codex_metadata() {
