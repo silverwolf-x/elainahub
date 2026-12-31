@@ -16,4 +16,4 @@ pub mod tap;
 pub mod upload;
 pub mod upstream;
 pub mod ws;
-mod zstd;
+pub(crate) mod zstd;

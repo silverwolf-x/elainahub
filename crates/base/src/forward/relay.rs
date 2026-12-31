@@ -497,7 +497,7 @@ impl Drop for Log {
             record.error_identifiers = None;
         }
         // 在客户端拿到结果之前记好，它紧接着重发时才认得出。
-        if store::failed(record.status, record.outcome)
+        if crate::store::failed(record.status, record.outcome)
             && let (Some(model), Some(upload)) = (self.asked.take(), &self.upload)
         {
             self.app.resends.failed(&record.req, model, upload);
