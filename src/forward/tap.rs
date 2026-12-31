@@ -570,20 +570,23 @@ fn gemini(data: &[u8], first: bool) -> Look {
     Look { output, finished, blocked: finished && moderated(Protocol::Gemini, data), keep, ..QUIET }
 }
 
-/// Interactions 的 `step.start` 和 `step.delta`。空增量、签名和引用标注都不算内容，认不出的也不算。
+/// Interactions 的 `step.start` 和 `step.delta`，字段照官方 OpenAPI 的 Step 和 StepDeltaData。
+/// 空增量和签名没有内容。客户端自己的输入和引用标注里也有 `text`，要排除。
 pub(super) fn interaction(data: &[u8]) -> Output {
-    let Some(delta) = member(data, "delta") else {
-        // 步骤开头可能是客户端自己的输入，只认工具调用。
-        return Output { call: member(data, "step").is_some_and(|step| named(step, ["id", "name"])), ..Output::default() };
-    };
-    let text = any_filled(delta, &[b"\"text\""]);
-    let answer = text_of(delta, "type") == b"text";
+    let part = member(data, "delta").or_else(|| member(data, "step")).unwrap_or_default();
+    let kind = text_of(part, "type");
+    if matches!(kind, b"user_input" | b"system_input" | b"function_result" | b"text_annotation_delta" | b"image_annotation_delta") {
+        return Output::default();
+    }
+    let text = any_filled(part, &[b"\"text\""]);
+    // 官方流示例里有一条正文增量没写类型。
+    let answer = matches!(kind, b"text" | b"model_output" | b"");
     Output {
         text: text && answer,
         reasoning: text && !answer,
-        tool: any_filled(delta, &[b"\"arguments\"", b"\"result\""]),
-        media: any_filled(delta, &[b"\"data\"", b"\"uri\""]),
-        call: named(delta, ["id", "name"]),
+        tool: any_filled(part, &[b"\"arguments\"", b"\"result\""]),
+        media: any_filled(part, &[b"\"data\"", b"\"uri\""]),
+        call: named(part, ["id", "name"]),
     }
 }
 

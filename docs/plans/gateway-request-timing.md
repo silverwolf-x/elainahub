@@ -51,5 +51,5 @@
 
 - 两张附表都省不掉。`request_timing` 不写进 `request`，因为加列要升库版本，旧库会被放到一边。`usage_upstream_hourly` 不能从明细现算，明细会按保留时间清理。
 - 只有无参数工具调用的回复，流式判定仍当成空回复，结果是“空响应”，不进平均值。这是原有的判定，会影响重试，这里不改。
-- Interactions 认不出内容的增量不算首字。
+- Interactions 的字段照官方 [OpenAPI](https://ai.google.dev/api/interactions.openapi.json) 的 `Step` 和 `StepDeltaData`（2026-12-31 核对），没有对真实上游测过。认不出内容的事件不算首字。`file_search_call` 这类只有签名的内置调用，到结果或正文出现才算。
 - 网关一次交出的整段错误正文，时间记到响应生成完。
