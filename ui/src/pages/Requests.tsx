@@ -1,3 +1,4 @@
+import { widthOf } from "../ui/tokens";
 import { t } from "nsh/i18n";
 import { batch, cleanup, computed, effect, type JSX, signal, untracked, View, windowSize } from "nsh";
 import { firstOf, getState, getValues, inputOf, listen, online, paceOf, rateOf } from "../api";
@@ -76,6 +77,7 @@ const Figure = (props: { name: string; value: string | null; tone?: Tone; tip?: 
 );
 /** 符合当前筛选的全部请求合起来，不管翻到第几页。走势和构成在仪表盘看。 */
 function Tally() {
+  const expanded = signal(false);
   const usage = () => totals()?.usage;
   const rate = () => { const one = usage(); return one ? rateOf(one) : null; };
   const first = () => { const now = totals(); return now && firstOf(now); };
@@ -85,8 +87,10 @@ function Tally() {
   const tokens = (n: number | undefined) => (n === undefined ? null : T.tokens(n));
   const compactions = () => [t("requests.compactions", { n: totals()?.compactions ?? 0 }), totals()?.compaction_cost_usd == null ? "" : T.money(totals()!.compaction_cost_usd!)].join(" ").trim();
   return (
-    <View role="group" accessibilityLabel={t("requests.filtered_sum")} class="flex-row flex-wrap items-center gap-x-5">
-      <Label size="xs" strong text={t("requests.filtered_sum")} />
+    <View role="group" accessibilityLabel={t("requests.filtered_sum")} class="flex-row flex-wrap items-center gap-x-3">
+      <If when={narrow()} else={<Label size="xs" strong text={t("requests.filtered_sum")} />}>
+        <IconButton icon={expanded() ? "up" : "down"} expanded={expanded()} label={t(expanded() ? "requests.collapse_sum" : "requests.expand_sum")} onPress={() => expanded.update(value => !value)} />
+      </If>
       <If when={totalsProblem()}>{(error) => <StateMark icon="warn" tone="yellow" text={t(totals() ? "requests.totals_stale" : "requests.totals_failed")} tip={error()} />}</If>
       <Figure name={t("nav.requests")} value={totals() && T.count(totals()!.count)}>
         <If when={totals()?.failed}>{(n) => <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(n())} tip={[t("common.failed_n", { n: n() }), folded()].filter(Boolean).join("\n")} /></Tap>}</If>
@@ -94,15 +98,17 @@ function Tally() {
       <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.cost_note")}>
         <If when={totals()?.compactions}>{(n) => <Tap label={`${compactions()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={compactions()} /></Tap>}</If>
       </Figure>
-      <CostBreakdown counts={totals()?.cost_counts ?? {}} active={query().cost_state} note={folded()} onPick={(state) => toggle("cost_state", state)} />
-      <Figure name={t("common.input")} value={tokens(usage() && inputOf(usage()!))}>
-        <If when={usage()?.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={usage()?.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If>
-      </Figure>
-      <Figure name={t("common.output")} value={tokens(usage()?.output)}><If when={usage()?.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Figure>
-      <Figure name={t("common.cache_rate")} value={rate() === null ? null : T.percent(rate()!, 1)} tone={T.level.cache(rate())} tip={T.bands("cache")} />
-      <Figure name={t("common.ttft")} value={first() == null ? null : T.duration(first()!)} tone={T.level.first(first())} tip={`${T.bands("first")}\n${t("requests.success_only")}`} />
-      <Figure name={t("requests.speed")} value={speed() == null ? null : T.speed(speed()!)} tip={t("requests.speed_window")} />
-      <Figure name={t("requests.avg_time")} value={totals()?.duration_n ? T.duration(totals()!.duration_sum_ms / totals()!.duration_n) : null} tip={`${t("requests.total_note")}\n${t("requests.success_only")}`} />
+      <If when={!narrow() || expanded()}>
+        <CostBreakdown counts={totals()?.cost_counts ?? {}} active={query().cost_state} note={folded()} onPick={(state) => toggle("cost_state", state)} />
+        <Figure name={t("common.input")} value={tokens(usage() && inputOf(usage()!))}>
+          <If when={usage()?.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={usage()?.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If>
+        </Figure>
+        <Figure name={t("common.output")} value={tokens(usage()?.output)}><If when={usage()?.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></Figure>
+        <Figure name={t("common.cache_rate")} value={rate() === null ? null : T.percent(rate()!, 1)} tone={T.level.cache(rate())} tip={T.bands("cache")} />
+        <Figure name={t("common.ttft")} value={first() == null ? null : T.duration(first()!)} tone={T.level.first(first())} tip={`${T.bands("first")}\n${t("requests.success_only")}`} />
+        <Figure name={t("requests.speed")} value={speed() == null ? null : T.speed(speed()!)} tip={t("requests.speed_window")} />
+        <If when={narrow() || totals()?.duration_n}><Figure name={t("requests.avg_time")} value={totals()?.duration_n ? T.duration(totals()!.duration_sum_ms / totals()!.duration_n) : null} tip={`${t("requests.total_note")}\n${t("requests.success_only")}`} /></If>
+      </If>
     </View>
   );
 }
@@ -134,16 +140,29 @@ const Chosen = (props: { kinds: readonly Kind[] }) => (
 );
 const Clear = () => <If when={active().length || query().q}><Button size="sm" variant="ghost" text={t("common.clear_filters")} onPress={clear} /></If>;
 function Filters() {
+  const room = signal(0);
+  // 不含右边的开关和列设置。选择器：边框和内距 22，间隔 7，箭头 12 或清除 18。
+  const compact = computed(() => {
+    let needed = 224;
+    for (const kind of shown()) {
+      const field = kind === "result" && query().status ? "status" : kind;
+      const selected = !!query()[field];
+      const text = selected ? nameOf(field) : kind === "result" ? t("common.status") : NAMES[kind];
+      needed += 8 + 29 + (selected ? 18 : 12) + Math.min(160, widthOf(text, 14));
+    }
+    if (active().length || query().q) needed += 30 + widthOf(t("common.clear_filters"), 12);
+    return room() < needed;
+  });
   return (
     <View class="flex-row items-start gap-2">
-      <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
-        <SearchField class={narrow() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
-        <If when={narrow()} else={<Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} />}</Each>}>
+      <View onLayout={({ bounds }) => room.set(bounds.size.width)} class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
+        <SearchField class={compact() ? "min-w-0 flex-1" : "w-56"} value={query().q ?? ""} placeholder={t("requests.search")} onChange={(q) => change({ q }, "replace")} />
+        <If when={compact()} else={<Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} />}</Each>}>
           <Popup label={t("requests.filters")} text={t("requests.filters")} n={active().length}>
             <View class="w-64 max-w-full gap-2"><Each of={shown()} key={(kind) => kind}>{(kind) => <Pick kind={kind()} class="w-full" />}</Each></View>
           </Popup>
         </If>
-        <Chosen kinds={narrow() || !options("class").some((option) => option.value === query().class) ? ["class", "session"] : ["session"]} />
+        <Chosen kinds={compact() ? active() : !options("class").some((option) => option.value === query().class) ? ["class", "session"] : ["session"]} />
         <Clear />
       </View>
       <View class="h-8 shrink-0 flex-row items-center gap-2">
@@ -218,7 +237,7 @@ export function Requests() {
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
         <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>
-        <DataTable label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={(y) => { if (front() && !restoring()) kept.save(y); }} jump={jump()} empty={<Blank />} />
+        <DataTable align="center" fitPage={JSON.stringify([query(), size()])} label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={(y) => { if (front() && !restoring()) kept.save(y); }} jump={jump()} empty={<Blank />} />
         </View>
         <Foot />
       </View>

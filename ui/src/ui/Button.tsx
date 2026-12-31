@@ -58,6 +58,9 @@ export function Button(props: ButtonProps) {
 }
 
 export interface IconButtonProps {
+  expanded?: boolean;
+  tip?: string;
+  onRef?: (view: ViewRef) => void;
   icon: IconName;
   /** 读屏的名字，也是悬停提示。 */
   label: string;
@@ -76,11 +79,12 @@ export function IconButton(props: IconButtonProps) {
   cleanup(() => { me = undefined; });
   return (
     <Base
-      ref={(ref: ViewRef) => (me = ref)}
+      ref={(ref: ViewRef) => { me = ref; props.onRef?.(ref); }}
       disabled={props.disabled || props.busy}
       busy={props.busy}
       accessibilityLabel={props.label}
-      tooltip={tip(props.label)}
+      expanded={props.expanded}
+      tooltip={tip(props.tip ?? props.label)}
       onPress={() => pressed(() => me, props.onPress)}
       class={`${FRAME} ${props.size === "md" ? SIZE.iconButton : SIZE.iconButtonSmall} ${look().box}`}
     >

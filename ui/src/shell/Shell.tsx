@@ -1,5 +1,6 @@
-import { cleanup, colorScheme, computed, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
-import { Button as Base, NavPage, NavStack } from "nsh/base";
+import { desktopFolded, rail } from "../ui/Page";
+import { cleanup, keymap, LayoutAnimation, reduceMotion, type ViewRef, colorScheme, computed, effect, type JSX, setColorScheme, signal, Storage, Text, View, windowSize } from "nsh";
+import { Button as Base, Sheet, NavPage, NavStack } from "nsh/base";
 import { t } from "nsh/i18n";
 import { adminToken, Failure, followHello, locked, redeem, restore, signIn, why } from "../api";
 import { followPlugins } from "../pages/plugins/data";
@@ -20,7 +21,8 @@ const fail = (error: unknown) => toast({ text: t("shell.not_saved", { why: why(e
 
 async function boot() {
   try {
-    const theme = await Storage.getItem("theme");
+    const [theme, folded] = await Promise.all([Storage.getItem("theme"), Storage.getItem("desktop-nav-folded").catch(fail)]);
+    desktopFolded.set(folded === "1");
     if (theme === "light" || theme === "dark") setColorScheme(theme);
     await restore();
   } catch (error) {
@@ -98,17 +100,18 @@ const Back = () => (
 /** 不是表格的页整页滚。表格页自己滚，不套这一层。 */
 const scrolled = (children: JSX.Element) => <Page>{children}</Page>;
 
-function Links() {
+function Links(props: { overlay?: boolean; close?: () => void }) {
+  const compact = () => !props.overlay && rail();
   return (
     <Each of={PAGES} key={(one) => one.id}>
       {(one) => {
         const on = () => route().page === one().id;
         const alert = () => one().id === "channels" && accountsDown();
         return (
-          <Base role="link" selected={on()} accessibilityLabel={alert() ? `${t(`nav.${one().id}`)} ${t("shell.accounts_down")}` : t(`nav.${one().id}`)} onPress={() => go(one().id)}
-            class={`${narrow() ? "h-11.5 flex-1 items-center justify-center gap-0.5" : "h-8.5 flex-row items-center gap-2.5 px-2.5"} rounded-(--radius) ${on() ? "bg-brand-soft" : "hover:bg-accent active:bg-muted"} ${WASH} ${RING}`}>
+          <Base role="link" selected={on()} tooltip={tip(compact() ? t(`nav.${one().id}`) : undefined)} accessibilityLabel={alert() ? `${t(`nav.${one().id}`)} ${t("shell.accounts_down")}` : t(`nav.${one().id}`)} onPress={() => { props.close?.(); go(one().id); }}
+            class={`${narrow() ? "h-11.5 flex-1 items-center justify-center gap-0.5" : compact() ? "h-8.5 items-center justify-center" : "h-8.5 flex-row items-center gap-2.5 px-2.5"} rounded-(--radius) ${on() ? "bg-brand-soft" : "hover:bg-accent active:bg-muted"} ${WASH} ${RING}`}>
             <View><Icon name={one().icon} tone={on() ? "brand" : "muted"} /><If when={alert()}><View class="absolute -right-1 -top-1 size-2 rounded-full bg-destructive" /></If></View>
-            <Text class={`${narrow() ? "text-xs" : "text-sm"} ${on() ? "font-semibold text-brand" : "text-foreground"}`}>{t(`nav.${one().id}`)}</Text>
+            <If when={!compact()}><Text class={`${narrow() ? "text-xs" : "text-sm"} ${on() ? "font-semibold text-brand" : "text-foreground"}`}>{t(`nav.${one().id}`)}</Text></If>
           </Base>
         );
       }}
@@ -141,6 +144,45 @@ function Screens() {
 }
 
 export function Shell() {
+  const tablet = () => !narrow() && windowSize().width < 1200;
+  const floating = signal(false);
+  let trigger: ViewRef | undefined;
+  const focusTrigger = () => setTimeout(() => { if (!narrow()) trigger?.focus(); });
+  const close = () => { if (floating()) { floating.set(false); focusTrigger(); } };
+  const toggle = () => {
+    if (tablet()) {
+      if (floating()) close(); else floating.set(true);
+      return;
+    }
+    if (!reduceMotion()) LayoutAnimation.configureNext({ duration: 180, update: { type: "easeOut" } });
+    desktopFolded.update(old => !old);
+    Storage.setItem("desktop-nav-folded", desktopFolded() ? "1" : "0").catch(fail);
+    focusTrigger();
+  };
+  effect(() => {
+    if (!tablet()) close();
+    if (!narrow() && adminToken() && !locked()) return keymap.bind("mod+b", toggle, { when: "notEditing" });
+  });
+  const sidebar = (overlay: boolean) => {
+    const compact = () => !overlay && rail();
+    const label = () => t(compact() ? "shell.expand_nav" : "shell.collapse_nav");
+    return (
+      <View role="navigation" accessibilityLabel={t("shell.nav")} class={`h-full gap-0.5 pb-3 ${compact() ? "w-14 px-2" : "w-48 px-3"}`}>
+        <View class={`h-14 flex-row items-center ${compact() ? "justify-center" : "gap-2.5 px-2"}`}>
+          <View tooltip={tip(compact() ? "elainahub" : undefined)} class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
+          <If when={!compact()}><Text class="text-sm font-semibold text-foreground">elainahub</Text></If>
+        </View>
+        <Links overlay={overlay} close={overlay ? close : undefined} />
+        <View class="flex-1" />
+        <View class={`items-center gap-1 border-t border-border pt-2 ${compact() ? "" : "flex-row"}`}>
+          <IconButton size="md" onRef={ref => { if (!overlay) trigger = ref; }} icon={compact() ? "next" : "back"} expanded={!compact() || floating()} label={label()} tip={label() + " · " + keymap.label("mod+b")} onPress={toggle} />
+          <If when={!compact()}><View class="flex-1" /></If>
+          <Theme />
+        </View>
+        <If when={!compact()}><Version class="self-center" /></If>
+      </View>
+    );
+  };
   effect(() => { if (ready() && login()) void enter(); });
   cleanup(followHello());
   cleanup(followPlugins());
@@ -149,15 +191,10 @@ export function Shell() {
       <If when={adminToken() && !locked()} else={<If when={ready()}><SignIn /><View class="items-center pb-[env(safe-area-inset-bottom)]"><Version class="mb-4" /></View></If>}>
         <View class={narrow() ? "flex-1" : "flex-1 flex-row"}>
           <If when={!narrow()}>
-            <View role="navigation" accessibilityLabel={t("shell.nav")} class="w-48 gap-0.5 px-3 pb-3">
-              <View class="h-14 flex-row items-center gap-2.5 px-2">
-                <View class="size-6 items-center justify-center rounded-(--radius) bg-primary"><Text class="font-semibold text-primary-foreground">e</Text></View>
-                <Text class="text-sm font-semibold text-foreground">elainahub</Text>
-              </View>
-              <Links />
-              <View class="flex-1" />
-              <View class="flex-row items-center border-t border-border pl-2 pt-2"><Version stack class="mr-auto" /><Theme /></View>
-            </View>
+            {sidebar(false)}
+            <Sheet open={floating()} onOpenChange={({ open }) => { if (!open) close(); }} side="left" accessibilityLabel={t("shell.nav")} backdropClass="bg-scrim" popupClass="h-full w-48 bg-background shadow-2xl">
+              {sidebar(true)}
+            </Sheet>
           </If>
           <View class="min-h-0 min-w-0 flex-1">
             <View class={`h-14 flex-row items-center gap-2 ${narrow() ? "px-3" : "px-6"}`}>
@@ -170,6 +207,7 @@ export function Shell() {
             </View>
             <Banners class={narrow() ? "px-3 pb-2 pt-1" : "px-6 pb-2 pt-1"} />
             <Screens />
+            <If when={rail()}><Version class="self-end mr-6 mb-1" /></If>
             <If when={stack.routes().some((spot) => read(spot()).page === "channels")}><ChannelsHost /></If>
           </View>
           <If when={narrow()}>

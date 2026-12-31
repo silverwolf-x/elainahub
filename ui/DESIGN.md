@@ -4,7 +4,7 @@
 
 ## 规矩
 
-- 目标：网页（宽屏，窄于 760 换成底部导航）和 Windows 托盘。
+- 目标：网页（宽屏，窄于 760 底部导航，760–1199 固定 56 图标栏，1200 起默认 192 展开）和 Windows 托盘。
 - 颜色只在 theme.json，浅色深色各一套。页面写 tone，不写颜色。
 - 每种控件只有一份尺寸，在 src/ui/tokens.ts 的 SIZE：按钮、小按钮、输入框（下拉、筛选框同一份）、卡片标题、药丸。
 - 字号：正文 14，小字 12，对话框标题 16，页标题 20，大数字 24，仪表盘的 Token 总量 36（很窄时 30）。字重只有 400 和 600。数字前后的符号和单位用小一号的灰字。
@@ -34,9 +34,9 @@
 
 Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、Pills、Protocols、FacePill、Brand、Brands、BrandLead、BrandRest、Client、Select、Segmented、Switch、Checkbox、TextField、SearchField、Field、EditField、Dialog、Confirm、Drawer、Card、Stats、Area、Spark、Bar、Dots、Mini、Empty、DataTable、Amount、MoreMenu、FloatBar、Pager、RangePicker、Grip、createDrop、toast、tip、Icon。
 
-- 每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算，多分一份，放不下时也只有它缩。渠道列表合用一格「额度」，有额度条和余额时上下排列，分组照写站点的共享余额，整张表放不下就改画卡片。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
-- 表格只有两种对齐：文字靠左，数字靠右，没有居中。列名、两行字、药丸和“–”贴同一条边，只由 DataTable 的 align 管，页面里不写缩进和外伸。
-- 数字列给 amount，右边缘自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表外面给高度：表头 36 加行数乘行高；窄屏是卡片，按卡片高算。
+- 请求表用容器实宽，按本页表头和两行内容（含图标、药丸）取最大宽，加内边距；手拖宽度保留。余量均分，不足先缩模型、渠道，再依优先级收列，手动打开的最后收。实时刷新同页只增大内容测量值。其他表每列的平常宽度是内容要多宽；多余的宽度每列一份，和平常宽度无关，DataTable 的名称列（name）两份。后面紧跟右对齐列的左对齐或居中列不分。List 做的表用 share，名称列按内容算，多分一份，放不下时也只有它缩。渠道列表合用一格「额度」，有额度条和余额时上下排列，分组照写站点的共享余额，整张表放不下就改画卡片。接口列是固定宽，不分。表头和行用同一份宽度。条会撑满的列照常分一份。
+- 请求表的列名与每行内容（含药丸、图标和空值）沿列中线居中，排序箭头对侧留等宽位置，单行或两行整体在 52 高的格内垂直居中，推理强度默认并入模型第二行，会话默认收起。其他表格只有两种对齐：文字靠左，数字靠右，没有居中。列名、两行字、药丸和“–”贴同一条边，只由 DataTable 的 align 管，页面里不写缩进和外伸。
+- 数字列给 amount，请求表居中，其他表右边缘自动对齐。表格外要有高度（min-h-0 flex-1）。卡片里的短表外面给高度：表头 36 加行数乘行高；窄屏是卡片，按卡片高算。
 - cell 和 card 的 row 是函数，格子会复用，要在 JSX 里现读。
 - Stats 的一格给 press 和 hint，整格就是按钮；格里的小角标点了只算点它自己。不另写“查看”。
 - 能撤销的直接做并给撤销；不能撤销的才用 Confirm。
@@ -62,9 +62,11 @@ Button、IconButton、CopyButton、Pill、FilterChip、FilterTag、StateMark、P
 - 一页要用自己地址里的东西时由外壳传进来，不读 route()：它是最上面那页的，这一页可能被盖着。
 - 只为接 Esc 不要用 Overlay 的 onCancel：框架会为它多压一条浏览器历史。用 keymap，并且只在 `Shown()` 为真时接。
 
+- 导航按钮沿用 IconButton 悬停、按下和焦点框。Ctrl+B（Mac ⌘B）或箭头切换，编辑时不响应。桌面记住收起状态，LayoutAnimation 180ms easeOut 调整布局，减少动效直接切换；平板仅临时打开 NSH 左侧 Sheet，选页、Escape、点遮罩都关闭并归还焦点。
+
 ## 顶栏和弹层
 
-- 侧栏和顶栏没有底色和边框，和页面同色。页名之外还要显示别的（品牌、所属的站点）时，页面导出 `XxxTitle`，在 Shell.tsx 的 `TITLES` 登记一行。深浅色按钮在侧栏底部，窄屏在顶栏右边。完整版本号每个界面都看得到，只用 shell/Version.tsx：侧栏底部、窄屏底部导航下面、登录页底部、托盘面板顶栏右边。
+- 侧栏和顶栏没有底色和边框，和页面同色。页名之外还要显示别的（品牌、所属的站点）时，页面导出 `XxxTitle`，在 Shell.tsx 的 `TITLES` 登记一行。深浅色按钮在侧栏底部，窄屏在顶栏右边。完整版本号每个界面都看得到，只用 shell/Version.tsx：展开的侧栏底部、图标栏模式的内容区底部、窄屏底部导航下面、登录页底部、托盘面板顶栏右边。
 - 每页的主操作（时间范围、刷新、添加按钮）放顶栏右边，在深浅色按钮左边，页面内容里不另起一行。页面导出 `XxxHead`（片段，不带外框），在 src/shell/Shell.tsx 的 `HEADS` 登记一行。添加按钮用 `<Button variant="primary" icon="plus" text="添加渠道" />`，窄屏顶栏放不下的时间范围挪进页面内容。
 - Dialog 居中靠弹层上的 `m-auto`。
 - 提示条画在最上面那层弹层里（useLayer），新加的弹层控件要放 `<Toasts />`。窄屏抬高到底部导航之上。
