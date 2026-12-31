@@ -617,6 +617,12 @@ impl Plugins {
         self.running(PRICES).is_ok()
     }
 
+    /// 两份快照的价格设置不一样。
+    pub fn price_settings_differ(&self, other: &Plugins) -> bool {
+        let of = |all: &Plugins| all.features.get(PRICES).map(|f| f.settings.clone());
+        of(self) != of(other)
+    }
+
     /// 用户开着算花费的插件。插件出错停用时，符合条件的请求还会等着补算。
     pub fn prices_wanted(&self) -> bool {
         self.all.iter().any(|p| p.id() == PRICES)

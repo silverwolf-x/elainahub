@@ -18,6 +18,18 @@ export function Pill(props: PillSpec & { slot?: number; label?: string }) {
   );
 }
 
+/** 能点来筛的药丸：带边框和箭头，按下是正在筛，再按取消。 */
+export function FilterPill(props: PillSpec & { label: string; on: boolean; onPress: () => void }) {
+  const look = () => PILL[props.tone ?? "default"];
+  return (
+    <Toggle pressed={props.on} accessibilityLabel={props.label} tooltip={tip(props.tip ?? props.label)} onChange={() => props.onPress()}
+      class={`shrink-0 flex-row items-center gap-0.5 border border-border hover:border-edge aria-pressed:border-brand ${SIZE.pill} ${look().box} ${PRESS} ${RING}`}>
+      <Text class={`text-xs ${look().text}`}>{props.text}</Text>
+      <Icon name={props.on ? "close" : "next"} size="xs" tone={props.tone === "yellow" ? "yellow" : "muted"} />
+    </Toggle>
+  );
+}
+
 /** 筛选条里的一个开关：按下就筛，再按取消。 */
 export function FilterChip(props: { text: string; on: boolean; icon?: IconName; count?: number; onChange: (on: boolean) => void }) {
   return (

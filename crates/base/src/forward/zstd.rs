@@ -797,7 +797,12 @@ impl Hash {
 
 /// 带种子的 XXH64。计费行的 cch 用固定种子。时间 O(数据长度)，空间 O(1)。
 pub(crate) fn xxh64(data: &[u8], seed: u64) -> u64 {
+    xxh64_parts([data], seed)
+}
+
+/// 分段给的数据按接起来的算。
+pub(crate) fn xxh64_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>, seed: u64) -> u64 {
     let mut hash = Hash::with_seed(seed);
-    hash.update(data);
+    parts.into_iter().for_each(|part| hash.update(part));
     hash.finish()
 }

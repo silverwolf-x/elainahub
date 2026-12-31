@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use elaina_plugin::{operation, outcome};
 
 use super::clean::Cleaner;
-use super::query::{result_name, said};
-use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, request_hour};
+use super::query::{RATED, result_name, said};
+use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
@@ -22,7 +22,7 @@ use crate::store::cost::{self, Cost};
 use crate::store::parse::{Parsed, ParsedTry, parse};
 use crate::store::redact::{HeaderList, HeaderRules};
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
-use crate::types::{Finding, Generation, HealthRow, ReqFacts, RequestView, StorageConfig, Transport, Usage, UsageState};
+use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Transport, Usage, UsageState};
 
 /// 一个事务至多写这么多条。
 const BATCH: usize = 256;
@@ -44,10 +44,24 @@ const VOLATILE: [&str; 8] =
     ["date", "age", "etag", "expires", "last-modified", "content-length", "cf-ray", "traceparent"];
 const VOLATILE_PARTS: [&str; 7] = ["request-id", "session", "thread", "trace", "remaining", "reset", "processing"];
 
-/// 表的版本。改了 `SCHEMA` 就加一：版本不同的库改名留存，另建新的，不升级。
-const VERSION: i64 = 7;
+/// 表的版本。改了表就加一。上一版原地搬过来（见 `migrate`），别的版本改名留存，另建新的。
+const VERSION: i64 = 8;
+const OLD_VERSION: i64 = 7;
 /// 库的版本不同。只在程序里用，SQLite 没有这个编号。
 const OTHER_VERSION: i32 = -1;
+
+const TIMING: &str = "CREATE TABLE IF NOT EXISTS attempt_timing (
+  request_id INTEGER NOT NULL, seq INTEGER NOT NULL, sent_ms INTEGER, first_byte_ms INTEGER,
+  first_content_ms INTEGER, first_text_ms INTEGER, last_output_ms INTEGER, upstream_end_ms INTEGER,
+  cleanup_ms INTEGER, unknown_event TEXT, PRIMARY KEY (request_id, seq)) WITHOUT ROWID";
+/// 算进输出速率的尝试用时和输出，见 `super::rate`。
+const DELIVERY: &str = "CREATE TABLE IF NOT EXISTS request_timing (
+  request_id INTEGER PRIMARY KEY, total_ms INTEGER NOT NULL, first_text_ms INTEGER)";
+const RATE: &str = "CREATE TABLE IF NOT EXISTS usage_rate_hourly (
+  hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+  model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
+  window_ms INTEGER NOT NULL, generated_tokens INTEGER NOT NULL,
+  PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)) WITHOUT ROWID";
 
 /// 一个请求两行：`request` 是筛选、排序和合计要用的，行小，全表扫一遍也快；`request_info` 是显示时才读的。
 /// `request_info` 里渠道和账号的名字是当时的。`key` 是访问密钥，`client` 是客户端程序。
@@ -57,6 +71,8 @@ const OTHER_VERSION: i32 = -1;
 /// `origin` 见 `Origin::name`，`plugin` 只有插件代发的才有。
 /// `compact` 见 `CompactKind`，NULL 是没有压缩。`compact_before` 和 `compact_out` 是压缩那一轮的输入和输出。
 /// `cost_nano` 是十亿分之一美元，NULL 是没算出来，原因在 `cost_state`，见 `CostState`。
+/// `resent_by` 是重发它的那条请求，有值的在列表里并进那一行，见 `crate::resends`。
+/// `tries` 是连同并进来的更早几次一共试了几次，写入时累加；NULL 是没有并进来的，看 `request_info.attempts`。
 /// `usage_hourly` 的 `own` 是网关自己发的（见 `Origin::is_own`）。`unbilled` 见 `owed.rs`。
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -70,7 +86,7 @@ CREATE TABLE request (
   in_uncached INTEGER NOT NULL, in_cache_read INTEGER NOT NULL, in_cache_write INTEGER NOT NULL,
   in_cache_write_1h INTEGER NOT NULL, out_tokens INTEGER NOT NULL, out_reasoning INTEGER NOT NULL,
   usage_state INTEGER NOT NULL, origin TEXT NOT NULL, compact INTEGER, compact_before INTEGER,
-  cost_nano INTEGER, cost_state INTEGER NOT NULL);
+  cost_nano INTEGER, cost_state INTEGER NOT NULL, resent_by INTEGER, tries INTEGER);
 CREATE INDEX request_account ON request (account_id);
 CREATE INDEX request_session ON request (session) WHERE session IS NOT NULL;
 CREATE TABLE request_info (
@@ -175,13 +191,13 @@ fn open(path: &Path) -> Result<Db, DbError> {
     db.busy_timeout(BUSY_WAIT)?;
     let version = db.int("PRAGMA user_version", &[])?;
     let empty = version == 0 && db.int("SELECT count(*) FROM sqlite_master", &[])? == 0;
-    if version != VERSION && !empty {
+    if version != VERSION && version != OLD_VERSION && !empty {
         return Err(DbError::new(OTHER_VERSION, Said::new("error.db.other_version").with("file", super::FILE)));
     }
     // auto_vacuum 只在建第一张表之前有效。
     db.exec(
         "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-         PRAGMA journal_size_limit = 4194304",
+         PRAGMA journal_size_limit = 4194304; PRAGMA cache_size = -2048",
     )?;
     if empty {
         db.transaction(|tx| {
@@ -190,32 +206,25 @@ fn open(path: &Path) -> Result<Db, DbError> {
             tx.run("INSERT INTO meta VALUES ('created_ms', ?1)", &[Value::Int(now_ms())])
         })?;
     }
+    if version == OLD_VERSION {
+        // 搬迁失败时旧库原样留着等下次再试，不能当成坏库改名。
+        db.transaction(migrate).map_err(|e| if e.is_corrupt() { DbError::new(1, e.say()) } else { e })?;
+    }
+    db.exec(TIMING)?;
+    db.exec(DELIVERY)?;
+    db.exec(RATE)?;
     // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
     db.exec(
         "CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1;
-         CREATE TABLE IF NOT EXISTS attempt_timing (
-            request_id INTEGER NOT NULL, seq INTEGER NOT NULL, sent_ms INTEGER, first_byte_ms INTEGER,
-            first_content_ms INTEGER, first_text_ms INTEGER, last_output_ms INTEGER, upstream_end_ms INTEGER,
-            cleanup_ms INTEGER, unknown_event TEXT, gen_ms INTEGER NOT NULL, gen_tokens INTEGER NOT NULL, gen_reason TEXT,
-            PRIMARY KEY (request_id, seq)
-         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS request_resent ON request (resent_by) WHERE resent_by IS NOT NULL;
          CREATE TABLE IF NOT EXISTS attempt_result (
             request_id INTEGER NOT NULL, seq INTEGER NOT NULL, started_ms INTEGER NOT NULL, error TEXT,
             PRIMARY KEY (request_id, seq)
          ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS request_timing (
-            request_id INTEGER PRIMARY KEY, total_ms INTEGER NOT NULL, first_text_ms INTEGER
-         );
          CREATE TABLE IF NOT EXISTS usage_upstream_hourly (
             hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
             model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
             upstream_sum_ms INTEGER NOT NULL, upstream_n INTEGER NOT NULL,
-            PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)
-         ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS usage_timing_hourly (
-            hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
-            model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
-            window_ms INTEGER NOT NULL, generated_tokens INTEGER NOT NULL,
             PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)
          ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS header_trace (key INTEGER PRIMARY KEY, early INTEGER, ws TEXT, send INTEGER);
@@ -226,6 +235,78 @@ fn open(path: &Path) -> Result<Db, DbError> {
     db.transaction(cost::open)?;
     db.exec(super::estimate::SCHEMA)?;
     Ok(db)
+}
+
+/// 旧记录按正文插件留的哈希认重发：同一会话、模型、字节数、访问密钥里相邻两条，前一条失败、正文哈希相同、
+/// 结束到后一条开始不超过 15 秒。
+/// 流式已经交出过内容才断的不算失败；非流式没有列可判断。没装过正文插件的库没有哈希，只加列。O(请求数 × log 请求数)。
+fn mark_resends(tx: &Tx<'_>) -> Result<(), DbError> {
+    tx.exec(
+        "ALTER TABLE request ADD COLUMN resent_by INTEGER;
+         ALTER TABLE request ADD COLUMN tries INTEGER",
+    )?;
+    if tx.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_bodies_ref'", &[])? == 0 {
+        return Ok(());
+    }
+    // 很早的版本 7 库没有这张表。
+    tx.exec(DELIVERY)?;
+    tx.exec(
+        "WITH sent AS (
+           SELECT r.id, (r.outcome <> 0 OR r.status = 0 OR r.status >= 400) AND r.ttft_ms IS NULL AS bad, f.hash,
+             (r.id >> 10) + coalesce(d.total_ms, r.duration_ms) AS ended,
+             lead(r.id) OVER w AS next, lead(f.hash) OVER w AS next_hash
+           FROM request r JOIN request_info i ON i.id = r.id
+           LEFT JOIN request_timing d ON d.request_id = r.id
+           LEFT JOIN ft_bodies_ref f ON f.time_ms = (r.id >> 10) AND f.request_id = r.id AND f.kind = 0
+           WHERE r.session IS NOT NULL AND r.origin = 'client'
+           WINDOW w AS (PARTITION BY r.session, r.model, i.body_bytes, r.key ORDER BY r.id)),
+         pair AS (SELECT id, next FROM sent
+           WHERE bad AND hash = next_hash AND (next >> 10) - ended BETWEEN 0 AND 15000)
+         UPDATE request SET resent_by = (SELECT next FROM pair WHERE pair.id = request.id)
+         WHERE id IN (SELECT id FROM pair)",
+    )?;
+    // 每串从最早一条往后累加一次，O(n log n)。
+    tx.exec(
+        "CREATE INDEX IF NOT EXISTS request_resent ON request (resent_by) WHERE resent_by IS NOT NULL;
+         CREATE TEMP TABLE chain (id INTEGER PRIMARY KEY, total INTEGER);
+         INSERT INTO chain WITH RECURSIVE c(id, total) AS (
+           SELECT r.id, max(i.attempts, 1) FROM request r JOIN request_info i ON i.id = r.id
+           WHERE r.resent_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM request p WHERE p.resent_by = r.id)
+           UNION ALL SELECT n.id, c.total + max(i.attempts, 1) FROM c JOIN request o ON o.id = c.id
+             JOIN request n ON n.id = o.resent_by JOIN request_info i ON i.id = n.id)
+         SELECT id, total FROM c;
+         UPDATE request SET tries = (SELECT total FROM chain WHERE chain.id = request.id)
+           WHERE id IN (SELECT resent_by FROM request WHERE resent_by IS NOT NULL);
+         DROP TABLE chain",
+    )
+}
+
+/// 版本 7 原地搬到 8：`attempt_timing` 去掉三列，按现有明细补出输出速率的小时汇总，`request` 加 `resent_by`、`tries`。
+/// 不用 `DROP COLUMN`，系统的 SQLite 可能太旧。分组的键和 `hour_of` 一样。O(请求数)，只跑一次。
+fn migrate(tx: &Tx<'_>) -> Result<(), DbError> {
+    // 拿到写锁后再看一次，别的进程可能刚搬完。
+    if tx.int("PRAGMA user_version", &[])? != OLD_VERSION {
+        return Ok(());
+    }
+    // 很早的版本 7 库没有这张表。
+    tx.exec(TIMING)?;
+    tx.exec("ALTER TABLE attempt_timing RENAME TO attempt_timing_old")?;
+    tx.exec(TIMING)?;
+    tx.exec(
+        "INSERT INTO attempt_timing SELECT request_id, seq, sent_ms, first_byte_ms, first_content_ms, first_text_ms,
+            last_output_ms, upstream_end_ms, cleanup_ms, unknown_event FROM attempt_timing_old;
+         DROP TABLE attempt_timing_old",
+    )?;
+    tx.exec(RATE)?;
+    tx.exec(&format!(
+        "INSERT INTO usage_rate_hourly SELECT (r.id >> 10) / {HOUR_MS}, r.channel_id, r.account_id,
+            coalesce(nullif(g.gen_model, ''), r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'),
+            sum(g.gen_ms), sum(g.gen_tokens)
+         FROM request r {RATED} WHERE g.gen_ms IS NOT NULL GROUP BY 1, 2, 3, 4, 5, 6, 7"
+    ))?;
+    tx.exec("DROP TABLE IF EXISTS usage_timing_hourly")?;
+    mark_resends(tx)?;
+    tx.exec(&format!("PRAGMA user_version = {VERSION}"))
 }
 
 /// 头字典和名字，和表里的内容一致。事务失败后整个丢掉重读。
@@ -360,51 +441,6 @@ fn reported(t: &ParsedTry) -> (&str, bool) {
     (odd.or_else(|| given.next()).unwrap_or_default(), odd.is_some())
 }
 
-/// 输出速率的分子和分母。有推理用量时两边都不算推理：推理多半在首字之前或没有发出来，算进去会虚高。O(1)。
-fn generation(p: &Parsed, t: &ParsedTry) -> Generation {
-    let missing = |reason: &str| Generation { gen_reason: Some(reason.to_owned()), ..Generation::default() };
-    if !p.stream {
-        return missing("non_stream");
-    }
-    if p.tries.last().is_some_and(|last| last.seq != t.seq) {
-        return missing("failed");
-    }
-    match p.outcome {
-        outcome::OK => {}
-        outcome::CANCELED => return missing("canceled"),
-        outcome::INCOMPLETE => return missing("incomplete"),
-        _ => return missing("failed"),
-    }
-    let (timing, reasoning) = (&t.timing, t.usage.reasoning);
-    if timing.hidden && reasoning == 0 {
-        return missing("reasoning");
-    }
-    if timing.uncertain {
-        return missing("unknown_window");
-    }
-    let (first, blocks) =
-        if reasoning == 0 { (timing.first_content_ms, timing.blocks) } else { (timing.first_answer_ms, timing.answers) };
-    let Some((first, last)) = first.zip(timing.last_output_ms) else {
-        return missing("unknown_window");
-    };
-    if blocks < 2 {
-        return missing("single_chunk");
-    }
-    let Some(gen_ms) = last.checked_sub(first).filter(|ms| *ms >= 100) else {
-        return missing("short_window");
-    };
-    // 各协议的输出都已含推理。推理比输出还多，说明这个上游没有算在一起，输出原样用。
-    let answer = |output: u64| if reasoning > output { output } else { output - reasoning };
-    let gen_tokens = t.final_output.filter(|tokens| *tokens == t.usage.output).map(answer);
-    let Some(gen_tokens) = gen_tokens.filter(|tokens| *tokens != 0) else {
-        return missing("usage_unknown");
-    };
-    if t.usage_state != UsageState::Complete || t.compacted.is_some() {
-        return missing("usage_unknown");
-    }
-    Generation { gen_ms, gen_tokens, gen_reason: None }
-}
-
 /// 列表里的一行，不带头。
 fn summary(p: &Parsed, cost: Cost) -> RequestView {
     let last = p.tries.last();
@@ -426,7 +462,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
         gw_us: p.gw_us,
         ttft_ms: p.ttft_ms,
-        generation: last.map_or_else(Generation::default, |t| generation(p, t)),
+        generation: rate(p),
         duration_ms: p.total_ms,
         usage: p.usage,
         error: said(p.error.clone()),
@@ -461,7 +497,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let bad = failed(p.status, p.outcome);
     let ttft = p.ttft_ms.filter(|_| !bad);
     let upstream = last.filter(|_| !bad).and_then(|t| t.timing.first_content_ms?.checked_sub(t.timing.sent_ms?));
-    let generation = last.map_or_else(Generation::default, |t| generation(p, t));
+    let generation = rate(p);
     let key = HourKey {
         hour: request_hour(p.id as i64),
         channel: p.channel_id,
@@ -528,11 +564,14 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         request_body: String::new(),
         error_body: String::new(),
         unread: 0,
+        resends: None,
     }
 }
 
 struct Inserts<'a> {
     request: Stmt<'a>,
+    resent: Stmt<'a>,
+    chained: Stmt<'a>,
     info: Stmt<'a>,
     attempt: Stmt<'a>,
     timing: Stmt<'a>,
@@ -548,7 +587,12 @@ impl<'a> Inserts<'a> {
         Ok(Inserts {
             request: tx.cached(
                 "INSERT INTO request VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                 ?21,?22,?23,?24,?25,?26,?27,?28,?29)",
+                 ?21,?22,?23,?24,?25,?26,?27,?28,?29,NULL,NULL)",
+            )?,
+            resent: tx.cached("UPDATE request SET resent_by = ?1 WHERE id = ?2 AND resent_by IS NULL")?,
+            chained: tx.cached(
+                "UPDATE request SET tries = ?3 + (SELECT coalesce(o.tries, max(i.attempts, 1))
+                 FROM request o JOIN request_info i ON i.id = o.id WHERE o.id = ?2) WHERE id = ?1",
             )?,
             info: tx.cached(
                 "INSERT INTO request_info VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
@@ -557,7 +601,7 @@ impl<'a> Inserts<'a> {
                 "INSERT INTO attempt VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
                  ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43)",
             )?,
-            timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?,
+            timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?,
             result: tx.cached("INSERT INTO attempt_result VALUES (?1,?2,?3,?4)")?,
             delivery: tx.cached("INSERT INTO request_timing VALUES (?1,?2,?3)")?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
@@ -603,6 +647,14 @@ impl<'a> Inserts<'a> {
             cost.nano.map_or(Value::Null, Value::Int),
             Value::Int(cost.state as i64),
         ])?;
+        if let Some(old) = p.resends {
+            self.resent.run(&[Value::Int(id), int(old)])?;
+            if tx.changes() == 1 {
+                self.chained.run(&[Value::Int(id), int(old), Value::Int(view.attempts.max(1).into())])?;
+            } else {
+                log::warn!("请求 {old} 没能并入重发它的 {id}：原记录不在库里，或已经并过");
+            }
+        }
         self.info.run(&[
             Value::Int(id),
             Value::Int(p.gw_us.into()),
@@ -679,17 +731,11 @@ impl<'a> Inserts<'a> {
                 if p.facts.prefix == 0 { Value::Null } else { Value::Int(p.facts.prefix as i64) },
             ])?;
             let timing = &t.timing;
-            let rate = if Some(t.seq) == p.tries.last().map(|last| last.seq) {
-                view.generation.clone()
-            } else {
-                generation(p, t)
-            };
             self.timing.run(&[
                 Value::Int(id), Value::Int(t.seq.into()), maybe(timing.sent_ms), maybe(timing.first_byte_ms),
                 maybe(timing.first_content_ms), maybe(timing.first_text_ms), maybe(timing.last_output_ms),
                 maybe(timing.upstream_end_ms), maybe(timing.cleanup_ms),
                 timing.unknown_event.as_deref().map_or(Value::Null, Value::Text),
-                Value::Int(rate.gen_ms.into()), int(rate.gen_tokens), optional(&rate.gen_reason),
             ])?;
             if let Some(started) = t.started_ms {
                 self.result.run(&[Value::Int(id), Value::Int(t.seq.into()), Value::Int(started), optional(&t.error)])?;
@@ -704,7 +750,7 @@ impl<'a> Inserts<'a> {
             p.tries.iter().map(|t| (t.seq, &t.req_headers, &t.res_headers, &t.stream_headers, t.header_trace.as_ref())),
         )
         {
-            // 库版本 7 的 headers 键只留 8 位序号，后续尝试仅省略头，明细和费用照存。
+            // headers 键只留 8 位序号，后续尝试仅省略头，明细和费用照存。
             let Ok(seq) = u8::try_from(seq) else { continue };
             if req.is_empty() && res.is_empty() && stream.is_empty() && trace.is_none() {
                 continue;
@@ -744,7 +790,7 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
          cost_nano = cost_nano + ?19",
     )?;
     let mut timing = tx.cached(
-        "INSERT INTO usage_timing_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        "INSERT INTO usage_rate_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT DO UPDATE SET window_ms = window_ms + ?8, generated_tokens = generated_tokens + ?9",
     )?;
     let mut upstream = tx.cached(
@@ -1108,8 +1154,11 @@ impl Writer {
             if let Some(Settings { storage, headers, plugins }) = queue.settings.take() {
                 self.storage = storage;
                 self.headers = headers;
-                if plugins.prices_running() && self.plugins.as_ref().is_some_and(|old| !old.prices_running()) {
-                    self.cleaner.soon();
+                let old = self.plugins.as_ref();
+                if old.is_some_and(|old| {
+                    plugins.prices_running() && (!old.prices_running() || plugins.price_settings_differ(old))
+                }) {
+                    self.cleaner.recost();
                 }
                 self.plugins = Some(plugins);
                 self.show_settings();
@@ -1129,6 +1178,9 @@ impl Writer {
             }
             if std::mem::take(&mut queue.clean) {
                 self.cleaner.force();
+            }
+            if std::mem::take(&mut queue.recost) {
+                self.cleaner.recost();
             }
             let now = Instant::now();
             if self.batch.is_empty() && !queue.items.is_empty() {

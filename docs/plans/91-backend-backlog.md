@@ -95,7 +95,7 @@ type Stats = {                         // 全部符合条件的，不看 before 
 - 强度只认明写的词。用思考预算（`budget_tokens`、`thinkingBudget`）的，`effort` 是 `''`。
 - 会话按这个顺序认，先有先用：`AH-Trace-Id`、`X-Claude-Code-Session-Id`、`Session-Id`、`Session_id`、`x-codex-turn-metadata` 的 `session_id`、OpenCode 的 `x-opencode-session` 和 `x-session-affinity`、正文 `metadata.user_id`、`prompt_cache_key`。都没有才用开头几句算一个，只用来选账号，不存也不显示。OpenCode 的两个头名凭记忆写，没有核对它的源码。
 - 复杂度：渠道、账号、密钥、模型、会话、失败的结果各有索引，单独用是 O(log n + limit)。其余条件在时间范围里往回扫。合计是一条汇总查询，O(k log n)，k 是扫到的行数。
-- 库只有一份建表语句，版本记在 `PRAGMA user_version`。版本不同的库和坏掉的库都改名成 `.bad` 留着，另建新的，不迁移。
+- 库只有一份建表语句，版本记在 `PRAGMA user_version`。版本 7 原地搬到 8（#279，见 docs/architecture.md）；其他版本的库和坏掉的库都改名成 `.bad` 留着，另建新的。
 
 ## 用量、存储和插件接口
 

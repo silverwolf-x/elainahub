@@ -613,7 +613,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     }
     let totals = store.totals(&page).expect("totals");
     assert_eq!((totals.count, totals.cost_usd.map(nano), classified(&totals.cost_counts, "unpriced")), (count as u64, Some(spent), 1));
-    let unpriced = RequestQuery { cost_state: Some(CostState::Unpriced), ..page.clone() };
+    let unpriced = RequestQuery { cost_states: vec![CostState::Unpriced], ..page.clone() };
     assert_eq!(list(&unpriced).len(), 1);
     assert_eq!(store.totals(&unpriced).expect("totals").count, 1);
     // 按花费排，一页两条接着翻，不丢不重。没有价格的排最后，一样多的新的在前。
@@ -639,6 +639,45 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let mut sorted: Vec<_> = items.iter().map(rank).collect();
     sorted.sort_unstable();
     assert_eq!(paged.iter().map(rank).collect::<Vec<_>>(), sorted);
+
+    // 两次尝试里一次缺价：请求是“费用不全”，填价后只补缺价的那次。
+    let mut half = record(500, "by-hand", samples[0].0, &plugins);
+    let second = half.tries.remove(0);
+    half.tries.push(Try { model_sent: "half-price".into(), ..second.clone() });
+    half.tries.push(Try { seq: 2, ..second });
+    let half_id = half.req.id;
+    store.submit(half);
+    store.write(|_| Ok(())).expect("written");
+    let cost = store.read(|db| cost::of(db, half_id)).expect("of").expect("cost");
+    assert_eq!((cost.state, cost.nano), (CostState::Partial, Some(2_670_000)));
+
+    // 补上单价：缺价的按现价重算，算好的金额不动，小时汇总仍等于明细之和。再改一次价也不重算已经算好的。
+    let before = list(&page);
+    for (extra, rate) in [("other", "1/1"), ("nobody-knows-this", "3/15/0.3/3.75/6"), ("nobody-knows-this", "300/1500")] {
+        let mut priced = feature.clone();
+        priced.settings["prices"][extra] = json!(rate);
+        if extra != "other" {
+            priced.settings["prices"]["half-price"] = json!("3/15/0.3/3.75/6");
+        }
+        store.configure(StorageConfig::default(), Default::default(), load(&priced));
+        if extra == "other" {
+            continue;
+        }
+        let started = Instant::now();
+        while store.totals(&unpriced).expect("totals").count != 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "unpriced left");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after = list(&page);
+        for (old, new) in before.iter().zip(&after) {
+            let want = if old.id == half_id { 5_340_000 } else { old.cost_usd.map_or(2_670_000, nano) };
+            assert_eq!((old.id, new.cost_usd.map(nano)), (new.id, Some(want)));
+        }
+        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, &|key| key).expect("usage");
+        assert_eq!(hours.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum::<i64>(),
+            after.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum::<i64>());
+        assert_eq!(hours.iter().map(|r| classified(&r.cost_counts, "unpriced")).sum::<u64>(), 0);
+    }
 
     // WebSocket 建连成功，流里报错。第一字即使在 0 ms 到达，也不能把随后断掉的尝试当成免费。
     for (n, delta, state, first) in [(9, "", CostState::Ok, "ok"), (10, "hi", CostState::Partial, "unknown")] {

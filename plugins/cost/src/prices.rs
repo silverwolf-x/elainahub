@@ -90,7 +90,9 @@ impl Manual {
         let mut all = HashMap::new();
         for (name, text) in map.as_object().into_iter().flatten() {
             let bad = || elaina_plugin::said!("price_bad", model = name).to_string();
-            let parts = text.as_str().ok_or_else(bad)?.split('/');
+            // 只填一个 0 是确认免费。插件设置页把它存成数字。
+            let free = text.as_f64() == Some(0.0) || text.as_str().is_some_and(|t| t.trim() == "0");
+            let parts = if free { "0/0" } else { text.as_str().ok_or_else(bad)? }.split('/');
             let prices: Option<Vec<u64>> = parts
                 .map(|p| p.trim().parse::<f64>().ok().filter(|v| (0.0..=1e6).contains(v)))
                 .map(|p| p.map(|dollars| (dollars * 1e6).round() as u64))
