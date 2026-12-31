@@ -27,7 +27,7 @@ export interface TableColumn<T> {
   slots?: (row: T) => [number, number, number?];
   dependsOn?: string;
   shrinkTo?: number;
-  /** 放不下时小的先收起。Infinity 和手动定过宽的不收，再放不下就横向滚动。 */
+  /** 放不下时小的先收起。Infinity、手动定过宽和最后一个手动打开的不收，再放不下就横向滚动。 */
   priority?: number;
   /** 多出来的宽度分几份，默认一份。名称列多分。 */
   share?: number;
@@ -136,8 +136,10 @@ export function DataTable<T extends { id: string | number }>(props: {
     const selected = ordered().filter(wanted);
     const visible = new Set(selected.map(c => c.key));
     const folded = new Set<string>();
-    const rank = (c: TableColumn<T>) => (props.layout?.explicit(c.key) ?? 0) * 100 + (c.priority ?? 0);
-    const drop = selected.filter(c => manual[c.key] == null && c.priority !== Infinity).sort((a,b) => rank(a) - rank(b));
+    const picked = (c: TableColumn<T>) => props.layout?.explicit(c.key) ?? 0;
+    const last = Math.max(1, ...selected.map(picked));
+    const rank = (c: TableColumn<T>) => picked(c) * 100 + (c.priority ?? 0);
+    const drop = selected.filter(c => manual[c.key] == null && picked(c) !== last && c.priority !== Infinity).sort((a,b) => rank(a) - rank(b));
     const widths = new Map<string, number>();
     const available = room() || Infinity;
     const context = JSON.stringify([props.fitPage, ...visible]);
