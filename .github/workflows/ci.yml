@@ -99,6 +99,15 @@ jobs:
         with:
           cache: false
         background: true
+      # 发版和测试版只用得到编译器和标准库。镜像里多装的组件先删掉，稳定版有更新时就不用跟着下载。
+      - &slim
+        name: Remove unused toolchain components
+        if: inputs.test_build || github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          rustup component list --toolchain stable --installed | tr -d '\r' |
+            awk '/^(rustfmt|clippy)-|^rust-std-.*(-gnu|i686-pc-windows-msvc)$/' |
+            xargs -r rustup component remove --toolchain stable
       - &toolchain
         if: steps.sources.outputs.rust_changed != 'false'
         uses: dtolnay/rust-toolchain@stable
@@ -108,13 +117,12 @@ jobs:
         if: steps.sources.outputs.rust_changed != 'false'
         run: cargo generate-lockfile
       # 只缓存依赖。本仓库的 crate 每次重编（cache-workspace-crates 默认 false），改了的代码不会用到旧产物。
-      # shared-key 让两个任务用同一份缓存。
-      - &cache
-        if: steps.sources.outputs.rust_changed != 'false'
+      # 发版和测试版是冷编，不用缓存。
+      - if: steps.sources.outputs.rust_changed != 'false' && !inputs.test_build
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: build
-          save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !inputs.test_build }}
+          save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) }}
       # 等 NSH 装完。放在 rust-cache 之后，NSH 改的环境变量不进缓存名。
       - wait-all:
       - name: Build ui ${{ steps.inputs.outputs.ui_key }}
@@ -126,12 +134,23 @@ jobs:
         run: bash .github/scripts/check.sh job_build
       - name: Test build
         if: inputs.test_build
-        run: bash .github/scripts/check.sh job_exe
+        run: |
+          set -euo pipefail
+          bash .github/scripts/check.sh job_exe
+          mkdir -p dist/test-build
+          cp target/x86_64-pc-windows-msvc/release/elainahub.exe target/cargo-timings/cargo-timing.html dist/test-build/
+          stat -c '%n: %s 字节' dist/test-build/elainahub.exe
+      # 量插件 DLL 用了多少依赖产物。合并前删掉。
+      - name: Test build DLL
+        if: inputs.test_build
+        run: |
+          echo notify > dist/external.txt
+          bash .github/scripts/check.sh job_dll
       - uses: actions/upload-artifact@v7
         if: inputs.test_build
         with:
           name: test-build
-          path: target/x86_64-pc-windows-msvc/release/elainahub.exe
+          path: dist/test-build
           retention-days: 7
           overwrite: true
           if-no-files-found: error
@@ -164,18 +183,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Release notes
-        uses: orhun/git-cliff-action@v4
-        with:
-          version: latest
-          config: .github/cliff.toml
-          args: --current
-        env:
-          OUTPUT: dist/notes.md
       - *nsh
+      - *slim
       - *toolchain
       - *lock
-      - *cache
       - name: The tag matches Cargo.toml
         id: version
         run: |
@@ -193,6 +204,24 @@ jobs:
       - name: Package the UI
         run: bash .github/scripts/ui.sh
         background: true
+      - name: Release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: latest
+          config: .github/cliff.toml
+          args: --current
+        env:
+          OUTPUT: dist/notes.md
+        background: true
+      # 编译机自带的 Inno Setup 落后一个大版本，做不出 64 位安装程序。取官方最新正式版，免安装模式解到 dist/inno。
+      - name: Unpack Inno Setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download -R jrsoftware/issrc -p 'innosetup-*-x64.exe' -D dist/inno
+          MSYS_NO_PATHCONV=1 dist/inno/innosetup-*-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PORTABLE=1 /CURRENTUSER "/DIR=$(cygpath -w "$PWD/dist/inno/app")"
+        background: true
       - name: Program
         run: bash .github/scripts/check.sh job_exe
       # job_dll 会临时改插件清单，不能和别的 cargo 命令同时跑。
@@ -202,12 +231,8 @@ jobs:
       - name: Portable zip and installer
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # 编译机自带的 Inno Setup 落后一个大版本，做不出 64 位安装程序。取官方最新正式版，免安装模式解到 dist/inno。
-          gh release download -R jrsoftware/issrc -p 'innosetup-*-x64.exe' -D dist/inno
-          MSYS_NO_PATHCONV=1 dist/inno/innosetup-*-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PORTABLE=1 /CURRENTUSER "/DIR=$(cygpath -w "$PWD/dist/inno/app")"
           cp target/x86_64-pc-windows-msvc/release/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
           cp -r dist/ui dist/tray dist/app/
           touch dist/app/portable.txt

@@ -56,37 +56,28 @@ job_build() {
   cp target/debug/sample.dll target/debug/elainahub.exe dist/build/
 }
 
-# 发布用的主程序只有这一种编法。
-# 跨 crate 的优化由 rust-lld 在链接时做，结果按模块存在 target/ltocache，没变的模块不重做。
-# 依赖各编成一个单元。本仓库的 crate 分成 256 个，开增量，改一处只重编那几个。
-# ltocache 超过 300 MB 就删最久没用的。
-# import-instr-limit 是跨模块内联的上限。默认 100，改一个常用的小函数要重做几百个模块。
+# 发版的主程序和插件 DLL 都没有缓存可用，编译参数只写在 Cargo.toml 的 [profile.release]。
+# 两次编译同一个目标目录、同样的参数，DLL 直接用主程序编出来的依赖。
+target=x86_64-pc-windows-msvc
+
 job_exe() {
   export_version
-  export CARGO_INCREMENTAL=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
-  export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
-  export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Ctarget-feature=+crt-static -Clinker-plugin-lto"
-  cargo rustc --release --bin elainahub --target x86_64-pc-windows-msvc --config 'profile.release.package."*".codegen-units=1' -- \
-    "-Clink-arg=-lldltocache:$(cygpath -m "$PWD")/target/ltocache" -Clink-arg=-lldltocachepolicy:prune_interval=0s:cache_size_bytes=300m \
-    -Clink-arg=-opt:lldlto=3 -Clink-arg=-opt:lldltojobs=all -Clink-arg=-mllvm:-import-instr-limit=30
+  cargo build --release --target "$target" --bin elainahub --timings
 }
 
-# 插件 DLL 按 Cargo.toml 的 [profile.release] 编，用系统自带的链接器。增量编译和 fat LTO 不能同时用。
-# 单独一个目录：和主程序的编译参数不同，放在一起会互相顶掉。
 # 清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。
+# 两个依赖特性和主程序一致，少了的话这些依赖会再编一遍。
 job_dll() {
   local id
   local -a ids=() pick=()
-  export CARGO_INCREMENTAL=0
-  unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
   # 只编随安装包和便携版发的外部插件：有特性、又没写进 default 的。dist/external.txt 里是名单。
   mapfile -t ids < dist/external.txt
   for id in "${ids[@]}"; do pick+=(-p "$id"); done
   sed -i '/^\[lib\]$/a crate-type = ["cdylib"]' plugins/*/Cargo.toml
-  cargo build --release --target-dir target/dll "${pick[@]}" --features dll
+  cargo build --release --target "$target" "${pick[@]}" --features dll,elaina-plugin/clock,serde_json/raw_value
   git checkout -q plugins
   mkdir -p dist/app/data/plugins
-  for id in "${ids[@]}"; do cp "target/dll/release/${id//-/_}.dll" "dist/app/data/plugins/$id.dll"; done
+  for id in "${ids[@]}"; do cp "target/$target/release/${id//-/_}.dll" "dist/app/data/plugins/$id.dll"; done
 }
 
 "$@"

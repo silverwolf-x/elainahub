@@ -107,11 +107,10 @@ zstd-safe = { version = "8.5", default-features = false }
 [build-dependencies]
 winresource = "0.1"
 
-# lto 和 codegen-units 只管插件 DLL。主程序换一种编法，见 .github/scripts/check.sh 的 job_exe。
+# 主程序和插件 DLL 都按这个编。发版没有缓存，每份代码只优化一遍：不做任何链接时优化。
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "off"
 panic = "unwind"
 strip = true
 
