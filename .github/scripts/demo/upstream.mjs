@@ -153,46 +153,54 @@ export function upgrade(req, socket, head, stop) {
   stop.addEventListener('abort', close, {once:true});
   socket.once('close', () => stop.removeEventListener('abort', close));
   socket.on('error', error => console.error('演示 WebSocket', error.message));
-  let pending = head;
+  // 网关会在一条连接上接连发多个请求，每一帧都要应答。
+  let pending = Buffer.alloc(0);
+  const timers = new Set();
+  socket.once('close', () => timers.forEach(clearTimeout));
+  const write = (opcode, bytes) => {
+    const header=bytes.length<126?Buffer.from([0x80|opcode,bytes.length]):Buffer.from([0x80|opcode,126,bytes.length>>8,bytes.length&255]);
+    socket.write(Buffer.concat([header,bytes]));
+  };
+  const send = event => write(1, Buffer.from(JSON.stringify(event)));
+  function reply(payload) {
+    const {type,model}=JSON.parse(payload);
+    if (type!=='response.create') throw new Error('预期 response.create');
+    const item={id:'msg_demo',type:'message',role:'assistant',status:'completed',
+      content:[{type:'output_text',text:'Settlement confirmed.',annotations:[]}]};
+    const response={id:'resp_demo_ws',object:'response',model,created_at:Math.floor(Date.now()/1000),
+      status:'completed',output:[item],usage:{input_tokens:1200,output_tokens:40,total_tokens:1240}};
+    send({type:'response.created',response:{...response,status:'in_progress',output:[],usage:null}});
+    send({type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:item.content[0].text});
+    const complete = () => send({type:'response.completed',response});
+    if (!payload.includes('[demo-live]')) return complete();
+    const timer = setTimeout(() => { timers.delete(timer); complete(); }, 1200);
+    timers.add(timer);
+  }
   function read(chunk) {
     pending = Buffer.concat([pending,chunk]);
-    if (pending.length<6) return;
-    const short = pending[1]&127;
-    if (pending[0]!==0x81 || !(pending[1]&128) || short===127) return close();
-    const offset = short===126 ? 4 : 2;
-    const size = offset===4 ? pending.readUInt16BE(2) : short;
-    if (pending.length<offset+4+size) return;
-    socket.off('data', read);
-    const payload = pending.subarray(offset+4,offset+4+size);
-    for (let i=0;i<size;i++) payload[i]^=pending[offset+(i%4)];
-    try {
-      const {type,model}=JSON.parse(payload);
-      if (type!=='response.create') throw new Error('预期 response.create');
-      const item={id:'msg_demo',type:'message',role:'assistant',status:'completed',
-        content:[{type:'output_text',text:'Settlement confirmed.',annotations:[]}]};
-      const response={id:'resp_demo_ws',object:'response',model,created_at:Math.floor(Date.now()/1000),
-        status:'completed',output:[item],usage:{input_tokens:1200,output_tokens:40,total_tokens:1240}};
-      const send = event => {
-        const bytes=Buffer.from(JSON.stringify(event));
-        const header=bytes.length<126?Buffer.from([0x81,bytes.length]):Buffer.from([0x81,126,bytes.length>>8,bytes.length&255]);
-        socket.write(Buffer.concat([header,bytes]));
-      };
-      for (const event of [
-        {type:'response.created',response:{...response,status:'in_progress',output:[],usage:null}},
-        {type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:item.content[0].text},
-      ]) send(event);
-      const complete = () => send({type:'response.completed',response});
-      if (payload.includes('[demo-live]')) {
-        const timer = setTimeout(complete, 1200);
-        socket.once('close', () => clearTimeout(timer));
-      } else complete();
-    } catch (error) {
-      console.error('演示 WebSocket',error.message);
-      close();
+    while (pending.length>=2) {
+      const opcode = pending[0]&15, short = pending[1]&127;
+      if (!(pending[0]&128) || !(pending[1]&128) || short===127) return close();
+      const offset = short===126 ? 4 : 2;
+      if (pending.length<offset+4) return;
+      const size = offset===4 ? pending.readUInt16BE(2) : short;
+      if (pending.length<offset+4+size) return;
+      const payload = pending.subarray(offset+4,offset+4+size);
+      for (let i=0;i<size;i++) payload[i]^=pending[offset+(i%4)];
+      pending = pending.subarray(offset+4+size);
+      if (opcode===8) return close();
+      if (opcode===9) write(10, payload);
+      else if (opcode===1) {
+        try { reply(payload); }
+        catch (error) {
+          console.error('演示 WebSocket',error.message);
+          return close();
+        }
+      }
     }
   }
   socket.on('data', read);
-  if (head.length) read(Buffer.alloc(0));
+  if (head.length) read(head);
 }
 
 // 详情里要看到的几类头，值全是编的：公开说明、编号、长到会截断的策略、会遮住的凭据。
