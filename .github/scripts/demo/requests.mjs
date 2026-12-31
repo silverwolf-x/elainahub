@@ -85,7 +85,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   for(const [scenario,field] of [['model','model'],['top-p','top_p'],['safety','safety'],['combined','combined']]){
     record('防降智 '+field,'atlas-integrity-'+scenario,{stream:true},r=>r.result==='ok','guard-'+scenario);
   }
-  for(const [scenario,expected] of [['normal','ok'],['unlisted','unpriced'],['missing-usage','unknown']]){
+  for(const [scenario,expected] of [['normal','ok'],['unlisted','unpriced'],['missing-usage','partial']]){
     record('费用 '+expected,'atlas-billing-'+scenario,{},r=>r.cost_state===expected,scenario);
   }
   for(const protocol of protocols)for(const [i,target] of protocols.entries())if(protocol!==target){
@@ -112,6 +112,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   }
   // 实测模型后缀和跨协议转换都未将 low 改写为 high，暂不登记该情况。
   record('费用关闭','atlas-billing-disabled',{},r=>r.cost_state==='off');
+  checks.at(-1).special = true;
+  record('费用 unknown','atlas-video-storyboard',{},r=>!r.task_query&&r.result==='ok'&&r.cost_state==='unknown');
   checks.at(-1).special = true;
   record('任务查询','atlas-video-storyboard',{},r=>r.task_query&&r.result==='ok');
   checks.at(-1).special = true;
