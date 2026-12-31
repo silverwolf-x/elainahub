@@ -10,7 +10,7 @@ import { Icon, type IconName } from "./Icon";
 import { Tap } from "./Line";
 import { pressed } from "./opener";
 import { tip } from "./Tip";
-import { widthOf, RING, type Tone as IconTone } from "./tokens";
+import { widthOf, RING, UNIT, type Tone as IconTone } from "./tokens";
 
 export type Column<T> = TableColumn<T> & { width: number };
 export interface TableColumn<T> {
@@ -23,6 +23,8 @@ export interface TableColumn<T> {
   note?: string;
   width?: number;
   measure?: (row: T, visible: ReadonlySet<string>) => number;
+  /** 数字列两行各自的内容宽，0 表示不是数字。本页最宽的作槽：槽在列里居中，数字在槽里靠右；不是数字的按列居中。 */
+  slots?: (row: T) => [number, number];
   dependsOn?: string;
   shrinkTo?: number;
   /** 放不下时小的先收起。Infinity 和手动定过宽的不收，再放不下就横向滚动。 */
@@ -150,8 +152,13 @@ export function DataTable<T extends { id: string | number }>(props: {
         const pad = centered(c) && (i === 0 || i === list.length - 1) ? 32 : 12 + (i === 0 ? 10 : 0) + (i === list.length - 1 ? 10 : 0);
         const id = c.dependsOn && !visible.has(c.dependsOn) ? c.key + ":inline" : c.key;
         let w = Math.max(maxima.get(id) ?? 0, widthOf(c.title, 12) + (c.sort && sort().key === c.key ? centered(c) ? 32 : 16 : 0));
-        if (fixed == null && !measured.has(id)) {
-          for (const row of props.rows) w = Math.max(w, c.measure?.(row, visible) ?? widthOf(c.text?.(row) ?? "–", 14));
+        if (!measured.has(id)) {
+          for (const row of props.rows) {
+            const slots = c.slots?.(row) ?? [];
+            slots.forEach((slot, at) => widths.set(`${c.key}:${at}`, Math.max(widths.get(`${c.key}:${at}`) ?? maxima.get(`${c.key}:${at}`) ?? 0, slot)));
+            w = Math.max(w, ...slots, c.measure?.(row, visible) ?? (c.slots ? 0 : widthOf(c.text?.(row) ?? "–", 14)));
+          }
+          for (const at of [0, 1]) maxima.set(`${c.key}:${at}`, widths.get(`${c.key}:${at}`) ?? 0);
           maxima.set(id, w);
           measured.add(id);
         }
@@ -241,13 +248,15 @@ export function DataTable<T extends { id: string | number }>(props: {
         const first = (one: TableColumn<T>) => {
           if (one.pills) return <If when={one.pills(row()).length} else={<Text class="text-sm text-faint">–</Text>}><Pills list={one.pills(row())} /></If>;
           if (one.cell) return one.cell(row);
-          if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} strong={one.amount.strong} tone={one.amount.tone?.(row())} value={one.amount.value(row())} />;
+          if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} unitWidth={one.slots && one.amount.kind === "tokens" ? UNIT : undefined} strong={one.amount.strong} tone={one.amount.tone?.(row())} value={one.amount.value(row())} />;
           return <Text class={`truncate min-w-0 shrink text-sm text-card-foreground ${center ? "text-center" : ""}`}>{one.text?.(row()) ?? ""}</Text>;
         };
+        const slot = (one: TableColumn<T>, at: 0 | 1, content: JSX.Element) => one.slots
+          ? <View style={{ width: one.slots(row())[at] ? fitted()?.widths.get(`${one.key}:${at}`) : undefined }} class="max-w-full flex-row items-center justify-end">{content}</View> : content;
         const lines = (one: TableColumn<T>) => (!props.twoLines || one.whole ? first(one) : (
           <View class={`w-full ${center ? "items-center" : isEnd(one) ? "items-end" : ""}`}>
-            <View class={center ? "w-full h-5 flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{first(one)}</View>
-            <View class={center ? "w-full flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{one.second?.(row)}</View>
+            <View class={center ? "w-full h-5 flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{slot(one, 0, first(one))}</View>
+            <View class={center ? "w-full flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{slot(one, 1, one.second?.(row))}</View>
           </View>
         ));
         const box = `size-full justify-center ${pad} ${center ? "items-center" : end ? "items-end" : "items-start"}`;
