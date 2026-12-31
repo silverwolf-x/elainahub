@@ -10,17 +10,15 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, HeaderValue, RANGE};
 use hyper::http::response::Parts;
 use hyper::StatusCode;
-use zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer};
 
 use crate::forward::relay::Source;
+use crate::forward::zstd;
 
 /// 网关会解的编码。客户端写 `*` 时按这个次序要。
 const CODINGS: [&str; 3] = ["zstd", "gzip", "deflate"];
 /// 上游最多叠几层。
 const MAX_LAYERS: usize = 2;
-/// 8 MiB，`Content-Encoding: zstd` 的窗口上限。https://www.rfc-editor.org/rfc/rfc9659
-const WINDOW_LOG: u32 = 23;
-const OUTPUT: usize = 16 * 1024;
+pub(super) const OUTPUT: usize = 16 * 1024;
 
 /// `q=0`，也就是明说不要。
 pub(crate) fn refused(params: &str) -> bool {
@@ -100,8 +98,8 @@ pub(crate) fn decode(head: &mut Parts, body: Incoming) -> Source {
 
 /// 刚收到、还没解的一块。空了就回 `WouldBlock`，解码器停在原处等下一块。
 #[derive(Default)]
-struct Input {
-    chunk: Bytes,
+pub(super) struct Input {
+    pub(super) chunk: Bytes,
     started: bool,
     eof: bool,
 }
@@ -128,49 +126,13 @@ impl BufRead for Input {
     }
 }
 
-struct Zstd {
-    decoder: DCtx<'static>,
-    input: Input,
-    /// 这一帧还没完。
-    open: bool,
-    /// 上次写满了，解码器里可能还有。
-    full: bool,
-}
-
-impl Zstd {
-    fn new() -> Option<Self> {
-        let mut decoder = DCtx::try_create()?;
-        decoder.set_parameter(DParameter::WindowLogMax(WINDOW_LOG)).ok()?;
-        Some(Self { decoder, input: Input::default(), open: false, full: false })
-    }
-
-    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if !(self.open && self.full) && self.input.fill_buf()?.is_empty() {
-                return if self.open { Err(io::ErrorKind::UnexpectedEof.into()) } else { Ok(0) };
-            }
-            let mut input = InBuffer::around(&self.input.chunk);
-            let mut output = OutBuffer::around(&mut *into);
-            let left = self.decoder.decompress_stream(&mut output, &mut input)
-                .map_err(|code| io::Error::new(io::ErrorKind::InvalidData, zstd_safe::get_error_name(code)))?;
-            let (read, written) = (input.pos(), output.pos());
-            self.input.consume(read);
-            self.open = left != 0;
-            self.full = written == into.len();
-            if written != 0 {
-                return Ok(written);
-            }
-        }
-    }
-}
-
 enum Decoder {
     Gzip(MultiGzDecoder<Input>),
     /// 标准是 zlib 格式，也有上游发裸的 DEFLATE。看第一个字节才知道，做法来自 AxonHub 和 CLIProxyAPI。
     Deflate(Input),
     Zlib(ZlibDecoder<Input>),
     Raw(DeflateDecoder<Input>),
-    Zstd(Zstd),
+    Zstd(zstd::Decoder),
 }
 
 impl Decoder {
@@ -181,7 +143,7 @@ impl Decoder {
         } else if is("deflate") {
             Some(Self::Deflate(Input::default()))
         } else if is("zstd") {
-            Zstd::new().map(Self::Zstd)
+            Some(Self::Zstd(zstd::Decoder::default()))
         } else {
             None
         }

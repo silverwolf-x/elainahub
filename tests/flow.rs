@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "translate")]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use elainahub::Gateway;
@@ -141,6 +140,15 @@ fn claude_denial(path: &str, body: &[u8]) -> Option<&'static str> {
         .find_map(|(mark, reply)| marked(mark).then_some(reply))
 }
 
+/// 假上游每种回复用官方 zstd 压好的样本，在 zstd.txt 里一行一段：原文的 FNV-1a，再是 base64。隔一段换一种帧头和校验和。
+fn zstd(plain: &[u8]) -> Vec<u8> {
+    let hash = plain.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+    let name = format!("{hash:016x} ");
+    let sample = include_str!("zstd.txt").lines().find_map(|line| line.strip_prefix(name.as_str()));
+    let sample = sample.unwrap_or_else(|| panic!("zstd.txt 里没有这段回复：{}", String::from_utf8_lossy(plain)));
+    STANDARD.decode(sample).expect("base64")
+}
+
 async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate, response_id: &'static str) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
@@ -242,11 +250,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     if parts.headers.get("accept-encoding").is_some_and(|v| v.to_str().is_ok_and(|v| v.contains("zstd"))) {
                         let (mut head, body) = response.into_parts();
                         let body = body.collect().await.expect("reply").to_bytes();
-                        let mut packed = vec![0; zstd_safe::compress_bound(body.len())];
-                        let len = zstd_safe::compress(&mut packed[..], &body, 3).expect("zstd");
-                        packed.truncate(len);
                         head.headers.insert("content-encoding", "zstd".parse().expect("header"));
-                        response = Response::from_parts(head, Full::new(packed.into()));
+                        response = Response::from_parts(head, Full::new(zstd(&body).into()));
                     }
                     seen.lock().expect("lock").push(Seen {
                         path,

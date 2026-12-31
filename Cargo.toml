@@ -103,8 +103,6 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# 要编 C。纯 Rust 的 ruzstd 0.9 在一帧收完前扣住最后一个窗口的内容不交，流式回复会卡住。
-zstd-safe = { version = "8.5", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"
