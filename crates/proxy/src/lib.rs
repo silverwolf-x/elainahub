@@ -2838,7 +2838,7 @@ impl Flow {
                 answer.ready.push_back(shown.into());
             }
         }
-        self.upload.release();
+        self.log.release(answer.head.status.as_u16(), outcome);
         if answer.source.is_none() && matches!(outcome, outcome::OK | outcome::EMPTY) {
             answer.publish_references();
         }

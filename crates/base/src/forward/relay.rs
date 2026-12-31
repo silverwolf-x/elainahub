@@ -33,6 +33,7 @@ use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Output, Tap, type_of};
 use crate::forward::upload::Upload;
+use crate::resends;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
 use crate::routing::route::Pick;
@@ -92,6 +93,8 @@ pub struct Log {
     pub skip_record: bool,
     /// 客户端写的模型名，请求体收完才有。失败了按它认重发；插件之后可能改 `req.model`。
     pub asked: Option<String>,
+    /// 失败的回复交出去之前算好的请求体指纹，那时正文还没放掉。
+    hashed: Option<u64>,
     failure_counted: bool,
     pub upstream_failure: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 这个请求已经按猜测冷却过几次。
@@ -107,7 +110,7 @@ impl Log {
         let record = Some(Box::new(record));
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None, handed: None, reached: [false; 2],
-            committed: false, early: None, skip_request_body: false, skip_record: false, asked: None, guesses: 0,
+            committed: false, early: None, skip_request_body: false, skip_record: false, asked: None, hashed: None, guesses: 0,
             failure_counted: false, upstream_failure: None,
         }
     }
@@ -228,6 +231,17 @@ impl Log {
 
     pub fn prompt_rules_hit(&self) -> bool {
         self.record.as_deref().is_some_and(|record| !record.body_rules.is_empty())
+    }
+
+    /// 回复定下来了，正文不会再重放，放掉它。失败的先算指纹给重发认领用，成功的不算。失败时 O(正文)。
+    pub fn release(&mut self, status: u16, outcome: u8) {
+        let Some(upload) = &self.upload else { return };
+        if crate::store::failed(status, outcome) && self.asked.is_some()
+            && self.record.as_deref().is_some_and(|record| record.req.facts.session_known)
+        {
+            self.hashed = resends::hash(upload);
+        }
+        upload.release();
     }
 
     /// 提交前就失败时，把请求正文留给要它的插件。
@@ -497,10 +511,11 @@ impl Drop for Log {
             record.error_identifiers = None;
         }
         // 在客户端拿到结果之前记好，它紧接着重发时才认得出。
-        if crate::store::failed(record.status, record.outcome)
+        // 流式已经交出过内容才断的不算，和旧库搬迁一个口径。
+        if crate::store::failed(record.status, record.outcome) && record.ttft_ms.is_none()
             && let (Some(model), Some(upload)) = (self.asked.take(), &self.upload)
         {
-            self.app.resends.failed(&record.req, model, upload);
+            self.app.resends.failed(&record.req, model, self.hashed.or_else(|| resends::hash(upload)));
         }
         let last = Submission { app: self.app.clone(), record: Some(record) };
         // hyper 先丢掉正文，再把最后一块写出去。交记录要唤醒写线程，放到另一个任务里，不挡那一块。

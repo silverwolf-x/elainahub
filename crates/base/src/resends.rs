@@ -37,7 +37,7 @@ impl Failed {
 }
 
 /// 整个请求体的哈希。正文已经放掉或落了盘的没有。O(正文)，不拼接不复制；大正文让出工作线程，调用方仍等它算完。
-fn hash(upload: &Upload) -> Option<u64> {
+pub(crate) fn hash(upload: &Upload) -> Option<u64> {
     let parts = upload.kept();
     let held: u64 = parts.iter().map(|part| part.len() as u64).sum();
     (held == upload.size()).then(|| apart(held as usize, || xxh64_parts(parts.iter().map(|part| &part[..]), 0)))
@@ -56,12 +56,15 @@ impl Resends {
         })
     }
 
-    /// 记下一条失败的。`model` 是客户端写的原名。O(正文)。
-    pub fn failed(&self, req: &RequestState, model: String, upload: &Upload) {
+    /// 记下一条失败的。`model` 是客户端写的原名，`hash` 是整个请求体的指纹，拿不到正文时是 `None`。O(1)。
+    pub(crate) fn failed(&self, req: &RequestState, model: String, hash: Option<u64>) {
         if !req.complete || !req.facts.session_known {
             return;
         }
-        let Some(hash) = hash(upload) else { return };
+        let Some(hash) = hash else {
+            log::warn!("请求 {} 失败了，但完整请求体已经放掉或落了盘，原样重发不会并成一行", req.id);
+            return;
+        };
         let one = Failed {
             client: req.client.clone(), protocol: req.protocol, path: req.path.clone(), model,
             size: req.body_bytes, hash, id: req.id, ended: Instant::now(),
