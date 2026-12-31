@@ -1,6 +1,6 @@
 //! 把 Responses WebSocket 的每轮请求交给普通流式转发。
 pub(super) mod state;
-pub(crate) use state::{Protection, Turn};
+pub(crate) use state::Turn;
 use state::History;
 
 use std::collections::BTreeMap;
@@ -158,9 +158,6 @@ impl Session {
         }).unwrap_or((IDLE, LIFETIME));
         let expires = Instant::now() + lifetime;
         let mut history: Option<History> = None;
-        let secrets = &engine.app.secrets;
-        let scope = base::forward::scan::session_header(&self.headers)
-            .map(|id| (secrets.fingerprint(self.key.as_bytes()), secrets.fingerprint(id)));
         loop {
             let message = tokio::select! {
                 biased;
@@ -192,14 +189,6 @@ impl Session {
                     if !policy.replay {
                         history = None;
                     }
-                    let guard = match scope.filter(|_| policy.session_protection)
-                        .map(|key| engine.sessions.admit(key, policy.limits)).transpose() {
-                        Ok(guard) => guard,
-                        Err(denied) => {
-                            send(&output, error_event(429, denied.error())).await?;
-                            continue;
-                        }
-                    };
                     let full = history.as_ref().and_then(|previous| previous.full(&body));
                     let initial = policy.replay && standalone;
                     let mut request = body;
@@ -211,7 +200,7 @@ impl Session {
                             query: self.query.clone(), headers: self.headers.clone(),
                             credentials: self.credentials.clone(), login: self.login.clone(),
                         };
-                        let turn = Arc::new(Turn { guard: guard.clone(), replaying, allow_interrupt: policy.interrupt, ..Default::default() });
+                        let turn = Arc::new(Turn { replaying, allow_interrupt: policy.interrupt, ..Default::default() });
                         let response = crate::forward_turn(engine, &snapshot, call, Full::new(request.clone()), Some(turn.clone()), frame_role).await;
                         let mut delivery = Delivery {
                             output: &output, turn, can_replay: !replaying && (initial || full.is_some()),
@@ -225,9 +214,6 @@ impl Session {
                             continue;
                         }
                         if let Some(response) = delivery.completed {
-                            if let Some(guard) = &guard {
-                                guard.success();
-                            }
                             if policy.replay {
                                 history = History::completed(full.as_deref().unwrap_or(&request), &response);
                             }
