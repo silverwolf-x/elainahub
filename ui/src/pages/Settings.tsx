@@ -79,6 +79,10 @@ const Forward = () => (
       <Amounts path="/server/stream_preamble_idle" value={state()!.stream_preamble_idle} title={t("settings.stream_preamble_idle")} note={t("settings.stream_preamble_idle_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
       <Amounts path="/server/stream_progress_timeout" value={state()!.stream_progress_timeout} title={t("settings.stream_progress_timeout")} note={t("settings.stream_progress_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
     </Card>
+    <Card title={t("settings.official_accounts")} flush>
+      <Flag path="/server/claude_adaptation" value={state()!.claude_adaptation} title={t("settings.claude_adaptation")} note={t("settings.claude_adaptation_note")} />
+      <Flag path="/server/codex_adaptation" value={state()!.codex_adaptation} title={t("settings.codex_adaptation")} note={t("settings.codex_adaptation_note")} />
+    </Card>
   </>
 );
 
