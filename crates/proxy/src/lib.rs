@@ -98,18 +98,16 @@ pub struct Engine {
     pub stopped: tokio::sync::watch::Receiver<bool>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
-    sessions: Arc<responses::Protection>,
 }
 
 impl Engine {
     pub fn new(app: Arc<App>, stopped: tokio::sync::watch::Receiver<bool>) -> Engine {
-        Engine { app, stopped, references: Arc::default(), no_compact: Mutex::default(), sessions: Arc::default() }
+        Engine { app, stopped, references: Arc::default(), no_compact: Mutex::default() }
     }
 
     /// 清掉过期的上游对象引用，由监听循环定时调用。
     pub fn sweep(&self) {
         self.references.sweep();
-        self.sessions.sweep();
         self.app.resends.sweep();
     }
 }
@@ -194,39 +192,6 @@ async fn forward_turn(
         models: Vec::new(),
     };
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
-    let guard = if let Some(turn) = &turn {
-        turn.guard.clone()
-    } else if protocol == Protocol::Responses && method == Method::POST && log.record().req.path == "/responses"
-        && let Some(scope) = scan::session_header(&log.record().req.headers)
-            .map(|id| (app.secrets.fingerprint(client.key.as_bytes()), app.secrets.fingerprint(id)))
-        && let Some(settings) = plugins.active_settings("responses-websocket", |value|
-            <responses::state::Settings as serde::Deserialize>::deserialize(value).ok()).flatten()
-        && settings.session_protection
-    {
-        match engine.sessions.admit(scope, settings.limits) {
-            Ok(guard) => {
-                let success = guard.clone();
-                log.upstream_success = Some(Box::new(move || success.success()));
-                Some(guard)
-            }
-            Err(denied) => {
-                let status = StatusCode::TOO_MANY_REQUESTS;
-                let error = denied.error();
-                let mut response = json_reply(status, &serde_json::json!({"error":error}));
-                response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(denied.seconds()));
-                let record = log.record();
-                record.status = status.as_u16();
-                record.outcome = outcome::ERROR;
-                record.res_headers.clone_from(response.headers());
-                return response;
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(guard) = guard {
-        log.upstream_failure = Some(Arc::new(move || guard.failure()));
-    }
     log.record().credentials = credentials;
     if ai_sdk && plugins.ai_sdk_converter().is_none() {
         return reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("error.ai_sdk_converter"));
@@ -2272,11 +2237,6 @@ impl Flow {
 
     /// 这次尝试没有成。定下编号、冷却和下一步。
     async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, message: Said) -> Step {
-        if seen.status >= 400 || seen.lost.is_none() && !seen.body.is_empty()
-            || matches!(seen.lost, Some(Lost::Connect | Lost::BadEndpoint | Lost::FirstEvent | Lost::Preamble | Lost::Timeout))
-        {
-            self.log.note_upstream_failure();
-        }
         let seen = Seen { stripped: seen.stripped || self.api.is_some(), ..seen };
         let mut decision = classify(&seen);
         self.log.this().error = Some(message.clone());

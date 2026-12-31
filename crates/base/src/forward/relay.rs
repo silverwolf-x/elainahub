@@ -95,9 +95,6 @@ pub struct Log {
     pub asked: Option<String>,
     /// 失败的回复交出去之前算好的请求体指纹，那时正文还没放掉。
     hashed: Option<u64>,
-    failure_counted: bool,
-    pub upstream_failure: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub upstream_success: Option<Box<dyn Fn() + Send + Sync>>,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -112,7 +109,6 @@ impl Log {
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None, handed: None, reached: [false; 2],
             committed: false, early: None, skip_request_body: false, skip_record: false, asked: None, hashed: None, guesses: 0,
-            failure_counted: false, upstream_failure: None, upstream_success: None,
         }
     }
 
@@ -145,7 +141,6 @@ impl Log {
         self.flight.routed(req, &entry.model_sent, pick.protocol, pick.channel.id, pick.account.id);
         self.live = Some(Live { pick, began_ms: millis(self.start) });
         self.reached = [false; 2];
-        self.failure_counted = false;
         self.record().tries.push(entry);
     }
 
@@ -195,16 +190,8 @@ impl Log {
         self.live.as_ref().map_or(AccountKind::ApiKey, |live| live.pick.account.kind)
     }
 
-    pub fn note_upstream_failure(&mut self) {
-        if !self.failure_counted && let Some(failure) = &self.upstream_failure {
-            self.failure_counted = true;
-            failure();
-        }
-    }
-
     /// 响应头成功，但正文或流内事件报了错。内部探测只记录判定，不在这里操作号池。
     pub fn rejection(&mut self, error: &[u8]) -> Decision {
-        self.note_upstream_failure();
         self.classify(rules::normalize(error), &HeaderMap::new(), error, None)
     }
 
@@ -456,9 +443,6 @@ impl Log {
         this.duration_ms = stopped.saturating_sub(this.timing.sent_ms.unwrap_or(live.began_ms));
         let took_ms = this.duration_ms;
         // 用户中途按停的，上游已经建好了缓存。数 token 走单独的限流，不说明这个账号能用。
-        if outcome == outcome::OK && let Some(success) = &self.upstream_success {
-            success();
-        }
         let served = outcome == outcome::OK || outcome == outcome::CANCELED && committed;
         if let Some(record) = self.record.as_deref().filter(|_| served)
             && matches!(record.req.operation, operation::GENERATE | operation::COMPACT)
