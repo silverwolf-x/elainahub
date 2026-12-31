@@ -14,7 +14,7 @@ fn main() {
     println!("cargo:rustc-env=ELAINA_VERSION={version}");
     generate("plugins.rs", &plugins());
     generate("presets.rs", &embed("pub static PRESETS", "channels", ""));
-    generate("locales.rs", &embed("static LOCALES", "ui/locales", "gateway."));
+    generate("locales.rs", &embed("pub static LOCALES", "ui/locales", "gateway."));
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

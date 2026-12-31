@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use elainahub::Gateway;
-use elainahub::forward::upstream::{HttpClient, http_client};
+use base::forward::upstream::{HttpClient, http_client};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;

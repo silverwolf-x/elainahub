@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use elainahub::Gateway;
-use elainahub::forward::upstream::{HttpClient, http_client};
+use base::forward::upstream::{HttpClient, http_client};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
@@ -308,7 +308,7 @@ fn cost_of_a_finished_background_task_goes_back_to_the_request_that_created_it()
     assert_eq!(status, 502);
 
     // 创建和查询两次都故障，欠账只能保留终态那一份。解除故障后按实际 priority 长档补算。
-    let db = elainahub::store::sqlite::Db::open(&dir.join("telemetry.db"), false).unwrap();
+    let db = base::store::sqlite::Db::open(&dir.join("telemetry.db"), false).unwrap();
     db.busy_timeout(Duration::from_secs(3)).unwrap();
     db.exec("CREATE TRIGGER broken BEFORE INSERT ON ft_cost BEGIN SELECT RAISE(ABORT, 'broken'); END").unwrap();
     let request = Request::post(format!("{base}/v1beta/interactions"))

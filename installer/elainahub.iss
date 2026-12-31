@@ -82,7 +82,7 @@ begin
   Result := '';
 end;
 
-{ 装没装成都会走到这里。ELAINAHUB_RELAUNCH 是重开时的参数，由 src/update.rs 给。 }
+{ 装没装成都会走到这里。ELAINAHUB_RELAUNCH 是重开时的参数，由 crates/base/src/update.rs 给。 }
 procedure DeinitializeSetup;
 var
   Args: String;

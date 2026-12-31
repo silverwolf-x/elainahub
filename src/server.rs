@@ -23,18 +23,17 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use crate::accounts::client_login::Login;
-use crate::config::Role;
-use crate::forward::native::Api;
-use crate::forward::proxy::{Call, Engine};
-use crate::forward::session;
-use crate::reply::{Body, error_reply, json_reply, plugin_reply, reply};
-use crate::said::Said;
-use crate::store::next_id;
-use crate::types::{Protocol, ReqFacts, RequestState};
+use base::config::Role;
+use base::forward::native::Api;
+use base::reply::{Body, error_reply, json_reply, plugin_reply, reply};
+use base::said::Said;
+use base::store::{next_id, redact};
+use base::types::{Protocol, ReqFacts, RequestState};
+use base::{App, Client, Snapshot};
+use proxy::client_login::{self, Login};
+use proxy::{Call, Engine, session};
+
 use crate::webui::Site;
-use crate::{App, Client, Snapshot};
-use crate::{accounts::client_login, admin, forward::proxy, store::redact};
 
 const ANTHROPIC_BETA: &str = "anthropic-beta";
 const HOST_REFUSED: &str = "error.host_refused";
@@ -290,9 +289,9 @@ async fn image(app: &App, headers: &HeaderMap, name: &str, local: SocketAddr, lo
     if !host_allowed(headers, &config.allowed_hosts, local) {
         return refuse(StatusCode::FORBIDDEN, &Said::new(HOST_REFUSED).text(&config.language));
     }
-    let Some(kind) = crate::images::mime_of(name) else { return refuse(StatusCode::NOT_FOUND, "no such image") };
-    let path = app.data_dir.join(crate::images::DIR).join(name);
-    match tokio::task::spawn_blocking(move || crate::images::read(&path, Some(loopback))).await {
+    let Some(kind) = base::images::mime_of(name) else { return refuse(StatusCode::NOT_FOUND, "no such image") };
+    let path = app.data_dir.join(base::images::DIR).join(name);
+    match tokio::task::spawn_blocking(move || base::images::read(&path, Some(loopback))).await {
         Ok(Ok((bytes, _))) => {
             let mut response = reply(StatusCode::OK, kind, bytes.into());
             response.headers_mut().insert("cache-control", HeaderValue::from_static("private, no-store"));

@@ -204,7 +204,7 @@ autostart_failed = "修改开机启动设置失败：%{detail}"
 program_failed = "%{path}：%{detail}"
 program_stuck = "%{path}：%{detail}；且无法结束该进程：%{left}"
 
-# 键是判定规则的编号，见 src/routing/rules.rs。
+# 键是判定规则的编号，见 crates/base/src/routing/rules.rs。
 [rule]
 0 = "客户端取消"
 1 = "网关本地错误"

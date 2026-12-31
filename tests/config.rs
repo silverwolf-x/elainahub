@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use elainahub::Gateway;
-use elainahub::forward::upstream::http_client;
+use base::forward::upstream::http_client;
 use http_body_util::BodyExt;
 use hyper::Request;
 use serde_json::{Value, json};

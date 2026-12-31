@@ -1,6 +1,7 @@
 //! 托盘图标、菜单、通知和单实例。面板是单独的程序（ui/Tray.tsx），这里只管启动和收起它。
-use elainahub::said::{self, Said};
-use elainahub::{Gateway, wide};
+use base::said::{self, Said};
+use base::wide;
+use elainahub::Gateway;
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

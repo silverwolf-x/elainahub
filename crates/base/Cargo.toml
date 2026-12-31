@@ -1,0 +1,33 @@
+[package]
+name = "base"
+version = "0.0.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "配置、账号、渠道、选路、存储、插件和转发的零件"
+
+[lib]
+doctest = false
+test = false
+bench = false
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+elaina-plugin.workspace = true
+flate2.workspace = true
+graviola.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+log.workspace = true
+memchr.workspace = true
+percent-encoding.workspace = true
+regex-lite.workspace = true
+rustls.workspace = true
+rustls-graviola.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml_edit.workspace = true
+tower-service.workspace = true
