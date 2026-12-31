@@ -5,7 +5,7 @@ import * as T from "../../text";
 import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Switch, Tap, type StatItem, type Tone, transportPill } from "../../ui";
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
-import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
+import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, RECORD_GRACE_MS, reload, rows, sum } from "./state";
 import { costName } from "./Cost";
 
@@ -277,9 +277,9 @@ function summary(row: Row & { first_text_ms?: number | null }, attempt?: Try): S
   const duration: StatItem = { key: "duration", label: t("requests.total"), icon: "duration", value: T.duration(row.duration_ms), tip: t("requests.total_note") };
   if (row.flying) return [...(row.ttft_ms == null ? [] : [first]), duration,
     ...(row.bytes ? [{ key: "bytes", label: t("requests.bytes_received"), icon: "input" as const, value: `${Math.ceil(row.bytes / 1024)} KB` }] : [])];
-  const output = row.stream && (row.gen_ms || (attempt && phases(attempt, true).parts?.output));
+  const output = row.stream && attempt && phases(attempt, true).parts?.output;
   return [first, { key: "output", label: t("common.output"), icon: "output", value: output ? T.duration(output) : "–",
-    ...(speed == null ? {} : { note: <Label size="xs" tone={T.level.speed(speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
+    ...(speed == null ? {} : { note: <Label size="xs" tone={speedTone(row, speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
     duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd) }];
 }
 

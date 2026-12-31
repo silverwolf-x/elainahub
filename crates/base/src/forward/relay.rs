@@ -246,7 +246,7 @@ impl Log {
     pub fn sent(&mut self) {
         let now = millis(self.start);
         let timing = &mut self.this().timing;
-        timing.uncertain |= timing.sent_ms.replace(now).is_some();
+        timing.sent_ms = Some(now);
         timing.first_byte_ms = None;
         let record = self.record.as_deref().expect("record is only taken in drop");
         let seq = record.tries.len() as u32;
@@ -324,11 +324,9 @@ impl Log {
         let ended = tap.ended() || tap.failed().is_some();
         self.reached[0] |= progress.blocks != 0 || progress.call;
         self.reached[1] |= progress.text;
-        if progress.blocks != 0 || ended || progress.uncertain || progress.hidden {
+        if progress.blocks != 0 || ended {
             let now = millis(self.start);
             let timing = &mut self.this().timing;
-            timing.uncertain |= progress.uncertain;
-            timing.hidden |= progress.hidden;
             if ended {
                 timing.upstream_end_ms.get_or_insert(now);
             }
@@ -336,11 +334,6 @@ impl Log {
                 let first = timing.first_content_ms.is_none();
                 timing.first_content_ms.get_or_insert(now);
                 timing.last_output_ms = Some(now);
-                timing.blocks = (timing.blocks + progress.blocks).min(2);
-                timing.answers = (timing.answers + progress.answers).min(2);
-                if progress.answers != 0 {
-                    timing.first_answer_ms.get_or_insert(now);
-                }
                 if progress.text {
                     timing.first_text_ms.get_or_insert(now);
                 }

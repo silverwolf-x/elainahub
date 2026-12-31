@@ -168,8 +168,8 @@ export interface Row {
   session: string | null;
   result: Result; status: number; attempts: number; aborted: boolean; error: Said | "";
   gw_us: number; ttft_ms: number | null; duration_ms: number;
+  /** 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的毫秒数。不算速率的两个都是 0。合计里是这些请求的和。 */
   gen_ms: number; gen_tokens: number;
-  gen_reason: "non_stream" | "failed" | "canceled" | "incomplete" | "reasoning" | "unknown_window" | "single_chunk" | "short_window" | "usage_unknown" | null;
   usage: Usage;
   /** 实时快照才有：已收字节和等待数据库行的状态。 */
   flying?: boolean; bytes?: number; awaiting_record?: boolean; model_names?: string[]; handed_ms?: number | null;
@@ -206,7 +206,7 @@ export interface Try {
   seq: number; channel: string; account: string; channel_id: number; account_id: number; model_sent: string;
   status: number; started_ms: number | null; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
   rule: Said | 0; error: Said | null; usage: Usage; usage_state: "complete" | "partial" | "missing";
-  timing: AttemptTiming | null; gen_reason: string | null;
+  timing: AttemptTiming | null;
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
   effort_sent: string | null;
   effort_reported: string | null;

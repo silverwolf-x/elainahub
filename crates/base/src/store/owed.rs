@@ -151,7 +151,6 @@ fn attempt(owed: &Owed) -> ParsedTry {
             ..AttemptFacts::default()
         },
         timing: Default::default(),
-        final_output: None,
         usage: owed.usage,
         usage_state: owed.state,
         compacted: None,

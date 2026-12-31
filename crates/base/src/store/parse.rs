@@ -55,7 +55,6 @@ pub struct ParsedTry {
     pub error: Option<String>,
     pub facts: AttemptFacts,
     pub timing: AttemptTiming,
-    pub final_output: Option<u64>,
     pub usage: Usage,
     pub usage_state: UsageState,
     /// 边答边压的那几轮，已经加在 `usage` 里。
@@ -566,7 +565,6 @@ struct Found {
     any_usage: bool,
     /// 看到了最终用量，而不是开头或中途的。
     final_usage: bool,
-    final_output: Option<u64>,
     provisional_response_usage: bool,
     gemini_usage: bool,
     unread: u32,
@@ -792,7 +790,6 @@ impl Found {
                     self.provisional_response_usage = true;
                 } else if kind != "message_start" {
                     self.final_usage = true;
-                    self.final_output = u.completion.or(u.output).or(self.final_output);
                 }
             }
             last(&mut self.tier, u.speed.or(u.service_tier));
@@ -809,7 +806,6 @@ impl Found {
         self.cache_read = None;
         self.any_usage = false;
         self.final_usage = false;
-        self.final_output = None;
         self.provisional_response_usage = false;
     }
 
@@ -846,9 +842,6 @@ impl Found {
             return;
         }
         self.gemini_usage = true;
-        if let Some(tokens) = u.candidates_count {
-            self.final_output = Some(tokens.saturating_add(thoughts.unwrap_or(0)));
-        }
         let input = u.prompt_count.unwrap_or(0) + u.tool_count.unwrap_or(0);
         self.merge(
             Usage {
@@ -914,7 +907,6 @@ fn read(t: &Try) -> Found {
             found.usage = report.usage;
             found.any_usage = report.state != UsageState::Missing;
             found.final_usage = report.state == UsageState::Complete && !t.partial;
-            found.final_output = found.final_usage.then_some(report.usage.output);
             found.cache_read = report.cached;
             found.reasoning = report.thoughts;
             found.finish = report.finish.map(str::to_owned);
@@ -1023,7 +1015,6 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
             partial: if !timing.decoded && encoded(&t.res_headers) { 2 } else { u8::from(t.partial) },
         },
         timing,
-        final_output: found.final_output,
         usage: found.usage,
         usage_state,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),

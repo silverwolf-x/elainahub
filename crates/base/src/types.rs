@@ -581,11 +581,12 @@ pub enum Transport {
     Sse,
 }
 
+/// 输出速率的分子和分母：`gen_ms` 是最后一次尝试从发给上游到上游说完的时间，`gen_tokens` 是它的输出（含推理）。
+/// 不算速率的两个都是 0，见 `store` 的 `rate`。
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Generation {
     pub gen_ms: u32,
     pub gen_tokens: u64,
-    pub gen_reason: Option<String>,
 }
 
 /// 相对请求到达的原始毫秒。
@@ -598,18 +599,6 @@ pub struct AttemptTiming {
     pub last_output_ms: Option<u32>,
     pub upstream_end_ms: Option<u32>,
     pub cleanup_ms: Option<u32>,
-    /// 首个推理之外的输出：文字、工具参数或媒体。只用来算速率，不落盘。
-    #[serde(skip)]
-    pub first_answer_ms: Option<u32>,
-    #[serde(skip)]
-    pub blocks: u8,
-    /// 推理之外的输出到了几次，最多记到 2。
-    #[serde(skip)]
-    pub answers: u8,
-    #[serde(skip)]
-    pub uncertain: bool,
-    #[serde(skip)]
-    pub hidden: bool,
     /// 上游压缩过，网关已经解开。
     #[serde(skip)]
     pub decoded: bool,
@@ -971,7 +960,6 @@ pub struct TryView {
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
     pub timing: Option<AttemptTiming>,
-    pub gen_reason: Option<String>,
     /// 一句 `Said`，没有命中规则时是 0。
     pub rule: Value,
     pub why: Value,
@@ -1096,6 +1084,7 @@ pub struct RequestTotals {
     pub ttft_n: u64,
     pub duration_sum_ms: u64,
     pub duration_n: u64,
+    /// 算速率的那些请求的尝试用时和输出之和，口径同 `Generation`。
     pub gen_ms: u64,
     pub gen_tokens: u64,
     /// 最早和最晚一条的开始时间。
@@ -1207,7 +1196,7 @@ pub struct UsageRow {
     /// 给和、次数，几行才能合成一个平均。
     pub ttft_sum_ms: u64,
     pub ttft_n: u64,
-    /// 首字之后的毫秒数，和这段时间里输出的 token。
+    /// 算速率的那些请求的尝试用时和输出之和，口径同 `Generation`。
     pub gen_ms: u64,
     pub gen_tokens: u64,
     /// 已知金额的合计。
