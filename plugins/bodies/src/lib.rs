@@ -1,6 +1,6 @@
 //! 保存失败请求的正文和上游的错误正文。
 //!
-//! 主程序只在提交前失败时交出正文，已脱敏，已截到 1 MiB。这里算哈希、压缩、写表，都在写线程上，
+//! 主程序只在提交前失败时交出正文，已脱敏，已截到 1 MiB（请求正文省掉中间）。这里算哈希、压缩、写表，都在写线程上，
 //! 成功的请求没有开销。相同的正文按整体哈希只存一份，重试风暴不会把库撑大。
 //! 过期由主程序按 `time_ms` 清理。要提前删的行改写成时间为 0 的空行，内容当场没有，行随下次清理消失。
 use std::collections::hash_map::DefaultHasher;
@@ -66,7 +66,7 @@ fn unpack(data: &Value<'_>, raw_len: i64) -> Result<String, String> {
 
 impl Bodies {
     /// 时间 O(正文长度)。压缩后不更小就存原文。
-    fn save(&self, time_ms: i64, text: &str, out: &Out) -> Result<i64, String> {
+    fn save(&self, time_ms: i64, text: &str, truncated: bool, out: &Out) -> Result<i64, String> {
         let mut hasher = DefaultHasher::new();
         hasher.write(text.as_bytes());
         let hash = hasher.finish().cast_signed();
@@ -79,8 +79,7 @@ impl Bodies {
         if have {
             return Ok(hash);
         }
-        // 主程序截断时在末尾加省略号。
-        let mut state = if text.ends_with('…') { TRUNCATED } else { 0 };
+        let mut state = if truncated { TRUNCATED } else { 0 };
         let packed = if text.len() < SMALL { Ok(None) } else { xpress::pack(text.as_bytes()) };
         let packed = packed.unwrap_or_else(|e| {
             self.host.note(2, &elaina_plugin::said!("zip_failed", detail = e.to_string()).to_string());
@@ -178,7 +177,9 @@ impl Plugin for Bodies {
         }
         for (kind, body) in [(0_u8, view.request_body), (1, view.error_body)] {
             if let Some(text) = body.text().filter(|t| !t.is_empty()) {
-                let hash = self.save(view.time_ms, text, out)?;
+                // 主程序省掉请求正文的中间时插一个 U+001E 开头的标记；错误正文只留开头，末尾加省略号。
+                let truncated = if kind == 0 { text.contains("\u{1e}…") } else { text.ends_with('…') };
+                let hash = self.save(view.time_ms, text, truncated, out)?;
                 out.row("ref", &[(view.request.id >> 10).into(), view.request.id.into(), kind.into(), hash.into()]);
             }
         }

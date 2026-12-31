@@ -62,7 +62,7 @@ WHERE r.time_ms = (?1 >> 10) AND r.request_id = ?1 ORDER BY r.kind"""
 columns = [
     { key = "kind", kind = "tag", label = { zh = "类型", en = "Type" }, values = { request = { zh = "请求", en = "Request" }, error = { zh = "上游错误", en = "Upstream error" } } },
     { key = "raw_len", kind = "number", label = { zh = "大小（字节）", en = "Size (bytes)" } },
-    { key = "note", kind = "tag", label = { zh = "说明", en = "Note" }, values = { whole = { zh = "完整", en = "Complete" }, truncated = { zh = "内容过长，仅保留开头部分", en = "Too long, only the beginning is kept" }, raw = { zh = "压缩失败，按原文存储", en = "Compression failed, stored as is" }, gone = { zh = "已删除", en = "Deleted" } } },
+    { key = "note", kind = "tag", label = { zh = "说明", en = "Note" }, values = { whole = { zh = "完整", en = "Complete" }, truncated = { zh = "内容过长，已省略部分内容", en = "Too long, part of it is omitted" }, raw = { zh = "压缩失败，按原文存储", en = "Compression failed, stored as is" }, gone = { zh = "已删除", en = "Deleted" } } },
     { key = "text", kind = "text", label = { zh = "内容", en = "Content" }, empty = { zh = "内容较长，点击“展开”查看", en = "Long content. Click Expand to view" } },
 ]
 
