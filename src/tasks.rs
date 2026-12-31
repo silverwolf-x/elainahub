@@ -14,7 +14,7 @@ use crate::config::{Config, EditError, Found};
 use crate::notice::{Finder, Trouble};
 use crate::said::Said;
 use crate::types::{Check, Fault};
-use crate::{App, admin, proxy_for, said};
+use crate::{App, admin, proxy_for, said, usable_key};
 
 /// 每隔多久看一次。
 const WATCH: Duration = Duration::from_secs(2);
@@ -311,7 +311,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             if !channel.discovery.endpoints.is_empty() && !partial.contains(&id) {
                 continue;
             }
-            let Some((account, key)) = admin::usable_key(&app, channel) else { continue };
+            let Some((account, key)) = usable_key(&app, channel) else { continue };
             open.insert(id);
             let proxy = proxy_for(&config, channel, "");
             let mark = format!("{}\n{key}\n{proxy}\n{}", channel.base_url, channel.allow_private);

@@ -152,18 +152,6 @@ async fn listed(app: &App, login: &Login) -> Result<(Arc<Site>, Vec<Group>, Vec<
     Ok((Arc::new(site), groups, tokens))
 }
 
-/// 一个站点的余额和查它用的会话。只在内存里。
-#[derive(Default)]
-pub(crate) struct Wallet {
-    pending: Option<Arc<()>>,
-    /// 登录好的会话和它的摘要，下一轮接着用。
-    session: Option<([u8; 32], Arc<Site>)>,
-    /// 还没查过是空的。
-    pub(crate) balance: Option<Balance>,
-    /// 连续查不到几次。
-    pub(crate) failed: u32,
-}
-
 /// 用站点登录查一次整站余额，记在站点上。会话能接着用时一个请求，否则重新登录。查不到记原因，不退回逐个密钥查。
 pub(crate) async fn check_balance(app: &App, id: u32) -> Balance {
     // 只有最后发起的查询能写回，重新导入重建同一 id 也会使旧查询失效。时间 O(log S)，额外空间 O(1)。

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value as Json, json};
 
 use super::{HourKey, request_hour, writer::state_code};
-use crate::forward::session::jobs::ROLLBACK_WHY;
+use crate::forward::events::ROLLBACK_WHY;
 use crate::plugins::Plugins;
 use crate::said::Said;
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};

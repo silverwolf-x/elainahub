@@ -31,15 +31,11 @@ use crate::forward::ws;
 use crate::routing::route::{Queue, Tried};
 use crate::routing::rules::Lost;
 use crate::said::Said;
-use crate::server::{Body, error_reply};
+use crate::reply::{Body, error_reply};
 use crate::types::{HeaderSend, ReqFacts, RequestRecord, RequestState, Transport, Try};
 use crate::{Snapshot, now_ms};
 
 pub(crate) mod jobs;
-pub(crate) fn is_native(path: &str) -> bool {
-    matches!(path, "/realtime" | "/interactions" | "/videos")
-        || path.starts_with("/interactions/") || path.starts_with("/videos/")
-}
 
 struct Ready {
     log: Log,

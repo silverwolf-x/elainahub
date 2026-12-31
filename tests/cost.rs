@@ -388,7 +388,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     std::fs::create_dir_all(&dir).expect("dir");
     let load = |feature: &FeatureConfig| {
         let all = BTreeMap::from([("cost".to_owned(), feature.clone())]);
-        let plugins = Plugins::load(&dir, &all);
+        let plugins = Plugins::load(&dir, elainahub::BUILTIN, &all);
         plugins.attach(secrets.clone());
         plugins
     };

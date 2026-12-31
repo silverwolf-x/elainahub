@@ -223,7 +223,7 @@ fn request_block(
     if native_from.is_some_and(|from| seat.protocol != from || seat.account.kind != AccountKind::ApiKey) {
         return Some("attempt.not_convertible");
     }
-    let session = native_from.is_some() && crate::forward::session::is_native(&req.path);
+    let session = native_from.is_some() && crate::forward::native::is_native(&req.path);
     if (session || seat.protocol != Protocol::Chat) && let Some(cloud) = Cloud::of(&lane.channel.preset) {
         if session {
             return Some("attempt.cloud_native_operation");
@@ -333,7 +333,7 @@ impl Lane {
 }
 
 fn native_api(req: &RequestState) -> bool {
-    crate::forward::session::is_native(&req.path)
+    crate::forward::native::is_native(&req.path)
         || req.protocol == Protocol::Chat && crate::forward::native::Api::of(&req.path).is_some()
 }
 

@@ -16,7 +16,7 @@ use crate::forward::privacy;
 use crate::forward::upstream::explain;
 use crate::said::Said;
 use crate::secrets::Secrets;
-use crate::server::{Body, json_reply};
+use crate::reply::{Body, json_reply};
 use crate::types::{AccountKind, Protocol, RequestState};
 use crate::{App, Snapshot, accounts::oauth};
 

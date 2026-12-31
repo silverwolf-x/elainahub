@@ -90,7 +90,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
         ("translate".into(), FeatureConfig { enabled: Some(false), ..FeatureConfig::default() }),
         ("sample".into(), FeatureConfig { source: form.into(), ..FeatureConfig::default() }),
     ]);
-    let plugins = Plugins::load(dir, &chosen);
+    let plugins = Plugins::load(dir, elainahub::BUILTIN, &chosen);
     plugins.attach(secrets.clone());
     assert!(!page(&plugins).enabled, "没有启用就在运行");
     settings(&plugins, &mut chosen, "none");

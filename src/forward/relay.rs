@@ -22,14 +22,13 @@ use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::App;
 use crate::accounts::{Account, Job, op_of};
-use crate::admin::live::Flight;
+use crate::flights::Flight;
 use crate::forward::adapt::Restore;
 use crate::forward::encoding::{self, Decoded};
-use crate::forward::native::Api;
-use crate::forward::proxy::generates;
+use crate::forward::events::{Events, Terminal};
+use crate::forward::native::{Api, generates};
 use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
-use crate::forward::session::jobs::{Events, Terminal};
 use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Output, Tap, type_of};
 use crate::forward::upload::Upload;
 use crate::forward::ws;

@@ -6,11 +6,10 @@ mod phone;
 mod plugins;
 mod query;
 mod sites;
-pub(crate) use sites::{Wallet, check_balance};
+pub(crate) use sites::check_balance;
 mod state;
 mod trial;
 mod upstreams;
-pub(crate) mod webui;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -29,11 +28,11 @@ use crate::accounts::{MASK, masked};
 use crate::config::{self, Config, EditError, Role, SiteOrder};
 use crate::forward::upstream::unmask_proxy;
 use crate::said::Said;
-use crate::server::{Body, json_reply};
+use crate::reply::{Body, json_reply};
 use crate::types::Secret;
 use crate::update;
 
-pub(crate) use upstreams::{discover_channel, usable_key};
+pub(crate) use upstreams::discover_channel;
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 

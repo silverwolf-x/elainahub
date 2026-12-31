@@ -3,6 +3,7 @@
 pub(crate) mod adapt;
 pub(crate) mod compact;
 pub(crate) mod encoding;
+pub(crate) mod events;
 pub(crate) mod multipart;
 pub(crate) mod native;
 pub(crate) mod outgoing;

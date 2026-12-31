@@ -14,9 +14,9 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::forward::encoding::encoded;
-use crate::forward::proxy::generates;
+use crate::forward::native::generates;
 use crate::forward::scan::session_header;
-use crate::forward::session::jobs::ROLLBACK_WHY;
+use crate::forward::events::ROLLBACK_WHY;
 use crate::plugins::Plugins;
 use crate::routing::rules;
 use crate::said::Said;

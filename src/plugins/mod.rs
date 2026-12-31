@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
-use elaina_plugin::{BodyView, RuleHit, Str, hook, status};
+use elaina_plugin::{BodyView, Entry, RuleHit, Str, hook, status};
 use hyper::Uri;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -37,15 +37,6 @@ use crate::types::{AttemptState, Availability, Protocol, RequestState};
 use crate::{App, now_ms};
 
 use instance::{Instance, Op, Reads, Sink, allow, reading};
-
-mod registry {
-    use elaina_plugin::Entry;
-
-    include!(concat!(env!("OUT_DIR"), "/plugins.rs"));
-}
-
-/// 编译进主程序的插件，由 `build.rs` 按启用的 Cargo 特性生成。
-pub use registry::BUILTIN;
 
 /// `[feature.<id>]` 里记着用户确认过的外部文件哈希的键。
 pub const PIN: &str = "sha256";
@@ -209,6 +200,7 @@ fn plain_url(url: &str) -> String {
 struct Core {
     /// 数据目录里的 `plugins`。
     dir: PathBuf,
+    builtins: Vec<plan::Builtin>,
     app: OnceLock<Weak<App>>,
     secrets: OnceLock<Arc<Secrets>>,
     /// 有托盘图标时才有。
@@ -237,14 +229,15 @@ struct State {
 
 impl Default for Core {
     fn default() -> Core {
-        Core::new(PathBuf::new())
+        Core::new(PathBuf::new(), Vec::new())
     }
 }
 
 impl Core {
-    fn new(dir: PathBuf) -> Core {
+    fn new(dir: PathBuf, builtins: Vec<plan::Builtin>) -> Core {
         Core {
             dir,
+            builtins,
             app: OnceLock::new(),
             secrets: OnceLock::new(),
             popup: OnceLock::new(),
@@ -448,9 +441,10 @@ fn not_ready() -> String {
 }
 
 impl Plugins {
-    /// 启动时调用一次。`dir` 是数据目录，外部插件在它的 `plugins/` 里。
-    pub fn load(dir: &Path, features: &BTreeMap<String, FeatureConfig>) -> Arc<Plugins> {
-        let core = Arc::new(Core::new(dir.join("plugins")));
+    /// 启动时调用一次。`dir` 是数据目录，外部插件在它的 `plugins/` 里。`builtins` 是编译进主程序的。
+    pub fn load(dir: &Path, builtins: &[&'static Entry], features: &BTreeMap<String, FeatureConfig>) -> Arc<Plugins> {
+        let builtins = builtins.iter().map(|entry| plan::Builtin::new(*entry)).collect();
+        let core = Arc::new(Core::new(dir.join("plugins"), builtins));
         if let Err(e) = std::fs::create_dir_all(&core.dir) {
             let dir = core.dir.display().to_string();
             core.event("", "error", "", &coded(Said::new("error.plugin.mkdir").with("path", dir).with("detail", e.to_string())));

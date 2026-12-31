@@ -16,7 +16,7 @@ use tokio::task::spawn_blocking;
 use crate::forward::encoding::refused;
 use crate::notice::Notices;
 use crate::said::Said;
-use crate::server::{Body, reply};
+use crate::reply::{Body, reply};
 
 const TEXT: &str = "text/plain; charset=utf-8";
 /// NSH 文档给的严格策略，原样用。

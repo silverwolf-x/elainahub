@@ -4,10 +4,12 @@ pub mod accounts;
 pub mod admin;
 pub mod channels;
 pub mod config;
+mod flights;
 pub mod forward;
 pub mod images;
 pub mod notice;
 pub mod plugins;
+pub(crate) mod reply;
 pub mod routing;
 pub mod said;
 pub mod secrets;
@@ -16,6 +18,7 @@ pub mod store;
 mod tasks;
 pub mod types;
 mod update;
+mod webui;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
@@ -40,7 +43,7 @@ use tokio::task::{JoinSet, block_in_place};
 use crate::accounts::Pool;
 use crate::accounts::oauth::Logins;
 use crate::channels::names;
-use crate::channels::sites::Looked;
+use crate::channels::sites::{Looked, Wallet};
 use crate::config::{Channel, ClientConfig, Config, ConfigFile, Draft, EditError, Prepared};
 use crate::forward::upstream::{HttpClient, Upstreams, dead_proxy, explain, first_proxy};
 use crate::notice::{Finder, Live, Notices, Trouble};
@@ -50,6 +53,15 @@ use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::types::{AccountKind, Fault, Secret};
+
+mod registry {
+    use elaina_plugin::Entry;
+
+    include!(concat!(env!("OUT_DIR"), "/plugins.rs"));
+}
+
+/// 编译进主程序的插件，由 `build.rs` 按启用的 Cargo 特性生成。
+pub use registry::BUILTIN;
 
 /// Unix 毫秒。
 pub fn now_ms() -> i64 {
@@ -128,6 +140,20 @@ impl Snapshot {
     }
 }
 
+impl Client {
+    pub(crate) fn allows_all(&self) -> bool {
+        self.config.models.iter().any(|pattern| pattern == "*")
+    }
+
+    /// 末尾的 `*` 匹配任意后缀。
+    pub(crate) fn allows(&self, model: &str) -> bool {
+        self.config.models.iter().any(|pattern| match pattern.strip_suffix('*') {
+            Some(prefix) => model.starts_with(prefix),
+            None => pattern == model,
+        })
+    }
+}
+
 pub(crate) struct App {
     pub(crate) data_dir: PathBuf,
     file: Mutex<ConfigFile>,
@@ -140,7 +166,7 @@ pub(crate) struct App {
     pub(crate) updates: update::Updates,
     pub(crate) notices: Arc<Notices>,
     pub(crate) live: Live,
-    pub(crate) flights: admin::live::Flights,
+    pub(crate) flights: flights::Flights,
     /// 配置变了，看看有没有渠道还没探测过。
     changed: Notify,
     /// 还没检测完的渠道。
@@ -152,7 +178,7 @@ pub(crate) struct App {
     /// 每个站点上次读到分组和倍率的时间，Unix 毫秒。只在内存里。
     synced: Mutex<BTreeMap<u32, i64>>,
     /// 按站点记的余额。
-    wallets: Mutex<BTreeMap<u32, admin::Wallet>>,
+    wallets: Mutex<BTreeMap<u32, Wallet>>,
     /// 预热过几轮。
     warmed: AtomicU64,
     pub(crate) admin_token: String,
@@ -181,7 +207,7 @@ impl App {
         self.synced.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn wallets(&self) -> MutexGuard<'_, BTreeMap<u32, admin::Wallet>> {
+    pub(crate) fn wallets(&self) -> MutexGuard<'_, BTreeMap<u32, Wallet>> {
         self.wallets.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -448,6 +474,16 @@ pub(crate) fn proxy_for<'a>(config: &'a Config, channel: &'a Channel, account: &
     first_proxy(account, &channel.proxy, &config.proxy)
 }
 
+/// 探测用哪个账号的密钥：第一个启用的 API 密钥账号。
+pub(crate) fn usable_key(app: &App, channel: &Channel) -> Option<(u32, String)> {
+    let mut accounts: Vec<_> = channel.accounts.iter().filter(|a| a.enabled && a.kind == AccountKind::ApiKey).collect();
+    accounts.sort_by_key(|a| a.priority);
+    accounts.into_iter().find_map(|a| match app.secrets.resolve(&a.secret)? {
+        Secret::ApiKey(key) => Some((a.id, key)),
+        Secret::OAuth(_) => None,
+    })
+}
+
 /// 同一个数据目录只能有一个程序在写。返回的句柄开着就是占着。
 fn claim(dir: &Path, notices: &Notices) -> Result<Option<File>, Said> {
     const SHARING_VIOLATION: i32 = 32;
@@ -576,7 +612,7 @@ impl Gateway {
             let store = store.clone();
             move |row| store.put_health(row)
         });
-        let plugins = Plugins::load(&data_dir, &config.features);
+        let plugins = Plugins::load(&data_dir, BUILTIN, &config.features);
         plugins.attach(secrets.clone());
         let models = plugins.models();
         let index = names::Names::new(&models, &config.names, config.auto_enable_models);

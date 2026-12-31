@@ -1,6 +1,7 @@
 //! 原生扩展接口只共用 Chat 前缀、选路和错误外壳，正文由对应接口处理。
 use std::ops::Range;
 
+use elaina_plugin::operation;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -140,4 +141,31 @@ impl Api {
             _ => Err("error.systemone_body"),
         }
     }
+}
+
+/// 有会话的原生接口：实时、交互和视频。
+pub(crate) fn is_native(path: &str) -> bool {
+    matches!(path, "/realtime" | "/interactions" | "/videos")
+        || path.starts_with("/interactions/") || path.starts_with("/videos/")
+}
+
+pub(crate) fn operation(path: &str) -> u8 {
+    if path == "/alpha/search" {
+        operation::ALPHA_SEARCH
+    } else if path == "/moderations" {
+        operation::MODERATION
+    } else if path.ends_with("/count_tokens") || path.ends_with(":countTokens") {
+        operation::COUNT_TOKENS
+    } else if path.ends_with("/compact") {
+        operation::COMPACT
+    } else {
+        operation::GENERATE
+    }
+}
+
+/// 回复里应该有内容的路径。向量、图片和子资源没有“空回复”这回事。
+pub(crate) fn generates(path: &str) -> bool {
+    matches!(path, "/chat/completions" | "/responses" | "/messages")
+        || path.ends_with(":generateContent")
+        || path.ends_with(":streamGenerateContent")
 }

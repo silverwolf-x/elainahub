@@ -79,6 +79,18 @@ pub(crate) struct Looked {
     pub(crate) at: Instant,
 }
 
+/// 一个站点的余额和查它用的会话。只在内存里。
+#[derive(Default)]
+pub(crate) struct Wallet {
+    pub(crate) pending: Option<Arc<()>>,
+    /// 登录好的会话和它的摘要，下一轮接着用。
+    pub(crate) session: Option<([u8; 32], Arc<Site>)>,
+    /// 还没查过是空的。
+    pub(crate) balance: Option<Balance>,
+    /// 连续查不到几次。
+    pub(crate) failed: u32,
+}
+
 async fn call(
     client: &HttpClient,
     base: &str,

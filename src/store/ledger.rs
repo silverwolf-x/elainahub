@@ -10,7 +10,7 @@ use hyper::{HeaderMap, Request};
 use tokio::time::{Instant, timeout};
 
 use crate::config::Channel;
-use crate::forward::proxy::operation;
+use crate::forward::native::operation;
 use crate::forward::relay::{Log, millis};
 use crate::forward::scan::Scan;
 use crate::forward::tap::{self, Reply, Tap};

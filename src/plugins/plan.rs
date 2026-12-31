@@ -3,30 +3,31 @@
 //! 结果只由配置、`plugins/` 目录和自动停用记录决定，和先后顺序无关，所以重启前后一致。
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use elaina_plugin::Entry;
 use serde_json::Value;
 
 use super::instance::Instance;
 use super::manifest::{Manifest, OnError};
-use super::{BUILTIN, Core, PIN, Plugins, coded, dll, said};
+use super::{Core, PIN, Plugins, coded, dll, said};
 use crate::config::FeatureConfig;
 use crate::said::Said;
 use crate::types::PluginView;
 
 type Features = BTreeMap<String, FeatureConfig>;
 
-struct Builtin {
+/// 编译进主程序的插件。清单只在启动时解析一次。
+pub(super) struct Builtin {
     entry: &'static Entry,
     manifest: Result<Arc<Manifest>, String>,
 }
 
-/// 内置插件的清单只解析一次。
-static BUILTINS: LazyLock<Vec<Builtin>> = LazyLock::new(|| {
-    let parse = |entry: &&'static Entry| Builtin { entry, manifest: Manifest::parse(entry.manifest).map(Arc::new) };
-    BUILTIN.iter().map(parse).collect()
-});
+impl Builtin {
+    pub(super) fn new(entry: &'static Entry) -> Builtin {
+        Builtin { entry, manifest: Manifest::parse(entry.manifest).map(Arc::new) }
+    }
+}
 
 /// 同一个编号能从哪里来。
 #[derive(Clone, Copy, Default)]
@@ -119,7 +120,7 @@ fn plan(core: &Core, files: &[Arc<dll::File>], features: &Features, running: &[A
     };
 
     let mut found: BTreeMap<&str, Choice<'_>> = BTreeMap::new();
-    for Builtin { entry, manifest } in BUILTINS.iter() {
+    for Builtin { entry, manifest } in &core.builtins {
         match manifest {
             Ok(m) => found.entry(&m.id).or_default().builtin = Some((*entry, m)),
             Err(why) => rows.push(broken("builtin", Source::Builtin(entry), why.clone())),
@@ -357,7 +358,7 @@ impl Plugins {
         let files = self.core.scan();
         let outside = files.iter().filter_map(|f| f.manifest.as_ref().ok());
         let mut all: BTreeMap<&str, &Arc<Manifest>> = outside.map(|m| (m.id.as_str(), m)).collect();
-        all.extend(BUILTINS.iter().filter_map(|b| b.manifest.as_ref().ok()).map(|m| (m.id.as_str(), m)));
+        all.extend(self.core.builtins.iter().filter_map(|b| b.manifest.as_ref().ok()).map(|m| (m.id.as_str(), m)));
         // 两种形态的表可能不同，运行中的那份说了算。
         all.extend(self.all.iter().map(|p| (p.id(), &p.manifest)));
         all.into_values().cloned().collect()

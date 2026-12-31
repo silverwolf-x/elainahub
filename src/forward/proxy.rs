@@ -28,7 +28,7 @@ use crate::config::{Channel, Config};
 use crate::forward::adapt;
 use crate::forward::encoding::encoded;
 use crate::forward::multipart::Multipart;
-use crate::forward::native::{Api, SearchReply};
+use crate::forward::native::{self, Api, SearchReply, generates};
 use crate::forward::outgoing::{
     HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, carries_reasoning, escaped, native_path, outgoing_headers,
     provider_id, quirks, translate_headers, upstream_uri, wire_headers,
@@ -45,11 +45,11 @@ use crate::plugins::{BodyEdit, BodyStates, Opening};
 use crate::routing::route::{CLOSED, PATIENCE, Pick, PickError, Queue, Route, Tried, bare};
 use crate::routing::rules::{self, Lost, Seen, classify};
 use crate::said::Said;
-use crate::server::{Body, coded_reply, json_reply};
+use crate::reply::{Body, coded_reply, json_reply, plugin_reply, reply};
 use crate::types::{
     AccountKind, AttemptState, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope, Transport, Try,
 };
-use crate::{App, Snapshot, admin, now_ms};
+use crate::{App, Snapshot, now_ms, usable_key};
 
 /// 大正文同步解析和转换会占用异步工作线程。沿用 256 KiB 调度门槛，实际开销还取决于节点数和转义密度。
 const BLOCKING_BODY: usize = 256 * 1024;
@@ -135,27 +135,6 @@ impl Clock {
     }
 }
 
-pub(crate) fn operation(path: &str) -> u8 {
-    if path == "/alpha/search" {
-        operation::ALPHA_SEARCH
-    } else if path == "/moderations" {
-        operation::MODERATION
-    } else if path.ends_with("/count_tokens") || path.ends_with(":countTokens") {
-        operation::COUNT_TOKENS
-    } else if path.ends_with("/compact") {
-        operation::COMPACT
-    } else {
-        operation::GENERATE
-    }
-}
-
-/// 回复里应该有内容的路径。向量、图片和子资源没有“空回复”这回事。
-pub(crate) fn generates(path: &str) -> bool {
-    matches!(path, "/chat/completions" | "/responses" | "/messages")
-        || path.ends_with(":generateContent")
-        || path.ends_with(":streamGenerateContent")
-}
-
 pub(crate) async fn forward(
     engine: &Arc<Engine>,
     snapshot: &Arc<Snapshot>,
@@ -178,7 +157,7 @@ pub(crate) async fn forward(
         id,
         client: client.id.clone(),
         protocol,
-        operation: operation(&path),
+        operation: native::operation(&path),
         agent,
         class: elaina_plugin::class::UNKNOWN,
         stream: ai_sdk || path.ends_with(":streamGenerateContent"),
@@ -333,7 +312,7 @@ pub(crate) async fn forward(
     };
     let offers = |name: &str| model.is_none() || snapshot.routes.find(protocol, name).is_some();
     if let Some(reply) = plugins.request(&mut log.record().req, &offers) {
-        let response = crate::server::plugin_reply(reply);
+        let response = plugin_reply(reply);
         let status = response.status();
         let record = log.record();
         record.status = status.as_u16();
@@ -509,7 +488,7 @@ fn unready(app: &App, config: &Config) -> Vec<Said> {
     let mut said = Vec::new();
     for channel in config.channels.iter().filter(|c| c.enabled && c.discovery.endpoints.is_empty()) {
         // 登录账号的渠道不用检测。
-        if admin::usable_key(app, channel).is_none() {
+        if usable_key(app, channel).is_none() {
             continue;
         }
         let name = channel.name.as_str();
@@ -596,7 +575,7 @@ fn refused(
     record.error = Some(say);
     if early {
         let event = relay::cut_event(record.req.protocol, &message);
-        return crate::server::reply(StatusCode::OK, "text/event-stream", event);
+        return reply(StatusCode::OK, "text/event-stream", event);
     }
     record.status = status.as_u16();
     let mut response = coded_reply(record.req.protocol, status, &message, code);
