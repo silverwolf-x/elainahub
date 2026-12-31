@@ -18,6 +18,8 @@ use tokio::runtime::Runtime;
 use super::tmp;
 
 const SENTENCE: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+/// 普通计费行（占位 cch），用来看封签有没有动别的字节。
+const BILLING: &str = "x-anthropic-billing-header: cc_version=9.9.9.abc; cc_entrypoint=cli; cch=00000;";
 const ATTRIBUTION: [(&str, &str); 5] = [
     ("Http-Referer", "https://editor.example"),
     ("X-Title", "editor"),
@@ -227,10 +229,12 @@ fn claude_adaptation() {
         "tools": [{"name": "Read", "input_schema": {"type": "object"}}]
     });
 
-    // 官方客户端透传用独立正文：不带第三方会话 metadata，便于断言适配没有凭空添加字段。
+    // 官方客户端透传用独立正文：不带第三方会话 metadata，便于断言适配没有凭空添加字段；
+    // 带一条普通的计费行（占位 cch），只该封签，不该改版本或补身份句。
     let native_ask = {
         let mut body = ask.clone();
         body.as_object_mut().expect("ask object").remove("metadata");
+        body["system"] = json!([{"type": "text", "text": BILLING}]);
         body
     };
     // 默认关：非官方客户端原样发送，不补身份句、不改地址、不改工具名。
@@ -287,8 +291,17 @@ fn claude_adaptation() {
     assert!(on.headers.contains("anthropic-beta=claude-code-20250219,interleaved-thinking-2025-05-14"), "{}", on.headers);
     assert!(!on.headers.contains("x-stainless-helper-method"), "{}", on.headers);
     let body: Value = serde_json::from_str(&on.body).expect("json");
-    assert_eq!(body["system"][0]["text"], SENTENCE);
-    assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+    let billing = body["system"][0]["text"].as_str().expect("billing").to_owned();
+    let prefix = "x-anthropic-billing-header: cc_version=2.1.358.";
+    assert!(billing.starts_with(prefix), "{billing}");
+    assert!(billing.contains("; cc_entrypoint=cli; cch="), "{billing}");
+    let print = &billing[prefix.len()..prefix.len() + 3];
+    assert!(print.bytes().all(|b| b.is_ascii_hexdigit()), "{billing}");
+    let cch = billing.rsplit("cch=").next().unwrap_or_default().trim_end_matches(';');
+    assert!(cch.len() == 5 && cch.bytes().all(|b| b.is_ascii_hexdigit()) && cch != "00000", "{billing}");
+    assert_eq!(body["system"][1]["text"], SENTENCE);
+    assert_eq!(body["system"][1]["cache_control"]["type"], "ephemeral");
+    assert_eq!(body["system"].as_array().map(Vec::len), Some(2));
     assert_eq!(body["tools"][0]["name"], "proxy_Read");
     let user_id = body["metadata"]["user_id"].as_str().expect("user_id").to_owned();
     let user: Value = serde_json::from_str(&user_id).expect("user json");
@@ -314,6 +327,7 @@ fn claude_adaptation() {
     assert_eq!(header_of(&again, "x-claude-code-session-id"), Some(session));
     let body2: Value = serde_json::from_str(&again.body).expect("json");
     assert_eq!(body2["metadata"]["user_id"], body["metadata"]["user_id"]);
+    assert_eq!(body2["system"][0]["text"], billing, "同一正文的计费行 cch 应一致");
 
     // 流式回复也还原工具名。
     // 一帧分多条 data 行，工具字段和参数同名，不依赖 JSON 紧凑编码。
@@ -414,6 +428,13 @@ fn claude_adaptation() {
     assert!(!native.headers.contains("claude-cli/2.1.358"), "{}", native.headers);
     assert!(!native.body.contains(SENTENCE), "{}", native.body);
     let native_body: Value = serde_json::from_str(&native.body).expect("json");
+    let original = native_body["system"][0]["text"].as_str().expect("billing");
+    assert!(
+        original.starts_with("x-anthropic-billing-header: cc_version=9.9.9.abc; cc_entrypoint=cli; cch="),
+        "{original}"
+    );
+    assert!(!original.contains("cch=00000"), "透传只封占位，不改版本和来源: {original}");
+    assert_eq!(native_body["system"].as_array().map(Vec::len), Some(1));
     assert_eq!(native_body["tools"][0]["name"], "Read");
     assert!(native_body["metadata"].is_null());
 
@@ -432,7 +453,9 @@ fn claude_adaptation() {
         }
     });
     api.admin(&gateway, "POST", "/api/upstreams", third_party);
-    let ask_api = json!({"model": "api-model", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+    let ask_api = json!({"model": "api-model", "max_tokens": 16,
+        "system": [{"type": "text", "text": BILLING}],
+        "messages": [{"role": "user", "content": "hi"}]});
     let mut third_headers = vec![("authorization", auth.as_str()), ("user-agent", "third-party/1.0")];
     third_headers.extend([("x-app", "third-party"), ("content-type", "application/json")]);
     third_headers.extend(ATTRIBUTION);
@@ -452,6 +475,7 @@ fn claude_adaptation() {
     assert_eq!(header_of(&third, "x-claude-code-session-id"), None);
     assert!(!third.headers.contains("user-agent=claude-cli/"), "{}", third.headers);
     assert!(!third.body.contains(SENTENCE), "{}", third.body);
+    assert!(!third.body.contains("x-anthropic-billing-header"), "第三方渠道不带计费行: {}", third.body);
     // 普通密钥两个头都发，不带 OAuth beta。
     assert_eq!(values_of(&third, "x-api-key"), ["sk-third-party"]);
     assert_eq!(values_of(&third, "authorization"), ["Bearer sk-third-party"]);

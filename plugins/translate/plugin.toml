@@ -112,6 +112,13 @@ path = "crates/switchyard-translation/src/codecs/responses/mod.rs:85-103"
 license = "Apache-2.0"
 how = { zh = "重写：Claude 签名与原文一并封装", en = "Rewritten: Claude signatures are wrapped together with the original text" }
 
+[[source]]
+repo = "https://github.com/looplj/axonhub"
+commit = "2096d872ab9ffacb235f38f55bd6feaa490e75f8"
+path = "llm/transformer/anthropic/inbound_stream.go, llm/transformer/anthropic/inbound_convert.go"
+license = "Apache-2.0"
+how = { zh = "重写：给没有签名的思考补随机签名（加了标记，读回来当没签名）", en = "Rewritten: fill unsigned thinking with a generated signature (tagged, read back as unsigned)" }
+
 [[setting]]
 key = "ai_sdk"
 type = "bool"
@@ -123,6 +130,12 @@ key = "signature"
 type = "bool"
 default = true
 label = { zh = "推理签名按来源厂商回传（禁用后转换时丢弃签名）", en = "Tag reasoning signatures and return them only to their vendor. Off: signatures are dropped when converting" }
+
+[[setting]]
+key = "fake_signature"
+type = "bool"
+default = true
+label = { zh = "给上游没签名的思考补伪造签名（只写给 Claude 客户端，随机 Base64；带标记读回来当没签名，也不发给真实厂商）", en = "Fill in a fake signature for thinking the upstream left unsigned (Claude clients only, random Base64; tagged and read back as unsigned, never sent to a real vendor)" }
 
 [[setting]]
 key = "reasoning_carry"

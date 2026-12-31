@@ -1,6 +1,7 @@
 //! 客户端特征适配：只给网关里的官方登录账号、发往对应官方目标的生成请求补官方客户端特征。
 //! 客户端本来就是官方客户端时原样透传；API 密钥账号和第三方渠道不参与。方案和取舍见 docs/plans/191-client-adaptation.md。
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use bytes::Bytes;
 use elaina_plugin::{agent, operation};
@@ -11,6 +12,7 @@ use serde_json::value::RawValue;
 
 use crate::accounts::oauth;
 use crate::config::Config;
+use crate::forward::privacy::BILLING;
 use crate::forward::scan;
 use crate::secrets::{Secrets, hex};
 use crate::types::{AccountKind, Protocol, RequestState};
@@ -20,6 +22,14 @@ pub(crate) const CLAUDE_CODE_SENTENCE: &str = "You are Claude Code, Anthropic's 
 /// 给非官方客户端的工具名加的前缀，回给客户端时去掉。
 const TOOL_PREFIX: &str = "proxy_";
 const CLAUDE_UA: &str = "claude-cli/2.1.358 (external, cli)";
+/// Claude Code 的版本号，和 `CLAUDE_UA` 一致。
+const CLAUDE_VERSION: &str = "2.1.358";
+/// 计费行 cc_version 后缀指纹的盐值，照真实 CLI 抓包推导的值（出处见 PROTOCOLS.md）。
+const FINGERPRINT_SALT: &str = "59cf53e54c78";
+/// cch 签名的 xxHash64 种子，照 sub2api 从真实 CLI 请求抄的值（出处见 PROTOCOLS.md）。
+const CCH_SEED: u64 = 0x6E52_736A_C806_831E;
+/// 计费行里的 cch 占位，长度和真正的值一样，发出去前在最终正文上算出来原地替换。
+const CCH_PLACEHOLDER: &[u8] = b"cch=00000;";
 /// 照真实 Claude Code 2.1.358 发出的 anthropic-beta 抄，取同一版本最常见的一组（会随模型和开关变化），客户端自带的 beta 合并保留。
 const CLAUDE_BETA: &str = "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24,dangerous-tool-use-2026-09-03,afk-mode-2026-01-31";
 /// 客户端没带时补上的官方特征头，取值照真实 Claude Code 2.1.358 的请求抄（x64/Windows 是这台机器上的观察值）。
@@ -190,14 +200,15 @@ fn claude_rewrite(raw: &[u8], user_id: &str) -> Result<Option<(Vec<u8>, Option<R
     let omit_cache = scan::array_items(system).chain(scan::array_items(tools))
         .chain(scan::array_items(messages).flat_map(blocks))
         .filter(|item| scan::member(item, "cache_control").is_some()).take(4).count() == 4;
+    let billing = billing_line(messages);
     let block = identity_block(omit_cache);
     match request.system {
         Some(system) => {
-            if let Some(new) = system_with_identity(system.get().as_bytes(), &block) {
+            if let Some(new) = system_with_claude(system.get().as_bytes(), &billing, &block) {
                 patches.push(replace(raw, system.get().as_bytes(), new));
             }
         }
-        None => head.push([&b"\"system\":["[..], &block, b"]"].concat()),
+        None => head.push(system_claude(&billing, &block)),
     }
     match request.metadata {
         Some(metadata) => {
@@ -297,19 +308,101 @@ fn identity_block(omit_cache: bool) -> Vec<u8> {
     }
 }
 
-fn system_with_identity(system: &[u8], block: &[u8]) -> Option<Vec<u8>> {
+/// 计费行：版本后面带按首条用户消息算出的 3 位指纹，来源固定 cli，cch 先放占位。
+fn billing_line(messages: &[u8]) -> String {
+    let print = fingerprint(messages, CLAUDE_VERSION);
+    let placeholder = std::str::from_utf8(CCH_PLACEHOLDER).expect("cch 占位是 ASCII");
+    format!("{BILLING} cc_version={CLAUDE_VERSION}.{print}; cc_entrypoint=cli; {placeholder}")
+}
+
+/// 真实 CLI 的 cc_version 指纹：首条用户消息按 UTF-16 码元取零基下标 4、7、20（不够补 '0'），
+/// 和盐值、版本号一起做 SHA-256，取十六进制前 3 位。时间 O(首条用户消息开头长度)。
+fn fingerprint(messages: &[u8], version: &str) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(21);
+    for ch in first_user_text(messages).chars() {
+        let mut pair = [0u16; 2];
+        units.extend_from_slice(ch.encode_utf16(&mut pair));
+        if units.len() > 20 {
+            break;
+        }
+    }
+    let sample: Vec<u16> = [4usize, 7, 20]
+        .into_iter()
+        .map(|at| units.get(at).copied().unwrap_or(u16::from(b'0')))
+        .collect();
+    // 抽出来的码元可能拼不成代理对，和 JavaScript 转 UTF-8 一样换成 U+FFFD。
+    let sample = String::from_utf16_lossy(&sample);
+    let hash = crate::sha256(&format!("{FINGERPRINT_SALT}{sample}{version}"));
+    hex(&hash)[..3].to_owned()
+}
+
+/// 第一条 user 消息的首段文字。`content` 是字符串或块数组都认，和真实 CLI 只看第一条。
+fn first_user_text(messages: &[u8]) -> String {
+    for message in scan::array_items(messages) {
+        if !scan::member(message, "role").is_some_and(|role| scan::json_string_eq(role, "user")) {
+            continue;
+        }
+        let text: Option<String> = scan::member(message, "content").and_then(|content| match content.first()? {
+            b'"' => serde_json::from_slice(content).ok(),
+            b'[' => scan::array_items(content).find_map(|block| -> Option<String> {
+                let kind = scan::member(block, "type")?;
+                if !scan::json_string_eq(kind, "text") {
+                    return None;
+                }
+                serde_json::from_slice(scan::member(block, "text")?).ok()
+            }),
+            _ => None,
+        });
+        return text.unwrap_or_default();
+    }
+    String::new()
+}
+
+/// 没有 system 时补的 `"system":[...]`：计费行在前，身份句在后。
+fn system_claude(billing: &str, identity: &[u8]) -> Vec<u8> {
+    let mut out = b"\"system\":[".to_vec();
+    out.extend_from_slice(&billing_block(billing));
+    out.push(b',');
+    out.extend_from_slice(identity);
+    out.push(b']');
+    out
+}
+
+fn billing_block(billing: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({ "type": "text", "text": billing })).unwrap_or_default()
+}
+
+/// 计费行文本是不是以计费标记开头。
+fn is_billing(text: &str) -> bool {
+    let head = text.trim_start();
+    head.get(..BILLING.len()).is_some_and(|start| start.eq_ignore_ascii_case(BILLING))
+}
+
+/// 开头是计费行时，返回去掉这一行和换行后余下的文字。
+fn split_billing(text: &str) -> Option<&str> {
+    if !is_billing(text) {
+        return None;
+    }
+    Some(text.trim_start().split_once('\n').map_or("", |(_, rest)| rest))
+}
+
+/// 给 system 补计费行和身份句：计费行在最前，已经有的改写版本、来源和 cch 占位；身份句紧跟其后，已有就不重复加。
+fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Option<Vec<u8>> {
     match system.first()? {
         b'"' => {
             let text: String = serde_json::from_slice(system).ok()?;
-            if text.trim_start().starts_with(CLAUDE_CODE_SENTENCE) {
-                return None;
-            }
+            let rest = split_billing(&text).unwrap_or(text.as_str());
+            let has_identity = rest.trim_start().starts_with(CLAUDE_CODE_SENTENCE);
             let mut out = vec![b'['];
-            out.extend_from_slice(block);
-            if !text.is_empty() {
+            out.extend_from_slice(&billing_block(billing));
+            if !has_identity {
+                out.push(b',');
+                out.extend_from_slice(identity);
+            }
+            if !rest.is_empty() {
                 out.push(b',');
                 out.extend_from_slice(br#"{"type":"text","text":"#);
-                out.extend_from_slice(&serde_json::to_vec(&text).ok()?);
+                out.extend_from_slice(&serde_json::to_vec(rest).ok()?);
                 out.push(b'}');
             }
             out.push(b']');
@@ -317,27 +410,130 @@ fn system_with_identity(system: &[u8], block: &[u8]) -> Option<Vec<u8>> {
         }
         b'[' => {
             let blocks = scan::items(system);
-            if let Some(first) = blocks.first()
-                && scan::member(first, "type") == Some(&b"\"text\""[..])
-                && scan::member(first, "text")
-                    .and_then(|text| serde_json::from_slice::<String>(text).ok())
-                    .is_some_and(|text| text.trim_start().starts_with(CLAUDE_CODE_SENTENCE))
-            {
+            let mut billing_at = None;
+            let mut identity_at = None;
+            for (index, block) in blocks.iter().enumerate() {
+                if scan::member(block, "type").is_none_or(|kind| !scan::json_string_eq(kind, "text")) {
+                    continue;
+                }
+                let Some(text) = scan::member(block, "text").and_then(|raw| serde_json::from_slice::<String>(raw).ok())
+                else {
+                    continue;
+                };
+                if billing_at.is_none() && is_billing(&text) {
+                    billing_at = Some(index);
+                } else if identity_at.is_none() && text.trim_start().starts_with(CLAUDE_CODE_SENTENCE) {
+                    identity_at = Some(index);
+                }
+            }
+            let mut changed = false;
+            let mut out: Vec<Vec<u8>> = Vec::with_capacity(blocks.len() + 2);
+            if billing_at.is_none() {
+                changed = true;
+                out.push(billing_block(billing));
+                if identity_at.is_none() {
+                    out.push(identity.to_vec());
+                }
+            }
+            for (index, block) in blocks.iter().enumerate() {
+                if billing_at == Some(index) {
+                    let text: String = serde_json::from_slice(scan::member(block, "text")?).ok()?;
+                    let rest = split_billing(&text).unwrap_or("");
+                    let line = if rest.is_empty() { billing.to_owned() } else { format!("{billing}\n{rest}") };
+                    let patched = replace_text(block, &line)?;
+                    changed |= patched.as_slice() != *block;
+                    out.push(patched);
+                    if identity_at.is_none() {
+                        changed = true;
+                        out.push(identity.to_vec());
+                    }
+                    continue;
+                }
+                out.push(block.to_vec());
+            }
+            if !changed {
                 return None;
             }
-            let mut out = vec![b'['];
-            out.extend_from_slice(block);
-            let rest = system[1..].trim_ascii_start();
-            if rest.starts_with(b"]") {
-                out.push(b']');
-            } else {
-                out.push(b',');
-                out.extend_from_slice(rest);
+            let mut array = vec![b'['];
+            for (at, block) in out.iter().enumerate() {
+                if at != 0 {
+                    array.push(b',');
+                }
+                array.extend_from_slice(block);
             }
-            Some(out)
+            array.push(b']');
+            Some(array)
         }
         _ => None,
     }
+}
+
+/// 只换文本块里的 text，其它字段和写法不动。
+fn replace_text(block: &[u8], text: &str) -> Option<Vec<u8>> {
+    let value = scan::member(block, "text")?;
+    let at = offset(block, value);
+    let new = serde_json::to_vec(text).ok()?;
+    let mut out = Vec::with_capacity(block.len() - value.len() + new.len());
+    out.extend_from_slice(&block[..at]);
+    out.extend_from_slice(&new);
+    out.extend_from_slice(&block[at + value.len()..]);
+    Some(out)
+}
+
+/// 官方 Claude 计费行封签：把正文里计费行的 `cch=00000` 占位换成按最终正文算出的 5 位小写十六进制。
+/// 没有占位就返回 `None`，不改正文。时间 O(正文)，只在有占位时复制一次。
+pub fn claude_billing(body: &[u8]) -> Option<Bytes> {
+    let mut at: Vec<Range<usize>> = Vec::new();
+    for value in billing_values(body) {
+        let base = offset(body, value);
+        let mut from = 0;
+        while let Some(found) = memmem::find(&value[from..], CCH_PLACEHOLDER) {
+            let start = from + found;
+            let before = value.get(start.wrapping_sub(1)).copied();
+            let boundary = start == 0 || !before.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if boundary {
+                at.push(base + start + 4..base + start + 9);
+            }
+            from = start + CCH_PLACEHOLDER.len();
+        }
+    }
+    if at.is_empty() {
+        return None;
+    }
+    let cch = format!("{:05x}", super::zstd::xxh64(body, CCH_SEED) & 0xF_FFFF);
+    let mut out = body.to_vec();
+    for range in at {
+        out[range].copy_from_slice(cch.as_bytes());
+    }
+    Some(out.into())
+}
+
+/// system 里的计费行文本值（带引号的 JSON 字符串原文）。
+fn billing_values(body: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    let Some(system) = scan::member(body, "system") else { return found };
+    match system.first() {
+        Some(b'"') if billing_value(system) => found.push(system),
+        Some(b'[') => {
+            for block in scan::array_items(system) {
+                if scan::member(block, "type").is_none_or(|kind| !scan::json_string_eq(kind, "text")) {
+                    continue;
+                }
+                if let Some(text) = scan::member(block, "text").filter(|text| billing_value(text)) {
+                    found.push(text);
+                }
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+/// 字符串值开头是不是计费行。转义过的正文认不出来，就不封签。
+fn billing_value(value: &[u8]) -> bool {
+    let Some(content) = value.strip_prefix(b"\"").and_then(|text| text.strip_suffix(b"\"")) else { return false };
+    let start = content.len() - content.trim_ascii_start().len();
+    content[start..].get(..BILLING.len()).is_some_and(|head| head.eq_ignore_ascii_case(BILLING.as_bytes()))
 }
 
 fn metadata_with_user(metadata: &[u8], user_id: &str) -> Result<Option<Vec<u8>>, ()> {

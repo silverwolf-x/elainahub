@@ -629,6 +629,15 @@ fn model_range(body: &[u8]) -> Option<Range<usize>> {
     scan.model().map(|(_, range)| range.clone())
 }
 
+/// 把新模型名拼进正文。时间 O(正文)。
+fn spliced(body: &[u8], range: Range<usize>, name: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(body.len() - range.len() + name.len());
+    out.extend_from_slice(&body[..range.start]);
+    out.extend_from_slice(name);
+    out.extend_from_slice(&body[range.end..]);
+    out.into()
+}
+
 /// 把回复换成一段 JSON。
 fn plain(answer: &mut Answer, body: Bytes) {
     answer.source = None;
@@ -2291,6 +2300,8 @@ impl Flow {
     ) -> Result<(String, SendBody, Pipe), Unsendable> {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
+        // 官方 Claude 登录渠道的 Messages 请求：发出去前在最终正文上封计费行的 cch。
+        let billing = target == Protocol::Messages && privacy::keeps_billing(target, prefix, self.log.kind());
         if self.api == Some(Api::AiSdk) {
             let converter = plugins.ai_sdk_converter().ok_or_else(|| {
                 Unsendable::Reject(StatusCode::SERVICE_UNAVAILABLE, Said::new("error.ai_sdk_converter"))
@@ -2324,7 +2335,7 @@ impl Flow {
             let seq = self.log.this().seq;
             self.log.record().efforts.push((seq, effort));
             let pipe = Pipe::Convert(Box::new(Convert::new(conversion, None)));
-            let body = self.send_body(Some(body), None)?;
+            let body = self.send_body(Some(body), None, billing)?;
             return Ok((native_path(target, model, true), body, pipe));
         }
         let converter = plugins.converter(self.protocol, target);
@@ -2341,7 +2352,7 @@ impl Flow {
         {
             let range = range.clone();
             let field = format!(r#""model":{},"#, serde_json::Value::from(model));
-            let body = self.send_body(adapted, Some((&range, field.into())))?;
+            let body = self.send_body(adapted, Some((&range, field.into())), billing)?;
             return Ok((self.log.record().req.path.clone(), body, Pipe::Direct));
         }
         let mut path = self.log.record().req.path.clone();
@@ -2397,7 +2408,7 @@ impl Flow {
                                 let seq = self.log.this().seq;
                                 self.log.record().efforts.push((seq, Some(effort)));
                             }
-                            return Ok((path, self.send_body(Some(body), None)?, Pipe::Direct));
+                            return Ok((path, self.send_body(Some(body), None, billing)?, Pipe::Direct));
                         }
                         self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
                         self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same
@@ -2448,7 +2459,7 @@ impl Flow {
                         } else {
                             body
                         };
-                        let body = self.send_body(Some(body), None)?;
+                        let body = self.send_body(Some(body), None, billing)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
                     Err(why) if !same || chat_request => return Err(Unsendable::Convert(why.into())),
@@ -2464,7 +2475,7 @@ impl Flow {
             }
         }
         if self.protocol == Protocol::Gemini {
-            let body = self.send_body(adapted, None)?;
+            let body = self.send_body(adapted, None, billing)?;
             return Ok((path, body, Pipe::Direct));
         }
         let edited = if self.rewritten {
@@ -2516,7 +2527,7 @@ impl Flow {
             edited
         };
         let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
-        let body = self.send_body(edited, rename)?;
+        let body = self.send_body(edited, rename, billing)?;
         Ok((path, body, Pipe::Direct))
     }
 
@@ -2563,7 +2574,7 @@ impl Flow {
     }
 
     fn send_body(
-        &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>,
+        &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>, billing: bool,
     ) -> Result<SendBody, Unsendable> {
         let edited = if self.codex_request.active() {
             let input = edited.clone().unwrap_or_else(|| self.upload.whole());
@@ -2579,6 +2590,25 @@ impl Flow {
         } else {
             None
         };
+        // 只有正文里可能带计费行、或已有改好的正文时才物化并封签；没有计费行的原样上传继续走下面的流式改名。
+        if billing && (edited.is_some() || projected.is_some() || self.upload.scan.billing_candidate()) {
+            // 计费行的 cch 按最终字节算：先把模型名换好，再封签，不再交给发送层延后替换。
+            let body = projected.or(edited).unwrap_or_else(|| self.upload.whole());
+            let swap = rename.and_then(|(original, name)| {
+                let range = if original.is_empty() {
+                    let at = body.len() - body.trim_ascii_start().len() + 1;
+                    Some(at..at)
+                } else {
+                    model_range(&body)
+                };
+                range.map(|range| (range, name))
+            });
+            let body = match swap {
+                Some((range, name)) => spliced(&body, range, &name),
+                None => body,
+            };
+            return Ok(adapt::claude_billing(&body).unwrap_or(body).into());
+        }
         let Some(body) = projected.or(edited) else { return Ok(self.upload.body(rename)) };
         let length = body.len() as u64;
         if let Some((original, name)) = rename {
