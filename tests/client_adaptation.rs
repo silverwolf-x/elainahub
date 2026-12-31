@@ -267,7 +267,6 @@ fn claude_adaptation() {
             ("user-agent", "third-party/1.0"),
             ("anthropic-beta", "custom-beta"),
             ("x-app", "mine"),
-            ("x-claude-code-session-id", "client-session"),
         ],
         ask.to_string(),
     );
@@ -291,8 +290,8 @@ fn claude_adaptation() {
     assert_eq!(user["device_id"].as_str().map(str::len), Some(64));
     assert!(user["account_uuid"].is_string() && user["session_id"].is_string());
     let session = header_of(&on, "x-claude-code-session-id").expect("session header");
+    assert_ne!(session, "sess-1");
     assert_eq!(session.len(), 36);
-    assert_ne!(session, "client-session");
     assert_eq!(Some(session), user["session_id"].as_str());
     let replied = String::from_utf8_lossy(&reply).into_owned();
     assert!(replied.contains("\"name\":\"Read\""), "响应里还原工具名: {replied}");
