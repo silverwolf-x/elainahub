@@ -138,13 +138,11 @@ fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
         class: query.text("class").map(class).transpose()?,
         key: text("key"),
         q,
-        cost_states: query.text("cost_state").map(|value| match value {
-            "incomplete" => Ok(CostState::INCOMPLETE.to_vec()),
-            value => serde_json::from_value::<CostState>(value.into()).ok()
-                .filter(|state| *state != CostState::Unclassified)
-                .map(|state| vec![state])
-                .ok_or_else(|| choice("cost_state", &["ok", "incomplete", "partial", "unpriced", "unknown", "off", "pending"])),
-        }).transpose()?.unwrap_or_default(),
+        cost_states: query.text("cost_state").map(|value| serde_json::from_value::<CostState>(value.into()).ok()
+            .filter(|state| *state != CostState::Unclassified)
+            .map(|state| vec![state])
+            .ok_or_else(|| choice("cost_state", &["ok", "partial", "unpriced", "unknown", "off", "pending"])))
+            .transpose()?.unwrap_or_default(),
     };
     let known = ["client", "plugin", "probe", "hidden", "test", "external"];
     if filter.origin.as_deref().is_some_and(|given| !known.contains(&given)) {

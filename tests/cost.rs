@@ -640,7 +640,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     sorted.sort_unstable();
     assert_eq!(paged.iter().map(rank).collect::<Vec<_>>(), sorted);
 
-    // 两次尝试里一次缺价：请求是“费用不全”，填价后只补缺价的那次。
+    // 两次尝试里一次缺价：请求是“部分”，填价后只补缺价的那次。
     let mut half = record(500, "by-hand", samples[0].0, &plugins);
     let second = half.tries.remove(0);
     half.tries.push(Try { model_sent: "half-price".into(), ..second.clone() });
