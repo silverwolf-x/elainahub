@@ -4,8 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::digest::{Context as DigestContext, SHA256};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use elaina_plugin::{class, operation, outcome};
 use hyper::body::{Body as _, Incoming};
@@ -254,12 +252,6 @@ fn authorization_scope(headers: &HeaderMap) -> [u8; 32] {
     scope
 }
 
-fn offers_upgrade(headers: &HeaderMap) -> bool {
-    headers.get(UPGRADE).is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
-        && headers.get_all(CONNECTION).iter().filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(',')).any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-}
-
 async fn send(
     log: &mut Log,
     client: &HttpClient,
@@ -379,13 +371,7 @@ pub(crate) async fn realtime(
     if call.method != Method::GET {
         return fail(StatusCode::METHOD_NOT_ALLOWED, "error.session_method");
     }
-    let keys = call.credentials.get_all("sec-websocket-key");
-    let mut keys = keys.iter();
-    let key = keys.next().and_then(|key| key.to_str().ok())
-        .filter(|key| key.len() == 24 && STANDARD.decode(key).is_ok_and(|value| value.len() == 16));
-    let Some(key) = key.filter(|_| keys.next().is_none() && offers_upgrade(&call.headers)
-        && call.headers.get("sec-websocket-version").is_some_and(|v| v == "13")
-        && body.is_end_stream()) else {
+    let Some(key) = ws::client_key(&call.headers, &call.credentials, &body) else {
         return fail(StatusCode::BAD_REQUEST, "error.realtime_upgrade");
     };
     let key = key.to_owned();
@@ -435,7 +421,7 @@ pub(crate) async fn realtime(
     let wrong_protocol = selected.next().is_some_and(|value| value != "realtime" || !has_protocol)
         || selected.next().is_some();
     if wrong_protocol || response.status() != StatusCode::SWITCHING_PROTOCOLS
-        || !offers_upgrade(response.headers()) || !ws::accepted(response.headers(), &key)
+        || !ws::offers_upgrade(response.headers()) || !ws::accepted(response.headers(), &key)
         || response.headers().contains_key("sec-websocket-extensions")
     {
         return reject(log, StatusCode::BAD_GATEWAY, Said::new("error.realtime_upstream"));
