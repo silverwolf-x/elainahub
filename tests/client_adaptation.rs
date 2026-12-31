@@ -1013,6 +1013,50 @@ fn codex_adaptation() {
     assert_eq!(body["service_tier"], "priority");
     api.admin(&gateway, "POST", "/api/plugins/codex-guardian/enable", json!({}));
 
+    // 同一连接三条原始帧，握手身份不能污染后续普通请求。
+    api.rt.block_on(async {
+        use base::forward::ws::{Decoder, TEXT, pack};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = Request::builder().uri(&responses).header("authorization", &auth)
+            .header("connection", "Upgrade").header("upgrade", "websocket")
+            .header("sec-websocket-version", "13").header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("x-openai-subagent", "guardian").header("x-codex-turn-metadata", review)
+            .body(Bytes::new().into()).unwrap();
+        let response = api.client.request(request).await.unwrap();
+        assert_eq!(response.status(), 101);
+        let mut socket = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+        let mut decoder = Decoder::default();
+        for (turn, expected) in [(Some(review), Some("reviewer")), (Some(classifier), Some("classifier")), (None, None)] {
+            let mut frame = plain.clone();
+            frame["type"] = json!("response.create");
+            if let Some(turn) = turn {
+                frame["client_metadata"] = json!({"x-openai-subagent":"guardian","x-codex-turn-metadata":turn});
+            }
+            let mut wire = bytes::BytesMut::new();
+            pack(&mut wire, true, TEXT, frame.to_string().as_bytes(), true).unwrap();
+            socket.write_all(&wire).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut done = false;
+                let mut buf = [0; 4096];
+                while !done {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    decoder.decode(&buf[..n], &mut |opcode, data| {
+                        if opcode == TEXT {
+                            let event: Value = serde_json::from_slice(data).unwrap();
+                            assert_ne!(event["type"], "error", "{event}");
+                            done |= event["type"] == "response.completed";
+                        }
+                        Ok(())
+                    }).unwrap();
+                }
+            }).await.expect("WS turn timed out");
+            let captured = last(&seen);
+            assert_eq!(header_of(&captured, "x-codex-guardian"), expected);
+            assert_eq!(header_of(&captured, "x-codex-routing-hint").is_some(), expected.is_none());
+        }
+    });
+
     // 握手收到 404 时退回 HTTP，两次出站各自使用对应的顺序。
     api.set(&gateway, &format!("/upstream/{first}/websocket"), &json!(true));
     let (status, _) = api.send("POST", &responses, &headers, ask.to_string());

@@ -4,7 +4,7 @@ order = 101
 group = "client"
 icon = "client"
 name = { zh = "Codex 客户端能力", en = "Codex client capabilities" }
-about = { zh = "识别 Codex 客户端、提供模型目录，并配置版本门槛和官方登录请求改写。", en = "Detect Codex clients, serve their model catalogue, and configure version requirements and official login request rewriting." }
+about = { zh = "客户端识别和请求头适配基于 codex-proxy-rs v3.71.0。识别 Codex 客户端、提供模型目录，并配置版本门槛和官方登录请求改写。", en = "Client detection and header adaptation are based on codex-proxy-rs v3.71.0. Detect Codex clients, serve their model catalogue, and configure version requirements and official login request rewriting." }
 off = { zh = "停用 Codex 识别、专用模型目录、版本门槛和官方请求适配", en = "Disable Codex detection, its model catalogue, version requirements, and official request adaptation" }
 default = true
 
@@ -14,6 +14,20 @@ commit = "b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e"
 path = "codex-rs/models-manager/prompt.md"
 license = "Apache-2.0"
 how = { zh = "原样复制为 src/instructions.md；目录字段和取值参照 codex-rs/models-manager/src/model_info.rs 重写", en = "Copied unchanged as src/instructions.md. The catalogue fields and values were rewritten after codex-rs/models-manager/src/model_info.rs" }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/gateway-api/src/data_plane/auth.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。沿用客户端产品名和版本来源；通过本地插件设置控制入站门槛。", en = "Based on codex-proxy-rs v3.71.0. Adapted product and version detection to local plugin settings." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/providers/openai/src/transport/headers.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。参考桌面请求头和顺序；网关在隐私过滤后按账号派生标识。", en = "Based on codex-proxy-rs v3.71.0. Adapted desktop headers and ordering with account-scoped identifiers after privacy filtering." }
 
 [text]
 settings_bad = { zh = "无法读取设置：%{detail}", en = "Cannot read settings: %{detail}" }
