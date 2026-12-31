@@ -767,6 +767,35 @@ fn installation_of(seen: &Seen) -> String {
 
 #[test]
 fn codex_adaptation() {
+    let translated = base::forward::adapt::CodexRequest { translated: true, ..Default::default() };
+    for (tier, omitted) in [("auto", true), ("default", true), ("priority", false)] {
+        let raw = serde_json::to_vec(&json!({"service_tier": tier, "input": "hello"})).unwrap();
+        let projected = translated.project(&raw, false).unwrap();
+        assert_eq!(projected.is_some(), omitted);
+        if let Some(body) = projected {
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"input":"hello"}));
+        }
+    }
+    let replay = json!({"tools":[],"input":[{"type":"web_search_call"},
+        {"type":"message","role":"user","id":"item_kept","content":"hi"},
+        {"type":"item_reference","id":"item_kept"},{"type":"configuration_update","reasoning":{"effort":"none"}},
+        {"type":"compaction_trigger"}],"reasoning":{"effort":"none"}});
+    let projection = base::forward::adapt::CodexRequest { normalize:true, low_for_none:true, ..Default::default() };
+    for lite in [false, true] {
+        let sent = projection.project(&serde_json::to_vec(&replay).unwrap(), lite).unwrap().unwrap();
+        let body: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(body["tool_choice"], "none");
+        assert_eq!(body["input"][1]["id"], "item_kept");
+        assert_eq!(body["input"][3]["reasoning"]["effort"], "low");
+        assert_eq!(body["reasoning"]["effort"], "low");
+        let declaration = if lite {
+            assert_eq!(body["input"][4]["type"], "additional_tools");
+            assert_eq!(body["input"][5]["type"], "compaction_trigger");
+            &body["input"][4]["tools"][0]
+        } else { &body["tools"][0] };
+        assert_eq!(declaration, &json!({"type":"web_search","external_web_access":false}));
+        assert!(projection.project(&sent, lite).unwrap().is_none());
+    }
     let api = Api { rt: Runtime::new().expect("runtime"), client: http_client() };
     let seen = Arc::new(Mutex::new(Vec::new()));
     let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
@@ -799,7 +828,7 @@ fn codex_adaptation() {
         "tools": [{"type": "web_search_preview"}, {"type": "web_search_preview_2025_03_11"}],
         "tool_choice": {"type": "web_search_preview"},
         "input": [
-            {"role": "system", "prompt_cache_breakpoint": true, "content": [
+            {"type": "message", "role": "system", "id": "item_unused", "prompt_cache_breakpoint": true, "content": [
                 {"type": "input_text", "text": "hi", "prompt_cache_breakpoint": true}
             ]},
             {"type": "reasoning", "id": "rs_drop", "encrypted_content": "old-seal"},
@@ -878,6 +907,7 @@ fn codex_adaptation() {
             assert!(body.get(key).is_none(), "{key}: {body}");
         }
         assert_eq!(body["input"][0]["role"], "developer");
+        assert!(body["input"][0].get("id").is_none());
         assert!(body["input"][0].get("prompt_cache_breakpoint").is_none());
         assert!(body["input"][0]["content"][0].get("prompt_cache_breakpoint").is_none());
         assert_eq!(body["input"][1]["encrypted_content"], "referenced-seal");

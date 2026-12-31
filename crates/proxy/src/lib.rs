@@ -1256,7 +1256,18 @@ impl Flow {
                 }
             }
         }
-        self.codex_request = adapt::CodexRequest { normalize: fidelity_enabled && codex_wire, reset_account };
+        let native = fidelity_enabled && codex_wire && self.protocol == Protocol::Responses;
+        let low_for_none = native && account.catalog_models().is_some_and(|models| {
+            models.iter().find(|row| row["slug"].as_str() == Some(model_sent.as_str()))
+                .and_then(|row| row["supported_reasoning_levels"].as_array()).is_some_and(|levels| {
+                    levels.iter().any(|level| level["effort"] == "low")
+                        && levels.iter().all(|level| level["effort"].as_str().is_some_and(|s| s != "none"))
+                })
+        });
+        self.codex_request = adapt::CodexRequest {
+            normalize: fidelity_enabled && codex_wire, reset_account, low_for_none,
+            translated: codex_wire && self.protocol == Protocol::Chat && self.api.is_none(),
+        };
         let removed = privacy::upstream_headers(&mut headers, &prefix, fidelity_enabled);
         self.log.this().losses.extend(removed);
         if claude {
@@ -2530,6 +2541,14 @@ impl Flow {
                         let effort = if reread { scan::effort(&body) } else { conversion.effort.take() };
                         let seq = self.log.this().seq;
                         self.log.record().efforts.push((seq, effort));
+                        if self.protocol == Protocol::Chat && target == Protocol::Messages
+                            && model.rsplit('/').next() == Some("claude-opus-4-6")
+                            && scan::member(&body, "speed") == Some(br#""fast""#)
+                            && !headers.get_all("anthropic-beta").iter().any(|v| v.as_bytes().split(|b| *b == b',')
+                                .any(|token| token.trim_ascii() == b"fast-mode-2026-02-01"))
+                        {
+                            headers.append("anthropic-beta", HeaderValue::from_static("fast-mode-2026-02-01"));
+                        }
                         let path = if same { path } else { native_path(target, model, stream) };
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
                         let body = if claude {
@@ -2668,7 +2687,8 @@ impl Flow {
     ) -> Result<SendBody, Unsendable> {
         let edited = if self.codex_request.active() {
             let input = edited.clone().unwrap_or_else(|| self.upload.whole());
-            self.codex_request.project(&input).map_err(Unsendable::PrivateMetadata)?.or(edited)
+            self.codex_request.project(&input, headers.get("x-openai-internal-codex-responses-lite")
+                .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"true"))).map_err(Unsendable::PrivateMetadata)?.or(edited)
         } else {
             edited
         };

@@ -681,7 +681,11 @@ impl Plugin for Translate {
         if context.about.wire & about::NO_SAMPLING != 0 {
             drop_sampling(&mut request, &mut context);
         }
-        let names = names::apply(&mut request, upstream)?;
+        let names = if client == protocol::CHAT && upstream == protocol::RESPONSES {
+            names::chat_responses(&mut request)
+        } else {
+            names::apply(&mut request, upstream)?
+        };
         search::settle(&mut request, &mut context, upstream)?;
         settle_choice(&mut request, &mut context);
         fit_effort(&mut request, &mut context, upstream);

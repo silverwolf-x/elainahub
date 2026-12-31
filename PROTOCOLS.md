@@ -83,6 +83,11 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 只能在客户端执行的特殊工具 | apply_patch、shell、编辑器等换成普通函数，回复时变回原样 | 只读过代码 | custom_tools.rs |
 | 只有原厂能执行的工具 | 默认去掉并记丢失，可改成换渠道。联网搜索另见下表 | 只读过代码 | lib.rs Context::hosted |
 | MCP 工具名 | 拼接成一个名字；撞名时回错误 | 只读过代码 | #144，names.rs |
+| Chat 转 Responses 的工具名和调用编号 | 声明、指定工具和历史调用共用一次转换的别名表，避开已占用的合法名称，回复恢复原名。超过 64 个字符的调用编号在调用和结果中使用同一短编号 | 源码核对 | #259，names.rs、consistency.rs |
+| Codex 原生 Responses 的思考档位 | 仅当所选账号目录的目标 slug 明确支持 low 且排除 none 时，顶层 reasoning 和 input 中 configuration_update 的显式 none 改为 low | 源码核对 | #259，proxy/src/lib.rs、forward/adapt.rs |
+| Codex 原生 Responses 的历史项目 | 仅对普通角色的显式 message，在内容为完整文本、无 encrypted_content 且编号未被引用时省略 item_ 编号。保留工具、引用和多模态项目的编号 | 源码核对 | #259，forward/adapt.rs |
+| Codex 历史搜索 | 完整请求有搜索历史且缺声明时补缓存搜索，禁用外网。普通请求补入 tools，显式 Lite 补入 additional_tools 的末尾 compaction_trigger 前。原无工具时禁用调用；已有搜索声明、声明畸形或无工具却显式要求调用时跳过修补 | 源码核对 | #259，forward/adapt.rs、tests/client_adaptation.rs |
+| Chat 转换的服务档位 | 发往 Codex 时省略转换产生的 auto、default，保留显式 priority。转 Messages 给 Opus 4.6 实际写出 speed=fast 时保留原 beta，并在缺少时追加 fast-mode-2026-02-01 | 源码核对 | #259，messages.rs、proxy/src/lib.rs、forward/adapt.rs |
 | 工具选择 | 必须用、指定某个、只许用几个都带过去；智谱见第 6 节 | 只读过代码 | chat.rs allowed |
 | 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs（正常顺序的两轮经 DeepSeek，251a238 通过；重排和补缺没测） |
 | 思考强度 | 优先用价表，其次用渠道档位，取最近的非关闭档。官方 Anthropic 的 Chat 请求转 Messages，中转站保留 Chat | 部分实测 | #159，lib.rs fit_effort、discover.rs prefixes。假上游验证 Haiku 4.5 改走 Messages；[官方 Chat 忽略 reasoning_effort](https://platform.claude.com/docs/en/api/openai-sdk) |
