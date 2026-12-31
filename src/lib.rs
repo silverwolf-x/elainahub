@@ -1,3 +1,5 @@
+// GET /api/state 的 json! 字段多，默认的宏展开递归上限 128 不够。
+#![recursion_limit = "256"]
 pub mod accounts;
 pub mod admin;
 pub mod channels;
