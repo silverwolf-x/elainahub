@@ -364,7 +364,7 @@ fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -
 }
 
 /// Claude 的历史整理：去掉没有结果的搜索，助手的其余内容排到第一个调用前面（思考和调用的次序不变），
-/// 拒绝预填的型号去掉末尾的助手消息。要在判断缓存断点之前做。时间和空间 O(消息块数)。
+/// 拒绝预填的型号去掉末尾的助手消息，收预填的型号去掉它末尾的思考块。要在判断缓存断点之前做。时间和空间 O(消息块数)。
 fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
     use ir::Role;
     messages.retain_mut(|message| {
@@ -401,6 +401,18 @@ fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
             protocol::GEMINI => "contents[].prefill",
             _ => "messages[].prefill",
         });
+    }
+    // 上游不收以思考块结尾的助手消息（CLIProxyAPI `stripTrailingClaudeThinkingBlocks`）。去掉搜索后可能露出它。
+    let alone = messages.len() == 1;
+    if let Some(last) = messages.last_mut().filter(|m| m.role == Role::Assistant) {
+        let keep = last.parts.iter().rposition(|p| !matches!(p, Part::Thinking(_))).map_or(0, |at| at + 1);
+        if keep < last.parts.len() && (keep > 0 || !alone) {
+            last.parts.truncate(keep);
+            context.lose(Field::Thinking);
+            if keep == 0 {
+                messages.pop();
+            }
+        }
     }
 }
 

@@ -132,7 +132,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 图片给 Claude、Codex 客户端 | Messages 输出链接，Codex Responses 保留原图并附链接；不给绝对路径。随机授权名含 224 位随机数，图、来源和签名同记录写入和清理。`[storage] image_days` 和 `image_max_mb` 默认 0（不限），可在存储页改保留时间、容量和外部地址，单项删除失败继续清理 | 静态核对，待运行 consistency 第 12 条 | [Messages 输出块](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/content_block.py)、[Claude 收图草稿 #152](https://github.com/silverwolf-x/elainahub/pull/152)、#183，`crates/base/src/images.rs`、`plugins/translate/src/flow.rs` Links |
 | 网址引用 | Responses 和 Messages 按正文块保存，Chat 和 Gemini 使用协议级列表。混合路由下带 elaina: 标记的历史才进入清洗，未知厂商保留原生 Claude 搜索密文 | 部分实测 | #154 559b7eb 验证同网址跨块独立标题，#153 7d5cbd4 验证四种客户端单块引用。直通策略变更见 PR。flow.rs、signature.rs |
 | Messages 联网搜索结果转 Responses | 流式和完整回复按工具调用编号配对。同一调用只交付一次，网址按收到顺序去重。工具错误转 `failed`，只有调用却没有结果转 `incomplete`。原厂错误码写进转换丢失记录，来源写进 `web_search_call.action.sources`。已经返回的搜索换成带状态和来源的历史文字。下一轮转 Messages 时，没有结果的搜索（`incomplete`、`in_progress`、`searching`）不写进历史并记丢失 `input[].web_search_call`，`failed` 和已完成的保留文字；别的目标协议仍都写文字。 | 源码核对 | [#205](https://github.com/silverwolf-x/elainahub/issues/205)、[Messages 工具错误与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)、[Responses 搜索结果](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_web_search.py) |
-| 转 Messages 时的助手内容次序和预填 | 跨协议转 Messages 时，同一条 assistant 里排在第一个 `tool_use` 之后的正文挪到它前面，思考块和调用的次序不变。型号是 Claude 4.6 及以上（认不出版本的按最新算）时去掉末尾的助手消息并记丢失 `prefill`，去掉后没有消息的不去。不补假用户消息，不加报错重试，Messages 直通不动 | 本地回归用例 | [#292](https://github.com/silverwolf-x/elainahub/issues/292)，lib.rs fit_claude，[官方的预填范围](https://platform.claude.com/docs/en/build-with-claude/working-with-messages#putting-words-in-claudes-mouth)。做法参考 CLIProxyAPI |
+| 转 Messages 时的助手内容次序和预填 | 跨协议转 Messages 时，同一条 assistant 里排在第一个 `tool_use` 之后的正文挪到它前面，思考块和调用的次序不变。型号是 Claude 4.6 及以上（认不出版本的按最新算）时去掉末尾的助手消息并记丢失 `prefill`，去掉后没有消息的不去。收预填的型号，末尾助手消息以思考块结尾时去掉那些思考块并记丢失。不补假用户消息，不加报错重试，Messages 直通不动 | 本地回归用例 | [#292](https://github.com/silverwolf-x/elainahub/issues/292)，lib.rs fit_claude，[官方的预填范围](https://platform.claude.com/docs/en/build-with-claude/working-with-messages#putting-words-in-claudes-mouth)。做法参考 CLIProxyAPI |
 | 联网搜索结果转 Gemini | 只有已完成的搜索项为 `groundingMetadata` 提供查询和搜索来源。 | 源码核对 | gemini.rs、search.rs |
 | Responses 流式正文去重 | 按输出项与正文块编号核对结束快照，只补缺少的尾部及引用。完整正文只随末帧到达时照常输出。缺编号时沿用最近的 added 位置。末帧的联网搜索调用也算有效输出 | 部分实测 | #153 验证原有去重。快照补齐和末帧搜索项判定为源码核对。responses.rs Upstream::event、forward/tap.rs output_filled |
 | Chat 尾块 | 停止原因和用量同时到也继续读到 [DONE] 或正常流结束，保留迟到内容。无停止原因但有独立用量尾块、有效输出且参数未截断时允许正常结束 | 已实测（假上游） | #154，559b7eb 只测停止原因和用量同到后仍收到迟到正文。其余只读代码。lib.rs、chat.rs settled。上游不结束时仍依赖超时 |
@@ -341,7 +341,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content，我们照�
 ## 9. 没做的和没验证的
 
 没做：
-- Chat 客户端通过 annotations 接收网址引用。跨协议转 Chat 不提供搜索工具。转 Gemini 仅支持单独声明的搜索及自动选择。仅缓存搜索、打开网页和页内查找没有对应转换。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，转换只映射可保留的搜索工具。
+- Chat 客户端通过 annotations 接收网址引用。跨协议转 Chat 不提供搜索工具。转 Gemini 仅支持单独声明的搜索及自动选择。仅缓存搜索、打开网页和页内查找没有对应的工具转换；历史里的 `open_page`、`find_in_page` 只转成带网址和查找词的文字。合成事件可能迟至末帧，已关闭的流式正文块不能补写迟到的引用。OpenAI 的上限覆盖所有内置工具，转换只映射可保留的搜索工具。
 - Claude 搜索按次收费，另计 Token。费用插件目前只计 Token。`pause_turn` 保留正文并按未完成收尾，记停止原因损失。与普通工具并列时，等待后续请求的搜索以未完成返回，跨协议历史只保留文字，转 Messages 时没有结果的不带。真实厂商扣费、Pi Desktop 的请求和回包及客户端对无密文引用的处理尚未实测。[Claude 搜索计费与暂停](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)
 - Claude 客户端收图（另有人在做）。
 - 切换中转站后旧思考签名让官方 Claude 回 400：靠去掉思考重试和主动写 `drop_block`，只用假上游测过。

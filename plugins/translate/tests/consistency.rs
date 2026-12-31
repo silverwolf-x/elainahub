@@ -409,6 +409,9 @@ fn seal_returns(kit: &Kit) -> Check {
         "action": {"type": "search", "query": query}});
     let body = json!({"model": "a", "input": [input[0], input[1], call("c1"), input[1], call("c2"),
         {"role": "assistant", "content": "后说"}, search("incomplete", "没查"), search("completed", "查过"),
+        {"type": "web_search_call", "status": "completed", "action": {"type": "open_page", "url": "https://a.test/"}},
+        {"type": "web_search_call", "status": "completed",
+            "action": {"type": "find_in_page", "url": "https://a.test/", "pattern": "价格"}},
         done("c1"), done("c2")]}).to_string();
     let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5-6", true, &body)?;
     let used = |id: &str| json!({"type": "tool_use", "id": id, "name": "run", "input": {}});
@@ -416,8 +419,13 @@ fn seal_returns(kit: &Kit) -> Check {
     let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": [text("ok")]});
     same!(next.sent["messages"].as_array().map(Vec::len), Some(3));
     same!(next.sent["messages"][1]["content"],
-        json!([thinking, text("后说"), text("[Web search: 查过]"), used("c1"), thinking, used("c2")]));
+        json!([thinking, text("后说"), text("[Web search: 查过]"), text("[Web search: open page https://a.test/]"),
+            text("[Web search: find \"价格\" in https://a.test/]"), used("c1"), thinking, used("c2")]));
     same!(next.sent["messages"][2]["content"], json!([result("c1"), result("c2")]));
+    // 收预填的旧型号：去掉没结果的搜索后不能以思考块结尾。
+    let body = json!({"model": "a", "input": [input[0], input[1], search("incomplete", "没查")]}).to_string();
+    let next = kit.open((RESPONSES, MESSAGES), "claude-opus-4-5", true, &body)?;
+    same!(next.sent["messages"].as_array().map(Vec::len), Some(1));
     Ok(())
 }
 
