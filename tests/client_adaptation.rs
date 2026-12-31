@@ -835,6 +835,32 @@ fn codex_adaptation() {
     };
     check_reset(&off);
 
+    // 三处同时携带私有值；用管理页的设置接口启用规则，然后在假上游检查实际载荷。
+    let mut copies = ask.clone();
+    copies["turnMetadata"] = serde_json::from_str(&turn).expect("metadata object");
+    copies["turn_metadata"] = turn.clone().into();
+    let mut privacy_headers = unknown_headers.clone();
+    privacy_headers.push(("x-codex-turn-metadata", turn.as_str()));
+    for enabled in [false, true] {
+        if enabled {
+            api.set(&gateway, "/feature/privacy-rules/rules", &json!(json!([{
+                "scope":"turn_metadata", "path":"/request_kind", "action":"set_value", "value":"memory"
+            }]).to_string()));
+            api.admin(&gateway, "POST", "/api/plugins/privacy-rules/enable", json!({}));
+        }
+        let (status, _) = api.send("POST", &responses, &privacy_headers, copies.to_string());
+        assert_eq!(status, 200);
+        let sent = last(&seen);
+        let body: Value = serde_json::from_str(&sent.body).expect("outbound JSON");
+        let expected = json!({"request_kind": if enabled { "memory" } else { "turn" }});
+        assert_eq!(body["turnMetadata"], expected);
+        for raw in [header_of(&sent, "x-codex-turn-metadata"), body["turn_metadata"].as_str(),
+            body["client_metadata"]["x-codex-turn-metadata"].as_str()] {
+            assert_eq!(serde_json::from_str::<Value>(raw.expect("turn copy")).unwrap(), expected);
+        }
+    }
+    api.admin(&gateway, "POST", "/api/plugins/privacy-rules/disable", json!({}));
+
     // 打开开关。
     api.set(&gateway, "/feature/codex-fidelity/codex_adaptation", &json!(true));
     let mut headers = vec![

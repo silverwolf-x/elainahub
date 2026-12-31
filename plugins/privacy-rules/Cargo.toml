@@ -1,0 +1,20 @@
+[package]
+name = "privacy-rules"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+
+[lib]
+doctest = false
+test = false
+bench = false
+
+[features]
+dll = []
+
+[dependencies]
+elaina-plugin.workspace = true
+graviola.workspace = true
+regex-lite = "0.1"
+serde.workspace = true
+serde_json.workspace = true

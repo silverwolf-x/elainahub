@@ -20,6 +20,7 @@ pub(super) const PRIVATE_HEADERS: &[&str] = &[
     "x-codex-parent-thread-id",
     "x-codex-window-id",
 ];
+const TURN_KEYS: [&str; 3] = ["turnMetadata", "turn_metadata", TURN_METADATA];
 const CLIENT_METADATA: &str = "client_metadata";
 /// 计费行的行首标记，和 adapt.rs 共用。
 pub(super) const BILLING: &str = "x-anthropic-billing-header:";
@@ -185,6 +186,7 @@ fn client_metadata(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
 pub fn may_have_client_metadata(raw: &[u8]) -> bool {
     raw.trim_ascii_start().first() == Some(&b'{')
         && (memchr::memmem::find(raw, CLIENT_METADATA.as_bytes()).is_some()
+            || TURN_KEYS.iter().any(|key| memchr::memmem::find(raw, key.as_bytes()).is_some())
             || memchr::memmem::find(raw, b"\\u").is_some())
 }
 
@@ -202,6 +204,24 @@ pub fn project_body(raw: &[u8]) -> Result<Option<(Bytes, &'static str)>, Said> {
     }).map_err(|_| bad(CLIENT_METADATA))?;
     if edit.is_some() && loss != CLIENT_METADATA {
         log::debug!("丢弃无效的 {CLIENT_METADATA}");
+    }
+    let mut edit = edit;
+    for key in TURN_KEYS {
+        let current = edit.as_deref().unwrap_or(raw);
+        if let Some(next) = rewrite_member(current, key, |value| {
+            let projected = if value.first() == Some(&b'"') {
+                let text = serde_json::from_slice::<String>(value).ok()?;
+                serde_json::to_vec(turn_metadata(text.as_bytes()).ok()??).ok()?
+            } else {
+                turn_metadata(value).ok()??.as_bytes().to_vec()
+            };
+            Some(projected)
+        }).map_err(|_| bad(key))? {
+            if edit.is_none() {
+                loss = key;
+            }
+            edit = Some(next);
+        }
     }
     Ok(edit.map(|body| (body.into(), loss)))
 }
