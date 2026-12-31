@@ -87,6 +87,18 @@ jobs:
           artifact-ids: ${{ steps.sources.outputs.ui_artifact }}
           path: dist/reuse/ui
           digest-mismatch: error
+      # 官方的安装动作：取最新正式版，校验 sha256。
+      # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
+      # 装 NSH 和打包界面放后台，和 Rust 同时做。后台步骤失败，要到下一个 wait-all 才让任务失败。
+      # 用 wait-all 不用 wait：被跳过的步骤不用点名。
+      # 不存 NSH 缓存：每个 PR 一份约 200 MB，会把 Rust 缓存挤掉。
+      - &nsh
+        name: Install NSH
+        if: steps.sources.outputs.ui_changed == 'true' || github.ref_type == 'tag'
+        uses: native-shell/setup-nsh@v1
+        with:
+          cache: false
+        background: true
       - &toolchain
         if: steps.sources.outputs.rust_changed != 'false'
         uses: dtolnay/rust-toolchain@stable
@@ -103,6 +115,12 @@ jobs:
         with:
           shared-key: build
           save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !inputs.test_build }}
+      # 等 NSH 装完。放在 rust-cache 之后，NSH 改的环境变量不进缓存名。
+      - wait-all:
+      - name: Build ui ${{ steps.inputs.outputs.ui_key }}
+        if: steps.sources.outputs.ui_changed == 'true'
+        run: bash .github/scripts/ui.sh
+        background: true
       - name: Build rust ${{ steps.inputs.outputs.rust_key }}
         if: steps.sources.outputs.rust_changed != 'false' && !inputs.test_build
         run: bash .github/scripts/check.sh job_build
@@ -117,15 +135,8 @@ jobs:
           retention-days: 7
           overwrite: true
           if-no-files-found: error
-      # 官方的安装动作：取最新正式版，校验 sha256，自带缓存。
-      # 不写 components：在 Windows 上只写一个时，它会把名字拆成字母。nsh 打包时自己会装 web。
-      - &nsh
-        name: Install NSH
-        if: steps.sources.outputs.ui_changed == 'true' || github.ref_type == 'tag'
-        uses: native-shell/setup-nsh@v1
-      - name: Build ui ${{ steps.inputs.outputs.ui_key }}
-        if: steps.sources.outputs.ui_changed == 'true'
-        run: bash .github/scripts/ui.sh
+      # 界面失败在这里报，日志在“Build ui”那一步。
+      - wait-all:
       - name: Assemble build
         if: steps.inputs.outcome == 'success'
         run: node .github/scripts/artifacts.mjs assemble
@@ -161,6 +172,7 @@ jobs:
           args: --current
         env:
           OUTPUT: dist/notes.md
+      - *nsh
       - *toolchain
       - *lock
       - *cache
@@ -177,11 +189,14 @@ jobs:
           jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
             tr -d '\r' > dist/external.txt
           test -s dist/external.txt
-      - *nsh
+      - wait-all:
       - name: Package the UI
         run: bash .github/scripts/ui.sh
+        background: true
       - name: Program
         run: bash .github/scripts/check.sh job_exe
+      # job_dll 会临时改插件清单，不能和别的 cargo 命令同时跑。
+      - wait-all:
       - name: Plugin DLLs
         run: bash .github/scripts/check.sh job_dll
       - name: Portable zip and installer

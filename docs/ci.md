@@ -16,7 +16,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
 - 推送不代表写完，所以不触发编译。写完了跑 `node .github/scripts/land.mjs --build <PR 号>`，脚本把 PR 转草稿再转正式，触发一次。发往 dev 和 main 的 PR 一样。同一个 PR 又触发时，取消还没编完的旧运行。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。发往 main 的 PR 触发以后又有新提交，要再触发一次。
-- PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。界面用官方 `native-shell/setup-nsh` 安装 NSH，再打包网页和托盘面板，打包时设 `CARGO=none`。
+- PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。界面用官方 `native-shell/setup-nsh` 安装 NSH，再打包网页和托盘面板，打包时设 `CARGO=none`。`build` 和 `release` 都用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)让装 NSH、打包界面和 Rust 同时进行，在 `wait-all` 汇合，任一边失败任务就失败。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的静态 CRT。
 
 ## 编译和合进 dev
@@ -93,7 +93,7 @@ node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目�
 
 ## 公用动作和缓存
 
-检出、工具链和依赖缓存用 `actions/checkout`、`dtolnay/rust-toolchain@stable` 和 `Swatinem/rust-cache`。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，配套产物按组件输入键查找。
+检出、工具链和依赖缓存用 `actions/checkout`、`dtolnay/rust-toolchain@stable` 和 `Swatinem/rust-cache`。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，NSH 不存缓存（避免挤掉 Rust 缓存），配套产物按组件输入键查找。
 
 缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR、标签和功能分支只读。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
 
