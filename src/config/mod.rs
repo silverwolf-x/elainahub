@@ -292,6 +292,8 @@ pub struct Config {
     pub quota_percent: u16,
     /// 回复是空的就换一家重试，会再收一次费。
     pub retry_empty: bool,
+    /// 带联网搜索工具的跨协议请求失败后也重试和换渠道，可能多收一次搜索费。
+    pub retry_search: bool,
     pub max_body_mb: u32,
     /// 给官方 Claude 登录账号补 Claude Code 客户端特征。默认关，规则见 docs/plans/191-client-adaptation.md。
     pub claude_adaptation: bool,
@@ -344,6 +346,7 @@ impl Default for Config {
             sticky_minutes: 60,
             quota_percent: 95,
             retry_empty: false,
+            retry_search: true,
             claude_adaptation: false,
             codex_adaptation: false,
             max_body_mb: 0,

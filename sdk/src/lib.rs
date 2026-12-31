@@ -671,7 +671,7 @@ pub mod op {
 pub mod convert_flags {
     /// 插件自动添加了顶层 cache_control，可以去掉后重试。
     pub const AUTO_CACHE: u64 = 1;
-    /// 请求可能触发单独计费的操作。只有确认未发送时可以再发。
+    /// 请求可能触发单独计费的操作。`retry_search` 关着时，只有确认未发送或上游直接拒绝才再发。
     pub const NO_REPLAY: u64 = 2;
 }
 
