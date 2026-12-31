@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use base::config::{Config, Role};
+use base::config::Role;
 use base::forward::native::Api;
 use base::plugins::CodexFidelity;
 use base::reply::{Body, coded_reply, error_reply, json_reply, plugin_reply, reply};
