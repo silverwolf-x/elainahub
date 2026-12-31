@@ -29,6 +29,7 @@ use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, timeout};
 
+use crate::forward::outgoing::{CODEX_WS_ORDER, order_headers};
 use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
 use crate::forward::upstream::HttpClient;
@@ -201,10 +202,14 @@ pub fn falls_back(status: StatusCode) -> bool {
 pub async fn open(
     client: &HttpClient,
     mut request: Request<SendBody>,
+    official_order: bool,
     trace: &mut Option<(HeaderMap, HeaderMap)>,
 ) -> Result<(HeaderMap, Socket), Unopened> {
     *request.method_mut() = Method::GET;
     let key = handshake(request.headers_mut()).map_err(Unopened::Upgrade)?;
+    if official_order {
+        order_headers(request.headers_mut(), CODEX_WS_ORDER);
+    }
     let sent = request.headers().clone();
     let upgrade = async {
         let mut response = client.request(request).await.map_err(Unopened::Transport)?;

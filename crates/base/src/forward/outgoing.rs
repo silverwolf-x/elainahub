@@ -111,6 +111,66 @@ pub fn wire_headers(url: &str, length: Option<u64>, headers: &mut HeaderMap) {
     }
 }
 
+// 按指定的 Claude Code 前缀排列，其余字段参考 2.1.358 请求样本。
+const CLAUDE_HTTP_ORDER: &[&str] = &[
+    "content-type", "x-app", "anthropic-beta", "accept", "content-length", "user-agent",
+    "x-claude-code-session-id", "x-stainless-arch", "x-stainless-lang", "x-stainless-os",
+    "x-stainless-package-version", "x-stainless-retry-count", "x-stainless-runtime",
+    "x-stainless-runtime-version", "x-stainless-timeout",
+    "anthropic-dangerous-direct-browser-access", "anthropic-version", "connection", "host",
+    "accept-encoding", "authorization",
+];
+
+// codex-proxy-rs 3.71.0，openai/src/transport/headers.rs 的 Core Responses HTTP 顺序。
+const CODEX_HTTP_ORDER: &[&str] = &[
+    "version", "x-openai-account-routing-override", "x-codex-exclude-stream-fields",
+    "x-codex-exclude", "x-codex-beta-features", "x-codex-turn-state", "x-codex-window-id",
+    "x-codex-turn-metadata", "x-codex-parent-thread-id", "x-openai-subagent",
+    "x-openai-memgen-request", "x-oai-attestation", "x-openai-internal-codex-responses-lite",
+    "x-codex-routing-hint", "x-codex-guardian", "x-codex-installation-id",
+    "x-client-request-id", "session-id", "thread-id", "accept", "content-encoding",
+    "content-type", "authorization", "chatgpt-account-id", "x-openai-fedramp", "originator",
+    "user-agent", "x-openai-internal-codex-residency", "cookie",
+];
+
+// CPR 的 Responses WebSocket 握手：协议头在前，随后是 Core 业务头。
+pub(super) const CODEX_WS_ORDER: &[&str] = &[
+    "host", "connection", "upgrade", "sec-websocket-version", "sec-websocket-key",
+    "version", "x-codex-exclude-stream-fields", "x-codex-exclude", "x-codex-beta-features",
+    "x-client-request-id", "session-id", "thread-id", "x-codex-window-id",
+    "x-codex-turn-metadata", "x-codex-routing-hint", "openai-beta",
+    "x-responsesapi-include-timing-metrics", "x-codex-installation-id", "originator",
+    "user-agent", "authorization", "chatgpt-account-id", "sec-websocket-extensions",
+];
+
+pub fn official_http_order(protocol: Protocol, prefix: &str) -> Option<&'static [&'static str]> {
+    let (kind, order) = match protocol {
+        Protocol::Messages => (AccountKind::Claude, CLAUDE_HTTP_ORDER),
+        Protocol::Responses => (AccountKind::Codex, CODEX_HTTP_ORDER),
+        _ => return None,
+    };
+    oauth::official(kind, protocol).filter(|url| &**url == prefix).map(|_| order)
+}
+
+/// Hyper HTTP/1 按 HeaderMap 的迭代顺序编码普通字段。重新插入后直接交给发送端。
+/// 表外字段保持相对顺序，所有多值字段保留各值顺序和原始字节。
+pub fn order_headers(headers: &mut HeaderMap, order: &[&'static str]) {
+    let mut ordered = HeaderMap::with_capacity(headers.keys_len());
+    for &name in order {
+        for value in headers.get_all(name) {
+            ordered.append(name, value.clone());
+        }
+    }
+    for name in headers.keys() {
+        if !ordered.contains_key(name) {
+            for value in headers.get_all(name) {
+                ordered.append(name.clone(), value.clone());
+            }
+        }
+    }
+    *headers = ordered;
+}
+
 /// `fresh` 表示不用连接池里的旧连接。端口前补一个 0，地址不变，但连接池当它是另一个地址。
 pub fn upstream_uri(url: &str, fresh: bool, headers: &mut HeaderMap) -> Result<Uri, Said> {
     let invalid = |detail: String| Said::new("attempt.url_invalid").with("detail", detail);
