@@ -714,18 +714,29 @@ const PRIMES: [u64; 5] = [
     0x27d4_eb2f_1656_67c5,
 ];
 
-/// 种子为 0 的 XXH64。
+/// XXH64。
 struct Hash {
     lanes: [u64; 4],
     /// 不满 32 字节的尾巴。
     tail: Vec<u8>,
     total: u64,
+    seed: u64,
 }
 
 impl Hash {
+    /// 种子为 0 的。zstd 帧校验和用它。
     fn new() -> Self {
-        let lanes = [PRIMES[0].wrapping_add(PRIMES[1]), PRIMES[1], 0, PRIMES[0].wrapping_neg()];
-        Self { lanes, tail: Vec::with_capacity(32), total: 0 }
+        Self::with_seed(0)
+    }
+
+    fn with_seed(seed: u64) -> Self {
+        let lanes = [
+            seed.wrapping_add(PRIMES[0]).wrapping_add(PRIMES[1]),
+            seed.wrapping_add(PRIMES[1]),
+            seed,
+            seed.wrapping_sub(PRIMES[0]),
+        ];
+        Self { lanes, tail: Vec::with_capacity(32), total: 0, seed }
     }
 
     fn round(lane: u64, word: u64) -> u64 {
@@ -758,7 +769,7 @@ impl Hash {
     fn finish(&self) -> u64 {
         let [a, b, c, d] = self.lanes;
         let mut hash = if self.total < 32 {
-            PRIMES[4]
+            self.seed.wrapping_add(PRIMES[4])
         } else {
             let sum = a.rotate_left(1).wrapping_add(b.rotate_left(7)).wrapping_add(c.rotate_left(12));
             self.lanes.iter().fold(sum.wrapping_add(d.rotate_left(18)), |hash, lane| {
@@ -782,4 +793,11 @@ impl Hash {
         hash = (hash ^ hash >> 29).wrapping_mul(PRIMES[2]);
         hash ^ hash >> 32
     }
+}
+
+/// 带种子的 XXH64。计费行的 cch 用固定种子。时间 O(数据长度)，空间 O(1)。
+pub(crate) fn xxh64(data: &[u8], seed: u64) -> u64 {
+    let mut hash = Hash::with_seed(seed);
+    hash.update(data);
+    hash.finish()
 }

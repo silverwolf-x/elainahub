@@ -21,7 +21,8 @@ pub(super) const PRIVATE_HEADERS: &[&str] = &[
     "x-codex-window-id",
 ];
 const CLIENT_METADATA: &str = "client_metadata";
-const BILLING: &str = "x-anthropic-billing-header:";
+/// 计费行的行首标记，和 adapt.rs 共用。
+pub(super) const BILLING: &str = "x-anthropic-billing-header:";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MessagesPrivacy {
@@ -40,10 +41,16 @@ struct Projection {
     output: Adapted,
 }
 
+/// 这次发送是否保留并改写官方计费行：官方 Claude 地址加上 Claude 登录或客户端自带登录。
+pub fn keeps_billing(target: Protocol, prefix: &str, account: AccountKind) -> bool {
+    oauth::official(AccountKind::Claude, target).is_some_and(|url| &*url == prefix)
+        && matches!(account, AccountKind::Claude | AccountKind::ClientLogin)
+}
+
 impl MessagesPrivacy {
     pub fn new(target: Protocol, prefix: &str, account: AccountKind) -> Self {
+        let strip_billing = !keeps_billing(target, prefix, account);
         let claude = oauth::official(AccountKind::Claude, target).is_some_and(|url| &*url == prefix);
-        let strip_billing = !claude || !matches!(account, AccountKind::Claude | AccountKind::ClientLogin);
         Self { strip_billing, strip_user: !claude }
     }
 

@@ -112,6 +112,13 @@ path = "crates/switchyard-translation/src/codecs/responses/mod.rs:85-103"
 license = "Apache-2.0"
 how = { zh = "重写：Claude 签名与原文一并封装", en = "Rewritten: Claude signatures are wrapped together with the original text" }
 
+[[source]]
+repo = "https://github.com/looplj/axonhub"
+commit = "2096d872ab9ffacb235f38f55bd6feaa490e75f8"
+path = "llm/transformer/anthropic/inbound_stream.go, llm/transformer/anthropic/inbound_convert.go"
+license = "Apache-2.0"
+how = { zh = "重写：给没有签名的思考补随机签名（加了标记，读回来当没签名）", en = "Rewritten: fill unsigned thinking with a generated signature (tagged, read back as unsigned)" }
+
 [[setting]]
 key = "ai_sdk"
 type = "bool"
@@ -125,6 +132,13 @@ type = "bool"
 default = true
 label = { zh = "推理签名回传", en = "Reasoning signature return" }
 note = { zh = "转换时标记推理签名的来源，只向原厂回传。关闭后，转换会丢弃签名。", en = "Track the source of reasoning signatures and return them only to their vendor. When off, conversion drops the signatures." }
+
+[[setting]]
+key = "fake_signature"
+type = "bool"
+default = true
+label = { zh = "伪造思考签名", en = "Fake thinking signatures" }
+note = { zh = "上游没给签名时，写给 Claude 客户端的思考补一个伪造签名。补上的值带 elaina:forged: 标记，读回来当没签名，也不会发给真实厂商。关闭后不补，思考块只带原有内容。", en = "Fill in a fake signature for thinking the upstream left unsigned when writing to Claude clients. The value is tagged elaina:forged:, read back as unsigned and never sent to a real vendor. When off, thinking keeps only what the upstream sent." }
 
 [[setting]]
 key = "reasoning_carry"

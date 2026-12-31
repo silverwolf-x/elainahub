@@ -188,6 +188,10 @@ pub struct Flow {
     names: Names,
     keep_seals: bool,
     carry: bool,
+    /// 上游没给签名时写给 Claude 客户端的思考补伪造签名。
+    forge: bool,
+    seed: u64,
+    forged: u64,
     pub out: String,
     pub losses: Losses,
     hide: bool,
@@ -224,6 +228,8 @@ pub struct Setup {
     pub logprobs: bool,
     pub keep_seals: bool,
     pub carry: bool,
+    /// 给没有签名的思考补伪造签名。
+    pub forge: bool,
     pub losses: Losses,
     /// Gemini 和 Messages 客户端说了不要看思考：上游照样给的也不写文字，签名照旧。
     pub hide: bool,
@@ -265,8 +271,9 @@ impl Links {
 
 impl Flow {
     pub fn new(setup: Setup, writer: Box<dyn Writer>) -> Flow {
-        let Setup { seed, client, upstream, vendor, model, names, logprobs, keep_seals, carry, losses, hide, links } =
-            setup;
+        let Setup {
+            seed, client, upstream, vendor, model, names, logprobs, keep_seals, carry, forge, losses, hide, links,
+        } = setup;
         Flow {
             links,
             client,
@@ -277,6 +284,9 @@ impl Flow {
             names,
             keep_seals,
             carry,
+            forge,
+            seed,
+            forged: 0,
             out: String::new(),
             losses,
             hide: hide && matches!(client, protocol::GEMINI | protocol::MESSAGES),
@@ -495,12 +505,20 @@ impl Flow {
     }
 
     /// 推理后面来了别的东西，还没有签名：做上记号，下一轮好放回去。
+    /// 写给 Claude 客户端时按设置补一个伪造签名，读回来一样当没签名。
     fn end_thought(&mut self) {
         self.start("", "");
         if self.thought.take().is_some() {
-            let mark =
-                self.carry.then(|| signature::for_client(self.client, self.upstream, carry::VENDOR, "", "", false));
-            self.writer.seal(mark.flatten().as_deref(), &mut self.out);
+            let mark = if self.forge && self.client == protocol::MESSAGES {
+                let token = signature::forged(self.seed, self.forged);
+                self.forged += 1;
+                signature::for_client(self.client, self.upstream, signature::FORGED, "", &token, false)
+            } else {
+                self.carry
+                    .then(|| signature::for_client(self.client, self.upstream, carry::VENDOR, "", "", false))
+                    .flatten()
+            };
+            self.writer.seal(mark.as_deref(), &mut self.out);
         }
     }
 
