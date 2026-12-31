@@ -256,11 +256,14 @@ fn claude_adaptation() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
     let on = last(&seen);
     assert_eq!(on.path, "/claude/v1/messages?beta=true");
-    assert!(on.headers.contains("user-agent=claude-cli/2.1.287 (external, cli)"), "{}", on.headers);
+    assert!(on.headers.contains("user-agent=claude-cli/2.1.358 (external, cli)"), "{}", on.headers);
     assert!(on.headers.contains("x-app=mine"), "客户端自己带的头要保留: {}", on.headers);
     assert!(on.headers.contains("anthropic-beta=claude-code-20250219"), "{}", on.headers);
     assert!(on.headers.contains("custom-beta"), "客户端 beta 要合并保留: {}", on.headers);
     assert!(on.headers.contains("x-stainless-lang=js"), "{}", on.headers);
+    assert!(on.headers.contains("x-stainless-package-version=0.128.0"), "{}", on.headers);
+    assert!(on.headers.contains("anthropic-beta=claude-code-20250219,interleaved-thinking-2025-05-14"), "{}", on.headers);
+    assert!(!on.headers.contains("x-stainless-helper-method"), "{}", on.headers);
     let body: Value = serde_json::from_str(&on.body).expect("json");
     assert_eq!(body["system"][0]["text"], SENTENCE);
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
@@ -375,7 +378,7 @@ fn claude_adaptation() {
     assert_eq!(status, 200);
     let native = last(&seen);
     assert_eq!(native.path, "/claude/v1/messages");
-    assert!(!native.headers.contains("claude-cli/2.1.287"), "{}", native.headers);
+    assert!(!native.headers.contains("claude-cli/2.1.358"), "{}", native.headers);
     assert!(!native.body.contains(SENTENCE), "{}", native.body);
     let native_body: Value = serde_json::from_str(&native.body).expect("json");
     assert_eq!(native_body["tools"][0]["name"], "Read");

@@ -19,22 +19,21 @@ use crate::types::{AccountKind, Protocol, RequestState};
 pub(crate) const CLAUDE_CODE_SENTENCE: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 /// 给非官方客户端的工具名加的前缀，回给客户端时去掉。
 const TOOL_PREFIX: &str = "proxy_";
-const CLAUDE_UA: &str = "claude-cli/2.1.287 (external, cli)";
-/// 对齐 AxonHub claudecode/constants.go 的 Claude Code beta 列表，客户端自带的 beta 合并保留。
-const CLAUDE_BETA: &str = "claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24";
-/// 客户端没带时补上的官方特征头，取值对齐 AxonHub claudecode/outbound.go。
-const CLAUDE_HEADERS: [(&str, &str); 12] = [
+const CLAUDE_UA: &str = "claude-cli/2.1.358 (external, cli)";
+/// 照真实 Claude Code 2.1.358 发出的 anthropic-beta 抄，取同一版本最常见的一组（会随模型和开关变化），客户端自带的 beta 合并保留。
+const CLAUDE_BETA: &str = "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24,dangerous-tool-use-2026-09-03,afk-mode-2026-01-31";
+/// 客户端没带时补上的官方特征头，取值照真实 Claude Code 2.1.358 的请求抄（x64/Windows 是这台机器上的观察值）。
+const CLAUDE_HEADERS: [(&str, &str); 11] = [
     ("anthropic-version", "2023-06-01"),
     ("anthropic-dangerous-direct-browser-access", "true"),
     ("x-app", "cli"),
-    ("x-stainless-helper-method", "stream"),
     ("x-stainless-retry-count", "0"),
-    ("x-stainless-runtime-version", "v26.3.0"),
-    ("x-stainless-package-version", "0.127.0"),
+    ("x-stainless-runtime-version", "v26.12.1"),
+    ("x-stainless-package-version", "0.128.0"),
     ("x-stainless-runtime", "node"),
     ("x-stainless-lang", "js"),
-    ("x-stainless-arch", "arm64"),
-    ("x-stainless-os", "MacOS"),
+    ("x-stainless-arch", "x64"),
+    ("x-stainless-os", "Windows"),
     ("x-stainless-timeout", "600"),
 ];
 

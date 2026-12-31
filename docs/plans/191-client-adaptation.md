@@ -24,7 +24,7 @@
 
 常量与做法主要学 AxonHub `llm/transformer/anthropic/claudecode`，条件参考 #191 对照表：sub2api 只对「登录账号 + 非 Claude Code 客户端」做，我们相同。
 
-- 请求头：`User-Agent` 换成 `claude-cli/2.1.287 (external, cli)`；`Anthropic-Version`、`Anthropic-Dangerous-Direct-Browser-Access`、`X-App`、`X-Stainless-*` 缺才补，客户端有的以客户端为准；`Anthropic-Beta` 把官方列表和客户端已有的 beta 合并去重，不覆盖。
+- 请求头：`User-Agent` 换成 `claude-cli/2.1.358 (external, cli)`；`Anthropic-Version`、`Anthropic-Dangerous-Direct-Browser-Access`、`X-App`、`X-Stainless-*` 缺才补，客户端有的以客户端为准；`Anthropic-Beta` 把官方列表和客户端已有的 beta 合并去重，不覆盖。
 - 正文 `system`：最前面加固定块 `You are Claude Code, Anthropic's official CLI for Claude.` 并标 `cache_control: ephemeral`。第一块已经是这句就不重复加。正文里已有 4 个 `cache_control` 时不带缓存标记，免得超过 Claude 的上限。
 - `metadata.user_id`：按账号生成新版 JSON 写法（`device_id` 64 位十六进制、`account_uuid`、`session_id`）。设备号和账号号由本机密钥加账号编号派生，重启不变、换账号就变；会话号优先沿用客户端 `metadata.user_id` 里的会话编号，其次用会话头，同样按账号隔离。客户端原来的值不再发送。
 - 工具名：按尝试为非服务端工具加 `proxy_`，保留原生前缀，冲突或超长时用唯一短名。声明、指定工具、历史调用共用映射；在 Messages 整包或完整 SSE 事件转协议前，只还原映射命中的 `tool_use.name`。
@@ -51,7 +51,7 @@ AGENTS.md 的出站隐私仍然先执行：客户端的 `x-codex-turn-metadata`�
 
 ## 取舍与未验证
 
-- 没做 AxonHub 的 `X-Claude-Code-Session-Id` 伪造、sub2api 的计费行重写（CCH 签名）和 Codex 的 guardian 头：保留客户端自己的计费行，不做这些额外伪装。版本号写死在常量里（Claude `2.1.287`、Codex `0.159.0`），后续跟官方版本要手动改（#191 提到的持续跟版本不在这一版）。
+- 没做 AxonHub 的 `X-Claude-Code-Session-Id` 伪造、sub2api 的计费行重写（CCH 签名）和 Codex 的 guardian 头：保留客户端自己的计费行，不做这些额外伪装。版本号写死在常量里（Claude `2.1.358`、Codex `0.159.0`），后续跟官方版本要手动改（#191 提到的持续跟版本不在这一版）。
 - 工具名只改工具声明和 `tool_choice`，历史里已有的 `tool_use.name` 不改，和 AxonHub 一致；Codex 的 `client_metadata` 只同步 `originator`，不补别的字段。
 - 流式响应按字节模式还原，只在适配过工具名时启用；请求不加适配就零额外开销。
 - 未验证：没有在真实 Claude、Codex 登录账号上验证上游是否因此接受请求，没测缓存命中变化；本机不编 Rust，代码只做过静态检查，`tests/client_adaptation.rs` 没在本机跑过。
