@@ -103,6 +103,11 @@ impl Engine {
     pub fn new(app: Arc<App>, stopped: tokio::sync::watch::Receiver<bool>) -> Engine {
         Engine { app, stopped, references: Arc::default(), no_compact: Mutex::default() }
     }
+
+    /// 清掉过期的上游对象引用，由监听循环定时调用。
+    pub fn sweep(&self) {
+        self.references.sweep();
+    }
 }
 
 /// 一次推理请求。已经过鉴权，凭据已经拿走。

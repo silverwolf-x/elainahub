@@ -335,7 +335,7 @@ pub(crate) async fn serve(listener: TcpListener, app: Arc<App>, mut stopped: wat
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             _ = cleanup.tick() => {
-                engine.references.sweep();
+                engine.sweep();
                 continue;
             }
             _ = stopped.changed() => break,

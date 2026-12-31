@@ -361,7 +361,7 @@ async fn upstream_error(mut log: Log, response: Response<Incoming>) -> Response<
     Response::from_parts(answer.head, Body::Full(http_body_util::Full::new(body.into())))
 }
 
-pub(crate) async fn realtime(
+pub async fn realtime(
     engine: &Engine,
     snapshot: &Snapshot,
     call: Call<'_>,
