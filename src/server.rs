@@ -157,7 +157,7 @@ fn codex_rejection(config: &Config, protocol: Protocol, client: Option<(codex_cl
     use codex_client::Kind;
     let Some((kind, current)) = client else {
         return config.require_codex_client.then(|| coded_reply(
-            protocol, StatusCode::FORBIDDEN, "OpenAI requests require a recognized Codex client.",
+            protocol, StatusCode::FORBIDDEN, &Said::new("error.codex_client_required").text(&config.language),
             Some("codex_client_required".into()),
         ));
     };
@@ -170,12 +170,12 @@ fn codex_rejection(config: &Config, protocol: Protocol, client: Option<(codex_cl
     let current_version = current.and_then(|version| version.parse::<semver::Version>().ok());
     let (code, message, current) = match current_version {
         Some(version) if version.cmp_precedence(&min_version).is_lt() =>
-            ("client_version_too_old", "The Codex client is below the minimum supported version.", current),
+            ("client_version_too_old", "error.client_version_too_old", current),
         Some(_) => return None,
-        None => ("client_version_unavailable", "The Codex client did not provide a valid version.", None),
+        None => ("client_version_unavailable", "error.client_version_unavailable", None),
     };
     Some(json_reply(StatusCode::BAD_REQUEST, &json!({"error": {
-        "message": message, "type": "invalid_request_error", "param": null, "code": code,
+        "message": Said::new(message).text(&config.language), "type": "invalid_request_error", "param": null, "code": code,
         "client": client, "current_version": current, "min_version": minimum,
     }})))
 }

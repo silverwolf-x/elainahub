@@ -593,7 +593,7 @@ export interface Banner { code: string; level: string; say: Said; time_ms: numbe
 // ---- 插件页
 /** 插件清单里的文字：直接一串，或者按语言分开写。 */
 export type Words = Record<string, string> | string | undefined;
-export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Words }
+export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Words; note?: Words }
 export interface PluginAction { id: string; slot?: string; label: Words; confirm?: Words }
 export interface Plugin {
   id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: Said | null; warning: Said | null; sha256: string; last_error: Said | null;
