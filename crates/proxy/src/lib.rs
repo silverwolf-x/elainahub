@@ -416,7 +416,8 @@ async fn forward_turn(
     let guardian_settings = (protocol == Protocol::Responses && method == Method::POST && req.path == "/responses")
         .then(|| plugins.active_settings("codex-guardian", |settings| {
             (settings["reserved_concurrency"].as_u64().unwrap_or(5) as u32,
-                settings["replace_review_model"].as_bool().unwrap_or(true))
+                settings["replace_review_model"].as_bool().unwrap_or(true) && client.allows("codex-auto-review")
+                    && !snapshot.routes.is_off("codex-auto-review"))
         })).flatten();
     let guardian_role = if guardian_settings.is_none() || turn.is_some() {
         frame_role
@@ -1367,11 +1368,6 @@ impl Flow {
         }
         if self.guardian_wire {
             guardian::headers(&mut headers, self.guardian_role, &model_sent, self.guardian_tier.as_deref());
-            if self.guardian_role.is_some() {
-                headers.insert("x-openai-subagent", HeaderValue::from_static("guardian"));
-            } else if self.turn.is_some() && headers.get("x-openai-subagent").is_some_and(|v| v == "guardian") {
-                headers.remove("x-openai-subagent");
-            }
         }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);

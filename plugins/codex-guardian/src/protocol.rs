@@ -1,4 +1,4 @@
-//! 入站各自提供完整的身份；出站头只根据这次判定和最终模型生成。
+//! 客户端声明仅用于请求分类。普通请求的路由提示使用最终模型。
 use hyper::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Deserializer};
 
@@ -124,11 +124,7 @@ pub(crate) fn classify(headers: Option<&HeaderMap>, raw: &[u8]) -> Option<Role> 
 pub(crate) fn headers(out: &mut HeaderMap, role: Option<Role>, model: &str, tier: Option<&str>) {
     out.remove("x-codex-routing-hint");
     out.remove("x-codex-guardian");
-    if let Some(role) = role {
-        if let Some(value) = role.header() {
-            out.insert("x-codex-guardian", HeaderValue::from_static(value));
-        }
-    } else if !model.is_empty() && !model.contains(';') {
+    if role.is_none() && !model.is_empty() && !model.contains(';') {
         let mut hint = format!("model={model}");
         if let Some(tier) = tier.filter(|t| !t.is_empty() && !t.contains(';')) {
             hint.push_str(";tier=");

@@ -19,6 +19,8 @@ pub(super) const PRIVATE_HEADERS: &[&str] = &[
     "x-codex-installation-id",
     "x-codex-parent-thread-id",
     "x-codex-window-id",
+    "x-codex-guardian",
+    "x-openai-subagent",
 ];
 const TURN_KEYS: [&str; 3] = ["turnMetadata", "turn_metadata", TURN_METADATA];
 const CLIENT_METADATA: &str = "client_metadata";
@@ -151,8 +153,6 @@ fn turn_metadata(raw: &[u8]) -> Result<Option<&'static str>, ()> {
 struct ClientMetadata {
     #[serde(default, deserialize_with = "metadata_text")]
     originator: Option<String>,
-    #[serde(default, rename = "x-openai-subagent", deserialize_with = "metadata_text")]
-    subagent: Option<String>,
     #[serde(default, rename = "x-codex-turn-metadata", deserialize_with = "metadata_text")]
     turn: Option<String>,
     #[serde(flatten)]
@@ -174,7 +174,6 @@ fn client_metadata(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
     };
     let kept: BTreeMap<_, _> = [
         ("originator", fields.originator.as_deref()),
-        ("x-openai-subagent", fields.subagent.as_deref()),
         (TURN_METADATA, turn),
     ].into_iter().filter_map(|(name, value)| value.map(|value| (name, value))).collect();
     if kept.is_empty() {

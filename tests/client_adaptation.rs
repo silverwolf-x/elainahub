@@ -1172,12 +1172,12 @@ fn codex_adaptation() {
     let review = r#"{"thread_source":"guardian_review"}"#;
     let classifier = r#"{"thread_source":"guardian_classifier"}"#;
     let (captured, body) = send_guardian(review, None);
-    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("reviewer"));
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
     assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
     assert_eq!(body["model"], "codex-auto-review");
     assert!(body.get("service_tier").is_none());
     let (captured, body) = send_guardian(classifier, None);
-    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("classifier"));
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
     assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
     assert_eq!(body["service_tier"], "priority");
     let (captured, _) = send_guardian(r#"{"turn_trigger":"guardian_housekeeper"}"#, None);
@@ -1237,7 +1237,10 @@ fn codex_adaptation() {
                 }
             }).await.expect("WS turn timed out");
             let captured = last(&seen);
-            assert_eq!(header_of(&captured, "x-codex-guardian"), expected);
+            assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+            assert_eq!(header_of(&captured, "x-openai-subagent"), None);
+            let sent: Value = serde_json::from_str(&captured.body).unwrap();
+            assert!(sent["client_metadata"].get("x-openai-subagent").is_none());
             assert_eq!(header_of(&captured, "x-codex-routing-hint").is_some(), expected.is_none());
         }
     });
