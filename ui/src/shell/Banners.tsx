@@ -1,4 +1,4 @@
-import { cleanup, signal, Text, View, windowSize } from "nsh";
+import { cleanup, Scroll, signal, Text, View, windowSize } from "nsh";
 import { Collapsible } from "nsh/base";
 import { t } from "nsh/i18n";
 import { type Banner, call, listen, say } from "../api";
@@ -24,7 +24,7 @@ const place = (one: Banner) => PLACES[one.code.split(".")[0]];
 
 const BOX = "flex-row items-center gap-2 rounded-(--radius) border border-border bg-card px-3 py-1.5";
 
-/** 排在页面标题下、内容上面，占自己的高度；没有提醒时不占地方。网关按严重程度排好了，一次最多显示三条，多的合成一句。关掉的不再显示。窄屏有两条以上时并成一行，点开看各条；只有一条时最多两行，点了看全。 */
+/** 排在页面标题下、内容上面，占自己的高度；没有提醒时不占地方。网关按严重程度排好了，一次最多显示三条，多的合成一句。关掉的不再显示。窄屏有两条以上时并成一行，点开看各条，太高就在里面滚；只有一条时最多两行，点了看全。 */
 export function Banners(props: { class: string }) {
   cleanup(listen((event, data) => {
     if (event === "banners") put(data as Banner[]);
@@ -66,7 +66,7 @@ export function Banners(props: { class: string }) {
     <If when={open().length}>
       <View class={props.class}>
         <If when={folds()} else={list()}>
-          <Collapsible open={expanded()} reveal content={list()}>
+          <Collapsible open={expanded()} reveal content={<Scroll class="max-h-36">{list()}</Scroll>}>
             {/* 收着时各条不在树里，错误由这一行念出来。 */}
             <View role={open()[0]?.level === "error" ? "alert" : "status"}>
               <PressArea accessibilityLabel={[t("shell.banners_n", { n: open().length }), open()[0]?.level === "error" && say(open()[0].say)].filter(Boolean).join("\n")} expanded={expanded()} onPress={() => expanded.update((on) => !on)} class={`min-h-11 ${BOX} ${RING}`}>
