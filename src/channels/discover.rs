@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use crate::accounts::{KeyCheck, oauth};
+use crate::accounts::{KeyCheck, OAUTH_BETA, oauth};
 use crate::config::{Channel, private_url};
 use crate::forward::compact;
 use crate::forward::relay::Log;
@@ -320,15 +320,19 @@ pub(crate) async fn exchange(
     Ok(Reply { status: got.status, content_type, headers: got.headers, body: got.body, truncated, latency_ms })
 }
 
-/// 密钥已经在 `discover` 开头查过，都能放进请求头。
+/// 密钥已经在 `discover` 开头查过，都能放进请求头。Claude 的 OAuth 令牌对哪个协议都只放 Bearer。
 pub(crate) fn auth_headers(protocol: Protocol, key: &str) -> HeaderMap {
     let bearer = ("authorization", format!("Bearer {key}"));
+    let signed_in = oauth::claude_token(key);
     let all = match protocol {
+        Protocol::Messages if signed_in => {
+            vec![bearer, ("anthropic-beta", OAUTH_BETA.to_owned()), ("anthropic-version", "2023-06-01".to_owned())]
+        }
         Protocol::Messages => {
             vec![bearer, ("x-api-key", key.to_owned()), ("anthropic-version", "2023-06-01".to_owned())]
         }
-        Protocol::Gemini => vec![("x-goog-api-key", key.to_owned())],
-        Protocol::Chat | Protocol::Responses => vec![bearer],
+        Protocol::Gemini if !signed_in => vec![("x-goog-api-key", key.to_owned())],
+        _ => vec![bearer],
     };
     let parsed = all.into_iter().filter_map(|(name, value)| Some((HeaderName::from_static(name), value.parse().ok()?)));
     parsed.collect()
@@ -470,6 +474,8 @@ fn listed(sent: &Sent, url: &str) -> Option<(Vec<String>, Option<WebSearchModels
 
 /// 优先问 Chat 模型列表。Bedrock Mantle 只使用官方模型列表地址。
 async fn list_models(client: &HttpClient, base: &str, key: &str) -> Result<ModelList, Broken> {
+    // 检测的第一步，后面的探测和试发都在它之后。
+    oauth::refuse_refresh(key).map_err(|why| Broken::fixed(Fault::Key, why))?;
     let preset = known(base);
     let mantle = preset.is_some_and(|p| p.id == "bedrock");
     let official = preset.filter(|p| !matches!(p.prefix(Protocol::Chat), "" | "off"));
