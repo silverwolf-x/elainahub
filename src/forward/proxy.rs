@@ -160,7 +160,7 @@ pub(crate) async fn forward(
     engine: &Arc<Engine>,
     snapshot: &Arc<Snapshot>,
     call: Call<'_>,
-    body: Incoming,
+    body: impl hyper::body::Body<Data = Bytes, Error: std::error::Error + Send> + Send + Unpin + 'static,
 ) -> Response<Body> {
     let start = call.start;
     let mut clock = Clock { mark: start, spent: Duration::ZERO };
