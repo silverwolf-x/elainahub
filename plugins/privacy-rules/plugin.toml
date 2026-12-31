@@ -1,0 +1,21 @@
+id = "privacy-rules"
+version = "0.1.0"
+order = 490
+group = "client"
+icon = "client"
+name = { zh = "出站隐私规则", en = "Outbound privacy rules" }
+about = { zh = "在请求发给上游前，按顺序处理轮次元数据、环境文本、正文字段和请求头。", en = "Apply ordered rules to turn metadata, environment text, body fields and headers before forwarding." }
+off = { zh = "仅使用网关的基础隐私过滤。", en = "Use only the gateway’s built-in privacy filter." }
+default = false
+on_error = "fail"
+
+[text]
+invalid = { zh = "规则配置无效：%{why}", en = "Invalid privacy rules: %{why}" }
+rejected = { zh = "隐私规则 %{rule} 拒绝了请求。", en = "Privacy rule %{rule} rejected the request." }
+
+[[setting]]
+key = "rules"
+type = "text"
+default = "[]"
+label = { zh = "隐私规则（JSON 数组）", en = "Privacy rules (JSON array)" }
+note = { zh = "按顺序填写 scope、path、action。on_error 可选 skip_rule 或 reject_request，例子见 docs/plans/259-privacy-rules.md。", en = "Specify scope, path and action in order. Choose skip_rule or reject_request for on_error. See docs/plans/259-privacy-rules.md for examples." }

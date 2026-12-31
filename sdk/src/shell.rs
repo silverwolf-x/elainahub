@@ -8,7 +8,7 @@ use std::sync::Once;
 
 use crate::{
     ABI, AttemptView, BodyState, BodyView, ConvertView, HeadView, Host, MANIFEST_MAGIC, Out, PickView, Plugin, RecordView,
-    RequestView, Str, TaskView, This, VTable, hook, op, status,
+    RequestView, Str, TaskView, This, VTable, WireView, hook, op, status,
 };
 
 pub use crate::help::{raw, values};
@@ -114,6 +114,7 @@ macro_rules! hooks {
 hooks! {
     request: RequestView => |plugin, view, out| plugin.request(view, out).map(|()| status::OK);
     pick: PickView => |plugin, view, out| plugin.pick(view, out).map(|()| status::OK);
+    wire: WireView => |plugin, view, out| plugin.wire(view, out).map(|()| status::OK);
     outbound: AttemptView => |plugin, view, out| plugin.outbound(view, out).map(|()| status::OK);
     head: HeadView => |plugin, view, out| {
         plugin.head(view);
@@ -211,6 +212,7 @@ pub const fn vtable<P: Plugin>() -> VTable {
         convert_event: if convert { Some(convert_event::<P>) } else { None },
         convert_close: if convert { Some(convert_close::<P>) } else { None },
         models: Some(models::<P>),
+        wire: if on::<P>(hook::WIRE) { Some(wire::<P>) } else { None },
     }
 }
 

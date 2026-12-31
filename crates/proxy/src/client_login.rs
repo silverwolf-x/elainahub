@@ -87,7 +87,7 @@ pub async fn catalogue(
 ) -> Option<Catalogue> {
     snapshot.plugins.codex_fidelity()?;
     let (channel, account) = snapshot.routes.codex_login(req)?;
-    let fetching = fetch(app, channel, account, login, &req.headers, query);
+    let fetching = fetch(app, snapshot, channel, account, login, req, query);
     let found = tokio::time::timeout(CATALOGUE_WAIT, fetching).await;
     match found.unwrap_or_else(|_| Err(oauth::no_reply(CATALOGUE_WAIT))) {
         Ok(found) => {
@@ -108,22 +108,27 @@ pub async fn catalogue(
 /// `headers` 里已经没有任何凭据，这里只补上客户端自己的登录。
 async fn fetch(
     app: &App,
+    snapshot: &Snapshot,
     channel: &Channel,
     account: &Account,
     login: &Login,
-    headers: &HeaderMap,
+    req: &RequestState,
     query: &str,
 ) -> Result<Catalogue, Said> {
     let prefix = oauth::official(AccountKind::ClientLogin, Protocol::Responses).ok_or_else(|| Said::new("login.address"))?;
     let uri = format!("{prefix}/models?{query}").parse::<Uri>().map_err(|_| Said::new("login.address"))?;
-    let mut headers = outgoing_headers(headers, true);
+    let mut headers = outgoing_headers(&req.headers, true);
     // 目录要接上网关的模型再给客户端，不能只拿到一个 304。
     headers.remove(IF_NONE_MATCH);
-    login.apply(&mut headers);
     let losses = privacy::upstream_headers(&mut headers, &prefix, true);
     if !losses.is_empty() {
         log::debug!("登录目录移除的客户端元数据字段：{losses:?}");
     }
+    if snapshot.plugins.wire_enabled() {
+        let key = snapshot.plugins.wire_key(req, account.id, &app.secrets);
+        snapshot.plugins.wire(&mut headers, &[], key)?;
+    }
+    login.apply(&mut headers);
     if let Some(order) = official_http_order(Protocol::Responses, &prefix) {
         order_headers(&mut headers, order);
     }
