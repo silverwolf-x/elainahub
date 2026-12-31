@@ -85,9 +85,6 @@ toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
 translate = { path = "plugins/translate", optional = true }
 
-[build-dependencies]
-winresource = "0.1"
-
 # lto 和 codegen-units 只管插件 DLL。主程序换一种编法，见 .github/scripts/check.sh 的 job_exe。
 [profile.release]
 opt-level = 3
