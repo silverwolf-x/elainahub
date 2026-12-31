@@ -3,7 +3,8 @@
 //   node .github/scripts/land.mjs <PR 号>@<审过的提交>… [--dry-run]     把审过的一个接一个 squash 进 dev
 // 提交已经编成功就直接用，正在编就等，没编过才触发一次。
 // 没编成或合不了的打印原因，接着合下一个，最后退出 1。不强推，不碰工作树。
-// --dry-run 不编译、不推送、不合并，列出每个 PR 的全部问题和将要写的标题正文，后面的按前面能合的已经合了来算。
+// 合并后关掉写了 Closes 的 issue，写了 Refs 的打印还剩哪几项没打勾；做不成只警告。
+// --dry-run 不编译、不推送、不合并，列出每个 PR 的全部问题、将要写的标题正文和要处理的 issue，后面的按前面能合的已经合了来算。
 import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,14 +32,38 @@ const clean = (title) => title.replace(skip, "");
 // 约定式提交的脚注：整行的 Closes: #N 和 Refs: #N。
 const footer = /^(Closes|Refs): #(\d+)\r?$/gm;
 
-// 要关的 issue 里还有没打勾的任务项就交给 stop。读 GitHub 渲染后的 HTML，什么算任务项由它决定（代码块里的不算）。读不到时 gh 抛错。
-function checklist(issue, stop) {
-  const html = gh("api", `repos/{owner}/{repo}/issues/${issue}`, "-H", "Accept: application/vnd.github.html+json", "--jq", ".body_html");
-  const tasks = [...html.matchAll(/(<input [^>]*task-list-item-checkbox[^>]*>)([\s\S]*?)(?=<\/li>|<\/p>|<[uo]l[ >])/g)];
-  if (!tasks.length) return console.log(`  提醒：#${issue} 没有任务清单，审的人核对是否全做完了`);
+// issue 的状态和任务清单里没打勾的项，没有清单时 open 是 null。读 GitHub 渲染后的 HTML，什么算任务项由它决定（代码块里的不算）。读不到时 gh 抛错。
+function read(issue) {
+  const { state, body_html: html } = JSON.parse(gh("api", `repos/{owner}/{repo}/issues/${issue}`, "-H", "Accept: application/vnd.github.html+json"));
+  const tasks = [...(html ?? "").matchAll(/(<input [^>]*task-list-item-checkbox[^>]*>)([\s\S]*?)(?=<\/li>|<\/p>|<[uo]l[ >])/g)];
   const entities = { lt: "<", gt: ">", quot: '"', amp: "&" };
   const open = tasks.filter(([, box]) => !box.includes(" checked")).map(([, , item]) => item.replace(/<[^>]*>/g, "").replace(/&(lt|gt|quot|amp);/g, (_, name) => entities[name]).trim());
-  if (open.length) stop(`#${issue} 写了 Closes，但还有 ${open.length} 项没打勾。改成 Refs: #${issue}，或核实做完后打勾：${open.map((item) => `\n    - ${item}`).join("")}`);
+  return { state, open: tasks.length ? open : null };
+}
+
+// 合并后按脚注处理 issue：Closes 的关掉，Refs 的报还剩什么。做不成只警告，PR 已经合了。--dry-run 只列出。
+function settle(number, commit, notes) {
+  for (const note of notes) {
+    const [, word, issue] = note.match(/^(\w+): #(\d+)$/);
+    let comment = `#${number} 合进 dev（${commit}），问题已解决。`;
+    try {
+      const { state, open } = read(issue);
+      const items = (open ?? []).map((item) => `\n- [ ] ${item}`).join("");
+      if (word === "Refs") {
+        if (items) console.log(`  #${issue} 还有 ${open.length} 项没打勾：${items}`);
+        else console.log(open ? `  提醒：#${issue} 的清单全打勾了，可以关：gh issue close ${issue}` : `  #${issue} 没有任务清单`);
+      } else if (state === "closed") {
+        console.log(`  #${issue} 已经关着，跳过`);
+      } else {
+        if (items) comment += `\n\n没打勾的项：${items}`;
+        if (!dry) gh("issue", "close", issue, "--comment", comment);
+        console.log(`  ${dry ? "会关" : "已关"} #${issue}，留言：\n${comment}`);
+      }
+    } catch (error) {
+      const manual = word === "Refs" ? `gh issue view ${issue}` : `gh issue view ${issue}，再 gh issue close ${issue} --comment '${comment.replaceAll("'", "'\\''")}'`;
+      console.log(`  警告：#${issue} ${word === "Refs" ? "读不到" : "没关成"}：${error.message}\n  手动跑：${manual}`);
+    }
+  }
 }
 
 // 返回要写进 squash 正文的脚注，写法不对的交给 stop。反引号里的是举例，不算。
@@ -48,12 +73,32 @@ function footers(body, titles, stop) {
   const issues = (key) => new Set(found.filter(([, word]) => word === key).map(([, , issue]) => issue));
   const closes = issues("Closes");
   const refs = issues("Refs");
-  for (const issue of closes) if (refs.has(issue)) stop(`#${issue} 既写了 Closes 又写了 Refs。全做完只留 Closes，否则只留 Refs`);
-  for (const issue of closes) checklist(issue, stop);
+  for (const issue of closes) if (refs.has(issue)) stop(`#${issue} 既写了 Closes 又写了 Refs。问题解决了只留 Closes，否则只留 Refs`);
   const rest = [text.replace(footer, ""), ...titles].join("\n");
-  for (const [word] of rest.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#\d+/gi)) stop(`标题或正文里的“${word}”不是规定格式。在正文单独一行写 Closes: #编号（做完）或 Refs: #编号（部分或相关），原处删掉`);
+  for (const [word] of rest.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#\d+/gi)) stop(`标题或正文里的“${word}”不是规定格式。在正文单独一行写 Closes: #编号（问题已解决）或 Refs: #编号（没解决或相关），原处删掉`);
   for (const [, issue] of text.matchAll(/部分解决\s*#(\d+)/g)) if (!refs.has(issue)) stop(`写了“部分解决 #${issue}”但没有脚注。在正文最后单独一行加 Refs: #${issue}`);
   return [...[...closes].map((issue) => `Closes: #${issue}`), ...[...refs].map((issue) => `Refs: #${issue}`)];
+}
+
+// 合并后删掉只有这个 PR 用得到的缓存：它的合并引用和它自己分支上的。长期分支和别的仓库的同名分支不碰。
+// 删不掉只警告，不算合并失败。--dry-run 只列出。
+function dropCaches(number, pr) {
+  const own = !pr.isCrossRepository && !/^(dev|main|release\/.*)$/.test(pr.headRefName);
+  for (const ref of [`refs/pull/${number}/merge`, ...(own ? [`refs/heads/${pr.headRefName}`] : [])]) {
+    try {
+      for (const { id, key, sizeInBytes } of JSON.parse(gh("cache", "list", "--ref", ref, "--limit", "1000", "--json", "id,key,sizeInBytes"))) {
+        const name = `${ref} ${key}（${(sizeInBytes / 1e6).toFixed(1)} MB）`;
+        try {
+          if (!dry) gh("cache", "delete", String(id));
+          console.log(`  ${dry ? "会删" : "已删"}缓存 ${name}`);
+        } catch (error) {
+          console.log(`  警告：缓存没删掉 ${name}：${error.message}`);
+        }
+      }
+    } catch (error) {
+      console.log(`  警告：列不出 ${ref} 的缓存，没删：${error.message}`);
+    }
+  }
 }
 
 let dev;
@@ -171,6 +216,8 @@ async function land(number, reviewed) {
       if (ok) dev = git("commit-tree", tree, "-p", dev, "-m", subject);
       // 没编过的会和现在的 dev 一起编，不用先合。
       console.log(`  ${ok ? "" : "上面的问题解决后，"}${job && overlap.length ? "先合一次 dev 再编，成功才合" : "直接合"}\n\n${subject}\n\n${body}\n`);
+      settle(number, "<合并提交>", notes);
+      dropCaches(number, pr);
       return ok;
     }
     // 草稿合不了。编过以后又被转回草稿的，在这里转正式，会多编一次。
@@ -178,6 +225,8 @@ async function land(number, reviewed) {
     run("gh", ["pr", "merge", number, "--squash", "--match-head-commit", head, "--subject", subject, "--body-file", "-"], body);
     const { state, mergeCommit } = view(number, "state,mergeCommit");
     if (state !== "MERGED") throw new Error(`gh 没有报错，但 PR 状态是 ${state}`);
+    settle(number, mergeCommit.oid, notes);
+    dropCaches(number, pr);
     git("fetch", "-q", "origin", "dev");
     dev = git("rev-parse", "origin/dev");
     git("merge-base", "--is-ancestor", mergeCommit.oid, dev);

@@ -2,6 +2,7 @@ import { cleanup, computed, signal, View, windowSize } from "nsh";
 import { t, type TranslationKey } from "nsh/i18n";
 import { call, type Check, guard, listen, say, type Plugin, type PluginAction, type PluginList, type PluginSetting, why, getState } from "../api";
 import { paced } from "../pace";
+import { go } from "../shell/routes";
 import * as T from "../text";
 import { Button, Card, Confirm, Drawer, EditField, Empty, Icon, type IconName, Label, Mini, Pill, SearchField, Section, Segmented, Select, Switch, toast, complain } from "../ui";
 import { ICONS } from "../ui/icons";
@@ -24,6 +25,14 @@ const views = signal<ViewGot[]>([]);
 const answer = signal("");
 const ask = signal<{ title: string; text: string; action: string; run: () => Promise<unknown> } | null>(null);
 
+/** 别的页要打开的插件设置。列表读到后打开一次。 */
+let wanted = "";
+export function showPlugin(id: string) {
+  wanted = id;
+  go("plugins");
+  void load();
+}
+
 const path = (id: string) => "plugins/" + encodeURIComponent(id);
 async function load() {
   try {
@@ -33,6 +42,11 @@ async function load() {
     revision.set(state.revision);
     accounts.set(state.channels.flatMap((c) => c.accounts.map((a) => ({ value: String(a.id), text: c.name + " / " + T.accountName(a) }))));
     problem.set("");
+    const asked = list.items.find((one) => one.id === wanted);
+    if (asked) {
+      wanted = "";
+      open(asked);
+    }
   } catch (error) {
     problem.set(why(error));
     if (listing()) complain(error);

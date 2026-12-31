@@ -253,12 +253,8 @@ pub struct Output {
 }
 
 impl Output {
-    fn answer(self) -> bool {
-        self.text || self.tool || self.media
-    }
-
     pub fn any(self) -> bool {
-        self.reasoning || self.answer()
+        self.reasoning || self.text || self.tool || self.media
     }
 
     pub(super) fn merge(&mut self, other: Self) {
@@ -273,11 +269,8 @@ impl Output {
 #[derive(Clone, Copy, Default)]
 pub struct Progress {
     pub(crate) blocks: u8,
-    pub answers: u8,
     pub text: bool,
     pub call: bool,
-    pub uncertain: bool,
-    pub hidden: bool,
 }
 
 struct Look {
@@ -690,16 +683,10 @@ impl Watch {
         };
         let look = if self.invalid_terminal { Look { failed: true, keep: Keep::Yes, ..QUIET } } else { look };
         self.blocked |= look.blocked;
-        self.progress.hidden |= match self.protocol {
-            Protocol::Messages => has(event.data, "\"redacted_thinking\""),
-            Protocol::Responses => look.output.reasoning && has(event.data, "\"encrypted_content\""),
-            _ => false,
-        };
         self.progress.call |= !self.ended && look.output.call;
         if !self.ended && look.output.any() {
             self.content = true;
             self.progress.blocks = (self.progress.blocks + 1).min(2);
-            self.progress.answers = (self.progress.answers + u8::from(look.output.answer())).min(2);
             self.progress.text |= look.output.text;
         }
         if look.unknown && self.unknown.is_none() {
@@ -934,7 +921,6 @@ impl Tap {
             Framing::JsonArray(frames) => {
                 frames.feed(chunk, |event| watch.see(event, chunk));
                 watch.ended |= frames.closed;
-                watch.progress.uncertain |= frames.broken;
                 chunk.len()
             }
         }

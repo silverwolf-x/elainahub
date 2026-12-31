@@ -34,12 +34,12 @@ use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::Cost;
-use crate::store::parse::usage_of;
+use crate::store::parse::{Parsed, usage_of};
 use crate::store::redact::{HeaderRules, keep_credentials};
 use crate::store::sqlite::{Db, DbError, Tx};
 use crate::types::{
-    Counters, Finding, HeaderSend, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
-    UsageState,
+    Counters, Finding, Generation, HeaderSend, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig,
+    Usage, UsageState,
 };
 
 const FILE: &str = "telemetry.db";
@@ -93,7 +93,7 @@ struct Hour {
     /// 最后一次尝试的上游首字，从发送算，只算成功的。
     upstream_sum: u64,
     upstream_n: u64,
-    /// 首字之后的毫秒数，和这段时间里的输出。
+    /// 算进输出速率的请求的尝试用时和输出，见 `rate`。
     gen_ms: u64,
     gen_tokens: u64,
     /// 十亿分之一美元。
@@ -165,8 +165,22 @@ pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
     all.reasoning = all.reasoning.saturating_add(u.reasoning);
 }
 
-fn failed(status: u16, outcome: u8) -> bool {
+pub(crate) fn failed(status: u16, outcome: u8) -> bool {
     outcome != elaina_plugin::outcome::OK || status == 0 || status >= 400
+}
+
+/// 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的时间。不算的两个都是 0。
+/// 口径和 `query` 的 `rated_join!` 是同一个，改一处要改另一处。Gemini 尝试没有结束原因的是后台 Interactions 任务，
+/// 创建请求很快返回、用量后来才补（见 `interaction.rs`），除出来是假高速。O(1)。
+fn rate(p: &Parsed) -> Generation {
+    let rated = p.tries.last().filter(|t| {
+        !failed(p.status, p.outcome)
+            && operation::token_priced(p.operation)
+            && t.usage.output > 0
+            && t.duration_ms > 0
+            && !(t.protocol == Protocol::Gemini && t.facts.finish.is_none())
+    });
+    rated.map_or_else(Generation::default, |t| Generation { gen_ms: t.duration_ms, gen_tokens: t.usage.output })
 }
 
 /// 一条排队的记录，以及它各部分大约占多少内存。
@@ -241,6 +255,8 @@ struct Queue {
     jobs: VecDeque<Job>,
     settings: Option<Settings>,
     clean: bool,
+    /// 价表换过了。
+    recost: bool,
     /// 写线程正在等新记录。
     waiting: bool,
     closing: Option<Instant>,
@@ -602,6 +618,12 @@ impl Store {
     pub fn clean(&self) {
         self.shared.cleaning.store(true, Relaxed);
         lock(&self.shared.queue).clean = true;
+        self.shared.wake.notify_one();
+    }
+
+    /// 价表换了：写线程空闲时把“未定价”的请求按新价重算。
+    pub fn recost(&self) {
+        lock(&self.shared.queue).recost = true;
         self.shared.wake.notify_one();
     }
 

@@ -55,10 +55,8 @@ use base::reply::{Body, coded_reply, json_reply, plugin_reply, reply};
 use base::types::{
     AccountKind, AttemptState, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope, Transport, Try,
 };
-use base::{App, Snapshot, now_ms, usable_key};
+use base::{App, Snapshot, apart, now_ms, usable_key};
 
-/// 大正文同步解析和转换会占用异步工作线程。沿用 256 KiB 调度门槛，实际开销还取决于节点数和转义密度。
-const BLOCKING_BODY: usize = 256 * 1024;
 const MIN_RECOVERY_DELAY: Duration = Duration::from_secs(1);
 /// 一个渠道的搜索最多等这么久。见过的成功搜索最慢 27.7 秒，留一倍余量。
 const SEARCH_REPLY: Duration = Duration::from_secs(60);
@@ -112,6 +110,7 @@ impl Engine {
     pub fn sweep(&self) {
         self.references.sweep();
         self.sessions.sweep();
+        self.app.resends.sweep();
     }
 }
 
@@ -329,6 +328,10 @@ async fn forward_turn(
         }
         None => client.allows_all(),
     };
+    // 放在权限检查之前，被拒的重发也接得上。
+    let asked = log.record().req.model.clone();
+    log.record().resends = app.resends.claim(&log.record().req, &asked, &upload, start.into_std());
+    log.asked = Some(asked);
     if !allowed {
         let message = match model {
             Some((name, _)) => Said::new("error.model_denied").with("model", name.as_str()),
@@ -693,11 +696,6 @@ fn missing_reference(log: Log, kind: Kind) -> Response<Body> {
     let body = json_reply(StatusCode::BAD_REQUEST, &serde_json::json!({ "error": error }));
     *response.body_mut() = body.into_body();
     response
-}
-
-/// 同步拼接、转换或改写大正文时，让 Tokio 把其他任务交给别的线程。逐事件转换不经过这里。
-fn apart<T>(size: usize, work: impl FnOnce() -> T) -> T {
-    if size > BLOCKING_BODY { tokio::task::block_in_place(work) } else { work() }
 }
 
 /// 改过的正文里模型名的位置。原来的已经扫过一遍，不会带来新的错误；万一有，就当作没找到。O(正文)，只在要换名字时用。
@@ -2931,7 +2929,7 @@ impl Flow {
                 answer.ready.push_back(shown.into());
             }
         }
-        self.upload.release();
+        self.log.release(answer.head.status.as_u16(), outcome);
         if answer.source.is_none() && matches!(outcome, outcome::OK | outcome::EMPTY) {
             answer.publish_references();
         }
