@@ -433,11 +433,13 @@ fn seal_returns(kit: &Kit) -> Check {
         {"type": "file_search_call", "status": "completed", "queries": ["价"],
             "results": [{"filename": "a.md", "text": "九元"}]},
         {"type": "mcp_call", "server_label": "s", "name": "f", "arguments": "{}", "error": "坏了"},
-        {"type": "mcp_call", "server_label": "s", "name": "g", "arguments": "{}"},
+        {"type": "mcp_call", "server_label": "s", "name": "g", "arguments": "{}", "output": null, "error": null},
+        {"type": "mcp_call", "server_label": "s", "name": "h", "arguments": "{}", "output": "", "error": null},
         input[0]]}).to_string();
     let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &body)?;
     same!(next.sent["messages"][1]["content"], json!([text("[Code interpreter]\nprint(1)\n1"),
-        text("[File search: 价]\na.md\n九元"), text("[MCP tool s/f: {}]\nError:\n坏了")]));
+        text("[File search: 价]\na.md\n九元"), text("[MCP tool s/f: {}]\nError:\n坏了"),
+        text("[MCP tool s/h: {}]")]));
     holds!(next.losses.iter().any(|path| path == "input[].mcp_call"), "{:?}", next.losses);
     let blocks = json!([
         {"type": "server_tool_use", "id": "a", "name": "web_fetch", "input": {"url": "https://a.test/"}},
