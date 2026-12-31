@@ -682,24 +682,69 @@ fn codex_adaptation() {
     let responses = format!("{base}/v1/responses");
     let auth = format!("Bearer {client_key}");
     let turn = json!({"request_kind": "turn", "session_id": "client-turn", "installation_id": "client-install", "workspace": "/secret/workspace"}).to_string();
+    let traces = ["traceparent", "tracestate", "sentry-trace", "baggage"];
     let ask = json!({
-        "model": "gpt-6-sol", "stream": true,
-        "input": [{"role": "user", "content": "hi"}],
-        "client_metadata": {"originator": "third-party", "x-codex-turn-metadata": turn.clone()}
+        "model": "gpt-6-sol", "stream": true, "response_id": "resp_old", "conversation": {"id": "conv_old"},
+        "prompt_cache_breakpoint": true,
+        "tools": [{"type": "web_search_preview"}, {"type": "web_search_preview_2025_03_11"}],
+        "tool_choice": {"type": "web_search_preview"},
+        "input": [
+            {"role": "system", "prompt_cache_breakpoint": true, "content": [
+                {"type": "input_text", "text": "hi", "prompt_cache_breakpoint": true}
+            ]},
+            {"type": "reasoning", "id": "rs_drop", "encrypted_content": "old-seal"},
+            {"type": "reasoning", "id": "rs_keep", "encrypted_content": "referenced-seal"},
+            {"type": "item_reference", "id": "rs_keep"},
+            {"type": "compaction", "encrypted_content": "compact-seal"},
+            {"type": "function_call_output", "call_id": "call_ok", "output": [
+                {"type": "input_text", "text": "ok", "prompt_cache_breakpoint": true}
+            ]}
+        ],
+        "client_metadata": {
+            "originator": "third-party", "x-codex-turn-metadata": turn.clone(),
+            "parent_response_id": "resp_private", "ws_request_header_oai_client_session": "session_private"
+        }
     });
 
-    // 默认关：非官方客户端原样发送，不补任何 Codex 身份头。
-    let (status, _) = api.send("POST", &responses, &[("authorization", &auth), ("user-agent", "third-party/1.0")], ask.to_string());
+    // 账号归属未知时清理历史，协议规范化与身份适配开关无关。
+    let mut unknown_headers = vec![("authorization", auth.as_str()), ("user-agent", "third-party/1.0")];
+    unknown_headers.extend(traces.map(|name| (name, "unknown-trace")));
+    let (status, _) = api.send("POST", &responses, &unknown_headers, ask.to_string());
     assert_eq!(status, 200);
     let off = last(&seen);
     assert_eq!(off.path, "/codex/v1/responses");
     assert!(!off.headers.contains("user-agent=codex_exec/"), "{}", off.headers);
     assert_eq!(header_of(&off, "session-id"), None);
     assert!(off.body.contains("third-party"), "{}", off.body);
+    let check_reset = |seen: &Seen| {
+        for name in traces {
+            assert_eq!(header_of(seen, name), None);
+        }
+        let body: Value = serde_json::from_str(&seen.body).expect("json");
+        for key in ["response_id", "conversation", "prompt_cache_breakpoint"] {
+            assert!(body.get(key).is_none(), "{key}: {body}");
+        }
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert!(body["input"][0].get("prompt_cache_breakpoint").is_none());
+        assert!(body["input"][0]["content"][0].get("prompt_cache_breakpoint").is_none());
+        assert_eq!(body["input"][1]["encrypted_content"], "referenced-seal");
+        assert_eq!(body["input"][2]["id"], "rs_keep");
+        assert_eq!(body["input"][3]["encrypted_content"], "compact-seal");
+        assert!(body["input"][4]["output"][0].get("prompt_cache_breakpoint").is_none());
+        for tool in body["tools"].as_array().expect("tools") {
+            assert_eq!(tool["type"], "web_search");
+        }
+        assert_eq!(body["tool_choice"]["type"], "web_search");
+        assert!(!seen.body.contains("old-seal"), "{}", seen.body);
+        for key in ["parent_response_id", "ws_request_header_oai_client_session"] {
+            assert!(body["client_metadata"].get(key).is_none(), "{key}: {body}");
+        }
+    };
+    check_reset(&off);
 
     // 打开开关。
     api.set(&gateway, "/server/codex_adaptation", &json!(true));
-    let headers = [
+    let mut headers = vec![
         ("authorization", auth.as_str()),
         ("user-agent", "third-party/1.0"),
         ("ah-trace-id", "conv-1"),
@@ -707,6 +752,7 @@ fn codex_adaptation() {
         ("x-codex-installation-id", "client-header-install"),
         ("x-codex-window-id", "client-header-window"),
     ];
+    headers.extend(traces.map(|name| (name, "session-trace")));
     let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
     assert_eq!(status, 200);
     let on = last(&seen);
@@ -742,8 +788,15 @@ fn codex_adaptation() {
     matching["client_metadata"]["originator"] = json!("codex_exec");
     let (status, _) = api.send("POST", &responses, &headers, matching.to_string());
     assert_eq!(status, 200);
-    let kept: Value = serde_json::from_str(&last(&seen).body).unwrap();
+    let same = last(&seen);
+    let kept: Value = serde_json::from_str(&same.body).unwrap();
     assert_eq!(kept["client_metadata"]["originator"], "codex_exec");
+    assert_eq!(kept["response_id"], "resp_old");
+    assert_eq!(kept["conversation"]["id"], "conv_old");
+    assert_eq!(kept["input"][1]["encrypted_content"], "old-seal");
+    for name in traces {
+        assert_eq!(header_of(&same, name), Some("session-trace"));
+    }
 
     // 同一账号同一会话稳定，逐请求编号不同。
     let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
@@ -761,10 +814,11 @@ fn codex_adaptation() {
     let other = last(&seen);
     assert_ne!(header_of(&other, "session-id"), Some(session.as_str()));
     assert_ne!(installation_of(&other), installation);
+    check_reset(&other);
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
 
-    // 官方 Codex 客户端原样透传。
+    // 官方 Codex 客户端保留自己的身份头。
     let plain = json!({"model": "gpt-6-sol", "stream": true, "input": [{"role": "user", "content": "hi"}]});
     let (status, _) = api.send(
         "POST",
