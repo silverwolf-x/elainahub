@@ -1,5 +1,7 @@
 //! 一个请求的记录，以及提交之后发给客户端的正文。
 //! 每块时间 O(块长)，直通时不复制、不分配。日志的整理（提取用量、脱敏）推迟到写线程。
+mod catalog;
+
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
@@ -658,6 +660,7 @@ pub struct Answer {
     in_comment: bool,
     /// 回给客户端前要还原工具名前缀时这里有状态。
     pub restore: Option<Restore>,
+    catalog: Option<catalog::Metadata>,
     /// 直通时，`ready` 里第几块带着首个有效内容、首段正文，从 1 数，0 是没有。
     marks: [usize; 2],
     /// 转换过的看写出去的流。找到首段正文就不用了。
@@ -684,8 +687,37 @@ impl Answer {
             preamble: true,
             in_comment: false,
             restore: None,
+            catalog: None,
             marks: [0; 2],
             outgoing: None,
+        }
+    }
+
+    pub fn watch_catalog(&mut self, account: Arc<Account>, model: String) {
+        let catalog = catalog::Metadata { account, model };
+        for name in ["x-models-etag", "x-model-etag"] {
+            if let Some(tag) = self.head.headers.remove(name) && let Ok(value) = tag.to_str() {
+                catalog.observe(name, value);
+            }
+        }
+        self.catalog = Some(catalog);
+    }
+
+    pub fn rewrites_body(&self) -> bool {
+        self.restore.is_some() || self.catalog.is_some()
+    }
+
+    pub fn clean_catalog_body(&mut self) {
+        let Some(catalog) = &self.catalog else { return };
+        let chunks = self.ready.make_contiguous();
+        let replacement = match chunks {
+            [] => None,
+            [only] => catalog.json(only),
+            many => catalog.json(&many.concat()),
+        };
+        if let Some(new) = replacement {
+            self.replace(new.into());
+            self.head.headers.remove(CONTENT_LENGTH);
         }
     }
 
@@ -799,6 +831,7 @@ impl Answer {
         let mut pieces = Vec::new();
         let mut result = Ok(());
         let restore = &self.restore;
+        let catalog = &self.catalog;
         let pipe = &mut self.pipe;
         let publish = &mut self.publish;
         let Some(whole) = log.observe(chunk, |frame| {
@@ -810,10 +843,12 @@ impl Answer {
             if result.is_ok() && let Pipe::Convert(convert) = &mut *pipe {
                 let name = std::str::from_utf8(frame.name)
                     .map_err(|error| Said::new("error.detail").with("detail", error.to_string()));
-                let restored = restore.as_ref().and_then(|names| names.json(frame.data));
+                let cleaned = catalog.as_ref().and_then(|meta| meta.json(frame.data));
+                let data = cleaned.as_deref().unwrap_or(frame.data);
+                let restored = restore.as_ref().and_then(|names| names.json(data));
                 result = name.and_then(|name| {
                     translate(&mut convert.conversion, &mut convert.broken, &convert.fallback,
-                        (event::SSE, name, restored.as_deref().unwrap_or(frame.data)), &mut pieces)
+                        (event::SSE, name, restored.as_deref().unwrap_or(data)), &mut pieces)
                 });
             }
         }) else {
@@ -842,7 +877,7 @@ impl Answer {
         } else {
             self.ready.extend(pieces);
         }
-        if self.restore.is_some() && matches!(self.pipe, Pipe::Direct)
+        if self.rewrites_body() && matches!(self.pipe, Pipe::Direct)
             && (if whole == 0 { self.tail_bytes + chunk.len() } else { chunk.len() - whole }) > MAX_WIRE_EVENT
         {
             return Err(Said::new("attempt.whole_reply_large"));
@@ -856,14 +891,17 @@ impl Answer {
         if whole > 0 {
             self.torn = false;
             let mut complete = chunk.split_to(whole);
-            if let Some(restore) = &self.restore {
+            if self.rewrites_body() {
                 if self.tail_bytes != 0 {
                     self.tail.push(complete);
                     complete = self.tail.concat().into();
                     self.tail.clear();
                     self.tail_bytes = 0;
                 }
-                if let Some(new) = restore.events(&complete) {
+                if let Some(new) = self.catalog.as_ref().and_then(|meta| meta.events(&complete)) {
+                    complete = new.into();
+                }
+                if let Some(new) = self.restore.as_ref().and_then(|restore| restore.events(&complete)) {
                     complete = new.into();
                 }
             } else {
@@ -876,7 +914,7 @@ impl Answer {
         }
         self.tail_bytes += chunk.len();
         self.tail.push(chunk);
-        if self.interactions.is_none() && self.restore.is_none() && (self.torn || self.tail_bytes > MAX_TAIL) {
+        if self.interactions.is_none() && !self.rewrites_body() && (self.torn || self.tail_bytes > MAX_TAIL) {
             self.flush();
             self.torn = true;
         }

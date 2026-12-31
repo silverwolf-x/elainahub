@@ -1682,6 +1682,11 @@ impl Flow {
             source = self.log.decode(&mut head, body);
         }
         let mut answer = Box::new(Answer::new(head, source, pipe));
+        if self.snapshot.plugins.codex_fidelity().is_some_and(|p| p.catalog_refresh_seconds > 0)
+            && let Some(account) = self.log.account().filter(|a| a.kind == AccountKind::Codex)
+        {
+            answer.watch_catalog(account, self.log.this().model_sent.clone());
+        }
         if answer.head.status.is_success() && self.restore_tools.is_some() {
             answer.head.headers.remove(hyper::header::CONTENT_LENGTH);
             answer.restore = self.restore_tools.take();
@@ -1690,6 +1695,7 @@ impl Flow {
             self.clock.pause();
             let body_error = read_error(&mut answer, &mut self.log, self.progress_by).await;
             self.clock.resume();
+            answer.clean_catalog_body();
             self.log.keep((vec![answer.error.clone()], false));
             let (headers, body) = (answer.head.headers.clone(), answer.error.clone());
             let op = self.log.record().req.operation;
@@ -1799,7 +1805,7 @@ impl Flow {
         let encoded = encoded(&answer.head.headers);
         let event_stream = header(CONTENT_TYPE).is_some_and(|v| v.starts_with(b"text/event-stream"));
         let compacting = self.rewritten || self.log.compacts() == Some(CompactKind::Remote);
-        if encoded && (answer.restore.is_some() || event_stream || self.streaming() || !matches!(answer.pipe, Pipe::Direct) || self.log.early()
+        if encoded && (answer.rewrites_body() || event_stream || self.streaming() || !matches!(answer.pipe, Pipe::Direct) || self.log.early()
             || self.rewritten || self.collect || self.api == Some(Api::AlphaSearch) || compacting && answer.publish.is_some()) {
             return Held::Lost(Lost::Undecodable, Said::new("attempt.reply_compressed"));
         }
@@ -1847,7 +1853,10 @@ impl Flow {
                     Some(last) => deadline(last, self.log.stream_timeout()),
                 }
             };
-            let Some(source) = &mut answer.source else { return self.judge(answer) };
+            let Some(source) = &mut answer.source else {
+                if !answer.sse { answer.clean_catalog_body(); }
+                return self.judge(answer);
+            };
             if preamble && end.is_some_and(|at| Instant::now() >= at) {
                 return Held::Lost(Lost::FirstEvent, Said::rule(12));
             }
@@ -1954,7 +1963,7 @@ impl Flow {
                 if self.api == Some(Api::AlphaSearch) {
                     return Held::Lost(Lost::Undecodable, Said::new("error.alpha_search_reply"));
                 }
-                if needs_whole || !answer.sse && (answer.restore.is_some() || matches!(answer.pipe, Pipe::Convert(_))) {
+                if needs_whole || !answer.sse && (answer.rewrites_body() || matches!(answer.pipe, Pipe::Convert(_))) {
                     return Held::Lost(Lost::Undecodable, Said::new("attempt.whole_reply_large"));
                 }
                 if !answer.sse && let Some(publish) = answer.publish.take() {

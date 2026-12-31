@@ -164,13 +164,36 @@ pub(crate) async fn watch_balances(app: Arc<App>) {
 
 /// 按 `Pool::usage_due` 查登录账号的官方用量。
 pub(crate) async fn watch_usage(app: Arc<App>) {
+    tokio::join!(watch_catalogs(&app), watch_quotas(&app));
+}
+
+async fn watch_catalogs(app: &Arc<App>) {
+    let interval = || app.snapshot().plugins.codex_fidelity().map_or(0, |p| p.catalog_refresh_seconds);
+    loop {
+        tokio::time::sleep(WATCH).await;
+        for batch in app.pool.catalogs_due(interval()).chunks(4) {
+            let mut reads = JoinSet::new();
+            for account in batch.iter().cloned() {
+                let app = app.clone();
+                let seconds = interval();
+                reads.spawn(async move { app.pool.refresh_catalog(&account, seconds).await });
+            }
+            while let Some(done) = reads.join_next().await {
+                if let Err(error) = done { log::warn!("模型目录刷新任务异常：{error}"); }
+            }
+        }
+    }
+}
+
+async fn watch_quotas(app: &Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
         let mut reads = JoinSet::new();
-        for account in app.pool.usage_due(base::now_ms()) {
+        let warmup = app.snapshot().plugins.codex_fidelity().map_or(0, |p| p.quota_warmup_seconds);
+        for account in app.pool.usage_due(base::now_ms(), warmup) {
             let app = app.clone();
             // 失败原因记在账号上。
-            reads.spawn(async move { app.pool.limits(&app, account, false).await });
+            reads.spawn(async move { app.pool.scheduled_limits(&app, account).await });
         }
         while let Some(done) = reads.join_next().await {
             if let Err(e) = done {

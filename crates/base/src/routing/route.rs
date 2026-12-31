@@ -1082,21 +1082,29 @@ impl Routes {
     }
 
     /// 列给这个客户端看的模型：自己定义的、渠道列出的，再加上它能用的登录账号的。
-    /// 登录账号的渠道没有模型列表，名字来自预设的 `login_names`。
-    pub fn listed(&self, req: &RequestState) -> Vec<String> {
-        let mut all: BTreeSet<&str> = self.names.iter().map(String::as_str).collect();
+    /// 已保存的 Codex 账号优先列出最近一次成功刷新的名单，首次成功之前使用预设。
+    pub fn listed(&self, req: &RequestState, use_catalog: bool) -> Vec<String> {
+        let mut all: BTreeSet<String> = self.names.iter().cloned().collect();
         for (from, kind) in [(Protocol::Responses, AccountKind::Codex), (Protocol::Messages, AccountKind::Claude)] {
             let table = &self.tables[from as usize];
             // 网关里存着的登录账号，不带这种登录的客户端也要看得到它的模型。
-            let mut own = table.any.lanes.iter().flat_map(|lane| lane.seats.iter());
+            let own = table.any.lanes.iter().flat_map(|lane| lane.seats.iter());
             // 只按渠道登录的是哪一家算：Codex 账号经转换也在 Messages 表里，不能因此列出 Claude 的名字。模型页用的是同一条。
             let theirs = |(channel, _): (&Channel, &Account)| discover::login_protocol(channel) == Some(from);
-            if own.any(|seat| seat.account.kind == kind) || table.rest.logins(req).any(theirs) {
+            let mut fallback = table.rest.logins(req).any(theirs);
+            for seat in own.filter(|seat| seat.account.kind == kind) {
+                if kind == AccountKind::Codex && use_catalog && let Some(names) = seat.account.catalog_names() {
+                    all.extend(names.iter().filter(|name| !self.is_off(name)).cloned());
+                } else {
+                    fallback = true;
+                }
+            }
+            if fallback {
                 let names = official_preset(from).into_iter().flat_map(|p| &p.login_names);
-                all.extend(names.map(String::as_str).filter(|name| !self.is_off(name)));
+                all.extend(names.filter(|name| !self.is_off(name)).cloned());
             }
         }
-        all.into_iter().map(str::to_owned).collect()
+        all.into_iter().collect()
     }
 
     /// 这个请求来自 Codex、带着自己的登录，又有渠道接受它时，是哪个渠道和账号。

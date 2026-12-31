@@ -478,6 +478,24 @@ async fn get_json(client: &HttpClient, url: &str, headers: HeaderMap) -> Result<
     serde_json::from_slice(&reply.body).map_err(|e| Said::new("login.reply_unreadable").with("detail", e.to_string()))
 }
 
+/// 只向账号的官方 Codex 后端请求目录，沿用 OAuth 查询的超时和大小限制。
+pub(super) async fn catalog(client: &HttpClient, mut headers: HeaderMap) -> Result<Vec<String>, Said> {
+    let url = format!("{}/models?client_version=0.180.0", endpoints().codex.api);
+    crate::forward::privacy::upstream_headers(&mut headers, &url, true);
+    let body = get_json(client, &url, headers).await?;
+    let rows = body["models"].as_array().ok_or_else(|| Said::new("detect.not_models"))?;
+    let mut names = Vec::with_capacity(rows.len());
+    for row in rows {
+        let slug = row["slug"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| Said::new("detect.not_models"))?;
+        if row["visibility"] != "hide" {
+            names.push(slug.to_owned());
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
 /// 订阅到期时间，只用来显示。`Ok(None)` 是上游说没有。
 pub(crate) async fn subscription(client: &HttpClient, headers: HeaderMap, account: &str) -> Result<Option<i64>, Said> {
     let usage = &endpoints().codex.usage;

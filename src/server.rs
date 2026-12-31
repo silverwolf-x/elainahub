@@ -230,7 +230,7 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
     };
     let official = client_login::catalogue(app, snapshot, &login, &req, &query).await;
     // 官方已经说了这个登录能用哪些，就不再列抄来的名字。
-    req.models = if official.is_some() { snapshot.routes.names.clone() } else { snapshot.routes.listed(&req) };
+    req.models = if official.is_some() { snapshot.routes.names.clone() } else { snapshot.routes.listed(&req, snapshot.plugins.codex_fidelity().is_some_and(|p| p.catalog_refresh_seconds > 0)) };
     req.models.retain(|name| client.allows(name));
     match (official, snapshot.plugins.request(&mut req, &|_| true)) {
         (Some(official), plugin) if plugin.as_ref().is_none_or(|reply| reply.status == 200) => official

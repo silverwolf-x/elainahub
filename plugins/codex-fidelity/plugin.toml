@@ -5,8 +5,47 @@ group = "client"
 icon = "client"
 name = { zh = "Codex 客户端能力", en = "Codex client capabilities" }
 about = { zh = "识别 Codex 客户端、提供模型目录，并配置版本门槛和官方登录请求改写。", en = "Detect Codex clients, serve their model catalogue, and configure version requirements and official login request rewriting." }
-off = { zh = "停用 Codex 识别、专用模型目录、版本门槛和官方请求适配", en = "Disable Codex detection, its model catalogue, version requirements, and official request adaptation" }
+off = { zh = "停用 Codex 识别、模型目录、账号运维、版本门槛和官方请求适配", en = "Disable Codex detection, model catalogue, account maintenance, version requirements, and official request adaptation" }
 default = true
+
+[[setting]]
+key = "catalog_refresh_seconds"
+type = "int"
+default = 1800
+min = 0
+max = 604800
+label = { zh = "账号模型目录刷新间隔（秒）", en = "Account catalogue refresh interval (seconds)" }
+note = { zh = "定时刷新每个 Codex 登录账号的模型，版本变化时提前刷新。设为 0 关闭。", en = "Refresh each Codex login’s available models periodically and when its model version changes. Set to 0 to disable." }
+
+[[setting]]
+key = "quota_warmup_seconds"
+type = "int"
+default = 900
+min = 0
+max = 604800
+label = { zh = "空闲账号额度预热间隔（秒）", en = "Idle account quota refresh interval (seconds)" }
+note = { zh = "后台查询空闲或冷却的 Codex 登录账号的官方额度。设为 0 关闭预热。", en = "Query official usage for idle or cooling Codex accounts. Set to 0 to disable warmup." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/providers/openai/src/credential/catalog"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0，参考账号目录刷新和版本变化处理。", en = "Based on codex-proxy-rs v3.71.0. Adapted per-account catalogue refresh and version observation." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/providers/openai/src/credential/quota/bucket_warmup.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0，参考额度预热调度，改用网关的官方用量查询。", en = "Based on codex-proxy-rs v3.71.0. Adapted quota warmup scheduling using the gateway’s official usage query." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/gateway-core/src/settings/compiled.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0，参考 Codex 客户端版本门槛。", en = "Based on codex-proxy-rs v3.71.0. Referenced Codex client version requirements." }
 
 [[source]]
 repo = "https://github.com/openai/codex"
