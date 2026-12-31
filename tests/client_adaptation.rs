@@ -1026,6 +1026,8 @@ fn codex_adaptation() {
 
     assert_eq!(seen.lock().unwrap().len() - privacy_start, 5);
 
+
+
     // 打开开关。
     api.set(&gateway, "/feature/codex-fidelity/codex_adaptation", &json!(true));
     let mut headers = vec![
@@ -1155,6 +1157,28 @@ fn codex_adaptation() {
 
     let total = seen.lock().expect("lock").len();
     assert!((4..=10).contains(&(total - 5)), "{total}");
+
+    api.admin(&gateway, "POST", "/api/clients", json!({"id":"profile-two","models":["*"]}));
+    let other_key = api.admin(&gateway, "GET", "/api/clients/profile-two/key", json!(null));
+    let second_auth = format!("Bearer {}", other_key["key"].as_str().unwrap());
+    api.set(&gateway, "/feature/codex-fidelity/cli_history", &json!("1.3.0,1.2.0"));
+    api.set(&gateway, "/feature/codex-fidelity/default_profile", &json!("cli/latest"));
+    let check_version = |authorization: &str, version: Option<&str>| {
+        let (status, _) = api.send("POST", &responses, &[("authorization", authorization)], plain.to_string());
+        assert_eq!(status, 200);
+        let sent = last(&seen);
+        assert_eq!(header_of(&sent, "authorization"), Some("Bearer codex-access-one"));
+        assert_eq!(header_of(&sent, "version"), version);
+    };
+    for (profile, expected) in [("desktop/2.0.1", Some("2.0.1")), ("cli/lag-1", Some("1.2.0")), ("cli/lag-2", None), ("off", None), ("", Some("1.3.0"))] {
+        api.set(&gateway, "/client/profile-two/codex_profile", &json!(profile));
+        check_version(&second_auth, expected);
+        check_version(&auth, Some("1.3.0"));
+    }
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/disable", json!({}));
+    check_version(&auth, None);
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/enable", json!({}));
+    api.set(&gateway, "/feature/codex-fidelity/default_profile", &json!("off"));
 
     let plugins = api.admin(&gateway, "GET", "/api/plugins", json!(null));
     let guardian = plugins["items"].as_array().unwrap().iter().find(|p| p["id"] == "codex-guardian").unwrap();

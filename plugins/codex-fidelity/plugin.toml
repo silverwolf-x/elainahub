@@ -68,7 +68,37 @@ path = "backend/crates/providers/openai/src/transport/headers.rs"
 license = "Apache-2.0"
 how = { zh = "基于 codex-proxy-rs v3.71.0。参考桌面请求头和顺序；网关在隐私过滤后按账号派生标识。", en = "Based on codex-proxy-rs v3.71.0. Adapted desktop headers and ordering with account-scoped identifiers after privacy filtering." }
 
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/providers/openai/src/profile/selection.rs"
+license = "Apache-2.0"
+how = { zh = "参考按 Key 选择预设与滞后版本。版本由管理员手工登记。", en = "Referenced per-key presets and version lag. Administrators maintain version history manually." }
+
+[[setting]]
+key = "default_profile"
+type = "text"
+default = "off"
+label = { zh = "默认 Codex 协议版本", en = "Default Codex protocol version" }
+note = { zh = "仅对 Codex Responses 生成请求设置 version。默认 off，留空也关闭。示例 cli/latest、desktop/lag-1 或 cli/1.2.3。滞后可填 1 至 10。", en = "Set the version header on Codex Responses generation requests. Defaults to off. Blank also disables it. Examples include cli/latest, desktop/lag-1 and cli/1.2.3. Lag accepts 1 through 10." }
+
+[[setting]]
+key = "cli_history"
+type = "text"
+default = ""
+label = { zh = "CLI 手动版本历史", en = "CLI manual version history" }
+note = { zh = "按登记时间从新到旧填写不重复的 SemVer，以逗号分隔。默认空；缺少选定位置时不覆盖请求版本。", en = "List distinct SemVer versions in registration order, newest first, separated by commas. Defaults to empty. A missing entry leaves the request version unchanged." }
+
+[[setting]]
+key = "desktop_history"
+type = "text"
+default = ""
+label = { zh = "Desktop Core 手动版本历史", en = "Desktop Core manual version history" }
+note = { zh = "按登记时间从新到旧填写不重复的 SemVer，以逗号分隔。默认空；缺少选定位置时不覆盖请求版本。", en = "List distinct SemVer versions in registration order, newest first, separated by commas. Defaults to empty. A missing entry leaves the request version unchanged." }
+
 [text]
+invalid_profile = { zh = "默认版本格式无效，请使用设置说明中的格式。", en = "Invalid default version selection. Use a format shown in the setting description." }
+invalid_history = { zh = "%{field} 需要以逗号分隔且不重复的 SemVer。", en = "Enter distinct comma-separated SemVer versions for %{field}." }
 settings_bad = { zh = "无法读取设置：%{detail}", en = "Cannot read settings: %{detail}" }
 invalid_recorded_version = { zh = "%{field} 需要填写 SemVer，未知可留空。", en = "Enter a SemVer for %{field}, or leave it blank if unknown." }
 invalid_minimum_version = { zh = "%{field} 需要 SemVer 版本号（如 1.2.3），留空关闭检查。", en = "Enter a SemVer such as 1.2.3 for %{field}, or leave it blank to disable the check." }

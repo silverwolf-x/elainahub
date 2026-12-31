@@ -468,6 +468,7 @@ async fn forward_turn(
     let flow = Flow {
         turn,
         engine: engine.clone(),
+        version: plugins.codex_fidelity().and_then(|settings| settings.negotiated_version(&client.config.codex_profile)),
         snapshot: snapshot.clone(),
         queue: Queue::with_reserved(reserved),
         guardian_settings,
@@ -792,6 +793,7 @@ struct EditedBody {
 struct Flow {
     turn: Option<Arc<responses::Turn>>,
     engine: Arc<Engine>,
+    version: Option<HeaderValue>,
     snapshot: Arc<Snapshot>,
     queue: Queue,
     guardian_settings: Option<(u32, bool)>,
@@ -1316,6 +1318,9 @@ impl Flow {
         if codex {
             self.adapt_codex_headers(&mut headers);
         }
+        if fidelity_enabled && codex_wire && let Some(version) = &self.version {
+            headers.insert("version", version.clone());
+        }
         let prepared = apart(self.upload.size() as usize, || {
             self.outgoing_body(&channel, &prefix, target, &model_sent, forced, edited, &mut headers, claude, codex)
         });
@@ -1513,7 +1518,7 @@ impl Flow {
             self.scope.hash(&mut hasher);
             parts.headers.get(hyper::header::COOKIE).hash(&mut hasher);
             let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
-                .chain(["chatgpt-account-id", "openai-beta", "user-agent", "x-codex-guardian", "x-codex-routing-hint", "x-openai-subagent"]);
+                .chain(["chatgpt-account-id", "openai-beta", "version", "user-agent", "x-codex-guardian", "x-codex-routing-hint", "x-openai-subagent"]);
             hash_headers(&parts.headers, names, &mut hasher);
             req.headers.get("session_id").hash(&mut hasher);
             req.headers.get("thread_id").hash(&mut hasher);

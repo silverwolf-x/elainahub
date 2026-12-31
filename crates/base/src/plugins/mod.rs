@@ -402,6 +402,9 @@ pub fn safe_start() {
 
 /// 开启的 Codex 客户端能力。版本下限在配置快照建立时解析。
 pub struct CodexFidelity {
+    pub default_profile: String,
+    pub cli_history: Vec<String>,
+    pub desktop_history: Vec<String>,
     pub claude_adaptation: bool,
     pub codex_adaptation: bool,
     pub catalog_refresh_seconds: u64,
@@ -410,6 +413,26 @@ pub struct CodexFidelity {
     pub require_codex_client: bool,
     pub min_desktop: Option<semver::Version>,
     pub min_cli: Option<semver::Version>,
+}
+
+impl CodexFidelity {
+    pub fn negotiated_version(&self, key_profile: &str) -> Option<hyper::header::HeaderValue> {
+        let selection = if key_profile.is_empty() { &self.default_profile } else { key_profile };
+        let (preset, mode) = selection.split_once('/')?;
+        let history = match preset {
+            "cli" => &self.cli_history,
+            "desktop" => &self.desktop_history,
+            _ => return None,
+        };
+        let version = if mode == "latest" {
+            history.first()?.as_str()
+        } else if let Some(lag) = mode.strip_prefix("lag-") {
+            history.get(lag.parse::<usize>().ok()?)?.as_str()
+        } else {
+            mode
+        };
+        hyper::header::HeaderValue::from_str(version).ok()
+    }
 }
 
 /// 一份配置快照里启用的插件。旧请求拿着旧的一份跑完。
@@ -1109,6 +1132,9 @@ impl Plugins {
                 let flag = |key: &str| values[key].as_bool().unwrap_or(false);
                 let version = |key: &str| values[key].as_str().and_then(|text| text.parse().ok());
                 CodexFidelity {
+                    default_profile: values["default_profile"].as_str().unwrap_or_default().to_owned(),
+                    cli_history: crate::config::profile::history(values["cli_history"].as_str().unwrap_or_default()).unwrap_or_default(),
+                    desktop_history: crate::config::profile::history(values["desktop_history"].as_str().unwrap_or_default()).unwrap_or_default(),
                     claude_adaptation: flag("claude_adaptation"),
                     codex_adaptation: flag("codex_adaptation"),
                     catalog_refresh_seconds: values["catalog_refresh_seconds"].as_u64().unwrap_or(0),

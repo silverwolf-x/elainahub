@@ -55,6 +55,7 @@ fn clients(app: &App) -> Vec<Value> {
         json!({
             "id": c.id,
             "models": c.models,
+            "codex_profile": c.codex_profile,
             "enabled": c.enabled,
             "role": if c.role == Role::Detector { "detector" } else { "inference" },
             "key_tail": key.as_deref().map(key_tail).unwrap_or_default(),
