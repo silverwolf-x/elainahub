@@ -106,6 +106,7 @@ impl<'a> Payer<'a> {
             res_headers: HeaderMap::new(),
             events: Vec::new(),
             interaction: None,
+            received: 0,
             partial: false,
             losses: Vec::new(),
             upstream_ws: false,
@@ -252,8 +253,9 @@ fn note(log: &mut Log, got: &Got, stream: Option<&Tap>) {
     this.duration_ms = took;
     this.rule = rule;
     this.ttft_ms = first;
-    if stream.is_some() {
+    if let Some(tap) = stream {
         this.transport = Transport::Sse;
+        this.received = tap.received();
     }
     this.res_headers = got.headers.clone();
     this.events = vec![got.body.clone()];

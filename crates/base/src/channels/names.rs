@@ -8,7 +8,9 @@ use regex_lite::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::accounts::utc;
 use crate::config::NameConfig;
+use crate::now_ms;
 use crate::said::Said;
 
 /// 插件报上来的一个官方型号。`same` 是它的别的官方写法。
@@ -323,9 +325,11 @@ impl Names {
         })
     }
 
-    /// 价表里这个模型的价钱（输入加输出），不认识就没有。
+    /// 价表里这个模型的价钱（输入加输出），挑测试模型用。不认识的和过了停用日的没有。
     pub fn price(&self, model: &str) -> Option<f64> {
-        self.find(model).and_then(|at| self.rules[at].price)
+        let rule = &self.rules[self.find(model)?];
+        let retires = rule.about.as_ref().and_then(|card| card.7.as_deref());
+        rule.price.filter(|_| retires.is_none_or(|date| *date >= utc(now_ms())[..10]))
     }
 
     /// 这个名字或它归到的官方名是停用的：明确关掉，或关了自动启用而没有明确打开。

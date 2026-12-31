@@ -34,9 +34,9 @@ macro_rules! rated_join {
     () => {
         concat!(
             "LEFT JOIN (SELECT request_id, seq, model_sent AS gen_model, duration_ms AS gen_ms, out_tokens AS gen_tokens,
-                protocol AS gen_protocol, finish AS gen_finish FROM attempt) g ON g.request_id = r.id
+                protocol AS gen_protocol, finish AS gen_finish, usage_state AS gen_state FROM attempt) g ON g.request_id = r.id
                 AND g.seq = (SELECT attempts FROM request_info WHERE id = r.id) AND NOT ", failed!(), "
-                AND r.operation IN (0, 2) AND g.gen_tokens > 0 AND g.gen_ms > 0
+                AND r.operation IN (0, 2) AND g.gen_state = 0 AND g.gen_tokens > 0 AND g.gen_ms > 0
                 AND (g.gen_protocol <> 3 OR g.gen_finish IS NOT NULL)"
         )
     };

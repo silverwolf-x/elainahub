@@ -16,6 +16,7 @@ use serde_json::value::RawValue;
 use crate::forward::encoding::encoded;
 use crate::forward::native::generates;
 use crate::forward::scan::session_header;
+use crate::forward::tap;
 use crate::forward::events::ROLLBACK_WHY;
 use crate::plugins::Plugins;
 use crate::routing::rules;
@@ -25,7 +26,8 @@ use crate::store::{add_usage, cost};
 pub use crate::store::redact::HeaderList;
 use crate::store::redact::{self, Known, redact, redact_pairs};
 use crate::types::{
-    AttemptFacts, AttemptTiming, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
+    AttemptFacts, AttemptTiming, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Transport, Try, Usage,
+    UsageState,
 };
 
 const MAX_ERROR: usize = 300;
@@ -61,6 +63,8 @@ pub struct ParsedTry {
     pub compacted: Option<Usage>,
     /// 最大的一轮有多少输入，含缓存。长上下文价看它。
     pub context: u64,
+    /// 用量不全时收到的有效内容有多少字节，写库前拿它估用量，估完归零。
+    pub received: u64,
     pub req_headers: HeaderList,
     pub res_headers: HeaderList,
     /// 流内事件带来的头。
@@ -413,6 +417,8 @@ pub struct InteractionUsage {
     cached: Option<u64>,
     thoughts: Option<u64>,
     tier: Option<String>,
+    /// 创建的是后台任务。
+    pub background: bool,
 }
 
 impl InteractionUsage {
@@ -953,6 +959,15 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
     } else {
         found.usage_state(last && ctx.cut)
     };
+    let received = match t.events.as_slice() {
+        _ if usage_state == UsageState::Complete => 0,
+        [body] if t.received == 0 && t.transport == Transport::Http
+            && t.interaction.as_ref().is_none_or(|report| !report.background) =>
+        {
+            tap::body_bytes(t.protocol, t.interaction.is_some(), body)
+        }
+        _ => t.received,
+    };
     let name = |value: Option<String>| value.map(|v| redact::text(v, &ctx.known, MAX_NAME));
     let changed = ctx.efforts.iter().find(|(seq, _)| *seq == t.seq);
     let effort = changed.map_or(&ctx.sent.effort, |(_, effort)| effort);
@@ -1021,6 +1036,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         usage_state,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),
         context: found.rounds.map_or(found.usage.context(), |rounds| rounds.context),
+        received,
         req_headers: redact(&t.req_headers, &ctx.known),
         res_headers: redact(&t.res_headers, &ctx.known),
         stream_headers: redact_pairs(stream_headers, &ctx.known),
@@ -1064,7 +1080,7 @@ fn hide(said: &mut Value, known: &Known<'_>) {
 }
 
 /// 压缩的种类和用量。响应里说边答边压过，就以它为准。
-fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compact> {
+pub(super) fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compact> {
     let round = last.and_then(|t| t.compacted);
     let ended = last.is_some_and(|t| t.facts.finish.as_deref() == Some("compaction"));
     let kind = if round.is_some() || ended { CompactKind::Inline } else { asked? };

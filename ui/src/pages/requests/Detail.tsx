@@ -5,6 +5,7 @@ import * as T from "../../text";
 import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Switch, Tap, type StatItem, type Tone, transportPill } from "../../ui";
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
+import { approximate } from "./Cost";
 import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, RECORD_GRACE_MS, reload, rows, sum } from "./state";
 import { showUnpriced } from "../Models";
@@ -48,9 +49,12 @@ async function fillPrice(search: boolean, model: string) {
 function doubts(full: Full, bill: Bill): string[] {
   const told = bill.note.filter((one) => one.key !== "upstream.incomplete" && DOUBTS.includes(one.key)).map(say);
   const out: string[] = [];
-  if (bill.note.some((one) => one.key === "upstream.incomplete")) out.push(t("requests.bill_cut"));
+  const cut = bill.note.some((one) => one.key === "upstream.incomplete");
+  // 缺档位之类也会记成部分，用量全不全要看这次尝试自己的。
+  const short = bill.state === "partial" && full.tries.find((one) => one.seq === bill.seq)?.usage_state !== "complete";
   if (bill.state === "unknown") out.push(t("requests.bill_unknown"));
-  else if (bill.state === "partial" && !told.length && !out.length) out.push(t(full.result === "canceled" && bill.seq === full.tries.at(-1)?.seq ? "requests.bill_canceled" : "requests.bill_part"));
+  else if (cut) out.push(t("requests.bill_cut"));
+  else if (short) out.push(t(full.result === "canceled" && bill.seq === full.tries.at(-1)?.seq ? "requests.bill_canceled" : "requests.bill_part"));
   if (unpriced(bill)) out.push(t(bill.search ? "requests.bill_unpriced_search" : "requests.bill_unpriced"));
   if (bill.state === "off") out.push(t("requests.bill_off"));
   if (bill.state === "unclassified") out.push(t("requests.bill_gone"));
@@ -295,7 +299,8 @@ function summary(row: Row & { first_text_ms?: number | null }, attempt?: Try): S
   const output = row.stream && attempt && phases(attempt, true).parts?.output;
   return [first, { key: "output", label: t("common.output"), icon: "output", value: output ? T.duration(output) : "–",
     ...(speed == null ? {} : { note: <Label size="xs" tone={speedTone(row, speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
-    duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd) }];
+    duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd),
+      ...(approximate(row.cost_state, row.cost_usd) ? { sign: "≈", spoken: t("ui.about", { value: T.money(row.cost_usd!) }) } : {}) }];
 }
 
 function timeline(full: Full, evidence?: Evidence) {
@@ -388,7 +393,7 @@ function Costs(props: { full: Full }) {
     <Each of={billed()} key={(bill) => bill.seq}>{(bill) => {
       const usage = () => tries().get(bill().seq)?.usage ?? props.full.usage;
       return <View class="gap-1">
-        <If when={billed().length > 1}><View class="flex-row items-center gap-2"><Label strong grow text={tries().get(bill().seq)?.channel || t("requests.attempt_n", { n: bill().seq })} /><Amount kind="money" digits={4} value={bill().usd} /></View></If>
+        <If when={billed().length > 1}><View class="flex-row items-center gap-2"><Label strong grow text={tries().get(bill().seq)?.channel || t("requests.attempt_n", { n: bill().seq })} /><Amount kind="money" digits={4} value={bill().usd} approx={approximate(bill().state, bill().usd)} /></View></If>
         <If when={bill().source === "manual"}><View class="flex-row"><Pill text={t("requests.price_manual")} /></View></If>
         <Each of={bill().lines.filter((one) => one.tokens > 0)} key={(one) => one.kind}>{(one) => (
           <View class={narrow() ? "gap-1 border-b border-line py-1" : "min-h-8 flex-row items-center border-b border-line"}>
