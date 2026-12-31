@@ -440,7 +440,7 @@ fn seal_returns(kit: &Kit) -> Check {
     same!(next.sent["messages"][1]["content"], json!([text("[Code interpreter]\nprint(1)\n1"),
         text("[File search: 价]\na.md\n九元"), text("[MCP tool s/f: {}]\nError:\n坏了"),
         text("[MCP tool s/h: {}]")]));
-    holds!(next.losses.iter().any(|path| path == "input[].mcp_call"), "{:?}", next.losses);
+    same!(next.losses.iter().any(|path| path == "input[].mcp_call"), kit.settings["loss_report"] != false);
     let blocks = json!([
         {"type": "server_tool_use", "id": "a", "name": "web_fetch", "input": {"url": "https://a.test/"}},
         {"type": "web_fetch_tool_result", "tool_use_id": "a", "content": {"type": "web_fetch_result",
@@ -794,7 +794,7 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     let turn = kit.open((RESPONSES, MESSAGES), "m", false, &history)?;
     holds!(turn.sent.get("tools").is_none(), "{}", turn.raw);
     holds!(turn.raw.contains("[Web search failed]") && !turn.raw.contains("稍后查询"), "{}", turn.raw);
-    holds!(turn.losses.iter().any(|path| path == "input[].web_search_call"), "{:?}", turn.losses);
+    same!(turn.losses.iter().any(|path| path == "input[].web_search_call"), kit.settings["loss_report"] != false);
     let turn = kit.open((RESPONSES, CHAT), "m", false, &history)?;
     holds!(turn.raw.contains("[Web search incomplete: 稍后查询]"), "{}", turn.raw);
     // 拒绝预填的型号去掉末尾的助手消息；4.5 照发，去掉后没有消息的也照发。
@@ -803,7 +803,7 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     let tail = json!({"input": [hi, half, snapshot[1]]}).to_string();
     let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-4-6", false, &tail)?;
     same!(turn.sent["messages"], json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]));
-    holds!(turn.losses.iter().any(|path| path == "input[].prefill"), "{:?}", turn.losses);
+    same!(turn.losses.iter().any(|path| path == "input[].prefill"), kit.settings["loss_report"] != false);
     let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-4-5", false, &tail)?;
     same!(turn.sent["messages"][1]["role"], "assistant");
     let alone = json!({"input": [half]}).to_string();
