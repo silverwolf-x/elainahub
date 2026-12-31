@@ -406,6 +406,14 @@ const CODEX_UA: &str = "codex_exec/0.180.0 (Windows 10.0.26200; x86_64) vscode/1
 pub const CODEX_ORIGINATOR: &str = "codex_exec";
 const CODEX_BETA_FEATURES: &str = "network_proxy,prevent_idle_sleep,remote_compaction_v2";
 const CODEX_WINDOW_SUFFIX: &str = ":0";
+// codex-proxy-rs 3.71.0 Desktop WebView 头和桌面发行版本。
+pub(super) const CODEX_DESKTOP_HEADERS: [(&str, &str); 4] = [
+    ("x-openai-web-frontend", "codex_webview"),
+    ("x-openai-codex-window-type", "electron"),
+    ("x-openai-codex-desktop-version", "26.1218.51550"),
+    ("x-openai-codex-desktop-build-flavor", "prod"),
+];
+pub(super) const CODEX_DESKTOP_DEVICE: &str = "oai-did";
 
 /// 这次尝试要不要给 Codex 登录账号补官方 Codex 客户端特征。O(1)。
 pub fn codex_applies(
@@ -463,6 +471,10 @@ pub fn codex_headers(headers: &mut HeaderMap, ids: &CodexIds) {
     headers
         .entry(HeaderName::from_static("x-codex-beta-features"))
         .or_insert(HeaderValue::from_static(CODEX_BETA_FEATURES));
+    for (name, value) in CODEX_DESKTOP_HEADERS {
+        headers.entry(name).or_insert(HeaderValue::from_static(value));
+    }
+    headers.entry(CODEX_DESKTOP_DEVICE).or_insert_with(|| header(&ids.installation));
     let kind = turn_kind(headers);
     let metadata = format!(
         "{{\"installation_id\":\"{}\",\"session_id\":\"{}\",\"thread_id\":\"{}\",\"turn_id\":\"{}\",\"window_id\":\"{}\",\"request_kind\":\"{kind}\",\"thread_source\":\"user\",\"sandbox\":\"none\",\"turn_started_at_unix_ms\":{}}}",

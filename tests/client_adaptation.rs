@@ -283,6 +283,7 @@ fn claude_adaptation() {
     assert!(on.headers.contains("anthropic-beta=claude-code-20250219"), "{}", on.headers);
     assert!(on.headers.contains("custom-beta"), "客户端 beta 要合并保留: {}", on.headers);
     assert!(on.headers.contains("x-stainless-lang=js"), "{}", on.headers);
+    assert_eq!(header_of(&on, "oai-did"), None);
     assert!(on.headers.contains("x-stainless-package-version=0.128.0"), "{}", on.headers);
     assert!(on.headers.contains("anthropic-beta=claude-code-20250219,interleaved-thinking-2025-05-14"), "{}", on.headers);
     assert!(!on.headers.contains("x-stainless-helper-method"), "{}", on.headers);
@@ -773,6 +774,7 @@ fn codex_adaptation() {
     assert_eq!(header_of(&off, "x-custom"), Some("keep"));
     assert!(!off.headers.contains("user-agent=codex_exec/"), "{}", off.headers);
     assert_eq!(header_of(&off, "session-id"), None);
+    assert_eq!(header_of(&off, "oai-did"), None);
     assert!(off.body.contains("third-party"), "{}", off.body);
     let check_reset = |seen: &Seen| {
         for name in traces {
@@ -810,6 +812,7 @@ fn codex_adaptation() {
         ("session-id", "secret-client-session"),
         ("x-codex-installation-id", "client-header-install"),
         ("x-codex-window-id", "client-header-window"),
+        ("x-openai-web-frontend", "explicit-frontend"),
     ];
     headers.extend(traces.map(|name| (name, "session-trace")));
     let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
@@ -819,6 +822,8 @@ fn codex_adaptation() {
     assert_header_order(&on, &[
         "x-codex-beta-features", "x-codex-window-id", "x-codex-turn-metadata", "x-client-request-id",
         "session-id", "thread-id", "content-type", "authorization", "originator", "user-agent",
+        "x-openai-web-frontend", "x-openai-codex-window-type", "oai-did",
+        "x-openai-codex-desktop-version", "x-openai-codex-desktop-build-flavor",
     ]);
     assert_eq!(header_of(&on, "user-agent"), Some("codex_exec/0.180.0 (Windows 10.0.26200; x86_64) vscode/1.151.1 (codex_exec; 0.180.0)"));
     assert_eq!(header_of(&on, "originator"), Some("codex_exec"));
@@ -830,6 +835,11 @@ fn codex_adaptation() {
     assert_eq!(header_of(&on, "x-codex-window-id"), Some(window.as_str()));
     let installation = installation_of(&on);
     assert_ne!(installation, "client-header-install");
+    assert_eq!(header_of(&on, "oai-did"), Some(installation.as_str()));
+    assert_eq!(header_of(&on, "x-openai-web-frontend"), Some("explicit-frontend"));
+    assert_eq!(header_of(&on, "x-openai-codex-window-type"), Some("electron"));
+    assert_eq!(header_of(&on, "x-openai-codex-desktop-version"), Some("26.1218.51550"));
+    assert_eq!(header_of(&on, "x-openai-codex-desktop-build-flavor"), Some("prod"));
     assert_eq!(header_of(&on, "x-codex-installation-id"), None);
     assert_eq!(header_of(&on, "x-codex-beta-features"), Some("network_proxy,prevent_idle_sleep,remote_compaction_v2"));
     assert!(header_of(&on, "x-client-request-id").is_some());
@@ -849,9 +859,12 @@ fn codex_adaptation() {
 
     let mut matching = ask.clone();
     matching["client_metadata"]["originator"] = json!("codex_exec");
-    let (status, _) = api.send("POST", &responses, &headers, matching.to_string());
+    let mut explicit_device = headers.clone();
+    explicit_device.push(("oai-did", "explicit-device"));
+    let (status, _) = api.send("POST", &responses, &explicit_device, matching.to_string());
     assert_eq!(status, 200);
     let same = last(&seen);
+    assert_eq!(header_of(&same, "oai-did"), Some("explicit-device"));
     let kept: Value = serde_json::from_str(&same.body).unwrap();
     assert_eq!(kept["client_metadata"]["originator"], "codex_exec");
     assert_eq!(kept["response_id"], "resp_old");
@@ -867,6 +880,7 @@ fn codex_adaptation() {
     let again = last(&seen);
     assert_eq!(header_of(&again, "session-id"), Some(session.as_str()));
     assert_eq!(installation_of(&again), installation);
+    assert_eq!(header_of(&again, "oai-did"), Some(installation.as_str()));
     assert_ne!(header_of(&again, "x-client-request-id"), header_of(&on, "x-client-request-id"));
 
     // 换账号：同样的会话种子，标识不同。
@@ -877,6 +891,7 @@ fn codex_adaptation() {
     let other = last(&seen);
     assert_ne!(header_of(&other, "session-id"), Some(session.as_str()));
     assert_ne!(installation_of(&other), installation);
+    assert_ne!(header_of(&other, "oai-did"), Some(installation.as_str()));
     check_reset(&other);
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
@@ -894,6 +909,7 @@ fn codex_adaptation() {
     assert_eq!(header_of(&native, "user-agent"), Some("codex_exec/0.180.0"));
     assert_eq!(header_of(&native, "session-id"), None);
     assert_eq!(header_of(&native, "x-codex-turn-metadata"), None);
+    assert_eq!(header_of(&native, "oai-did"), None);
     assert_eq!(header_of(&native, "version"), None);
 
     let total = seen.lock().expect("lock").len();
@@ -909,7 +925,8 @@ fn codex_adaptation() {
     assert_header_order(opening, &[
         "host", "connection", "upgrade", "sec-websocket-version", "sec-websocket-key",
         "x-codex-beta-features", "x-client-request-id", "session-id", "thread-id",
-        "x-codex-window-id", "x-codex-turn-metadata", "originator", "user-agent", "authorization",
+        "x-codex-window-id", "x-codex-turn-metadata", "originator", "user-agent", "x-openai-web-frontend",
+        "oai-did", "x-openai-codex-desktop-version", "authorization",
     ]);
     assert_header_order(http, &["x-codex-window-id", "session-id", "authorization", "user-agent"]);
 }

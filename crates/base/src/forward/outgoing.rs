@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::accounts::oauth;
 use crate::channels::discover;
 use crate::config::Channel;
-use crate::forward::encoding;
+use crate::forward::{adapt, encoding};
 use crate::said::Said;
 use crate::types::{AccountKind, Protocol, WebSearchSupport};
 
@@ -130,7 +130,9 @@ const CODEX_HTTP_ORDER: &[&str] = &[
     "x-codex-routing-hint", "x-codex-guardian", "x-codex-installation-id",
     "x-client-request-id", "session-id", "thread-id", "accept", "content-encoding",
     "content-type", "authorization", "chatgpt-account-id", "x-openai-fedramp", "originator",
-    "user-agent", "x-openai-internal-codex-residency", "cookie",
+    "user-agent", "x-openai-web-frontend", "x-openai-codex-window-type", adapt::CODEX_DESKTOP_DEVICE,
+    "x-openai-codex-desktop-version", "x-openai-codex-desktop-build-flavor",
+    "x-openai-internal-codex-residency", "cookie",
 ];
 
 // CPR 的 Responses WebSocket 握手：协议头在前，随后是 Core 业务头。
@@ -140,7 +142,9 @@ pub(super) const CODEX_WS_ORDER: &[&str] = &[
     "x-client-request-id", "session-id", "thread-id", "x-codex-window-id",
     "x-codex-turn-metadata", "x-codex-routing-hint", "openai-beta",
     "x-responsesapi-include-timing-metrics", "x-codex-installation-id", "originator",
-    "user-agent", "authorization", "chatgpt-account-id", "sec-websocket-extensions",
+    "user-agent", "x-openai-web-frontend", "x-openai-codex-window-type", adapt::CODEX_DESKTOP_DEVICE,
+    "x-openai-codex-desktop-version", "x-openai-codex-desktop-build-flavor",
+    "authorization", "chatgpt-account-id", "sec-websocket-extensions",
 ];
 
 pub fn official_http_order(protocol: Protocol, prefix: &str) -> Option<&'static [&'static str]> {
@@ -215,7 +219,8 @@ pub fn translate_headers(headers: &mut HeaderMap, target: Protocol, claude: bool
         let key = name.as_str();
         let feature = claude && (matches!(key, "anthropic-beta" | "anthropic-version" | "anthropic-dangerous-direct-browser-access")
             || key.starts_with("x-stainless-"))
-            || codex && matches!(key, "x-codex-beta-features" | "x-openai-internal-codex-responses-lite");
+            || codex && (matches!(key, "x-codex-beta-features" | "x-openai-internal-codex-responses-lite")
+                || adapt::CODEX_DESKTOP_HEADERS.iter().any(|(name, _)| *name == key));
         !feature && NATIVE_PREFIXES.iter().any(|p| key.starts_with(p))
     };
     let names: Vec<HeaderName> = headers.keys().filter(native).cloned().collect();

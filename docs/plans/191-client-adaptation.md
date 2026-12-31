@@ -37,6 +37,7 @@
 
 - 身份头：`User-Agent` 换成 `codex_exec/0.180.0 (Windows 10.0.26200; x86_64) vscode/1.151.1 (codex_exec; 0.180.0)`，`originator` 强制成 `codex_exec`，客户端原来的值不再发；不补 `version`、`x-codex-installation-id` 和 `conversation_id`（真实 0.180.0 不发这几个头）。
 - 关联头：`session-id`、`thread-id`、`x-codex-window-id`（`<session>:0`）、`x-client-request-id`、`x-codex-turn-metadata`（`installation_id`、`session_id`、`thread_id`、`turn_id`、`window_id`、`request_kind`、`thread_source`、`sandbox: none`、`turn_started_at_unix_ms`）。`x-codex-beta-features`（`network_proxy,prevent_idle_sleep,remote_compaction_v2`）客户端没带才补。
+- 桌面头（#259）：沿用官方 Codex 登录生成请求的适配条件，在清理隐私和归属头后补缺。参考 codex-proxy-rs v3.71.0 的 Desktop WebView，`oai-did` 默认用按账号派生的安装 UUID，`x-openai-web-frontend`、`x-openai-codex-window-type`、`x-openai-codex-desktop-version`、`x-openai-codex-desktop-build-flavor` 分别默认用 `codex_webview`、`electron`、`26.1218.51550`、`prod`。参考实现的 `oai-app-brand` 用于用量查询，Claude Code 继续使用自己的特征头。
 - 标识来源：安装号、会话号、轮次号、请求号都由本机密钥和账号编号派生（HMAC 出来的 UUID），换账号就换一组，同一账号同一会话保持稳定。会话种子只用隐私过滤没删的会话头，没有就用客户端密钥编号，绝不读取被删的 `x-codex-turn-metadata` / `session-id` / `thread-id` / `x-codex-installation-id` / `x-codex-window-id` 等客户端值。`request_kind` 保留隐私过滤后剩下的协议字段。
 - 正文：已有的 `client_metadata.originator` 同步成 `codex_exec`，不改其它字段；没有就不加。
 - `x-openai-internal-codex-responses-lite` 只在客户端明确发 `true` 时保留，和 AxonHub 相同。
