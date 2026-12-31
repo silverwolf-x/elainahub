@@ -99,15 +99,6 @@ jobs:
         with:
           cache: false
         background: true
-      # 发版和测试版只用得到编译器和标准库。镜像里多装的组件先删掉，稳定版有更新时就不用跟着下载。
-      - &slim
-        name: Remove unused toolchain components
-        if: inputs.test_build || github.ref_type == 'tag'
-        run: |
-          set -euo pipefail
-          rustup component list --toolchain stable --installed | tr -d '\r' |
-            awk '/^(rustfmt|clippy)-|^rust-std-.*(-gnu|i686-pc-windows-msvc)$/' |
-            xargs -r rustup component remove --toolchain stable
       - &toolchain
         if: steps.sources.outputs.rust_changed != 'false'
         uses: dtolnay/rust-toolchain@stable
@@ -184,7 +175,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - *nsh
-      - *slim
       - *toolchain
       - *lock
       - name: The tag matches Cargo.toml

@@ -57,24 +57,25 @@ job_build() {
 }
 
 # 发版的主程序和插件 DLL 都没有缓存可用，编译参数只写在 Cargo.toml 的 [profile.release]。
-# 两次编译同一个目标目录、同样的参数，DLL 直接用主程序编出来的依赖。
+# 两次编译同一个目标目录、同样的参数，编 DLL 时同时选上主程序的库，依赖特性和主程序一致，一个都不重编。
 target=x86_64-pc-windows-msvc
 
 job_exe() {
   export_version
+  export AWS_LC_SYS_CC=clang-cl
   cargo build --release --target "$target" --bin elainahub --timings
 }
 
 # 清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。
-# 两个依赖特性和主程序一致，少了的话这些依赖会再编一遍。
 job_dll() {
   local id
   local -a ids=() pick=()
   # 只编随安装包和便携版发的外部插件：有特性、又没写进 default 的。dist/external.txt 里是名单。
   mapfile -t ids < dist/external.txt
   for id in "${ids[@]}"; do pick+=(-p "$id"); done
-  sed -i '/^\[lib\]$/a crate-type = ["cdylib"]' plugins/*/Cargo.toml
-  cargo build --release --target "$target" "${pick[@]}" --features dll,elaina-plugin/clock,serde_json/raw_value
+  # 只改要出 DLL 的插件：主程序链接着的插件改成 cdylib 会编不过。
+  printf 'plugins/%s/Cargo.toml\n' "${ids[@]}" | xargs sed -i '/^\[lib\]$/a crate-type = ["cdylib"]'
+  cargo build --release --target "$target" -p elainahub "${pick[@]}" --lib --features dll
   git checkout -q plugins
   mkdir -p dist/app/data/plugins
   for id in "${ids[@]}"; do cp "target/$target/release/${id//-/_}.dll" "dist/app/data/plugins/$id.dll"; done
