@@ -27,7 +27,7 @@ bench = false
 [features]
 default = [
     "agent-claude-code",
-    "agent-codex",
+    "codex-fidelity",
     "bodies",
     "codex-guard",
     "cost",
@@ -39,7 +39,7 @@ default = [
     "translate",
 ]
 agent-claude-code = ["dep:agent-claude-code"]
-agent-codex = ["dep:agent-codex"]
+codex-fidelity = ["dep:codex-fidelity"]
 bodies = ["dep:bodies"]
 codex-guard = ["dep:codex-guard"]
 cost = ["dep:cost"]
@@ -55,7 +55,7 @@ translate = ["dep:translate"]
 [dependencies]
 admin = { path = "crates/admin" }
 agent-claude-code = { path = "plugins/agent-claude-code", optional = true }
-agent-codex = { path = "plugins/agent-codex", optional = true }
+codex-fidelity = { path = "plugins/codex-fidelity", optional = true }
 base = { path = "crates/base" }
 bodies = { path = "plugins/bodies", optional = true }
 bytes.workspace = true

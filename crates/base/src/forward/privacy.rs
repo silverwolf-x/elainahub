@@ -107,9 +107,9 @@ pub fn headers(headers: &mut HeaderMap) -> Vec<Box<str>> {
 }
 
 /// 官方上游用不到第三方客户端的归属头。只登记字段名。
-pub fn upstream_headers(headers: &mut HeaderMap, prefix: &str) -> Vec<Box<str>> {
+pub fn upstream_headers(headers: &mut HeaderMap, prefix: &str, clean_attribution: bool) -> Vec<Box<str>> {
     let mut losses = self::headers(headers);
-    let official = [(AccountKind::Codex, Protocol::Responses), (AccountKind::Claude, Protocol::Messages)]
+    let official = clean_attribution && [(AccountKind::Codex, Protocol::Responses), (AccountKind::Claude, Protocol::Messages)]
         .into_iter()
         .any(|(kind, protocol)| oauth::official(kind, protocol).is_some_and(|url| &*url == prefix));
     if official {

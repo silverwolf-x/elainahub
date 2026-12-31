@@ -1013,8 +1013,10 @@ impl Flow {
         let seq = record.tries.len() as u32 + 1;
         let req = &record.req;
         let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
-        let claude = adapt::claude_applies(&self.snapshot.config, req, account.kind, target, &pick.prefix, self.generates);
-        let codex = adapt::codex_applies(&self.snapshot.config, req, account.kind, target, &pick.prefix, self.generates);
+        let fidelity = plugins.codex_fidelity();
+        let fidelity_enabled = fidelity.is_some();
+        let claude = adapt::claude_applies(fidelity.is_some_and(|settings| settings.claude_adaptation), req, account.kind, target, &pick.prefix, self.generates);
+        let codex = adapt::codex_applies(fidelity.is_some_and(|settings| settings.codex_adaptation), req, account.kind, target, &pick.prefix, self.generates);
         let responses = target == Protocol::Responses && self.method == Method::POST
             && self.generates && req.operation == operation::GENERATE;
         let codex_wire = responses && (account.kind == AccountKind::Codex || provider_id(&channel) == "codex");
@@ -1220,8 +1222,8 @@ impl Flow {
                 }
             }
         }
-        self.codex_request = adapt::CodexRequest { normalize: codex_wire, reset_account };
-        let removed = privacy::upstream_headers(&mut headers, &prefix);
+        self.codex_request = adapt::CodexRequest { normalize: fidelity_enabled && codex_wire, reset_account };
+        let removed = privacy::upstream_headers(&mut headers, &prefix, fidelity_enabled);
         self.log.this().losses.extend(removed);
         if claude {
             adapt::claude_headers(&mut headers);
@@ -1281,7 +1283,7 @@ impl Flow {
         }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
-        let header_order = (target == self.protocol).then(|| official_http_order(target, &prefix)).flatten();
+        let header_order = (fidelity_enabled && target == self.protocol).then(|| official_http_order(target, &prefix)).flatten();
         let request = upstream_uri(&url, why == REPLAY, &mut headers).map(|uri| {
             if let Some(order) = header_order {
                 order_headers(&mut headers, order);
@@ -2331,7 +2333,8 @@ impl Flow {
         let plugins = &self.snapshot.plugins;
         let op = self.log.record().req.operation;
         // 官方 Claude 登录渠道的 Messages 请求：发出去前在最终正文上封计费行的 cch。
-        let billing = target == Protocol::Messages && privacy::keeps_billing(target, prefix, self.log.kind());
+        let billing = target == Protocol::Messages && plugins.codex_fidelity().is_some()
+            && privacy::keeps_billing(target, prefix, self.log.kind());
         if self.api == Some(Api::AiSdk) {
             let converter = plugins.ai_sdk_converter().ok_or_else(|| {
                 Unsendable::Reject(StatusCode::SERVICE_UNAVAILABLE, Said::new("error.ai_sdk_converter"))

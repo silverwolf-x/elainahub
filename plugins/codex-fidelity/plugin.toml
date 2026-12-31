@@ -1,0 +1,55 @@
+id = "codex-fidelity"
+version = "0.2.0"
+order = 101
+group = "client"
+icon = "client"
+name = { zh = "Codex 客户端能力", en = "Codex client capabilities" }
+about = { zh = "识别 Codex 客户端、提供模型目录，并配置版本门槛和官方登录请求改写。", en = "Detect Codex clients, serve their model catalogue, and configure version requirements and official login request rewriting." }
+off = { zh = "停用 Codex 识别、专用模型目录、版本门槛和官方请求适配", en = "Disable Codex detection, its model catalogue, version requirements, and official request adaptation" }
+default = true
+
+[[source]]
+repo = "https://github.com/openai/codex"
+commit = "b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e"
+path = "codex-rs/models-manager/prompt.md"
+license = "Apache-2.0"
+how = { zh = "原样复制为 src/instructions.md；目录字段和取值参照 codex-rs/models-manager/src/model_info.rs 重写", en = "Copied unchanged as src/instructions.md. The catalogue fields and values were rewritten after codex-rs/models-manager/src/model_info.rs" }
+
+[text]
+settings_bad = { zh = "无法读取设置：%{detail}", en = "Cannot read settings: %{detail}" }
+invalid_minimum_version = { zh = "%{field} 需要 SemVer 版本号（如 1.2.3），留空关闭检查。", en = "Enter a SemVer such as 1.2.3 for %{field}, or leave it blank to disable the check." }
+
+[[setting]]
+key = "claude_adaptation"
+type = "bool"
+default = false
+label = { zh = "Claude Code 请求改写", en = "Claude Code request rewriting" }
+note = { zh = "对官方 Claude 登录账号的生成请求补客户端特征和按账号派生的会话标识。使用此功能可能违反厂商条款，导致封号。", en = "Add client traits and account-derived session identifiers to generation requests sent with an official Claude login. Use may violate provider terms and lead to account suspension." }
+
+[[setting]]
+key = "codex_adaptation"
+type = "bool"
+default = false
+label = { zh = "Codex 请求改写", en = "Codex request rewriting" }
+note = { zh = "对官方 Codex 登录账号的生成请求补客户端特征、桌面头和按账号派生的标识。使用此功能可能违反厂商条款，导致封号。", en = "Add client traits, desktop headers, and account-derived identifiers to generation requests sent with an official Codex login. Use may violate provider terms and lead to account suspension." }
+
+[[setting]]
+key = "require_codex_client"
+type = "bool"
+default = false
+label = { zh = "仅允许 Codex 客户端", en = "Require a Codex client" }
+note = { zh = "在 OpenAI 兼容接口拒绝无法识别为 Codex 的客户端。", en = "Reject clients that are not recognized as Codex on OpenAI-compatible endpoints." }
+
+[[setting]]
+key = "min_codex_desktop_version"
+type = "text"
+default = ""
+label = { zh = "Codex Desktop 最低版本", en = "Minimum Codex Desktop version" }
+note = { zh = "填写 SemVer（如 26.1.0）以拒绝版本过低、缺失或无效的 Codex Desktop 请求。留空关闭检查。", en = "Enter a SemVer such as 26.1.0 to reject Codex Desktop requests with an older, missing, or invalid version. Leave blank to disable the check." }
+
+[[setting]]
+key = "min_codex_cli_version"
+type = "text"
+default = ""
+label = { zh = "Codex CLI 最低版本", en = "Minimum Codex CLI version" }
+note = { zh = "填写 SemVer（如 0.180.0）以检查 Codex CLI、IDE 和 SDK 的 Core 版本。留空关闭检查。", en = "Enter a SemVer such as 0.180.0 to check the Core version of Codex CLI, IDE, and SDK clients. Leave blank to disable the check." }

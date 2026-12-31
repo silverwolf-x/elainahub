@@ -158,7 +158,7 @@ async fn prepare(
     };
     let mut headers = outgoing_headers(&log.record().req.headers, true);
     auth.apply(call.protocol, &mut headers);
-    let losses = privacy::upstream_headers(&mut headers, &prefix);
+    let losses = privacy::upstream_headers(&mut headers, &prefix, plugins.codex_fidelity().is_some());
     let authorization = authorization_scope(&headers);
     if previous.is_some_and(|old| {
         old.version != auth.version || old.prefix != prefix || old.authorization != authorization

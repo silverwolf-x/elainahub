@@ -260,7 +260,7 @@ fn claude_adaptation() {
     assert!(String::from_utf8_lossy(&reply).contains("proxy_Read"), "关着不该还原");
 
     // 打开开关。
-    api.set(&gateway, "/server/claude_adaptation", &json!(true));
+    api.set(&gateway, "/feature/codex-fidelity/claude_adaptation", &json!(true));
 
     // 1. 非官方客户端：补头、合并 beta、身份句、按账号和正文会话 user_id、工具名前缀、?beta=true、响应还原。
     let (status, reply) = api.send(
@@ -485,6 +485,15 @@ fn claude_adaptation() {
     // 没有无限重试。
     let total = seen.lock().expect("lock").len();
     assert!(total >= 6 && total <= 12, "{total}");
+
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/disable", json!({}));
+    let (status, _) = api.send("POST", &messages, &[("authorization", &auth)], native_ask.to_string());
+    assert_eq!(status, 200);
+    let disabled = last(&seen);
+    assert!(!disabled.path.contains("beta=true"));
+    assert!(disabled.body.contains(BILLING));
+    assert!(!disabled.body.contains(SENTENCE));
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/enable", json!({}));
 
     // 4. 自定义地址手填 Claude OAuth 令牌：检测和转发都只发 Bearer，Messages 另带 OAuth beta，也不补客户端特征。
     let token = |fill: &str| format!("sk-ant-oat01-{}", fill.repeat(95));
@@ -827,7 +836,7 @@ fn codex_adaptation() {
     check_reset(&off);
 
     // 打开开关。
-    api.set(&gateway, "/server/codex_adaptation", &json!(true));
+    api.set(&gateway, "/feature/codex-fidelity/codex_adaptation", &json!(true));
     let mut headers = vec![
         ("authorization", auth.as_str()),
         ("user-agent", "third-party/1.0"),
@@ -936,6 +945,23 @@ fn codex_adaptation() {
     assert_eq!(header_of(&native, "oai-did"), None);
     assert_eq!(header_of(&native, "version"), None);
 
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/disable", json!({}));
+    let mut disabled_headers = headers.clone();
+    disabled_headers.extend(ATTRIBUTION);
+    let (status, _) = api.send("POST", &responses, &disabled_headers, ask.to_string());
+    assert_eq!(status, 200);
+    let disabled = last(&seen);
+    for (name, value) in ATTRIBUTION {
+        assert_eq!(header_of(&disabled, &name.to_ascii_lowercase()), Some(value));
+    }
+    for name in ["oai-did", "session-id", "x-codex-installation-id"] {
+        assert_eq!(header_of(&disabled, name), None);
+    }
+    let disabled_body: Value = serde_json::from_str(&disabled.body).unwrap();
+    assert_eq!(disabled_body["input"][0]["role"], "system");
+    assert!(disabled_body["client_metadata"].get("parent_response_id").is_none());
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/enable", json!({}));
+
     let total = seen.lock().expect("lock").len();
     assert!(total >= 4 && total <= 10, "{total}");
 
@@ -975,20 +1001,26 @@ fn codex_client_version_gate() {
         let answer: Value = serde_json::from_slice(&body).expect("error");
         assert_eq!(answer["error"]["code"], code);
         let message = answer["error"]["message"].as_str().expect("localized error");
-        assert!(message.contains("设置 → 转发 → Codex 客户端") || message.contains("Settings → Forwarding → Codex clients"), "{message}");
+        assert!(message.contains("插件 → Codex 客户端能力 → 设置") || message.contains("Plugins → Codex client capabilities → Settings"), "{message}");
         answer
     };
 
-    let defaults = api.admin(&gateway, "GET", "/api/state", json!(null));
+    let plugin = || {
+        let list = api.admin(&gateway, "GET", "/api/plugins", json!(null));
+        list["items"].as_array().unwrap().iter().find(|row| row["id"] == "codex-fidelity").unwrap().clone()
+    };
+    let defaults = plugin();
+    assert_eq!(defaults["enabled"], true);
+    let defaults = &defaults["settings"];
     assert_eq!(defaults["require_codex_client"], false);
     assert_eq!(defaults["min_codex_desktop_version"], "");
     assert_eq!(defaults["min_codex_cli_version"], "");
     assert_eq!(models("third-party/1.0", &[]).0, 200);
 
-    api.set(&gateway, "/server/min_codex_cli_version", &json!("1.2.3+configured"));
-    api.set(&gateway, "/server/min_codex_desktop_version", &json!("26.1.0"));
+    api.set(&gateway, "/feature/codex-fidelity/min_codex_cli_version", &json!("1.2.3+configured"));
+    api.set(&gateway, "/feature/codex-fidelity/min_codex_desktop_version", &json!("26.1.0"));
     assert_eq!(models("third-party/1.0", &[]).0, 200);
-    api.set(&gateway, "/server/require_codex_client", &json!(true));
+    api.set(&gateway, "/feature/codex-fidelity/require_codex_client", &json!(true));
 
     denied("Codex DesktopFake/99.0.0", &[("originator", "codex-fake")], 403, "codex_client_required");
     denied("Mozilla/5.0 (codex_exec/99.0.0)", &[], 403, "codex_client_required");
@@ -1008,12 +1040,14 @@ fn codex_client_version_gate() {
     let tui = denied("Codex Desktop/0.180.0 (codex-tui; 0.180.0)", &[], 400, "client_version_too_old");
     assert_eq!(tui["error"]["client"], "codex_cli");
 
+    let configured = plugin();
+    assert_eq!(configured["settings"]["require_codex_client"], true);
+    assert_eq!(configured["settings"]["min_codex_desktop_version"], "26.1.0");
+    assert_eq!(configured["settings"]["min_codex_cli_version"], "1.2.3+configured");
     let state = api.admin(&gateway, "GET", "/api/state", json!(null));
-    assert_eq!(state["require_codex_client"], true);
-    assert_eq!(state["min_codex_desktop_version"], "26.1.0");
-    assert_eq!(state["min_codex_cli_version"], "1.2.3+configured");
+    assert!(state.get("require_codex_client").is_none());
     let (status, _) = api.try_admin(&gateway, "PATCH", "/api/config", json!({
-        "revision": state["revision"], "set": {"/server/min_codex_cli_version": "v1.2.3"},
+        "revision": state["revision"], "set": {"/feature/codex-fidelity/min_codex_cli_version": "v1.2.3"},
     }));
     assert_eq!(status, 400);
     assert_eq!(models("codex-cli/1.2.3", &[]).0, 200);
@@ -1024,4 +1058,14 @@ fn codex_client_version_gate() {
         ("sec-websocket-version", "13"), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
     ], String::new());
     assert_eq!(status, 403);
+
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/disable", json!({}));
+    assert_eq!(plugin()["enabled"], false);
+    assert_eq!(models("third-party/1.0", &[]).0, 200);
+    let (status, body) = models("codex_cli_rs/0.1.0", &[]);
+    assert_eq!(status, 200);
+    let generic: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(generic["object"], "list");
+    api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/enable", json!({}));
+    denied("third-party/1.0", &[], 403, "codex_client_required");
 }

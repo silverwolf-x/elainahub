@@ -295,7 +295,7 @@ Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 ## OpenAI Codex
 
 - 仓库：https://github.com/openai/codex ，提交 b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e
-- 用在 `plugins/agent-codex/src/instructions.md`：原样复制 `codex-rs/models-manager/prompt.md`，没有改动。
+- 用在 `plugins/codex-fidelity/src/instructions.md`：原样复制 `codex-rs/models-manager/prompt.md`，没有改动。
 - 许可证是 Apache License 2.0，全文见上面 Switchyard 一节。下面是它的 NOTICE。
 
 ```text

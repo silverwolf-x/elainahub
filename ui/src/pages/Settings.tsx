@@ -81,17 +81,7 @@ const Forward = () => (
     </Card>
     <Card title={t("settings.official_requests")} flush>
       <Text class="px-4 py-2 text-xs text-muted-foreground">{t("settings.conversion_path")}</Text>
-      <Flag path="/server/claude_adaptation" value={state()!.claude_adaptation} title={t("settings.claude_adaptation")} note={t("settings.claude_adaptation_note")} />
-      <Flag path="/server/codex_adaptation" value={state()!.codex_adaptation} title={t("settings.codex_adaptation")} note={t("settings.codex_adaptation_note")} />
-    </Card>
-    <Card title={t("settings.codex_client")} flush>
-      <Flag path="/server/require_codex_client" value={state()!.require_codex_client} title={t("settings.require_codex_client")} note={t("settings.require_codex_client_note")} />
-      <Row title={t("settings.min_codex_desktop_version")} note={t("settings.min_codex_desktop_version_note")}>
-        <Typed label={t("settings.min_codex_desktop_version")} placeholder={t("settings.turned_off")} value={state()!.min_codex_desktop_version} onSave={(value) => put("/server/min_codex_desktop_version", value, state()!.min_codex_desktop_version, t("settings.min_codex_desktop_version"))} />
-      </Row>
-      <Row title={t("settings.min_codex_cli_version")} note={t("settings.min_codex_cli_version_note")}>
-        <Typed label={t("settings.min_codex_cli_version")} placeholder={t("settings.turned_off")} value={state()!.min_codex_cli_version} onSave={(value) => put("/server/min_codex_cli_version", value, state()!.min_codex_cli_version, t("settings.min_codex_cli_version"))} />
-      </Row>
+      <Text class="px-4 py-2 text-xs text-muted-foreground">{t("settings.codex_plugin_path")}</Text>
     </Card>
   </>
 );
