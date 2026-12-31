@@ -47,6 +47,9 @@ pub struct Setting {
     #[serde(default)]
     #[expect(dead_code, reason = "界面从清单 JSON 里读；列在这里是为了认出写错的键")]
     label: Value,
+    #[serde(default)]
+    #[expect(dead_code, reason = "设置说明由管理界面从清单 JSON 读取")]
+    note: Value,
 }
 
 #[derive(Deserialize)]

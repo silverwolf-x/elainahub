@@ -92,7 +92,7 @@ impl<'a> Node<'a> {
     fn minimum_version(&self, key: &str) -> Result<String, Problem> {
         let value = self.text(key)?;
         if !value.is_empty() && semver::Version::parse(&value).is_err() {
-            return Err(self.wrong(key, Said::new("error.detail").with("detail", format!("{key}: expected a SemVer version (for example, 1.2.3) or an empty string"))));
+            return Err(self.wrong(key, Said::new("error.invalid_minimum_version").with("field", key)));
         }
         Ok(value)
     }

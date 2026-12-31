@@ -16,7 +16,10 @@ export function register(plugins: Plugin[], tables: [id: string, table: PluginTa
   };
   for (const { id, manifest } of plugins) {
     for (const key of ["name", "about", "off"] as const) add(id, key, manifest[key]);
-    for (const one of manifest.setting ?? []) add(id, `setting_${one.key}`, one.label);
+    for (const one of manifest.setting ?? []) {
+      add(id, `setting_${one.key}`, one.label);
+      add(id, `setting_note_${one.key}`, one.note);
+    }
     for (const one of manifest.action ?? []) { add(id, `action_${one.id}`, one.label); add(id, `confirm_${one.id}`, one.confirm); }
     manifest.view?.forEach((one, at) => add(id, `view_${at}`, one.label));
     for (const [key, words] of Object.entries(manifest.text ?? {})) add(id, key, words);

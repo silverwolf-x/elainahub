@@ -100,6 +100,7 @@ function Setting(props: { plugin: Plugin; spec: PluginSetting }) {
   const name = () => word(props.plugin.id, `setting_${spec().key}`, spec().label) || spec().key;
   /** 名字末尾括号里的是说明，写成第二行。 */
   const parts = () => /^(.+?)\s*[（(](.+)[）)]$/.exec(name()) ?? ["", name(), ""];
+  const note = () => word(props.plugin.id, `setting_note_${spec().key}`, spec().note) || parts()[2];
   const number = () => spec().type === "int" || spec().type === "num";
   const typed = () => !number() && spec().type !== "bool" && spec().type !== "choice";
   const commit = async (text: string) => {
@@ -112,11 +113,12 @@ function Setting(props: { plugin: Plugin; spec: PluginSetting }) {
   return (
     <View class="gap-1.5 border-b border-line pb-2.5">
       <View class="min-h-8 flex-row items-center gap-3">
-        <View class="min-w-0 flex-1 gap-0.5"><Label wrap text={parts()[1]} /><If when={parts()[2]}><Label size="xs" wrap tone="muted" text={parts()[2]} /></If></View>
+        <View class="min-w-0 flex-1 gap-0.5"><Label wrap text={parts()[1]} /><If when={note()}><Label size="xs" wrap tone="muted" text={note()} /></If></View>
         <If when={spec().type === "bool"}><Switch label={name()} on={!!value()} onChange={(on) => void set(props.plugin, spec().key, on)} /></If>
-        <If when={spec().type === "choice"}><Select class="w-32" label={name()} value={String(value())} options={(spec().choices ?? []).map((c) => ({ value: c, text: choice(c) }))} onChange={(c) => { if (c) void set(props.plugin, spec().key, c); }} /></If>
+
         <If when={number()}><EditField number class="w-32" label={name()} value={shown()} onSave={(text) => void commit(text)} /></If>
       </View>
+      <If when={spec().type === "choice"}><Select class="w-full" label={name()} value={String(value())} options={(spec().choices ?? []).map((c) => ({ value: c, text: choice(c) }))} onChange={(c) => { if (c) void set(props.plugin, spec().key, c); }} /></If>
       <If when={typed()}><EditField class="w-full" label={name()} placeholder={spec().type === "map" ? t("plugins.map_hint") : ""} value={shown()} onSave={(text) => void commit(text)} /></If>
     </View>
   );
