@@ -12,7 +12,8 @@ type Open = unsafe extern "system" fn(u32, *const c_void, *mut *mut c_void) -> i
 type Work = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, usize, *mut usize) -> i32;
 type Close = unsafe extern "system" fn(*mut c_void) -> i32;
 
-#[link(name = "cabinet")]
+// 写成 raw-dylib，链接时不用找导入库。Linux 上交叉编用的 rust-mingw 包里没有 cabinet 的。
+#[link(name = "cabinet", kind = "raw-dylib")]
 unsafe extern "system" {
     fn CreateCompressor(algorithm: u32, allocator: *const c_void, handle: *mut *mut c_void) -> i32;
     fn Compress(

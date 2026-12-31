@@ -42,7 +42,7 @@ if (stress) argv.splice(argv.indexOf("--stress"), 1);
 if (argv.length !== 1 || !existsSync(join(argv[0], "elainahub.exe")) || !existsSync(join(argv[0], "ui"))) refuse("程序目录不对或有认不出的参数：" + argv.join(" "));
 const app = resolve(argv[0]);
 if (!existsSync(join(app, "ui", "index.html"))) {
-  console.error("缺 " + join(app, "ui", "index.html") + "：ui 产物要直接下载到程序目录里");
+  console.error("缺 " + join(app, "ui", "index.html") + "：程序目录要放整份 build 产物，或解开的便携包");
   process.exit(2);
 }
 

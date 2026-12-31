@@ -22,7 +22,7 @@ pub fn muted(body: &Node<'_>) -> bool {
         || body.get("thinking_budget").and_then(Node::as_u64) == Some(0)
 }
 
-/// 历史思考怎么写。厂商规则由主程序查好放在怪癖里（`src/channels/reasoning.toml`），这里不认厂商和型号。
+/// 历史思考怎么写。厂商规则由主程序查好放在怪癖里（`crates/base/src/channels/reasoning.toml`），这里不认厂商和型号。
 /// Mistral 只回真实文字，不补空块。
 #[derive(Clone, Copy, Default)]
 pub struct Policy {

@@ -45,7 +45,7 @@ const writeJson = (path, value) => writeFileSync(path, JSON.stringify(value, nul
 const text = (path) => readFileSync(path, "utf8").trim();
 const embeddedInstructions = "plugins/agent-codex/src/instructions.md";
 const isCode = (path) => path === embeddedInstructions || (!path.startsWith("docs/") && !path.endsWith(".md"));
-const rustInput = (path) => /^(?:src|sdk|plugins|tests|channels|\.cargo)\//.test(path) ||
+const rustInput = (path) => /^(?:src|crates|sdk|plugins|tests|channels|\.cargo)\//.test(path) ||
   /^ui\/locales\/gateway\.[^/]+\.toml$/.test(path) ||
   [workflow, ".github/scripts/check.sh", "installer/icon.ico", "Cargo.toml", "Cargo.lock",
     "build.rs", "rust-toolchain", "rust-toolchain.toml"].includes(path);
@@ -71,8 +71,8 @@ function snapshot(ref) {
   return {
     sha, tree, abi,
     keys: { rust: fingerprint(rustInput), ui: fingerprint(uiInput, abi) },
-    methods: fingerprint((path) => path === "src/admin/mod.rs" || uiMethods(path)),
-    dto: fingerprint((path) => path.startsWith("src/admin/") || path === "src/types.rs" || uiMethods(path)),
+    methods: fingerprint((path) => path === "crates/admin/src/lib.rs" || uiMethods(path)),
+    dto: fingerprint((path) => path.startsWith("crates/admin/") || ["crates/base/src/flights.rs", "crates/base/src/types.rs"].includes(path) || uiMethods(path)),
   };
 }
 
@@ -299,8 +299,7 @@ async function assemble() {
     renameSync("dist/ui", join(dest, "ui"));
     renameSync("dist/tray", join(dest, "tray"));
     result.ui = { key: checkout.keys.ui, source: origin, digest: text(join(dest, "ui/digest.txt")),
-      toolchain: { nsh: text(join(dest, "ui/nsh-version.txt")), node: process.version,
-        runner: process.env.ImageVersion ?? process.platform },
+      toolchain: { nsh: text(join(dest, "ui/nsh-version.txt")), ...json("dist/ui-build.json") },
       dependencies: { nsh_components: text(join(dest, "ui/nsh-components.txt")) } };
   } else {
     const dir = reuse("ui");

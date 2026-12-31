@@ -111,7 +111,7 @@ struct Turn<'k> {
     flags: u64,
 }
 
-/// 主程序按型号查好的历史思考规则，和 `src/channels/reasoning.toml` 一致。
+/// 主程序按型号查好的历史思考规则，和 `crates/base/src/channels/reasoning.toml` 一致。
 fn rule(model: &str) -> Value {
     let model = model.to_ascii_lowercase();
     if model.contains("deepseek") {

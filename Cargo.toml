@@ -1,5 +1,5 @@
 [workspace]
-members = ["sdk", "plugins/*"]
+members = ["sdk", "crates/*", "plugins/*"]
 
 [package]
 name = "elainahub"
@@ -51,62 +51,63 @@ scene = ["dep:scene"]
 translate = ["dep:translate"]
 
 [dependencies]
+admin = { path = "crates/admin" }
 agent-claude-code = { path = "plugins/agent-claude-code", optional = true }
 agent-codex = { path = "plugins/agent-codex", optional = true }
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-base64 = "0.23"
+base = { path = "crates/base" }
 bodies = { path = "plugins/bodies", optional = true }
-bytes = "1"
+bytes.workspace = true
 codex-guard = { path = "plugins/codex-guard", optional = true }
 cost = { path = "plugins/cost", optional = true }
-elaina-plugin = { path = "sdk", features = ["clock"] }
-flate2 = "1.2"
-http-body-util = "0.1"
-hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "webpki-tokio"] }
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
-log = { version = "0.4", features = ["std"] }
-memchr = "2"
+elaina-plugin.workspace = true
+graviola.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+log.workspace = true
+memchr.workspace = true
 model-check = { path = "plugins/model-check", optional = true }
 model-fingerprint = { path = "plugins/model-fingerprint", optional = true }
 notify = { path = "plugins/notify", optional = true }
-percent-encoding = "2"
+percent-encoding.workspace = true
 prompt-rules = { path = "plugins/prompt-rules", optional = true }
-regex-lite = "0.1"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+proxy = { path = "crates/proxy" }
 sample = { path = "plugins/sample", optional = true }
 scene = { path = "plugins/scene", optional = true }
+semver.workspace = true
+serde_json.workspace = true
+socket2 = "0.6"
+tokio.workspace = true
+toml_edit.workspace = true
+translate = { path = "plugins/translate", optional = true }
+
+[dev-dependencies]
+base64.workspace = true
+flate2.workspace = true
+http-body-util.workspace = true
+
+# 主程序和 crates/ 共用的依赖，版本和特性只写在这里。
+[workspace.dependencies]
+base64 = "0.23"
+bytes = "1"
+elaina-plugin = { path = "sdk", features = ["clock"] }
+flate2 = "1.2"
+graviola = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "server", "tokio"] }
+log = { version = "0.4", features = ["std"] }
+memchr = "2"
+percent-encoding = "2"
+regex-lite = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-graviola = "0.4"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-socket2 = "0.6"
 tokio = { version = "1", default-features = false, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml_edit = { version = "0.25", features = ["serde"] }
 tower-service = "0.3"
-translate = { path = "plugins/translate", optional = true }
-windows-sys = { version = "0.101", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Networking_WinSock",
-    "Win32_Security",
-    "Win32_Security_Cryptography",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Com",
-    "Win32_System_Console",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_IO",
-    "Win32_System_JobObjects",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Registry",
-    "Win32_System_Threading",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-zstd-safe = { version = "8.5", default-features = false }
-
-[build-dependencies]
-winresource = "0.1"
 
 # lto 和 codegen-units 只管插件 DLL。主程序换一种编法，见 .github/scripts/check.sh 的 job_exe。
 [profile.release]

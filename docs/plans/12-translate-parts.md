@@ -18,7 +18,7 @@
 
 ## 推理回传（ft-reasoning-carry）
 **得到什么**：DeepSeek、Kimi 的带工具对话不再报错。
-**做法**：上游给的推理没有签名时，写给客户端的推理块带上 `elaina:carry:` 标记；下一轮读到就放回 `reasoning_content`。要不要放回由 `src/channels/reasoning.toml` 决定。来源 pansy `proto/chat.rs:317-319`（MIT）。
+**做法**：上游给的推理没有签名时，写给客户端的推理块带上 `elaina:carry:` 标记；下一轮读到就放回 `reasoning_content`。要不要放回由 `crates/base/src/channels/reasoning.toml` 决定。来源 pansy `proto/chat.rs:317-319`（MIT）。
 **弱点**：客户端若丢掉推理块就无从带回，此时按厂商要求传空串。
 
 ## 自定义工具（ft-custom-tools）

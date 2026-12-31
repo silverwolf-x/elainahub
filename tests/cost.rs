@@ -12,17 +12,17 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use elaina_plugin::{operation, outcome, uncertain};
 use elainahub::Gateway;
-use elainahub::config::FeatureConfig;
-use elainahub::forward::tap::Tap;
-use elainahub::forward::upstream::http_client;
-use elainahub::plugins::Plugins;
-use elainahub::said::Said;
-use elainahub::secrets::Secrets;
-use elainahub::store::Store;
-use elainahub::store::cost::{self, CostState};
-use elainahub::store::parse::{Parsed, parse};
-use elainahub::store::sqlite::{Db, DbError};
-use elainahub::types::{
+use base::config::FeatureConfig;
+use base::forward::tap::Tap;
+use base::forward::upstream::http_client;
+use base::plugins::Plugins;
+use base::said::Said;
+use base::secrets::Secrets;
+use base::store::Store;
+use base::store::cost::{self, CostState};
+use base::store::parse::{Parsed, parse};
+use base::store::sqlite::{Db, DbError};
+use base::types::{
     CompactKind, HeaderSend, Protocol, ReqFacts, RequestQuery, RequestRecord, RequestSort, RequestState, RequestView, StorageConfig,
     Transport, Try, Usage, UsageBy, UsageState,
 };
@@ -376,6 +376,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
 
 #[test]
 fn cost_of_every_protocol_matches_hand_arithmetic() {
+    elainahub::init();
     let site = Arc::new(Mutex::new(Vec::new()));
     let base = serve(site.clone());
     // SAFETY: CI 让每个测试各占一个进程，这时还没有别的线程读环境变量。
@@ -388,7 +389,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     std::fs::create_dir_all(&dir).expect("dir");
     let load = |feature: &FeatureConfig| {
         let all = BTreeMap::from([("cost".to_owned(), feature.clone())]);
-        let plugins = Plugins::load(&dir, &all);
+        let plugins = Plugins::load(&dir, elainahub::BUILTIN, &all);
         plugins.attach(secrets.clone());
         plugins
     };

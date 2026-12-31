@@ -69,7 +69,7 @@ flowchart LR
 
 ## 5. 默认选择
 
-默认值以 `src/config/mod.rs` 和 `src/types.rs` 为准。
+默认值以 `crates/base/src/config/mod.rs` 和 `crates/base/src/types.rs` 为准。
 
 | 事项 | 默认 |
 |---|---|

@@ -4,13 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "translate")]
-use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-#[cfg(feature = "translate")]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use elainahub::Gateway;
-use elainahub::forward::upstream::{HttpClient, http_client};
+use base::forward::upstream::{HttpClient, http_client};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -141,6 +138,15 @@ fn claude_denial(path: &str, body: &[u8]) -> Option<&'static str> {
         .find_map(|(mark, reply)| marked(mark).then_some(reply))
 }
 
+/// 假上游每种回复用官方 zstd 压好的样本，在 zstd.txt 里一行一段：原文的 FNV-1a，再是 base64。隔一段换一种帧头和校验和。
+fn zstd(plain: &[u8]) -> Vec<u8> {
+    let hash = plain.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+    let name = format!("{hash:016x} ");
+    let sample = include_str!("zstd.txt").lines().find_map(|line| line.strip_prefix(name.as_str()));
+    let sample = sample.unwrap_or_else(|| panic!("zstd.txt 里没有这段回复：{}", String::from_utf8_lossy(plain)));
+    STANDARD.decode(sample).expect("base64")
+}
+
 async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate, response_id: &'static str) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
@@ -242,11 +248,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     if parts.headers.get("accept-encoding").is_some_and(|v| v.to_str().is_ok_and(|v| v.contains("zstd"))) {
                         let (mut head, body) = response.into_parts();
                         let body = body.collect().await.expect("reply").to_bytes();
-                        let mut packed = vec![0; zstd_safe::compress_bound(body.len())];
-                        let len = zstd_safe::compress(&mut packed[..], &body, 3).expect("zstd");
-                        packed.truncate(len);
                         head.headers.insert("content-encoding", "zstd".parse().expect("header"));
-                        response = Response::from_parts(head, Full::new(packed.into()));
+                        response = Response::from_parts(head, Full::new(zstd(&body).into()));
                     }
                     seen.lock().expect("lock").push(Seen {
                         path,
@@ -260,6 +263,24 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
             let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
         });
     }
+}
+
+#[cfg(feature = "translate")]
+fn sha1(data: &[u8]) -> [u8; 20] {
+    #[link(name = "bcrypt", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn BCryptHash(
+            algorithm: usize, secret: *const u8, secret_size: u32, input: *const u8, input_size: u32, output: *mut u8,
+            output_size: u32,
+        ) -> i32;
+    }
+    /// 系统预留的 SHA-1 句柄，不用先打开算法。
+    const BCRYPT_SHA1_ALG_HANDLE: usize = 0x31;
+    let mut out = [0u8; 20];
+    let (input, size) = (data.as_ptr(), data.len() as u32);
+    let status = unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, std::ptr::null(), 0, input, size, out.as_mut_ptr(), 20) };
+    assert_eq!(status, 0, "BCryptHash");
+    out
 }
 
 /// 每一步都由测试放行的上游。`Some` 是一段流或一条 WebSocket 消息，`None` 收尾，再接下一个请求。
@@ -279,7 +300,7 @@ async fn staged(listener: TcpListener, mut steps: tokio::sync::mpsc::UnboundedRe
                 && name.eq_ignore_ascii_case("sec-websocket-key")
             {
                 let text = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key.trim());
-                accept = Some(STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes())));
+                accept = Some(STANDARD.encode(sha1(text.as_bytes())));
             }
             line.clear();
         }
@@ -1356,7 +1377,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(mine["ttft_sum_ms"], sum(&|r| ms(&r["tries"][0]["ttft_ms"])), "{mine}");
 
         // 额度仍按上游说完的时刻归档，不跟着交付时间走。没有交付时间的旧记录也显示它。
-        let db = elainahub::store::sqlite::Db::open(&dir.join("telemetry.db"), false).expect("telemetry");
+        let db = base::store::sqlite::Db::open(&dir.join("telemetry.db"), false).expect("telemetry");
         db.busy_timeout(Duration::from_secs(3)).expect("busy timeout");
         for one in [&direct, &converted, &broken, &socket] {
             let (id, end) = (&one["id"], ms(&one["tries"][0]["timing"]["upstream_end_ms"]));
@@ -1445,7 +1466,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = Request::builder().method(Method::POST).uri(responses.as_str())
             .header("authorization", bearer.as_str())
             .header("content-type", "application/json")
-            .header("user-agent", "codex-test")
+            .header("user-agent", "codex_cli_rs/0.180.0")
             .body(Bytes::from(json!({"model": model, "stream": true, "input": "hi"}).to_string()).into())
             .expect("responses request");
         api.rt.block_on(async {

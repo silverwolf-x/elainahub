@@ -43,7 +43,7 @@
 
 ## 时限与上限（计划 9.4、10.6）
 建连 10 秒，首事件 120 秒，流空闲 180 秒，提交前总预算 240 秒（非流式 600 秒）。请求体 64 MiB，和 v0.1 一样（超过返回 413）；全进程在途 128 MiB，超过返回 429 和 `Retry-After: 1`。发往上游的 `Accept-Encoding` 是客户端要的和网关会解的（zstd、gzip、deflate）的交集，没有就发 `identity`（#226）。#207 用 Node 自带库测过：每个流式事件解压 p50 为 0.2–0.8 微秒，DeepSeek 用 zstd 把约 25 KB 的回答压到约 1.4 KB，数据仍逐段到达。
-客户端发来压缩正文：`gzip`、`deflate`、`zstd` 都要解压才能改模型名。Codex 对官方供应商可能发 zstd，对自定义供应商是否会发**没有核实**。首版返回 415 并写明「请关闭请求压缩」，不引入解压库；实现时用真实 `codex` 试过，若默认就发，再加 `ruzstd`。
+客户端发来压缩正文：`gzip`、`deflate`、`zstd` 都要解压才能改模型名。Codex 对官方供应商可能发 zstd，对自定义供应商是否会发**没有核实**。首版返回 415 并写明「请关闭请求压缩」，不引入解压库；实现时用真实 `codex` 试过，若默认就发，再用现有的 `zstd-safe` 解。
 
 ## 渠道预设与怪癖
 `channels/*.toml` 内嵌：Anthropic、OpenAI、Gemini、DeepSeek、Kimi、智谱、OpenRouter、Ollama、vLLM、通用 OpenAI 兼容、通用 Anthropic 兼容。字段：地址、鉴权头、怪癖（`max_completion_tokens`、`stream_options`）。加一家只加一个文件，由 `build.rs` 收集。预设只填默认值，发现结果和手写配置优先。`discover.rs` 现有的按域名猜厂商改为查预设。

@@ -73,7 +73,7 @@ WebSocket 那种把每条消息包成 `data: {json}\n\n` 吐出，读到终止�
 
 不加。
 - `tokio-tungstenite` 那套会多编约 10 个包（tungstenite、sha1、digest、rand 一族、utf-8、data-encoding、thiserror 等）【猜，没有 lock 文件，没数过】。CPR 用的还是它的分叉（`providers/openai/Cargo.toml:66,68`）。
-- 我们只做客户端，自己写约 180 行【估】：握手 40（SHA-1 用现有 `aws-lc-rs` 的 `SHA1_FOR_LEGACY_USE_ONLY`，掩码用它的随机数）、拆帧含分片 80、组帧 30、ping/close 30。单条消息设上限。
+- 我们只做客户端，自己写约 180 行【估】：握手 40（SHA-1 用系统的 `BCryptHash`，掩码用 `graviola` 的随机数）、拆帧含分片 80、组帧 30、ping/close 30。单条消息设上限。
 - 不协商 permessage-deflate，不用保存压缩窗口。代价是带宽与不压缩的 HTTP 相同；上游强制要求时握手会失败并退回 HTTP【猜】。
 
 ## 8 要改的文件（行数为估）
