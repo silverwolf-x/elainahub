@@ -1083,7 +1083,9 @@ impl Routes {
 
     /// 列给这个客户端看的模型：自己定义的、渠道列出的，再加上它能用的登录账号的。
     /// 已保存的 Codex 账号优先列出最近一次成功刷新的名单，首次成功之前使用预设。
-    pub fn listed(&self, req: &RequestState, use_catalog: bool) -> Vec<String> {
+    pub fn listed(&self, req: &RequestState, use_catalog: bool) -> (Vec<String>, Vec<serde_json::Value>) {
+        let mut native = Vec::new();
+        let mut native_names = BTreeSet::new();
         let mut all: BTreeSet<String> = self.names.iter().cloned().collect();
         for (from, kind) in [(Protocol::Responses, AccountKind::Codex), (Protocol::Messages, AccountKind::Claude)] {
             let table = &self.tables[from as usize];
@@ -1093,8 +1095,16 @@ impl Routes {
             let theirs = |(channel, _): (&Channel, &Account)| discover::login_protocol(channel) == Some(from);
             let mut fallback = table.rest.logins(req).any(theirs);
             for seat in own.filter(|seat| seat.account.kind == kind) {
-                if kind == AccountKind::Codex && use_catalog && let Some(names) = seat.account.catalog_names() {
-                    all.extend(names.iter().filter(|name| !self.is_off(name)).cloned());
+                if kind == AccountKind::Codex && use_catalog && let Some(rows) = seat.account.catalog_models() {
+                    for row in rows.iter() {
+                        let name = row["slug"].as_str().expect("validated catalogue slug");
+                        if self.is_off(name) { continue; }
+                        if req.agent == agent::CODEX {
+                            if native_names.insert(name.to_owned()) { native.push(row.clone()); }
+                        } else {
+                            all.insert(name.to_owned());
+                        }
+                    }
                 } else {
                     fallback = true;
                 }
@@ -1104,7 +1114,8 @@ impl Routes {
                 all.extend(names.filter(|name| !self.is_off(name)).cloned());
             }
         }
-        all.into_iter().collect()
+        all.retain(|name| !native_names.contains(name));
+        (all.into_iter().collect(), native)
     }
 
     /// 这个请求来自 Codex、带着自己的登录，又有渠道接受它时，是哪个渠道和账号。

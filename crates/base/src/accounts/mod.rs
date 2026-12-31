@@ -25,7 +25,7 @@ use crate::types::{
 use crate::{App, now_ms, routing::rules};
 
 pub mod balance;
-mod catalog;
+pub mod catalog;
 mod cooling;
 mod health;
 pub mod queue;

@@ -695,7 +695,7 @@ async fn upstream_codex(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, usag
                     if parts.method == Method::GET && path == "/codex/v1/models" {
                         let generated = seen.lock().expect("lock").iter().any(|one| one.path == "/codex/v1/responses");
                         let slug = if generated { "gpt-catalog-v2" } else { "gpt-catalog-v1" };
-                        let models = json!({"models":[{"slug":slug, "visibility":"list"}, {"slug":"hidden-catalog","visibility":"hide"}]});
+                        let models = json!({"models":[{"slug":slug, "visibility":"list"}, {"slug":"gpt-catalog-stable", "visibility":"list", "context_window":if generated { 96000 } else { 32000 }}, {"slug":"hidden-catalog","visibility":"hide"}]});
                         return Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(models.to_string()))));
                     }
                     if parts.method != Method::POST || path != "/codex/v1/responses" {
@@ -834,7 +834,15 @@ fn codex_adaptation() {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
     };
+    let native_context = || {
+        let (_, body) = api.send("GET", &format!("{base}/v1/models"),
+            &[("authorization", &auth), ("user-agent", "codex_cli_rs/0.180.0")], String::new());
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        list["models"].as_array().unwrap().iter().find(|row| row["slug"] == "gpt-catalog-stable")
+            .expect("cached native model")["context_window"].as_u64().unwrap()
+    };
     await_catalog("gpt-catalog-v1");
+    assert_eq!(native_context(), 32000);
     let count = usage.load(std::sync::atomic::Ordering::Relaxed);
     api.set(&gateway, "/feature/codex-fidelity/quota_warmup_seconds", &json!(1));
     let started = std::time::Instant::now();
@@ -850,6 +858,7 @@ fn codex_adaptation() {
     assert!(!stream.to_ascii_lowercase().contains("x-model-etag"));
     assert!(stream.contains("untouched"));
     await_catalog("gpt-catalog-v2");
+    assert_eq!(native_context(), 96000);
     let off = last(&seen);
     assert_eq!(off.path, "/codex/v1/responses");
     for (name, _) in ATTRIBUTION {
