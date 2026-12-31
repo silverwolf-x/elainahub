@@ -55,7 +55,7 @@ node .github/scripts/land.mjs <PR 号>@<审过的提交>… [--dry-run]
 
 ## 配套产物
 
-`build` 包含主程序、测试程序、`tests.json`、测试用的 `sample.dll`、每个 crate 的编译耗时报告 `cargo-timing.html`、`ui/`、`tray/` 和 `manifest.json`。清单记录检出提交和 PR head、输入键、管理 API 方法和 DTO 的源码摘要、SDK ABI，以及每个组件实际用的工具链和依赖解析记录。Rust 附上编译时的 `Cargo.lock`，界面记录 NSH 版本和已安装组件。除清单自身外，每个文件都有 SHA-256。组包和本机验收还检查 `ui/index.html` 及其 `nsh-app` 数据引用的本地资源，包括首屏生成的 HTML 和样式压缩副本。
+`build` 包含主程序、测试程序、`tests.json`、测试用的 `sample.dll`、每个 crate 的编译耗时报告 `cargo-timing.html`、`ui/`、`tray/` 和 `manifest.json`。清单记录检出提交和 PR head、输入键、管理 API 方法和 DTO 的源码摘要、SDK ABI，以及每个组件实际用的工具链和依赖解析记录。Rust 附上编译时的 `Cargo.lock`，界面记录 NSH 版本和已安装组件。除清单自身外，每个文件都有 SHA-256。编译失败时不传产物，日志里印出最慢的 20 个编译单元。产物里的程序去掉了符号表，调用栈里没有函数名，panic 的文件和行号还在。组包和本机验收还检查 `ui/index.html` 及其 `nsh-app` 数据引用的本地资源，包括首屏生成的 HTML 和样式压缩副本。
 
 输入未变时，从最近 7 天内同仓成功编出该组件的 CI 运行取回整份源产物。GitHub 下载动作按产物 ID 下载并校验归档摘要。组包器重算输入键，核对来源 ABI 和复用文件的摘要。找不到可复用的产物就在本次运行里现编这个组件，日志里写明；输入匹配但产物缺失或过期的运行记一行日志后跳过。查询失败、摘要无效、下载或校验失败仍然终止组包。每个复用组件保留原工具链、运行、尝试次数及源产物 ID。本次新编的组件记录本次运行和尝试次数，产物 ID 在上传后由 GitHub 分配。
 
@@ -108,9 +108,18 @@ node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目�
 
 ## 公用动作和缓存
 
-检出和依赖缓存用 `actions/checkout` 和 `Swatinem/rust-cache`。Linux 上直接用镜像自带的稳定版，只补目标的标准库和同一版的 `rust-mingw`，镜像更新它就跟着更新，所以会比最新稳定版晚几周。依赖要求更新的 Rust 时，cargo 报出包名和版本，编译失败。发布版和测试版在 Windows 的 D 盘上装最新稳定版。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，NSH 不存缓存（避免挤掉 Rust 缓存），配套产物按组件输入键查找。
+检出和依赖缓存用 `actions/checkout` 和 `Swatinem/rust-cache`。Linux 上直接用镜像自带的稳定版，只补目标的标准库和同一版的 `rust-mingw`，镜像更新它就跟着更新，所以会比最新稳定版晚几周。依赖要求更新的 Rust 时，cargo 报出包名和版本，编译失败。发布版和测试版在 Windows 的 D 盘上装最新稳定版。每次编 Rust 时解析最新依赖并按 lockfile 编译。NSH 不存缓存（避免挤掉 Rust 缓存），配套产物按组件输入键查找。
 
-缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
+Rust 有两份缓存：
+
+| 缓存 | 存什么 | 名字里有什么 | 用不上的时候 |
+|---|---|---|---|
+| `Swatinem/rust-cache` | 编好的依赖 | 环境变量、Rust 版本和 `Cargo.lock` 的摘要 | 依赖变了，没变的那些仍能用 |
+| `actions/cache` | 本仓库各个 crate 的增量数据 | `rustc -vV` 和 `Cargo.lock` 的摘要、运行号 | 依赖或 Rust 版本一变就整份用不上，本仓库的代码从头编 |
+
+增量数据让 rustc 只重编改过和受影响的部分。它按源码内容比较，检出后文件时间变新不影响。从头编时开增量会变慢，所以只在取到旧数据、或这次要存时才开。
+
+两份缓存都只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。依赖缓存同名就不重存，增量数据每次都存一份新的，PR 取最近的一份。`dev` 攒了不少改动后跑一次 `gh workflow run ci.yml --ref dev`，PR 编得更快。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
 
 ## 发布版的编法
 
