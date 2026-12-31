@@ -27,6 +27,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
 
 use crate::forward::outgoing::{CODEX_WS_ORDER, order_headers};
@@ -701,6 +702,20 @@ pub async fn relay_messages(
     }
 }
 
+/// 交给连接后，首次写之前销毁仍可明确拒绝；开始写之后的错误只能判为未知。
+pub struct Interrupt {
+    pub payload: Bytes,
+    pub receipt: Option<oneshot::Sender<bool>>,
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        if let Some(receipt) = self.receipt.take() {
+            let _ = receipt.send(false);
+        }
+    }
+}
+
 /// 一条升级后的连接上的一轮回答。
 pub(crate) struct Turn<T> {
     io: T,
@@ -711,13 +726,14 @@ pub(crate) struct Turn<T> {
     heard: BytesMut,
     decoder: Decoder,
     pending_error: Option<io::Error>,
+    interrupt_flush: Option<oneshot::Sender<bool>>,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
     fn new(io: T, message: Bytes, inflate: Option<Inflate>) -> io::Result<Turn<T>> {
         let (out, heard) = (BytesMut::new(), BytesMut::new());
         let decoder = Decoder { inflate, ..Decoder::default() };
-        let mut turn = Turn { io, out, rest: message, heard, decoder, pending_error: None };
+        let mut turn = Turn { io, out, rest: message, heard, decoder, pending_error: None, interrupt_flush: None };
         turn.cut(TEXT)?;
         Ok(turn)
     }
@@ -820,7 +836,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Turn<T> {
             }
         }
         match Pin::new(&mut self.io).poll_flush(cx) {
-            Poll::Ready(result) => result,
+            Poll::Ready(Ok(())) => {
+                if let Some(receipt) = self.interrupt_flush.take() {
+                    let _ = receipt.send(true);
+                }
+                Ok(())
+            }
+            Poll::Ready(Err(error)) => Err(error),
             Poll::Pending => Ok(()),
         }
     }
@@ -1014,7 +1036,7 @@ pub struct Live {
     over: Option<bool>,
     /// 这一轮发出去的输入。
     sent: Option<Sent>,
-    interrupt: Option<tokio::sync::oneshot::Receiver<Bytes>>,
+    interrupt: Option<oneshot::Receiver<Interrupt>>,
 }
 
 impl Live {
@@ -1026,7 +1048,7 @@ impl Live {
         Ok(Live { turn: Some(turn), pool, key, id, born, early: None, over: None, sent, interrupt: None })
     }
 
-    pub fn interrupt_handle(&mut self) -> tokio::sync::oneshot::Sender<Bytes> {
+    pub fn interrupt_handle(&mut self) -> oneshot::Sender<Interrupt> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.interrupt = Some(rx);
         tx
@@ -1149,12 +1171,13 @@ impl Body for Live {
             Some(turn) if this.over.is_none() => {
                 if let Some(rx) = &mut this.interrupt {
                     match Pin::new(rx).poll(cx) {
-                        Poll::Ready(Ok(bytes)) => {
+                        Poll::Ready(Ok(mut interrupt)) => {
                             this.interrupt = None;
                             this.key = None;
-                            if let Err(e) = frame(&mut turn.out, TEXT, &bytes) {
+                            if let Err(e) = frame(&mut turn.out, TEXT, &interrupt.payload) {
                                 return Poll::Ready(Some(Err(e)));
                             }
+                            turn.interrupt_flush = interrupt.receipt.take();
                         }
                         Poll::Ready(Err(_)) => this.interrupt = None,
                         Poll::Pending => {}

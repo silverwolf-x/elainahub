@@ -120,7 +120,7 @@ enum Control {
 
 struct Active {
     id: String,
-    sender: Option<oneshot::Sender<Bytes>>,
+    sender: Option<oneshot::Sender<base::forward::ws::Interrupt>>,
     submitted: bool,
 }
 
@@ -284,11 +284,19 @@ async fn write(
     mut output: mpsc::Receiver<Output>,
 ) -> Option<()> {
     let mut active: Option<Active> = None;
+    let mut receipt: Option<oneshot::Receiver<bool>> = None;
     let mut heartbeat = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let (opcode, payload) = tokio::select! {
             biased;
+            result = async { receipt.as_mut().expect("guarded receipt").await }, if receipt.is_some() => {
+                receipt = None;
+                // true 表示整个帧已刷出；关闭表示结果未知，两者都等待上游终态。
+                if !matches!(result, Ok(false)) { continue; }
+                let target = active.as_ref()?;
+                (TEXT, json!({"type":"response.interrupt.failed","response_id":target.id}).to_string().into())
+            },
             _ = heartbeat.tick() => (PING, Bytes::new()),
             control = controls.recv() => match control? {
                 Control::Pong(bytes) => (PONG, bytes),
@@ -299,7 +307,10 @@ async fn write(
                         }
                         if let Some(sender) = target.sender.take() {
                             let frame = json!({"type":"response.interrupt","mode":"discard_partial_items","response_id":id});
-                            if sender.send(frame.to_string().into()).is_ok() {
+                            let (tx, rx) = oneshot::channel();
+                            let interrupt = base::forward::ws::Interrupt { payload: frame.to_string().into(), receipt: Some(tx) };
+                            if sender.send(interrupt).is_ok() {
+                                receipt = Some(rx);
                                 target.submitted = true;
                                 continue;
                             }
@@ -311,14 +322,17 @@ async fn write(
             event = output.recv() => match event? {
                 Output::Text(text) => (TEXT, text),
                 Output::Created(text, target) => {
+                    receipt = None;
                     active = Some(target);
                     (TEXT, text)
                 }
                 Output::Terminal(text) => {
+                    receipt = None;
                     active = None;
                     (TEXT, text)
                 }
                 Output::Flushed(flushed) => {
+                    receipt = None;
                     active = None;
                     let _ = flushed.send(());
                     continue;

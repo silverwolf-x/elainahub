@@ -147,14 +147,54 @@ fn zstd(plain: &[u8]) -> Vec<u8> {
     STANDARD.decode(sample).expect("base64")
 }
 
+async fn interrupt_upstream(upgraded: hyper::upgrade::OnUpgrade) {
+    use base::forward::ws::{Decoder, TEXT, pack};
+    let mut io = TokioIo::new(upgraded.await.unwrap());
+    let mut decoder = Decoder::default();
+    decoder.masked = true;
+    let mut buffer = [0; 4096];
+    loop {
+        let size = io.read(&mut buffer).await.unwrap();
+        assert_ne!(size, 0);
+        let mut frames = bytes::BytesMut::new();
+        let mut stopped = false;
+        decoder.decode(&buffer[..size], &mut |opcode, data| {
+            assert_eq!(opcode, TEXT);
+            let event: Value = serde_json::from_slice(data).unwrap();
+            if event["type"] == "response.create" {
+                for line in ANSWER.lines().filter_map(|line| line.strip_prefix("data: ")).take(2) {
+                    pack(&mut frames, true, TEXT, line.as_bytes(), false)?;
+                }
+            } else {
+                assert_eq!(event, json!({"type":"response.interrupt","mode":"discard_partial_items","response_id":"resp_answer"}));
+                let cancelled = br#"{"type":"response.cancelled","response":{"id":"resp_answer","status":"cancelled","output":[]}}"#;
+                pack(&mut frames, true, TEXT, cancelled, false)?;
+                stopped = true;
+            }
+            Ok(())
+        }).unwrap();
+        io.write_all(&frames).await.unwrap();
+        if stopped { return; }
+    }
+}
+
 async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate, response_id: &'static str) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
         let (seen, gate) = (seen.clone(), gate.clone());
         tokio::spawn(async move {
-            let service = service_fn(move |request: Request<Incoming>| {
+            let service = service_fn(move |mut request: Request<Incoming>| {
                 let (seen, gate) = (seen.clone(), gate.clone());
                 async move {
+                    if request.uri().path() == "/interrupt/v1/responses"
+                        && let Some(key) = request.headers().get("sec-websocket-key").and_then(|key| key.to_str().ok())
+                    {
+                        let accept = base::forward::ws::accept_key(key);
+                        tokio::spawn(interrupt_upstream(hyper::upgrade::on(&mut request)));
+                        return Ok(Response::builder().status(101).header("connection", "upgrade")
+                            .header("upgrade", "websocket").header("sec-websocket-accept", accept)
+                            .body(Full::new(Bytes::new())).unwrap());
+                    }
                     let (parts, body) = request.into_parts();
                     let body = body.collect().await.expect("body").to_bytes();
                     let path = parts.uri.path().to_owned();
@@ -266,7 +306,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                 }
             });
             // The client may drop pooled connections at shutdown.
-            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades().await;
         });
     }
 }
@@ -480,6 +520,11 @@ fn responses_inbound_websocket() {
     let mut responses = channel(format!("http://{upstream_address}/early-answer/v1"));
     responses["discovery"]["endpoints"][0]["protocol"] = json!("responses");
     api.admin(&gateway, "POST", "/api/upstreams", responses);
+    let mut native = channel(format!("http://{upstream_address}/interrupt/v1"));
+    native["websocket"] = json!(true);
+    native["discovery"]["models"] = json!(["interrupt-model"]);
+    native["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+    api.admin(&gateway, "POST", "/api/upstreams", native);
     let key = api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"]
         .as_str().expect("key").to_owned();
     let url = gateway.url();
@@ -511,6 +556,17 @@ fn responses_inbound_websocket() {
             socket.get_mut().write_all(&interrupt).await.expect("interrupt");
             let (_, bytes) = read(&mut socket).await;
             assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"type":"response.interrupt.failed","response_id":"unknown"}));
+
+            let start = masked(1, br#"{"type":"response.create","model":"interrupt-model","input":"test"}"#);
+            socket.get_mut().write_all(&start).await.unwrap();
+            for kind in ["response.created", "response.output_text.delta"] {
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
+            }
+            let stop = masked(1, br#"{"type":"response.interrupt","mode":"discard_partial_items","response_id":"resp_answer"}"#);
+            socket.get_mut().write_all(&stop).await.unwrap();
+            let (_, bytes) = read(&mut socket).await;
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], "response.cancelled");
 
             let one = masked(1, br#"{"type":"response.create","model":"real-model","input":"one"}"#);
             let two = masked(1, br#"{"type":"response.create","model":"real-model","input":"two","stream":true}"#);

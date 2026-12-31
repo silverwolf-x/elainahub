@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use base::forward::ws::MAX_MESSAGE;
+use base::forward::ws::{Interrupt, MAX_MESSAGE};
 use base::store::next_id;
 
 type Key = (u64, u64, Limits);
@@ -102,11 +102,11 @@ pub(crate) struct Turn {
     pub(crate) guard: Option<Arc<Guard>>,
     pub(crate) replaying: bool,
     pub(crate) allow_interrupt: bool,
-    pub(super) interrupt: Mutex<Option<oneshot::Sender<Bytes>>>,
+    pub(super) interrupt: Mutex<Option<oneshot::Sender<Interrupt>>>,
 }
 
 impl Turn {
-    pub(crate) fn bind(&self, sender: oneshot::Sender<Bytes>) {
+    pub(crate) fn bind(&self, sender: oneshot::Sender<Interrupt>) {
         *self.interrupt.lock().unwrap() = Some(sender);
     }
 }
