@@ -172,7 +172,7 @@ export interface Row {
   gen_reason: "non_stream" | "failed" | "canceled" | "incomplete" | "reasoning" | "unknown_window" | "single_chunk" | "short_window" | "usage_unknown" | null;
   usage: Usage;
   /** 实时快照才有：已收字节和等待数据库行的状态。 */
-  flying?: boolean; bytes?: number; awaiting_record?: boolean;
+  flying?: boolean; bytes?: number; awaiting_record?: boolean; model_names?: string[]; handed_ms?: number | null;
   origin: "client" | "plugin" | "probe" | "hidden" | "test"; plugin: string;
   cost_usd: number | null; cost_state: CostState; cost_pending: boolean;
   /** 只有该计价因素让这次请求变贵时才提供：高峰时段、长上下文门槛。 */
@@ -281,7 +281,12 @@ export async function learn(ids: number[], signal?: AbortSignal) {
 /** 请求记录里只有账号的编号和名字。没名字的从渠道状态里查，页面直接用；账号删了才剩编号。 */
 async function named<T extends { account: string; account_id: number }>(rows: T[], signal?: AbortSignal): Promise<T[]> {
   await learn(rows.filter((row) => !row.account && row.account_id).map((row) => row.account_id), signal);
-  return rows.map((row) => (row.account || !row.account_id ? row : { ...row, account: accountName(known.get(row.account_id)!.account) }));
+  return rows.map(nameRow);
+}
+/** 记录和实时行同一处取名。还没见过的账号原样返回，先 `learn`。 */
+export function nameRow<T extends { account: string; account_id: number }>(row: T): T {
+  const found = !row.account && row.account_id ? known.get(row.account_id) : undefined;
+  return found ? { ...row, account: accountName(found.account) } : row;
 }
 export const getRequest = (id: number) => readRequestLog(async (signal) => {
   const got = await readAdmin<Detail>(`requests/${id}`, signal);

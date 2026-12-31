@@ -132,10 +132,16 @@ impl Log {
     /// 先记下再发：客户端在等响应头时断开，日志里也要有这次尝试。
     pub(crate) fn begin(&mut self, pick: Pick, entry: Try) {
         let req = &self.record.as_deref().expect("record is only taken in drop").req;
-        self.flight.routed(&req.model, req.stream, pick.protocol, pick.channel.id, pick.account.id);
+        self.flight.routed(req, &entry.model_sent, pick.protocol, pick.channel.id, pick.account.id);
         self.live = Some(Live { pick, began_ms: millis(self.start) });
         self.reached = [false; 2];
         self.record().tries.push(entry);
+    }
+
+    /// 把当前尝试的上游情况告诉在途表。
+    pub(crate) fn show(&mut self) {
+        let this = self.record.as_deref().and_then(|record| record.tries.last()).expect("a try is recorded before it is sent");
+        self.flight.upstream(this.upstream_ws, this.status, this.transport);
     }
 
     pub(crate) fn account(&self) -> Option<Arc<Account>> {
@@ -229,6 +235,10 @@ impl Log {
         let timing = &mut self.this().timing;
         timing.uncertain |= timing.sent_ms.replace(now).is_some();
         timing.first_byte_ms = None;
+        let record = self.record.as_deref().expect("record is only taken in drop");
+        let seq = record.tries.len() as u32;
+        let changed = record.efforts.iter().find(|(at, _)| *at == seq).map(|(_, effort)| effort.as_deref());
+        self.flight.sending(changed, &record.req, &record.credentials, &self.app.secrets);
     }
 
     pub(crate) fn first_byte(&mut self, at: Instant) {
@@ -247,7 +257,9 @@ impl Log {
 
     /// 刚交出一段响应，后面不会再有内容。再交一段就往后挪。
     fn handed_last(&mut self) {
-        self.handed = Some(millis(self.start));
+        let now = millis(self.start);
+        self.handed = Some(now);
+        self.flight.handed(now);
     }
 
     /// 流到头、失败或取消。已经交完最后一段的不动。
