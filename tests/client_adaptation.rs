@@ -650,6 +650,12 @@ fn header_of<'a>(seen: &'a Seen, name: &str) -> Option<&'a str> {
     seen.headers.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| *key == name).map(|(_, value)| value)
 }
 
+fn installation_of(seen: &Seen) -> String {
+    let raw = header_of(seen, "x-codex-turn-metadata").expect("turn metadata");
+    let metadata: Value = serde_json::from_str(raw).expect("metadata json");
+    metadata["installation_id"].as_str().expect("installation_id").to_owned()
+}
+
 #[test]
 fn codex_adaptation() {
     let api = Api { rt: Runtime::new().expect("runtime"), client: http_client() };
@@ -687,7 +693,7 @@ fn codex_adaptation() {
     assert_eq!(status, 200);
     let off = last(&seen);
     assert_eq!(off.path, "/codex/v1/responses");
-    assert!(!off.headers.contains("user-agent=codex_cli_rs/"), "{}", off.headers);
+    assert!(!off.headers.contains("user-agent=codex_exec/"), "{}", off.headers);
     assert_eq!(header_of(&off, "session-id"), None);
     assert!(off.body.contains("third-party"), "{}", off.body);
 
@@ -705,17 +711,18 @@ fn codex_adaptation() {
     assert_eq!(status, 200);
     let on = last(&seen);
     assert_eq!(on.path, "/codex/v1/responses");
-    assert_eq!(header_of(&on, "user-agent"), Some("codex_cli_rs/0.159.0"));
-    assert_eq!(header_of(&on, "originator"), Some("codex_cli_rs"));
-    assert_eq!(header_of(&on, "version"), Some("0.159.0"));
+    assert_eq!(header_of(&on, "user-agent"), Some("codex_exec/0.180.0 (Windows 10.0.26200; x86_64) vscode/1.151.1 (codex_exec; 0.180.0)"));
+    assert_eq!(header_of(&on, "originator"), Some("codex_exec"));
+    assert_eq!(header_of(&on, "version"), None);
     let session = header_of(&on, "session-id").expect("session-id").to_owned();
     assert_eq!(header_of(&on, "thread-id"), Some(session.as_str()));
-    assert_eq!(header_of(&on, "conversation_id"), Some(session.as_str()));
+    assert_eq!(header_of(&on, "conversation_id"), None);
     let window = format!("{session}:0");
     assert_eq!(header_of(&on, "x-codex-window-id"), Some(window.as_str()));
-    let installation = header_of(&on, "x-codex-installation-id").expect("installation").to_owned();
+    let installation = installation_of(&on);
     assert_ne!(installation, "client-header-install");
-    assert_eq!(header_of(&on, "x-codex-beta-features"), Some("remote_compaction_v2"));
+    assert_eq!(header_of(&on, "x-codex-installation-id"), None);
+    assert_eq!(header_of(&on, "x-codex-beta-features"), Some("network_proxy,prevent_idle_sleep,remote_compaction_v2"));
     assert!(header_of(&on, "x-client-request-id").is_some());
     let metadata = header_of(&on, "x-codex-turn-metadata").expect("turn metadata");
     assert!(metadata.contains(&format!("\"installation_id\":\"{installation}\"")), "{metadata}");
@@ -727,23 +734,23 @@ fn codex_adaptation() {
         assert!(!on.headers.contains(gone), "{gone} 不该出现在上游头里: {}", on.headers);
     }
     let body: Value = serde_json::from_str(&on.body).expect("json");
-    assert_eq!(body["client_metadata"]["originator"], "codex_cli_rs");
+    assert_eq!(body["client_metadata"]["originator"], "codex_exec");
     assert!(!on.body.contains("/secret/workspace"), "{}", on.body);
     assert!(!on.body.contains("client-turn"), "{}", on.body);
 
     let mut matching = ask.clone();
-    matching["client_metadata"]["originator"] = json!("codex_cli_rs");
+    matching["client_metadata"]["originator"] = json!("codex_exec");
     let (status, _) = api.send("POST", &responses, &headers, matching.to_string());
     assert_eq!(status, 200);
     let kept: Value = serde_json::from_str(&last(&seen).body).unwrap();
-    assert_eq!(kept["client_metadata"]["originator"], "codex_cli_rs");
+    assert_eq!(kept["client_metadata"]["originator"], "codex_exec");
 
     // 同一账号同一会话稳定，逐请求编号不同。
     let (status, _) = api.send("POST", &responses, &headers, ask.to_string());
     assert_eq!(status, 200);
     let again = last(&seen);
     assert_eq!(header_of(&again, "session-id"), Some(session.as_str()));
-    assert_eq!(header_of(&again, "x-codex-installation-id"), Some(installation.as_str()));
+    assert_eq!(installation_of(&again), installation);
     assert_ne!(header_of(&again, "x-client-request-id"), header_of(&on, "x-client-request-id"));
 
     // 换账号：同样的会话种子，标识不同。
@@ -753,7 +760,7 @@ fn codex_adaptation() {
     assert_eq!(status, 200);
     let other = last(&seen);
     assert_ne!(header_of(&other, "session-id"), Some(session.as_str()));
-    assert_ne!(header_of(&other, "x-codex-installation-id"), Some(installation.as_str()));
+    assert_ne!(installation_of(&other), installation);
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
     api.set(&gateway, &format!("/upstream/{second}/enabled"), &json!(false));
 
@@ -762,12 +769,12 @@ fn codex_adaptation() {
     let (status, _) = api.send(
         "POST",
         &responses,
-        &[("authorization", &auth), ("user-agent", "codex_cli_rs/0.180.0"), ("originator", "codex_cli_rs")],
+        &[("authorization", &auth), ("user-agent", "codex_exec/0.180.0"), ("originator", "codex_exec")],
         plain.to_string(),
     );
     assert_eq!(status, 200);
     let native = last(&seen);
-    assert_eq!(header_of(&native, "user-agent"), Some("codex_cli_rs/0.180.0"));
+    assert_eq!(header_of(&native, "user-agent"), Some("codex_exec/0.180.0"));
     assert_eq!(header_of(&native, "session-id"), None);
     assert_eq!(header_of(&native, "x-codex-turn-metadata"), None);
     assert_eq!(header_of(&native, "version"), None);

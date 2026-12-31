@@ -398,11 +398,10 @@ impl Restore {
     }
 }
 
-/// 官方 Codex CLI 的版本、User-Agent 和来源名，对齐 AxonHub openai/codex/constants.go。
-const CODEX_VERSION: &str = "0.159.0";
-const CODEX_UA: &str = "codex_cli_rs/0.159.0";
-pub(crate) const CODEX_ORIGINATOR: &str = "codex_cli_rs";
-const CODEX_BETA_FEATURES: &str = "remote_compaction_v2";
+/// 官方 Codex 客户端的版本、User-Agent 和来源名，照网关记录的真实 Codex 0.180.0 请求抄。
+const CODEX_UA: &str = "codex_exec/0.180.0 (Windows 10.0.26200; x86_64) vscode/1.151.1 (codex_exec; 0.180.0)";
+pub(crate) const CODEX_ORIGINATOR: &str = "codex_exec";
+const CODEX_BETA_FEATURES: &str = "network_proxy,prevent_idle_sleep,remote_compaction_v2";
 const CODEX_WINDOW_SUFFIX: &str = ":0";
 
 /// 这次尝试要不要给 Codex 登录账号补官方 Codex 客户端特征。O(1)。
@@ -454,18 +453,13 @@ pub(super) fn codex_ids(secrets: &Secrets, account: u32, client: &str, seed: Opt
 pub(super) fn codex_headers(headers: &mut HeaderMap, ids: &CodexIds) {
     headers.insert(USER_AGENT, HeaderValue::from_static(CODEX_UA));
     headers.insert(HeaderName::from_static("originator"), HeaderValue::from_static(CODEX_ORIGINATOR));
-    headers.insert(HeaderName::from_static("version"), HeaderValue::from_static(CODEX_VERSION));
     headers.insert(HeaderName::from_static("session-id"), header(&ids.session));
     headers.insert(HeaderName::from_static("thread-id"), header(&ids.session));
     headers.insert(HeaderName::from_static("x-codex-window-id"), header(&ids.window));
-    headers.insert(HeaderName::from_static("x-codex-installation-id"), header(&ids.installation));
     headers.insert(HeaderName::from_static("x-client-request-id"), header(&ids.request));
     headers
         .entry(HeaderName::from_static("x-codex-beta-features"))
         .or_insert(HeaderValue::from_static(CODEX_BETA_FEATURES));
-    headers
-        .entry(HeaderName::from_static("conversation_id"))
-        .or_insert_with(|| header(&ids.session));
     let kind = turn_kind(headers);
     let metadata = format!(
         "{{\"installation_id\":\"{}\",\"session_id\":\"{}\",\"thread_id\":\"{}\",\"turn_id\":\"{}\",\"window_id\":\"{}\",\"request_kind\":\"{kind}\",\"thread_source\":\"user\",\"sandbox\":\"none\",\"turn_started_at_unix_ms\":{}}}",
