@@ -486,6 +486,7 @@ async fn forward_turn(
         empty: None,
         error: None,
         lost: None,
+        passing: false,
     };
     let snapshot = snapshot.clone();
     let mut task = Box::pin(async move {
@@ -820,6 +821,8 @@ struct Flow {
     empty: Option<Box<Answer>>,
     error: Option<Box<Answer>>,
     lost: Option<(StatusCode, Said)>,
+    /// 上面留着的失败过会儿能好（限流、过载、断线），客户端可以重试。
+    passing: bool,
 }
 
 impl Flow {
@@ -1207,8 +1210,10 @@ impl Flow {
                     return Step::MissingReference(bound.kind);
                 }
                 // 号池自己记着这个账号为什么取不到凭据，这里只换人。
-                self.error = None;
-                self.lost = Some((StatusCode::BAD_GATEWAY, message));
+                if !self.passing {
+                    self.error = None;
+                    self.lost = Some((StatusCode::BAD_GATEWAY, message));
+                }
                 return self.end(outcome::ERROR, 31).err().unwrap_or(Step::Next);
             }
             Err(_) => {
@@ -2289,6 +2294,7 @@ impl Flow {
                 return Step::Reject(status, message);
             }
             self.missing = Some(pick.prefix.clone());
+            self.passing = false;
             self.error = None;
             self.lost = Some((status, message));
             return Step::Same(pick, "attempt.compact");
@@ -2300,14 +2306,19 @@ impl Flow {
         if decision.rule == 46 && decision.next != Next::Stop {
             self.lost = Some((StatusCode::BAD_REQUEST, Said::new("attempt.sealed")));
             // 剥之前存下的上游原话，不能盖过这一句。
+            self.passing = false;
             self.error = None;
             return Step::Next;
         }
+        // 欠费、凭据失效只是这个账号的事。前面有账号过会儿能好时留着那个错误，客户端才知道可以重试。
+        let keep = self.passing && decision.next != Next::Stop && matches!(decision.rule, 21 | 23 | 31 | 34 | 35);
+        self.passing = keep || decision.next == Next::Retry || matches!(decision.rule, 20 | 22);
         match answer {
             // 手上有空回复时交它：对客户端来说那是一次成功的回答。
             Some(answer) if decision.next == Next::Stop && self.empty.is_none() => {
                 return Step::Deliver(answer, outcome::ERROR);
             }
+            _ if keep => {}
             Some(answer) => {
                 self.error = Some(answer);
                 self.lost = None;
