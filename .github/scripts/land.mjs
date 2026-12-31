@@ -56,6 +56,27 @@ function footers(body, titles, stop) {
   return [...[...closes].map((issue) => `Closes: #${issue}`), ...[...refs].map((issue) => `Refs: #${issue}`)];
 }
 
+// 合并后删掉只有这个 PR 用得到的缓存：它的合并引用和它自己分支上的。长期分支和别的仓库的同名分支不碰。
+// 删不掉只警告，不算合并失败。--dry-run 只列出。
+function dropCaches(number, pr) {
+  const own = !pr.isCrossRepository && !/^(dev|main|release\/.*)$/.test(pr.headRefName);
+  for (const ref of [`refs/pull/${number}/merge`, ...(own ? [`refs/heads/${pr.headRefName}`] : [])]) {
+    try {
+      for (const { id, key, sizeInBytes } of JSON.parse(gh("cache", "list", "--ref", ref, "--limit", "1000", "--json", "id,key,sizeInBytes"))) {
+        const name = `${ref} ${key}（${(sizeInBytes / 1e6).toFixed(1)} MB）`;
+        try {
+          if (!dry) gh("cache", "delete", String(id));
+          console.log(`  ${dry ? "会删" : "已删"}缓存 ${name}`);
+        } catch (error) {
+          console.log(`  警告：缓存没删掉 ${name}：${error.message}`);
+        }
+      }
+    } catch (error) {
+      console.log(`  警告：列不出 ${ref} 的缓存，没删：${error.message}`);
+    }
+  }
+}
+
 let dev;
 
 function mergeTree(head) {
@@ -171,6 +192,7 @@ async function land(number, reviewed) {
       if (ok) dev = git("commit-tree", tree, "-p", dev, "-m", subject);
       // 没编过的会和现在的 dev 一起编，不用先合。
       console.log(`  ${ok ? "" : "上面的问题解决后，"}${job && overlap.length ? "先合一次 dev 再编，成功才合" : "直接合"}\n\n${subject}\n\n${body}\n`);
+      dropCaches(number, pr);
       return ok;
     }
     // 草稿合不了。编过以后又被转回草稿的，在这里转正式，会多编一次。
@@ -178,6 +200,7 @@ async function land(number, reviewed) {
     run("gh", ["pr", "merge", number, "--squash", "--match-head-commit", head, "--subject", subject, "--body-file", "-"], body);
     const { state, mergeCommit } = view(number, "state,mergeCommit");
     if (state !== "MERGED") throw new Error(`gh 没有报错，但 PR 状态是 ${state}`);
+    dropCaches(number, pr);
     git("fetch", "-q", "origin", "dev");
     dev = git("rev-parse", "origin/dev");
     git("merge-base", "--is-ancestor", mergeCommit.oid, dev);
