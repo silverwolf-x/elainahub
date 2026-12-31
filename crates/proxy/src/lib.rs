@@ -1404,7 +1404,7 @@ impl Flow {
                 if self.guardian_wire && !moved && let Some(parent) = &self.guardian_parent
                     && parent.accepts(&account) && parent.owner.identity == identity
                     && parent.owner.matches(&account, &prefix, target, self.log.record().req.login)
-                    && let Some(cookie) = parent.owner.affinity.as_ref().and_then(|pin| pin.cookie(request.uri()))
+                    && let Some(cookie) = parent.owner.affinity.as_ref().and_then(|pin| pin.cookie(request.uri(), request.headers()))
                     && !request.headers().contains_key(hyper::header::COOKIE)
                 {
                     request.headers_mut().insert(hyper::header::COOKIE, cookie);
@@ -1459,7 +1459,7 @@ impl Flow {
         let affinity = if self.guardian_wire && self.guardian_role.is_none() {
             match &source {
                 Source::Socket(live) => live.affinity.clone(),
-                _ => references::Affinity::capture(&url, &head.headers),
+                _ => references::Affinity::capture(&url, &self.log.this().req_headers, &head.headers),
             }
         } else { None };
         self.receive(head, source, pipe, binding, affinity).await
@@ -1549,7 +1549,7 @@ impl Flow {
                     match opened.map_err(|_| (Lost::UnsentTimeout, Said::rule(17)))? {
                         Ok((headers, mut io)) => {
                             if self.guardian_wire && self.guardian_role.is_none() {
-                                io.affinity = references::Affinity::capture(url, &headers);
+                                io.affinity = references::Affinity::capture(url, &parts.headers, &headers);
                             }
                             (headers, pool.opened(io))
                         }

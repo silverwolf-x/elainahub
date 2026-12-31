@@ -7,12 +7,21 @@ use tokio::time::Instant;
 
 pub struct Affinity {
     endpoint: Uri,
+    authorization: [u8; 32],
     until: Instant,
     value: HeaderValue,
 }
 
 impl Affinity {
-    pub fn capture(url: &str, headers: &HeaderMap) -> Option<Arc<Self>> {
+    fn authorization(request: &HeaderMap) -> Option<[u8; 32]> {
+        let values = request.get_all(hyper::header::AUTHORIZATION);
+        let mut values = values.iter();
+        let value = values.next()?.to_str().ok()?;
+        if value.trim().is_empty() || values.next().is_some() { return None; }
+        Some(crate::sha256(value))
+    }
+
+    pub fn capture(url: &str, request: &HeaderMap, headers: &HeaderMap) -> Option<Arc<Self>> {
         if !headers.contains_key(SET_COOKIE) { return None; }
         let endpoint: Uri = url.parse().ok()?;
         let mut parts = [None, None];
@@ -49,12 +58,13 @@ impl Affinity {
         if pairs.is_empty() || ttl.is_zero() { return None; }
         let mut value = HeaderValue::from_str(&pairs.join("; ")).ok()?;
         value.set_sensitive(true);
-        Some(Arc::new(Self { endpoint, value, until: Instant::now() + ttl }))
+        Some(Arc::new(Self { endpoint, authorization: Self::authorization(request)?, value, until: Instant::now() + ttl }))
     }
 
-    pub fn cookie(&self, url: &Uri) -> Option<HeaderValue> {
+    pub fn cookie(&self, url: &Uri, request: &HeaderMap) -> Option<HeaderValue> {
         (self.until > Instant::now() && self.endpoint.scheme() == url.scheme()
-            && self.endpoint.authority() == url.authority() && self.endpoint.path_and_query() == url.path_and_query())
+            && self.endpoint.authority() == url.authority() && self.endpoint.path_and_query() == url.path_and_query()
+            && self.authorization == Self::authorization(request)?)
             .then(|| self.value.clone())
     }
 }

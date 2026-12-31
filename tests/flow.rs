@@ -476,13 +476,21 @@ fn responses_inbound_websocket() {
     let mut cookies = hyper::HeaderMap::new();
     cookies.append("set-cookie", "__oailb=test-route; Secure; Path=/v1".parse().unwrap());
     cookies.append("set-cookie", "other=test-ignore".parse().unwrap());
-    let pin = base::forward::references::Affinity::capture(url, &cookies).unwrap();
-    assert_eq!(pin.cookie(&url.parse().unwrap()).unwrap(), "__oailb=test-route");
+    let mut request = hyper::HeaderMap::new();
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    request.insert("authorization", "Bearer fixture-a".parse().unwrap());
+    let pin = base::forward::references::Affinity::capture(url, &request, &cookies).unwrap();
+    assert_eq!(pin.cookie(&url.parse().unwrap(), &request).unwrap(), "__oailb=test-route");
     for foreign in ["https://other.example/v1/responses", "https://relay.example/other", "http://relay.example/v1/responses", "https://relay.example/v1/responses?tenant=other"] {
-        assert!(pin.cookie(&foreign.parse().unwrap()).is_none());
+        assert!(pin.cookie(&foreign.parse().unwrap(), &request).is_none());
     }
+    request.insert("authorization", "Bearer fixture-b".parse().unwrap());
+    assert!(pin.cookie(&url.parse().unwrap(), &request).is_none());
+    request.append("authorization", "Bearer fixture-a".parse().unwrap());
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    request.insert("authorization", "Bearer fixture-a".parse().unwrap());
     cookies.append("set-cookie", "__oailb=test-conflict".parse().unwrap());
-    assert!(base::forward::references::Affinity::capture(url, &cookies).is_none());
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
     for (url, official) in [
         ("https://api.openai.com/v1/responses", true),
         ("https://API.OPENAI.COM.:443/v1/responses/?x=1", true),
