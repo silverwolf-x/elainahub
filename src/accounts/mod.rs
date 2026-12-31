@@ -1540,6 +1540,13 @@ impl Pool {
                 (Secret::OAuth(new), Some(Secret::OAuth(old))) if oauth::same_account(new, old) => {
                     let usable = !account.stopped.load(Relaxed);
                     let (fixed, was_fixed) = (new.refresh.is_empty(), old.refresh.is_empty());
+                    // 同一个令牌这次写了到期时间，补上。环境变量里的没地方存。
+                    let dated = usable && fixed && new.access == old.access
+                        && old.expires_at_ms == 0 && new.expires_at_ms > 0
+                        && account.config().secret.starts_with("secret:");
+                    if dated {
+                        return Place::Update(*id);
+                    }
                     let known = !fixed && new.refresh == old.refresh
                         || new.origin == old.origin
                         || self.0.spent(account, &new.refresh);

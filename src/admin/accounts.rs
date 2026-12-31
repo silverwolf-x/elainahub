@@ -336,7 +336,7 @@ fn place(
     seen: &mut HashMap<String, u32>,
     report: &mut ImportReport,
 ) -> Result<(), EditError> {
-    let tokens = match secret {
+    let mut tokens = match secret {
         Secret::ApiKey(key) => {
             let known = known_keys(&draft.now, &app.secrets, channel);
             if let Some(id) = known.get(&key).or_else(|| seen.get(&key)) {
@@ -376,6 +376,16 @@ fn place(
     if let Some((owner, account)) = old
         && let Some(name) = account.secret.strip_prefix("secret:")
     {
+        // 同一个令牌只是补到期时间，这次没写的编号和邮箱留着。
+        if let Some(Secret::OAuth(old)) = app.secrets.resolve(&account.secret)
+            && old.access == tokens.access
+        {
+            for (new, old) in [(&mut tokens.subject, old.subject), (&mut tokens.email, old.email)] {
+                if new.is_empty() {
+                    *new = old;
+                }
+            }
+        }
         seen.insert(who, account.id);
         draft.keep(name.to_owned(), Secret::OAuth(tokens));
         report.updated.push(account.id);

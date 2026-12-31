@@ -515,6 +515,20 @@ fn claude_adaptation() {
     let shown = find(&known_id);
     assert_eq!(shown["key_tail"], "uuuu");
     assert_eq!(shown["token_expires_at_ms"], Value::Null);
+    // 同一个令牌再导入一次带到期时间的文件：补上时间，邮箱留着。之后再粘贴令牌本身，时间也不清掉。
+    let pasted = api.admin(&gateway, "POST", &format!("/api/upstreams/{first}/accounts"), json!({"keys": token("p")}));
+    let expires = 4_070_908_800_000_i64;
+    for (id, fill, email) in [(&pasted["added"][0], "p", ""), (&known_id, "u", "a@example.com")] {
+        assert_eq!(find(id)["token_expires_at_ms"], Value::Null);
+        let file = json!({"claudeAiOauth": {"accessToken": token(fill), "expiresAt": expires}});
+        for content in [file.to_string(), token(fill)] {
+            let report = api.admin(&gateway, "POST", &format!("/api/upstreams/{first}/import"), json!({"content": content}));
+            assert_eq!(report["updated"], json!([id]), "{report}");
+            let shown = find(id);
+            assert_eq!(shown["token_expires_at_ms"], json!(expires));
+            assert_eq!(shown["email"], email);
+        }
+    }
 
     // 环境变量后来换成刷新令牌：转发、检测、查余额都不发出去。
     let leaked = || seen.lock().expect("lock").iter().filter(|one| one.headers.contains("sk-ant-ort")).count();
