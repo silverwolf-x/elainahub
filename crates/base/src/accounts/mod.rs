@@ -46,7 +46,7 @@ const MARGIN_MS: i64 = 60_000;
 /// 连续几次被判为密钥失效就停用。
 const MAX_REFUSED: u32 = 3;
 
-pub(crate) enum KeyCheck {
+pub enum KeyCheck {
     Accepted,
     Rejected,
     Unknown,
@@ -497,7 +497,7 @@ impl Account {
     }
 
     /// 查的是限额窗口（登录账号和官方 Anthropic 密钥），其余查余额。
-    pub(crate) fn plan_quota(&self) -> bool {
+    pub fn plan_quota(&self) -> bool {
         matches!(self.kind, AccountKind::Codex | AccountKind::Claude) || self.official.load(Relaxed)
     }
 
@@ -1027,7 +1027,7 @@ impl Pool {
     }
 
     /// 这个账号的余额记在哪个站点上。
-    pub(crate) fn wallet_of(&self, id: u32) -> Option<u32> {
+    pub fn wallet_of(&self, id: u32) -> Option<u32> {
         let channel = self.get(id)?.channel;
         read(&self.0.channels).get(&channel)?.wallet
     }
@@ -1518,7 +1518,7 @@ impl Pool {
     }
 
     /// 批量粘贴时一次收齐长期令牌，避免每行都扫描整个网关。
-    pub(crate) fn setup_tokens(&self) -> HashMap<String, u32> {
+    pub fn setup_tokens(&self) -> HashMap<String, u32> {
         read(&self.0.accounts).values().filter_map(|a| {
             let live = read(&a.live);
             match &live.secret {

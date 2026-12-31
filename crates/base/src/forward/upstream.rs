@@ -745,7 +745,7 @@ impl Upstreams {
     }
 
     /// 关掉很久没用的代理连接池。正在进行的请求不受影响。
-    pub(crate) fn sweep(&self) {
+    pub fn sweep(&self) {
         self.sockets.sweep();
         self.proxied.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, pair| {
             for held in pair.iter_mut() {

@@ -924,7 +924,7 @@ impl<T> Pool<T> {
         cooled.get(&(account, url.to_owned())).is_some_and(|until| *until > Instant::now())
     }
 
-    pub(crate) fn sweep(&self) {
+    pub fn sweep(&self) {
         let now = Instant::now();
         {
             let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);

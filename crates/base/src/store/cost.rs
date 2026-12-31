@@ -135,7 +135,7 @@ pub fn made(db: &Db) -> Result<bool, DbError> {
 }
 
 /// 按主键扫描一次已记账的尝试。每条只访问一次，金额用整数累加。
-pub(super) fn settled(db: &Db, id: i64, billed: bool, made: bool, multiple: bool) -> Result<Cost, DbError> {
+pub fn settled(db: &Db, id: i64, billed: bool, made: bool, multiple: bool) -> Result<Cost, DbError> {
     let pending = db.int("SELECT EXISTS (SELECT 1 FROM unbilled WHERE request_id = ?1)", &[Value::Int(id)])? != 0;
     let (mut sum, mut estimated, mut missing_price, mut missing_usage, mut unclassified) =
         (None::<i64>, false, false, false, false);

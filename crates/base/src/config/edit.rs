@@ -251,7 +251,7 @@ impl Draft {
     /// 把删掉的渠道（有 `owner` 时是那个渠道的账号）按一份备份原样放回原来的位置，已经在的不动。
     /// 它们在站点里的分组、倍率和密钥一起接回去；站点也删了的，连站点放回。`site` 是要放回的站点，没有分组的也能放回。
     /// 备份里不全时什么都不改，回 `false`；删掉以后又重新导入过的报错。`dropped` 是删渠道时丢掉的探测结果。时间 O(备份字节数)。
-    pub(crate) fn put_back(
+    pub fn put_back(
         &mut self,
         (owner, ids): (Option<u32>, &BTreeSet<u32>),
         site: Option<u32>,
@@ -402,7 +402,7 @@ impl Draft {
 
     /// 渠道地址改了，原来在旧地址（同协议、主机、端口）上的手写接口跟着搬到新地址，路径不变：
     /// 不然请求和密钥还发往旧地址。在别处的手写接口不动。时间 O(渠道数²)，只在改配置时跑。
-    pub(crate) fn follow_address(&mut self) -> Result<(), EditError> {
+    pub fn follow_address(&mut self) -> Result<(), EditError> {
         let Some(all) = self.doc.get_mut("upstream").and_then(Item::as_array_of_tables_mut) else {
             return Ok(());
         };

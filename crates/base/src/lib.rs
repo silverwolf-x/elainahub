@@ -241,7 +241,7 @@ impl App {
     }
 
     /// 口令对就换成管理口令，同一个只能换一次。比摘要，不泄漏比较到第几个字符。
-    pub(crate) fn redeem(&self, ticket: &str) -> Option<&str> {
+    pub fn redeem(&self, ticket: &str) -> Option<&str> {
         let mut all = self.tickets();
         let at = all.iter().position(|(one, _)| sha256(one) == sha256(ticket))?;
         all.swap_remove(at);
@@ -314,7 +314,7 @@ impl App {
     }
 
     /// 撤销删除：从最近一份还有它们的备份里放回渠道，有 `owner` 时是那个渠道的账号；`site` 是一起删掉的站点。
-    pub(crate) fn put_back(&self, owner: Option<u32>, ids: &BTreeSet<u32>, site: Option<u32>) -> Result<(), EditError> {
+    pub fn put_back(&self, owner: Option<u32>, ids: &BTreeSet<u32>, site: Option<u32>) -> Result<(), EditError> {
         let (backups, dropped) = block_in_place(|| {
             let file = self.file();
             let all = file.backups().map_err(|e| {

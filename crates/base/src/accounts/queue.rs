@@ -123,7 +123,7 @@ impl Drop for InFlight {
     }
 }
 
-pub(crate) struct Ticket {
+pub struct Ticket {
     pub id: u64,
     pub wake: Arc<Notify>,
     accounts: HashMap<usize, Arc<Account>>,

@@ -19,7 +19,7 @@ use crate::types::{AccountView, Origin, Protocol, RequestRecord, RequestState, T
 
 /// 进行中的请求。开始时登记，记账器丢弃时移除。
 #[derive(Default)]
-pub(crate) struct Flights(Mutex<HashMap<u64, Arc<Flight>>>);
+pub struct Flights(Mutex<HashMap<u64, Arc<Flight>>>);
 
 pub struct Flight {
     pub id: u64,

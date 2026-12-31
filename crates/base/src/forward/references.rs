@@ -180,7 +180,7 @@ impl References {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn sweep(&self) {
+    pub fn sweep(&self) {
         self.lock().sweep(Instant::now());
     }
 

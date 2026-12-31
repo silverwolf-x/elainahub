@@ -35,7 +35,7 @@ job_build() {
   export CARGO_PROFILE_DEV_STRIP=symbols
   export_version
   # 这些目标在清单里写了 test = false，里面的单元测试不会编，也不会报错。
-  if git grep -nE '#\[(cfg\(test|(tokio::)?test)' -- 'plugins/*/src/*' 'sdk/src/*' src/main.rs; then
+  if git grep -nE '#\[(cfg\(test|(tokio::)?test)' -- 'crates/*/src/*' 'plugins/*/src/*' 'sdk/src/*' 'src/*'; then
     echo "::error::上面的单元测试不会跑。先删掉它的 Cargo.toml 里的 test = false，再删掉这条检查里的路径"
     return 1
   elif [ "$?" -ne 1 ]; then

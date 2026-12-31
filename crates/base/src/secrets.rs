@@ -350,7 +350,7 @@ impl Secrets {
     }
 
     /// 检测器写的结论，入库前遮住里面的密钥。只留 `verdict` 不动，它是固定的几种。
-    pub(crate) fn mask_finding(&self, finding: &Finding) -> Result<Finding, Said> {
+    pub fn mask_finding(&self, finding: &Finding) -> Result<Finding, Said> {
         let mut value = serde_json::to_value(finding).map_err(raw)?;
         self.mask_all(&mut value, &[]);
         serde_json::from_value(value).map_err(raw)
