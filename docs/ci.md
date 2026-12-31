@@ -72,13 +72,20 @@ node .github/scripts/test-local.mjs <PR 号或运行号> [测试名…] [--keep]
 - 没有单元测试的目标在清单里写 `test = false`、`bench = false`，往里加 `#[test]` 时编译会失败。
 - 产物里的 `elainahub.exe` 是开发版，旁边有 `portable.txt`，可用 `--keep` 留下来手动验收。
 
-界面压力测试（要本机有官方 Edge、Chrome 或 chrome-headless-shell，只用无头模式）：
+界面检查（要本机有官方 Edge、Chrome 或 chrome-headless-shell，只用无头模式，不弹窗口）：
 
 ```sh
-node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目录]
+node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目录] [--stress]
 ```
 
-程序目录里放 `build` 产物，`ui` 产物直接下载到同一层（得到 `ui/index.html`）。没问题退出 0，有问题退出 1，环境不对退出 2。截图和按页面拼的 `总览-*.png` 默认在 `tmp/test-ui`。平时开发用 `--only`，`dev` 合进 main 前跑全部。CI 上不跑。托盘面板是原生窗口，测不到。
+程序目录是一个带 `elainahub.exe` 和 `ui/` 的目录，放在项目的 `tmp/` 下，测完删掉。两种来源：
+
+- PR 的产物：`test-local.mjs PR号 测试名 --keep` 会把整份 `build`（主程序和 `ui/` 在同一层）留在打印出的 `tmp/` 目录里。
+- 发布或草稿的便携包：把 `elainahub-portable-x64.zip` 解到 `tmp/` 下的新目录。
+
+默认跑常规场景；`dev` 合进 main 前的全量测试也跑这个默认场景。`--stress` 另加一万条请求和几百个渠道的重压场景，并记录耗时和内存，只在要看性能时手动带。`--only` 的页面名是 `board`、`requests`、`channels`、`models`、`plugins`、`settings`、`login`，写错直接退出。
+
+没问题退出 0，有问题（含没进到目标页）退出 1，环境不对退出 2。每次运行在 `tmp/test-ui`（或 `--out`）下新建 `run-*` 目录放截图和按页面拼的 `总览-*.png`，目录里原有的东西不动。CI 上不跑。托盘面板是原生窗口，测不到。
 
 ## 现在哪里都不查的
 
