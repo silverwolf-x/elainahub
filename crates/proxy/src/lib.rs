@@ -302,7 +302,7 @@ async fn forward_turn(
     };
     // 放在权限检查之前，被拒的重发也接得上。
     let asked = log.record().req.model.clone();
-    log.record().resends = app.resends.claim(&log.record().req, &asked, &upload, start);
+    log.record().resends = app.resends.claim(&log.record().req, &asked, &upload, start.into_std());
     log.asked = Some(asked);
     if !allowed {
         let message = match model {
