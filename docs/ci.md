@@ -18,7 +18,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 - 推送不代表写完，所以不触发编译。写完了跑 `node .github/scripts/land.mjs --build <PR 号>`，脚本把 PR 转草稿再转正式，触发一次。发往 dev 和 main 的 PR 一样。同一个 PR 又触发时，取消还没编完的旧运行。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。发往 main 的 PR 触发以后又有新提交，要再触发一次。
 - PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。界面用官方 `native-shell/setup-nsh` 安装 NSH，再打包网页和托盘面板，打包时设 `CARGO=none`。
-- `build` 用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)装工具链，同时检出代码、找旧产物。`release` 在后台装 NSH、打包界面、生成发版说明、下载解开 Inno Setup，同时编主程序。都在 `wait-all` 汇合，任一边失败任务就失败。
+- `build` 用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)装工具链，同时检出代码、找旧产物、解析依赖、取缓存。`ui` 在后台装 NSH，同时检出代码。`release` 在后台装 NSH、打包界面、生成发版说明、下载解开 Inno Setup，同时编主程序。都在 `wait-all` 汇合，任一边失败任务就失败。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的参数。
 
 ## 两个编译目标
@@ -122,7 +122,7 @@ Rust 有两份缓存：
 
 两份缓存都只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。依赖缓存同名就不重存，增量数据每次都存一份新的，PR 取最近的一份。`dev` 攒了不少改动后跑一次 `gh workflow run ci.yml --ref dev`，PR 编得更快。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，`build` 要一分多钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
 
-比两次运行的快慢，不要直接比总秒数：分到的机器快慢能差 1.6 倍。先用两份 `cargo-timing.html` 里同名、没改过的依赖算出机器差别，再比改过的部分。实测：0c21dd22 没有缓存，从头编，`build` 68 秒，其中 Rust 41 秒（运行 52948317832，分到的是慢的那种机器）。
+比两次运行的快慢，不要直接比总秒数：分到的机器快慢能差 1.6 倍。先用两份 `cargo-timing.html` 里同名、没改过的依赖算出机器差别，再比改过的部分。实测：102db22f 没有缓存，从头编，`build` 52 秒，其中 Rust 24 秒、等 `ui` 15 秒（运行 52950288256）。同样从头编，0c21dd22 是 68 秒，其中 Rust 41 秒（运行 52948317832），那台机器慢 1.36 倍。
 
 ## 发布版的编法
 
