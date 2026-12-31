@@ -39,6 +39,7 @@ enum Step {
     Plugins,
     Trim,
     Unbilled,
+    Unpriced,
     Pairs,
     /// 扫到了这个键，一次读一块头。
     Sweep(i64),
@@ -54,12 +55,19 @@ pub struct Cleaner {
     trimming: bool,
     trimmed: bool,
     removed_details: bool,
+    /// “未定价”重算到的请求编号。`None` 是价格没变过，不用扫。启动时从头扫一遍。
+    unpriced: Option<i64>,
+    /// 这一轮有没算成的，下次清理从头再试。
+    unpriced_failed: bool,
 }
 
 impl Cleaner {
     pub fn new() -> Cleaner {
         let next = Instant::now() + FIRST;
-        Cleaner { next, last: None, step: None, forced: false, trimming: false, trimmed: false, removed_details: false }
+        Cleaner {
+            next, last: None, step: None, forced: false, trimming: false, trimmed: false, removed_details: false,
+            unpriced: Some(0), unpriced_failed: false,
+        }
     }
 
     pub(super) fn is_due(&self, now: Instant) -> bool {
@@ -89,9 +97,16 @@ impl Cleaner {
         self.step = Some(if self.step.is_none() { Step::Unbilled } else { Step::Start });
     }
 
+    /// 价格可能变了：“未定价”的从头重算一遍。
+    pub fn recost(&mut self) {
+        self.unpriced = Some(0);
+        self.unpriced_failed = false;
+        self.soon();
+    }
+
     fn done(&mut self) {
         let now = Instant::now();
-        *self = Cleaner { next: now + EVERY, last: Some(now), ..Cleaner::new() };
+        *self = Cleaner { next: now + EVERY, last: Some(now), unpriced: self.unpriced, ..Cleaner::new() };
     }
 }
 
@@ -272,7 +287,7 @@ impl Writer {
             }
             // 第一次清理在启动一分钟后，那时上次下载的价表已经交给插件。
             Step::Unbilled => match self.plugins.as_ref().filter(|p| p.prices_running()).map(|p| owed::settle(db, p)) {
-                None => Step::Pairs,
+                None => Step::Unpriced,
                 Some(Ok(all)) => {
                     self.shared.report_plugins(all.errors);
                     if all.done > 0 {
@@ -282,14 +297,47 @@ impl Writer {
                         // 发送失败只会是没有人订阅。
                         let _ = self.shared.live.send(None);
                     }
-                    if all.more { Step::Unbilled } else { Step::Pairs }
+                    if all.more { Step::Unbilled } else { Step::Unpriced }
                 }
                 Some(Err(e)) => {
                     self.shared.write_errors.fetch_add(1, Relaxed);
                     self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
-                    Step::Pairs
+                    Step::Unpriced
                 }
             },
+            Step::Unpriced => {
+                let plugins = self.plugins.as_ref().filter(|p| p.prices_running());
+                match self.cleaner.unpriced.zip(plugins).map(|(after, p)| owed::recost(db, p, after)) {
+                    None => Step::Pairs,
+                    Some(Ok((all, last))) => {
+                        self.shared.report_plugins(all.errors);
+                        if let Some(e) = all.failed {
+                            self.cleaner.unpriced_failed = true;
+                            self.shared.write_errors.fetch_add(1, Relaxed);
+                            self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
+                        }
+                        if all.done > 0 {
+                            for account in all.accounts {
+                                self.shared.refresh_quota(db, account);
+                            }
+                            // 发送失败只会是没有人订阅。
+                            let _ = self.shared.live.send(None);
+                        }
+                        if all.more {
+                            self.cleaner.unpriced = Some(last);
+                            Step::Unpriced
+                        } else {
+                            self.cleaner.unpriced = std::mem::take(&mut self.cleaner.unpriced_failed).then_some(0);
+                            Step::Pairs
+                        }
+                    }
+                    Some(Err(e)) => {
+                        self.shared.write_errors.fetch_add(1, Relaxed);
+                        self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
+                        Step::Pairs
+                    }
+                }
+            }
             Step::Pairs => {
                 let last = meta(db, "pairs_ms")?.unwrap_or(0);
                 let many = db.int("SELECT count(*) FROM header_pair", &[])? > MIN_PAIRS;

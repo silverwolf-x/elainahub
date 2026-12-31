@@ -1062,7 +1062,8 @@ pub struct RequestQuery {
     pub key: Option<String>,
     /// 模型、渠道、账号的名字或报错里有这一段，会话编号以它开头，或就是这个请求编号。不分英文字母的大小写。
     pub q: Option<String>,
-    pub cost_state: Option<CostState>,
+    /// 空的是不按费用筛。
+    pub cost_states: Vec<CostState>,
 }
 
 /// 符合条件的全部请求的合计，不受翻页影响。

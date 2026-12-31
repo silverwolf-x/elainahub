@@ -59,6 +59,9 @@ impl CostState {
         Self::Ok, Self::Partial, Self::Unpriced, Self::Unknown, Self::Off, Self::Pending, Self::Unclassified,
     ];
 
+    /// 界面合成“费用不全”的几个状态。
+    pub const INCOMPLETE: [Self; 3] = [Self::Partial, Self::Unknown, Self::Unclassified];
+
     pub(super) fn from_code(code: i64) -> Self {
         Self::ALL.get(code as usize).copied().unwrap_or_default()
     }
@@ -501,6 +504,10 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         let mut one = json!({ "seq": r.int(0), "state": CostState::Off, "usd": null, "source": r.text(5),
             "note": [], "lines": [] });
         let op = r.int(1) as u8;
+        // 搜索的单价填在费用插件里，不在模型页。
+        if op == operation::ALPHA_SEARCH {
+            one["search"] = true.into();
+        }
         if r.is_null(2) {
             let status = r.int(13) as u16;
             let rule = r.int(14) as u8;

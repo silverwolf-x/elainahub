@@ -1090,8 +1090,11 @@ impl Writer {
             if let Some(Settings { storage, headers, plugins }) = queue.settings.take() {
                 self.storage = storage;
                 self.headers = headers;
-                if plugins.prices_running() && self.plugins.as_ref().is_some_and(|old| !old.prices_running()) {
-                    self.cleaner.soon();
+                let old = self.plugins.as_ref();
+                if old.is_some_and(|old| {
+                    plugins.prices_running() && (!old.prices_running() || plugins.price_settings_differ(old))
+                }) {
+                    self.cleaner.recost();
                 }
                 self.plugins = Some(plugins);
                 self.show_settings();
@@ -1111,6 +1114,9 @@ impl Writer {
             }
             if std::mem::take(&mut queue.clean) {
                 self.cleaner.force();
+            }
+            if std::mem::take(&mut queue.recost) {
+                self.cleaner.recost();
             }
             let now = Instant::now();
             if self.batch.is_empty() && !queue.items.is_empty() {

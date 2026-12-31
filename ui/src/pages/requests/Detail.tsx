@@ -1,13 +1,14 @@
 import { t } from "nsh/i18n";
 import { computed, effect, type JSX, signal, untracked, View, type ViewRef, windowSize } from "nsh";
-import { type Bill, type Detail as Full, Failure, getRequest, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
+import { type Bill, type Detail as Full, Failure, getRequest, getModels, rateOf, repriceRequest, type Row, say, type Try, why } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Switch, Tap, type StatItem, type Tone, transportPill } from "../../ui";
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
 import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, RECORD_GRACE_MS, reload, rows, sum } from "./state";
-import { costName } from "./Cost";
+import { showUnpriced } from "../Models";
+import { showPlugin } from "../Plugins";
 
 const TIMES = [
   ["sent_ms", "requests.timing_sent"], ["first_byte_ms", "requests.timing_byte"],
@@ -29,6 +30,18 @@ const LINES = { get input() { return t("common.input"); }, get cache_read() { re
 
 /** 让金额不准的说明，写进 doubts，不再当普通说明列一遍。 */
 const DOUBTS = ["upstream.incomplete", "bill.no_tier", "bill.capped", "bill.cache_guessed"];
+const unpriced = (bill: Bill) => bill.state === "unpriced" && !bill.pending;
+/** 去现有的填价界面。认得出官方型号的在模型页；搜索单价和认不出的名字只有费用插件的设置能填。 */
+async function fillPrice(search: boolean, model: string) {
+  try {
+    const official = search ? undefined : (await getModels()).names.find((one) => one.official === model || one.members.some((member) => member.model === model))?.official;
+    opened.set(null);
+    if (official) showUnpriced(official);
+    else showPlugin("cost");
+  } catch (error) {
+    complain(error);
+  }
+}
 /** 这次尝试的金额为什么不能照单全收，可以不止一条。网关只告诉整个请求取消了，那就是最后一次尝试。 */
 function doubts(full: Full, bill: Bill): string[] {
   const told = bill.note.filter((one) => one.key !== "upstream.incomplete" && DOUBTS.includes(one.key)).map(say);
@@ -36,9 +49,9 @@ function doubts(full: Full, bill: Bill): string[] {
   if (bill.note.some((one) => one.key === "upstream.incomplete")) out.push(t("requests.bill_cut"));
   if (bill.state === "unknown") out.push(t("requests.bill_unknown"));
   else if (bill.state === "partial" && !told.length && !out.length) out.push(t(full.result === "canceled" && bill.seq === full.tries.at(-1)?.seq ? "requests.bill_canceled" : "requests.bill_part"));
-  if (bill.state === "unpriced" && !bill.pending) out.push(t("requests.bill_unpriced"));
+  if (unpriced(bill)) out.push(t(bill.search ? "requests.bill_unpriced_search" : "requests.bill_unpriced"));
   if (bill.state === "off") out.push(t("requests.bill_off"));
-  if (bill.state === "unclassified") out.push(costName("unclassified"));
+  if (bill.state === "unclassified") out.push(t("requests.bill_gone"));
   return [...out, ...told];
 }
 type Pair = [name: string, value: string];
@@ -365,7 +378,7 @@ function Costs(props: { full: Full }) {
   const narrow = () => windowSize().width < 520;
   return <>
     <CostNotes row={props.full} detail />
-    <If when={!props.full.bill.length}><Label size="xs" tone="yellow" wrap text={t("requests.bill_unknown")} /></If>
+    <If when={!props.full.bill.length}><Label size="xs" tone="muted" wrap text={t("requests.bill_unknown")} /></If>
     <Each of={billed()} key={(bill) => bill.seq}>{(bill) => {
       const usage = () => tries().get(bill().seq)?.usage ?? props.full.usage;
       return <View class="gap-1">
@@ -385,7 +398,8 @@ function Costs(props: { full: Full }) {
             </View>
           </View>
         )}</Each>
-        <If when={doubts(props.full, bill()).length}><Label size="xs" tone="yellow" wrap text={doubts(props.full, bill()).join(" · ")} /></If>
+        <If when={doubts(props.full, bill()).length}><Label size="xs" tone={unpriced(bill()) ? "yellow" : "muted"} wrap text={doubts(props.full, bill()).join(" · ")} /></If>
+        <If when={unpriced(bill())}><View class="flex-row"><Button size="sm" icon="edit" text={t("requests.fill_price")} onPress={() => void fillPrice(!!bill().search, tries().get(bill().seq)?.model_sent || props.full.model)} /></View></If>
       </View>;
     }}</Each>
   </>;

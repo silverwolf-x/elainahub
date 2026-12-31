@@ -2,7 +2,7 @@ import { t } from "nsh/i18n";
 import { cleanup, computed, effect, List, signal, Storage, Text, View, windowSize } from "nsh";
 import { listen, type Held, type Official, say } from "../api";
 import { Jump } from "../shell/Jump";
-import { toRequests } from "../shell/routes";
+import { go, toRequests } from "../shell/routes";
 import * as T from "../text";
 import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, keepOffset, Label, Mini, modelBrand, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
 import { able, Caps, COMMON, sizeOf } from "./models/about";
@@ -69,6 +69,15 @@ const named = (list: Official[]) => list.map((one) => ({ name: one.official, ena
 const channelNames = (ids: number[]) => [...new Set(ids)].map(channelName).join(t("models.sep"));
 
 const dollars = (value: number) => { const got = T.parts("price", value, 3); return `${got.sign}${got.int}${got.frac}`; };
+
+/** 从别的页来填价：切到“未定价”并打开这个型号。 */
+export function showUnpriced(name: string) {
+  query.set("");
+  canFilter.set(null);
+  tab.set("unpriced");
+  opened.set(name);
+  go("models");
+}
 
 /** 顶栏右边：添加。看自定义时加的是自定义名字。 */
 export const ModelsHead = () => <Button text={tab() === "custom" ? t("models.new_custom") : t("models.add")} icon="plus" variant="primary" onPress={() => (tab() === "custom" ? naming : adding).set(true)} />;

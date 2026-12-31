@@ -255,6 +255,8 @@ struct Queue {
     jobs: VecDeque<Job>,
     settings: Option<Settings>,
     clean: bool,
+    /// 价表换过了。
+    recost: bool,
     /// 写线程正在等新记录。
     waiting: bool,
     closing: Option<Instant>,
@@ -616,6 +618,12 @@ impl Store {
     pub fn clean(&self) {
         self.shared.cleaning.store(true, Relaxed);
         lock(&self.shared.queue).clean = true;
+        self.shared.wake.notify_one();
+    }
+
+    /// 价表换了：写线程空闲时把“未定价”的请求按新价重算。
+    pub fn recost(&self) {
+        lock(&self.shared.queue).recost = true;
         self.shared.wake.notify_one();
     }
 

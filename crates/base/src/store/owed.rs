@@ -6,7 +6,7 @@ use elaina_plugin::operation;
 use serde::{Deserialize, Serialize};
 
 use super::writer::lost_record;
-use super::cost::{Cell, MULTIPLE_TRIES, rollback_why};
+use super::cost::{Cell, CostState, MULTIPLE_TRIES, rollback_why};
 use super::query::{usage, usage_state};
 use super::{HOUR_MS, Hour, HourKey, Store, cost, request_hour};
 use crate::plugins::{PRICES, PluginError, Plugins};
@@ -249,6 +249,48 @@ pub struct Settled {
     /// 要不要接着算下一批。
     pub more: bool,
     pub errors: Vec<PluginError>,
+    /// 重算时第一个没算成的原因。
+    pub failed: Option<DbError>,
+}
+
+/// 价格变了以后，把明细还在的“未定价”请求按现价重算。已经有金额的不碰，仍没价的原样留着。
+/// 返回这一块最后看过的编号，下一块从它后面取。一个请求一个事务：金额、尝试、小时汇总和分类一起改，
+/// 中途退出时算过的已经不是“未定价”，下次只剩没算的。走分类索引，整轮 O(未定价请求数)。
+pub fn recost(db: &Db, plugins: &Arc<Plugins>, after: i64) -> Result<(Settled, i64), DbError> {
+    let found = db.rows(
+        "SELECT c.request_id, r.account_id FROM request_cost c JOIN request r ON r.id = c.request_id
+         WHERE c.state = ?1 AND c.request_id > ?2 AND c.pending = 0 AND r.cost_nano IS NULL
+         ORDER BY c.request_id LIMIT ?3",
+        &[Value::Int(CostState::Unpriced as i64), Value::Int(after), Value::Int(CHUNK as i64)],
+        |r| (r.int(0), r.int(1) as u32),
+    )?;
+    let mut all = Settled { more: found.len() == CHUNK, ..Settled::default() };
+    let mut last = after;
+    for (request, account) in found {
+        let priced = db.transaction(|tx| {
+            let errors = reprice(tx, plugins, request, false)?;
+            let changed = cost::of(tx, request as u64)?.is_some_and(|now| now.state != CostState::Unpriced);
+            Ok((errors, changed))
+        });
+        match priced {
+            Ok((errors, changed)) => {
+                all.errors.extend(errors.into_iter().flatten());
+                if changed {
+                    all.done += 1;
+                    all.accounts.insert(account);
+                }
+            }
+            Err(e) if e.is_environment() => return Err(e),
+            // 一个算不成不挡住后面的。一块只报一次，免得插件坏了时刷屏。
+            Err(e) => {
+                if all.failed.is_none() {
+                    all.failed = Some(e);
+                }
+            }
+        }
+        last = request;
+    }
+    Ok((all, last))
 }
 
 fn restore_request(request: i64, first: &Owed, rest: &[Owed], plugins: &Arc<Plugins>) -> Parsed {

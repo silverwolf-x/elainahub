@@ -430,8 +430,9 @@ fn conditions(q: &RequestQuery) -> Filter {
     if q.origin.as_deref() == Some("external") {
         filter.and("r.origin NOT IN ('probe','hidden','test')", []);
     }
-    if let Some(state) = q.cost_state {
-        filter.and("c.state = ?", [Bound::Int(state as i64)]);
+    if !q.cost_states.is_empty() {
+        let n = vec!["?"; q.cost_states.len()].join(",");
+        filter.and(&format!("c.state IN ({n})"), q.cost_states.iter().map(|&state| Bound::Int(state as i64)));
     }
     if let Some(q) = &q.q {
         words(&mut filter, q);
@@ -460,7 +461,7 @@ fn search(db: &Db, q: &RequestQuery) -> Result<Vec<RequestView>, DbError> {
     let way = if q.asc { "ASC" } else { "DESC" };
     let order = if q.sort == RequestSort::Time { format!("r.id {way}") } else { format!("{key} IS NULL, {key} {way}, r.id DESC") };
     filter.values.extend([Bound::Int(i64::try_from(q.limit).unwrap_or(i64::MAX)), Bound::Int(q.offset.into())]);
-    let source = if q.cost_state.is_some() { "request_cost c JOIN request r ON r.id = c.request_id" } else { "request r" };
+    let source = if !q.cost_states.is_empty() { "request_cost c JOIN request r ON r.id = c.request_id" } else { "request r" };
     let sql = format!("SELECT r.id FROM {source} WHERE {} ORDER BY {order} LIMIT ? OFFSET ?", filter.sql);
     let ids = db.rows(&sql, &filter.values(), |r| r.int(0))?;
     by_ids(db, &ids)

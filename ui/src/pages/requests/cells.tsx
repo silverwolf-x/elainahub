@@ -4,7 +4,7 @@ import { inputOf, paceOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, createLayout, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, protocolTone, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
 import { guardSignals, type Kind, open, opened, query, toggle } from "./state";
-import { CostValue, costName, COST_FILTERS } from "./Cost";
+import { CostValue, costName, COST_FILTERS, filterOf } from "./Cost";
 
 export const speedOf = (row: Row) => paceOf(row);
 /** 单条请求的颜色。输出不到 100 Token 时等首字占了大头，不分快慢。 */
@@ -63,26 +63,25 @@ export function Cached(props: { kind: "read" | "write"; text: string; note?: str
 const Money = (props: { row: Row }) => {
   const state = () => props.row.cost_state;
   const value = () => <CostValue amount={props.row.cost_usd} state={state()} pending={props.row.cost_pending} />;
+  const filter = () => filterOf(state());
   return <If when={!props.row.flying} else={<Amount kind="money" value={null} />}>
-    <If when={props.row.cost_usd === null && COST_FILTERS.some((one) => one === state())} else={value()}>
-      <Tap label={only("cost_state", state(), costName(state()))} onPress={() => toggle("cost_state", state())}>{value()}</Tap>
+    <If when={props.row.cost_usd === null && COST_FILTERS.includes(filter())} else={value()}>
+      <Tap label={only("cost_state", filter(), costName(filter()))} onPress={() => toggle("cost_state", filter())}>{value()}</Tap>
     </If>
   </If>;
 };
 export function CostNotes(props: { row: Row; card?: boolean; detail?: boolean }) {
-  const partial = () => !props.detail && props.row.cost_state === "partial";
-  const unclassified = () => !props.detail && !props.row.flying && props.row.cost_usd !== null && props.row.cost_state === "unclassified";
+  const partial = () => !props.detail && !props.row.flying && (props.row.cost_state === "partial" || props.row.cost_state === "unclassified" && props.row.cost_usd !== null);
   const detail = () => open(props.row.id, "cost");
-  return <If when={props.row.cost_peak || props.row.cost_over || partial() || unclassified()}>
+  return <If when={props.row.cost_peak || props.row.cost_over || partial()}>
     <View class={`max-w-full min-w-0 flex-row items-center gap-1 ${props.detail ? "" : "justify-end"} ${props.card ? "flex-wrap" : "overflow-hidden"}`}>
-      <If when={unclassified()}><Label size="xs" tone="muted" text={costName("unclassified")} /></If>
       <If when={props.row.cost_peak}>
         <If when={props.detail} else={<Tap label={t("requests.cost_peak")} onPress={detail}><Pill text={t("models.peak")} tone="yellow" /></Tap>}><Pill text={t("models.peak")} tone="yellow" tip={t("requests.cost_peak")} /></If>
       </If>
       <If when={props.row.cost_over}>{(over) =>
         <If when={props.detail} else={<Tap label={t("requests.cost_over", { n: T.contextK(over()) })} onPress={detail}><Pill text={`>${T.contextK(over())}`} tone="yellow" /></Tap>}><Pill text={`>${T.contextK(over())}`} tone="yellow" tip={t("requests.cost_over", { n: T.contextK(over()) })} /></If>
       }</If>
-      <If when={partial()}><Tap label={t("requests.see_partial")} onPress={detail}><Icon name="warn" size="sm" tone="yellow" /></Tap></If>
+      <If when={partial()}><Tap label={t("requests.see_partial")} onPress={detail}><Icon name="warn" size="sm" tone="muted" /></Tap></If>
     </View>
   </If>;
 }

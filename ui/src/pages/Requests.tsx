@@ -92,7 +92,7 @@ function Tally() {
       <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.cost_note")}>
         <If when={totals()?.compactions}>{(n) => <Tap label={`${compactions()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={compactions()} /></Tap>}</If>
       </Figure>
-      <CostBreakdown counts={totals()?.cost_counts ?? {}} onPick={(state) => toggle("cost_state", state)} />
+      <CostBreakdown counts={totals()?.cost_counts ?? {}} active={query().cost_state} onPick={(state) => toggle("cost_state", state)} />
       <Figure name={t("common.input")} value={tokens(usage() && inputOf(usage()!))}>
         <If when={usage()?.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={usage()?.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If>
       </Figure>

@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 
-use super::coded;
+use super::{PRICES, coded};
 use super::instance::{Errand, Instance, Op, Reads, Sink, allow, reading};
 use crate::accounts::Account;
 use crate::accounts::oauth;
@@ -121,6 +121,9 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
     }
     if renamed {
         app.rename().inspect_err(|why| plugin.complain(why))?;
+        if plugin.id() == PRICES {
+            app.store.recost();
+        }
     }
     // 先写后发：写不进去就不花钱，回信再快也晚于这次写的行。
     for (tag, errand) in sends {

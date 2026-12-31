@@ -228,6 +228,8 @@ export interface Bill {
   seq: number; state: Row["cost_state"]; usd: number | null; source: string; note: Said[];
   /** 没算出来，等着补算。 */
   pending?: boolean;
+  /** 按次计费的搜索。 */
+  search?: boolean;
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
 /** first_text_ms 是首段正文交给客户端的时间，没有正文和旧记录是 null。 */
