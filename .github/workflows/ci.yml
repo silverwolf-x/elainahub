@@ -34,7 +34,7 @@ jobs:
   # PR 和手动运行编译 Rust、打包界面，传产物。合进 main 后依赖或编译环境变了，编同样的 Rust，把缓存存给之后的 PR。
   # PR 只读得到自己目标分支和 main 的缓存。
   # main 的分支规则按名字要求这个检查通过。改名要连仓库设置里的规则一起改；PR 不能加路径过滤，没跑就合不了。
-  # 在 Linux 上交叉编 Windows 程序，发布版在 Windows 上编，区别见 docs/ci.md。
+  # 在 Linux 上交叉编 Windows 程序，和发布版的区别见 docs/ci.md。
   build:
     if: >-
       github.event_name == 'workflow_dispatch' && !inputs.test_build ||
@@ -186,68 +186,36 @@ jobs:
           path: ~/incremental
           key: ${{ steps.lock.outputs.key }}${{ github.run_id }}
 
-  # 手动编一份和正式版编法相同的主程序，只供本机测试。
-  test_windows:
-    if: github.event_name == 'workflow_dispatch' && inputs.test_build
-    runs-on: windows-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    env: &env
-      CARGO_TERM_COLOR: always
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
-      CARGO_BUILD_WARNINGS: deny
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-          filter: blob:none
-      # 工具链和依赖源码放 D 盘，C 盘慢。换了目录就是全新安装，只下 rustc、cargo 和标准库。
-      - &toolchain
-        name: Rust toolchain
-        run: |
-          set -euo pipefail
-          export RUSTUP_HOME="$RUNNER_TEMP\rustup" CARGO_HOME="$RUNNER_TEMP\cargo"
-          printf '%s\n' "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-      - &lock
-        name: Resolve dependencies
-        run: cargo generate-lockfile
-      - name: Test build
-        run: bash .github/scripts/exp.sh old cold
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: exp-${{ runner.os }}
-          path: dist/exp
-          retention-days: 7
-          if-no-files-found: error
-
-  test_build:
-    if: github.event_name == 'workflow_dispatch' && inputs.test_build
+  # 在 Linux 上编发布版的主程序和插件 DLL。打标签时给 release 用，手动带 test_build 时只供本机测试。
+  program:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_build || github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-    env: *env
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - *linux-toolchain
       - *checkout
       - wait: [checkout, toolchain]
-      - *lock
-      - name: Test build
-        run: bash .github/scripts/exp.sh old cold threads thin
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
+      - name: Program
+        run: bash .github/scripts/check.sh job_exe
+      - name: Plugin DLLs
+        run: bash .github/scripts/check.sh job_dll
       - uses: actions/upload-artifact@v7
-        if: always()
         with:
-          name: exp-${{ runner.os }}
-          path: dist/exp
+          name: program
+          path: dist/program
+          compression-level: 1
           retention-days: 7
+          overwrite: true
           if-no-files-found: error
 
-  # 打标签时从头编发布版。正式版建成草稿，本机测过便携版再公开；beta 传完附件直接公开为预发布版。见 docs/agents/release.md。
+  # 打标签时打包发版，主程序和插件 DLL 由 program 编。正式版建成草稿，本机测过便携版再公开；beta 传完附件直接公开为预发布版。见 docs/agents/release.md。
   # 不能并进 build：任务的权限不能按事件变，并了 PR 也会拿到 contents: write。
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -255,7 +223,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write # 建 Release
-    env: *env
+      actions: read # 看 program 编完没有，取它的产物
     steps:
       - uses: actions/checkout@v7
         with:
@@ -269,8 +237,6 @@ jobs:
         with:
           cache: false
         background: true
-      - *toolchain
-      - *lock
       - name: Check the tag
         id: version
         run: |
@@ -279,10 +245,6 @@ jobs:
           cargo metadata --no-deps --format-version 1 > dist/metadata.json
           version=$(jq -er '.packages[] | select(.name == "elainahub") | .version' dist/metadata.json | tr -d '\r')
           bash .github/scripts/check.sh job_tag "$version" >> "$GITHUB_OUTPUT"
-          # 随安装包和便携版一起发的外部插件：有特性、又没写进 default 的。装好后都没启用。
-          jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]' dist/metadata.json |
-            tr -d '\r' > dist/external.txt
-          test -s dist/external.txt
       - wait-all:
       - name: Package the UI
         run: bash .github/scripts/ui.sh
@@ -306,18 +268,35 @@ jobs:
           gh release download -R jrsoftware/issrc -p 'innosetup-*-x64.exe' -D dist/inno
           MSYS_NO_PATHCONV=1 dist/inno/innosetup-*-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PORTABLE=1 /CURRENTUSER "/DIR=$(cygpath -w "$PWD/dist/inno/app")"
         background: true
-      - name: Program
-        run: bash .github/scripts/check.sh job_exe
-      # job_dll 会临时改插件清单，不能和别的 cargo 命令同时跑。
       - wait-all:
-      - name: Plugin DLLs
-        run: bash .github/scripts/check.sh job_dll
+      # 不用 needs：那样要等主程序编完才开机，界面和 Inno Setup 就不能同时准备。
+      - name: Wait for the program
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          while :; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" -q '.jobs[] | select(.name == "program") | .conclusion // "running"')
+            case $state in
+              success) break ;;
+              running | '') sleep 3 ;;
+              *) echo "::error::program 任务没成功：$state"; exit 1 ;;
+            esac
+          done
+      - uses: actions/download-artifact@v8
+        with:
+          name: program
+          path: dist/program
+          digest-mismatch: error
       - name: Portable zip and installer
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          cp target/x86_64-pc-windows-msvc/release/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
+          mkdir -p dist/app/data
+          cp -r dist/program/plugins dist/app/data/
+          cp dist/program/elainahub.exe LICENSE README.md THIRD_PARTY_NOTICES.md dist/app/
           cp -r dist/ui dist/tray dist/app/
           touch dist/app/portable.txt
           stat -c '%n: %s 字节' dist/app/elainahub.exe dist/app/data/plugins/*.dll | tee -a "$GITHUB_STEP_SUMMARY"

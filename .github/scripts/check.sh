@@ -39,6 +39,20 @@ job_tag() {
   printf 'version=%s\nprerelease=%s\n' "${GITHUB_REF_NAME#v}" "$pre"
 }
 
+# 本仓库的 crate 用多线程的编译前端，线程数等于核数。-Zthreads 还没转正，靠 RUSTC_BOOTSTRAP=1 打开。
+# 只在 rustc 自己的进程里设，依赖和它们的构建脚本看不到。cargo 探测编译器时没有 CARGO_CRATE_NAME，原样放行。
+# 编译器更新后出问题，删掉这个函数和两处调用就恢复。
+threads() {
+  mkdir -p dist
+  cat > dist/rustc-wrapper <<'EOF'
+#!/bin/sh
+[ -z "$CARGO_CRATE_NAME" ] || exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads=0
+exec "$@"
+EOF
+  chmod +x dist/rustc-wrapper
+  export RUSTC_WORKSPACE_WRAPPER=$PWD/dist/rustc-wrapper
+}
+
 # tests/ 编成一个测试程序（见 tests/main.rs），主库只编一遍。
 # 线上只编译。dist/build 是组包器使用的 Rust 组件。
 job_build() {
@@ -57,16 +71,7 @@ job_build() {
   # 增量数据单独存取，放在 target 外面，见 ci.yml。
   rm -rf target/$target/debug/incremental
   ln -s ~/incremental target/$target/debug/incremental
-  # 本仓库的 crate 用多线程的编译前端，线程数等于核数。-Zthreads 还没转正，靠 RUSTC_BOOTSTRAP=1 打开。
-  # 只在 rustc 自己的进程里设，依赖和它们的构建脚本看不到。cargo 探测编译器时没有 CARGO_CRATE_NAME，原样放行。
-  # 编译器更新后出问题，删掉这一段就恢复。
-  cat > dist/rustc-wrapper <<'EOF'
-#!/bin/sh
-[ -z "$CARGO_CRATE_NAME" ] || exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads=0
-exec "$@"
-EOF
-  chmod +x dist/rustc-wrapper
-  export RUSTC_WORKSPACE_WRAPPER=$PWD/dist/rustc-wrapper
+  threads
   # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
   # tests/plugin.rs 要用 sample.dll，在这里一起编。单独编一次，特性组合不同，几个依赖要重编。
   local failed=0
@@ -94,37 +99,37 @@ EOF
   cp target/$target/debug/elainahub.exe target/cargo-timings/cargo-timing.html dist/build/
 }
 
-# 发布用的主程序只有这一种编法。
-# 跨 crate 的优化由 rust-lld 在链接时做，结果按模块存在 target/ltocache，没变的模块不重做。
-# 依赖各编成一个单元。本仓库的 crate 分成 256 个，开增量，改一处只重编那几个。
-# ltocache 超过 300 MB 就删最久没用的。
-# import-instr-limit 是跨模块内联的上限。默认 100，改一个常用的小函数要重做几百个模块。
+# 发布用的主程序只有这一种编法，从头编，不用缓存。
+# 跨 crate 的优化（ThinLTO）由 rust-lld 在链接时做。依赖各编成一个单元，本仓库的 crate 各 16 个。
+# import-instr-limit 是跨模块内联的上限，默认 100，沿用原来的 30。
 job_exe() {
   export_version
-  export CARGO_INCREMENTAL=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
-  export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
-  export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Ctarget-feature=+crt-static -Clinker-plugin-lto"
-  cargo rustc --release --bin elainahub --target x86_64-pc-windows-msvc --config 'profile.release.package."*".codegen-units=1' -- \
-    "-Clink-arg=-lldltocache:$(cygpath -m "$PWD")/target/ltocache" -Clink-arg=-lldltocachepolicy:prune_interval=0s:cache_size_bytes=300m \
-    -Clink-arg=-opt:lldlto=3 -Clink-arg=-opt:lldltojobs=all -Clink-arg=-mllvm:-import-instr-limit=30
+  threads
+  export CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+  export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-Clink-self-contained=yes -Clinker-plugin-lto"
+  cargo rustc --release --bin elainahub --target x86_64-pc-windows-gnullvm --timings --config 'profile.release.package."*".codegen-units=1' -- \
+    -Clink-arg=--thinlto-jobs=all -Clink-arg=-mllvm -Clink-arg=-import-instr-limit=30
+  mkdir -p dist/program
+  cp target/x86_64-pc-windows-gnullvm/release/elainahub.exe target/cargo-timings/cargo-timing.html dist/program/
 }
 
-# 插件 DLL 按 Cargo.toml 的 [profile.release] 编，用系统自带的链接器。增量编译和 fat LTO 不能同时用。
+# 插件 DLL 按 Cargo.toml 的 [profile.release] 编（fat LTO）。
 # 单独一个目录：和主程序的编译参数不同，放在一起会互相顶掉。
 # 除了 sample，清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。
 job_dll() {
   local id
   local -a ids=() pick=() manifests=()
   export CARGO_INCREMENTAL=0
-  unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
-  # 只编随安装包和便携版发的外部插件：有特性、又没写进 default 的。dist/external.txt 里是名单。
-  mapfile -t ids < dist/external.txt
+  # 只编随安装包和便携版发的外部插件：有特性、又没写进 default 的。装好后都没启用。
+  mapfile -t ids < <(cargo metadata --no-deps --format-version 1 |
+    jq -r '.packages[] | select(.name == "elainahub") | .features | keys - .default - ["default", "sample"] | .[]')
+  [ "${#ids[@]}" -gt 0 ] || { echo "::error::没有找到外部插件"; return 1; }
   for id in "${ids[@]}"; do pick+=(-p "$id") manifests+=("plugins/$id/Cargo.toml"); done
   sed -i '/^\[lib\]$/a crate-type = ["cdylib"]' "${manifests[@]}"
-  cargo build --release --target-dir target/dll "${pick[@]}" --features dll
+  cargo build --release --target x86_64-pc-windows-gnullvm --target-dir target/dll "${pick[@]}" --features dll
   git checkout -q plugins
-  mkdir -p dist/app/data/plugins
-  for id in "${ids[@]}"; do cp "target/dll/release/${id//-/_}.dll" "dist/app/data/plugins/$id.dll"; done
+  mkdir -p dist/program/plugins
+  for id in "${ids[@]}"; do cp "target/dll/x86_64-pc-windows-gnullvm/release/${id//-/_}.dll" "dist/program/plugins/$id.dll"; done
 }
 
 "$@"

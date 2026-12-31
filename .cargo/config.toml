@@ -1,8 +1,4 @@
-# 线上的 PR 构建：在 Linux 上编，只用 Rust 官方包里的链接器、C 运行库和导入库，不装 mingw。
+# 线上的构建：在 Linux 上编，只用 Rust 官方包里的链接器、C 运行库和导入库，不装 mingw。
 [target.x86_64-pc-windows-gnullvm]
 linker = "rust-lld"
 rustflags = ["-C", "link-self-contained=yes"]
-
-# Static CRT so the portable exe runs without the VC++ redistributable.
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
