@@ -7,7 +7,7 @@ use elaina_plugin::{Tokens, clock};
 use serde_json::Value as Json;
 
 use crate::names::key;
-use crate::table::{Rates, Row, Table, Tier};
+use crate::table::{Model, Rates, Row, Table, Tier};
 
 const WEEK: i64 = 7 * 1440;
 /// 1970-01-01 是星期四。周一零点算 0。
@@ -66,11 +66,11 @@ fn undated(name: &str) -> Option<&str> {
     cut.or_else(|| name.strip_suffix("-latest")).filter(|rest| !rest.is_empty())
 }
 
-fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a [Row]> {
+fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a Model> {
     let mut name = model;
     loop {
-        if let Some(rows) = table.rows(name) {
-            return Some(rows);
+        if let Some(found) = table.model(name) {
+            return Some(found);
         }
         name = undated(name)?;
     }
@@ -143,6 +143,11 @@ pub fn priced(manual: &Manual, table: &Table, channel: u32, model: &str) -> bool
     manual.find(channel, &model).is_some() || listed(table, &model).is_some()
 }
 
+/// 价表里这个型号每次搜索的价，单位纳美元。
+pub fn search_listed(table: &Table, model: &str) -> Option<u64> {
+    listed(table, &key(model))?.search
+}
+
 /// 查到的价，和给人看的来源说明。
 pub struct Price {
     pub rates: Rates,
@@ -170,7 +175,7 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
         let note = if terms.late { format!("late own {}", today()) } else { String::new() };
         return Some(Price { rates, source: "manual".into(), note, over: None });
     }
-    let rows = listed(table, &model)?;
+    let rows = listed(table, &model)?.rows.as_slice();
     // 高峰时段内，北京日期和 UTC 日期相同。
     let holiday = model.starts_with("deepseek-") && DEEPSEEK_HOLIDAYS.binary_search(&clock::date(terms.time_ms)).is_ok();
     let row = pick(rows, terms, holiday)?;
