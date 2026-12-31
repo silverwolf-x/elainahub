@@ -14,6 +14,7 @@ mod chat;
 mod custom_tools;
 mod flow;
 mod gemini;
+mod hosted;
 mod images;
 mod ir;
 mod json;
@@ -363,18 +364,19 @@ fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -
     Ok(safe_tail)
 }
 
-/// Claude 的历史整理：去掉没有结果的搜索，助手的其余内容排到第一个调用前面（思考和调用的次序不变），
+/// Claude 的历史整理：去掉没有结果的服务端工具历史，助手的其余内容排到第一个调用前面（思考和调用的次序不变），
 /// 拒绝预填的型号去掉末尾的助手消息，收预填的型号去掉它末尾的思考块。要在判断缓存断点之前做。时间和空间 O(消息块数)。
 fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
     use ir::Role;
     messages.retain_mut(|message| {
         let parts = &mut message.parts;
         let before = parts.len();
-        parts.retain(|part| !matches!(part, Part::Search(_, true)));
+        parts.retain(|part| {
+            let Part::Hosted(_, Some(path)) = part else { return true };
+            context.losses.add(path);
+            false
+        });
         let dropped = parts.len() != before;
-        if dropped {
-            context.losses.add("input[].web_search_call");
-        }
         if message.role == Role::Assistant
             && let Some(first) = parts.iter().position(|part| matches!(part, Part::Call(_)))
         {
@@ -402,7 +404,7 @@ fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
             _ => "messages[].prefill",
         });
     }
-    // 上游不收以思考块结尾的助手消息（CLIProxyAPI `stripTrailingClaudeThinkingBlocks`）。去掉搜索后可能露出它。
+    // 上游不收以思考块结尾的助手消息（CLIProxyAPI `stripTrailingClaudeThinkingBlocks`）。去掉历史后可能露出它。
     let alone = messages.len() == 1;
     if let Some(last) = messages.last_mut().filter(|m| m.role == Role::Assistant) {
         let keep = last.parts.iter().rposition(|p| !matches!(p, Part::Thinking(_))).map_or(0, |at| at + 1);
@@ -423,7 +425,7 @@ fn fit_media(
     use ir::{Block, Role, Source, unsupported};
     let mut changed = false;
     for part in parts {
-        if let Part::Search(block, _) = part {
+        if let Part::Hosted(block, _) = part {
             *part = Part::Text(block.clone());
         }
         let seal = match &*part {

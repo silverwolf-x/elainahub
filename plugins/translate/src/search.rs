@@ -314,9 +314,9 @@ pub fn history(block: &Node<'_>) -> Option<String> {
     }
 }
 
-/// `web_search_call` 的这些状态表示还没有结果。
+/// 服务端工具调用项的这些状态表示还没有结果。
 pub fn unanswered(status: Option<&str>) -> bool {
-    matches!(status, Some("incomplete" | "in_progress" | "searching"))
+    matches!(status, Some("incomplete" | "in_progress" | "searching" | "interpreting" | "calling"))
 }
 
 /// Codex 历史里的 `web_search_call`。三种动作的字段见官方类型：

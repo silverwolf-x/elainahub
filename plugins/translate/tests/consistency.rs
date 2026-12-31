@@ -426,6 +426,37 @@ fn seal_returns(kit: &Kit) -> Check {
     let body = json!({"model": "a", "input": [input[0], input[1], search("incomplete", "没查")]}).to_string();
     let next = kit.open((RESPONSES, MESSAGES), "claude-opus-4-5", true, &body)?;
     same!(next.sent["messages"].as_array().map(Vec::len), Some(1));
+    // 其他内置工具的历史同样留下；没结果的转 Claude 时去掉，按项目类型记损失。
+    let body = json!({"model": "a", "input": [input[0],
+        {"type": "code_interpreter_call", "status": "completed", "code": "print(1)",
+            "outputs": [{"type": "logs", "logs": "1"}, {"type": "image", "url": "data:image/png;base64,QUJD"}]},
+        {"type": "file_search_call", "status": "completed", "queries": ["价"],
+            "results": [{"filename": "a.md", "text": "九元"}]},
+        {"type": "mcp_call", "server_label": "s", "name": "f", "arguments": "{}", "error": "坏了"},
+        {"type": "mcp_call", "server_label": "s", "name": "g", "arguments": "{}"},
+        input[0]]}).to_string();
+    let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &body)?;
+    same!(next.sent["messages"][1]["content"], json!([text("[Code interpreter]\nprint(1)\n1"),
+        text("[File search: 价]\na.md\n九元"), text("[MCP tool s/f: {}]\nError:\n坏了")]));
+    holds!(next.losses.iter().any(|path| path == "input[].mcp_call"), "{:?}", next.losses);
+    let blocks = json!([
+        {"type": "server_tool_use", "id": "a", "name": "web_fetch", "input": {"url": "https://a.test/"}},
+        {"type": "web_fetch_tool_result", "tool_use_id": "a", "content": {"type": "web_fetch_result",
+            "url": "https://a.test/", "content": {"type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": "QUJD"}}}},
+        {"type": "code_execution_tool_result", "tool_use_id": "b", "content": {"type": "encrypted_code_execution_result",
+            "encrypted_stdout": "QUJD", "stderr": "坏了", "return_code": 1, "content": []}},
+        {"type": "mcp_tool_result", "tool_use_id": "c", "is_error": false,
+            "content": [{"type": "text", "text": "好"}, {"type": "image", "data": "QUJD"}]},
+    ]);
+    let body = messages(&[json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": blocks}),
+        json!({"role": "user", "content": "go"})]).to_string();
+    let next = kit.open((MESSAGES, CHAT), "m", false, &body)?;
+    let sent = next.sent.to_string();
+    for kept in ["[web_fetch: ", "[web_fetch result]", "https://a.test/", "[code_execution result]", "exit code 1", "[MCP tool result]"] {
+        holds!(sent.contains(kept), "{kept}: {sent}");
+    }
+    holds!(!sent.contains("QUJD"), "{sent}");
     Ok(())
 }
 

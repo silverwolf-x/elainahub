@@ -29,7 +29,7 @@ fn each<'a>(request: &mut Request<'a>, visit: &mut impl FnMut(Place, &mut Option
 fn parts<'a>(all: &mut [Part<'a>], visit: &mut impl FnMut(Place, &mut Option<Mark<'a>>)) {
     for part in all {
         match part {
-            Part::Text(block) | Part::Refusal(block) | Part::Search(block, _) => visit(Place::Message, &mut block.cache),
+            Part::Text(block) | Part::Refusal(block) | Part::Hosted(block, _) => visit(Place::Message, &mut block.cache),
             Part::Media(media) => visit(Place::Message, &mut media.cache),
             Part::Call(call) => visit(Place::Message, &mut call.cache),
             Part::Result(result) => {

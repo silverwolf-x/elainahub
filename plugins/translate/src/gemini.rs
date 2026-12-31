@@ -420,7 +420,7 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                     }
                 }),
                 Part::Thinking(_) => {}
-                Part::Missing(_) | Part::Refusal(_) | Part::Search(..) => unreachable!("fit_media"),
+                Part::Missing(_) | Part::Refusal(_) | Part::Hosted(..) => unreachable!("fit_media"),
             }
         });
     }
