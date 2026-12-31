@@ -391,7 +391,7 @@ impl Config {
 
 pub fn random_hex(bytes: usize) -> Result<String, Said> {
     let mut buf = vec![0u8; bytes];
-    aws_lc_rs::rand::fill(&mut buf).map_err(|_| Said::new("config.random"))?;
+    graviola::random::fill(&mut buf).map_err(|_| Said::new("config.random"))?;
     Ok(hex(&buf))
 }
 

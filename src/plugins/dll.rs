@@ -9,8 +9,8 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use aws_lc_rs::digest;
 use elaina_plugin::{ABI, ENTRY, EntryFn, MANIFEST_MAGIC, VTable};
+use graviola::hashing::{Hash, Sha256};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
 };
@@ -42,7 +42,7 @@ pub struct File {
 }
 
 fn sha256(data: &[u8]) -> String {
-    hex(digest::digest(&digest::SHA256, data).as_ref())
+    hex(Sha256::hash(data).as_ref())
 }
 
 fn wrong_abi(theirs: u32) -> String {

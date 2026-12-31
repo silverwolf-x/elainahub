@@ -41,7 +41,7 @@ job_build() {
   fi
   mkdir -p dist/build
   # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
-  cargo build --locked --workspace --tests --keep-going --features sample,notify --message-format=json-render-diagnostics > dist/build.json
+  cargo build --locked --workspace --tests --keep-going --timings --features sample,notify --message-format=json-render-diagnostics > dist/build.json
   # tests/plugin.rs 要用这个 DLL。
   cargo rustc --locked -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
   root=$(cygpath -m "$PWD")
@@ -53,7 +53,7 @@ job_build() {
   jq -e 'length > 0' dist/build/tests.json > /dev/null || { echo "::error::没有编出测试程序"; return 1; }
   jq -r 'select(.profile.test and .executable) | .executable | gsub("\\\\"; "/")' dist/build.json | tr -d '\r' |
     xargs -d '\n' cp -t dist/build
-  cp target/debug/sample.dll target/debug/elainahub.exe dist/build/
+  cp target/debug/sample.dll target/debug/elainahub.exe target/cargo-timings/cargo-timing.html dist/build/
 }
 
 # 发布用的主程序只有这一种编法。

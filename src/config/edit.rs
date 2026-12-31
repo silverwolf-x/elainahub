@@ -105,7 +105,7 @@ impl Draft {
         const SPAN: u64 = (36u32.pow(6) - LOW) as u64;
         loop {
             let mut buf = [0u8; 8];
-            aws_lc_rs::rand::fill(&mut buf).expect("系统取不到随机数");
+            graviola::random::fill(&mut buf).expect("系统取不到随机数");
             let id = LOW + (u64::from_le_bytes(buf) % SPAN) as u32;
             let used = self.issued.contains(&id)
                 || self.now.channel(id).is_some()

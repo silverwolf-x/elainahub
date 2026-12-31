@@ -119,7 +119,17 @@ fn autostart(data: Option<&PathBuf>) -> Result<String, String> {
     Ok(command)
 }
 
+/// 加密库 graviola 缺指令集时要到第一次建 TLS 才恐慌，而且不查 BMI2，所以启动时先查。
+fn check_cpu() -> Result<(), String> {
+    if graviola::util::is_cpu_supported() && is_x86_feature_detected!("bmi2") {
+        return Ok(());
+    }
+    Err("这台电脑的处理器缺少 elainahub 需要的指令（AES、PCLMULQDQ、AVX2、BMI1、BMI2、ADX）。\
+        需要英特尔第 5 代酷睿或 AMD 锐龙及更新的型号，奔腾和赛扬多数不行。虚拟机要把处理器设成和主机一致。".into())
+}
+
 fn run(args: Args) -> Result<(), String> {
+    check_cpu()?;
     let autostart = autostart(args.data.as_ref())?;
     let (dir, problem) = match data_dir(args.data) {
         Ok(dir) => (dir, None),

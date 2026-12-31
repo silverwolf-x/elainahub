@@ -108,12 +108,12 @@ jobs:
         if: steps.sources.outputs.rust_changed != 'false'
         run: cargo generate-lockfile
       # 只缓存依赖。本仓库的 crate 每次重编（cache-workspace-crates 默认 false），改了的代码不会用到旧产物。
-      # shared-key 让两个任务用同一份缓存。
-      - &cache
-        if: steps.sources.outputs.rust_changed != 'false'
+      # shared-key 是缓存名和回退名的开头。依赖整批换过才改，旧缓存就不会再被取回。
+      # release 不用：里面只有调试版的依赖。
+      - if: steps.sources.outputs.rust_changed != 'false'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: build
+          shared-key: graviola
           save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) && !inputs.test_build }}
       # 等 NSH 装完。放在 rust-cache 之后，NSH 改的环境变量不进缓存名。
       - wait-all:
@@ -175,7 +175,6 @@ jobs:
       - *nsh
       - *toolchain
       - *lock
-      - *cache
       - name: The tag matches Cargo.toml
         id: version
         run: |

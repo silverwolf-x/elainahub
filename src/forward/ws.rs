@@ -6,17 +6,18 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::pin::Pin;
+use std::ptr::null;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aws_lc_rs::digest::{Context as Hash, Digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
-use aws_lc_rs::rand;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use flate2::{Decompress, FlushDecompress, Status};
+use graviola::hashing::sha2::Sha256Context as Hash;
+use graviola::random;
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE};
@@ -27,6 +28,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, timeout};
+use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};
 
 use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
@@ -60,7 +62,7 @@ const PONG: u8 = 10;
 /// 把请求头改成握手头，返回用来核对回应的键。下游带了 `OpenAI-Beta` 就用下游的。
 fn handshake(headers: &mut HeaderMap) -> io::Result<String> {
     let mut nonce = [0; 16];
-    rand::fill(&mut nonce).map_err(|_| io::Error::other("random"))?;
+    random::fill(&mut nonce).map_err(|_| io::Error::other("random"))?;
     let key = STANDARD.encode(nonce);
     headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
@@ -138,10 +140,19 @@ impl Inflate {
     }
 }
 
+/// 握手标准写死了 SHA-1，graviola 没有，用系统的。
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    let (input, size) = (data.as_ptr(), data.len() as u32);
+    let status = unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, null(), 0, input, size, out.as_mut_ptr(), out.len() as u32) };
+    assert_eq!(status, 0, "BCryptHash");
+    out
+}
+
 /// 101 回应里的 `sec-websocket-accept` 对不对。
 pub(crate) fn accepted(headers: &HeaderMap, key: &str) -> bool {
     let text = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    let want = STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes()));
+    let want = STANDARD.encode(sha1(text.as_bytes()));
     headers.get("sec-websocket-accept").is_some_and(|v| v.as_bytes() == want.as_bytes())
 }
 
@@ -206,9 +217,9 @@ pub(crate) fn create(body: &[u8], track: bool) -> Option<Create> {
 
 /// 除输入以外的参数，和输入的前几项。
 pub(crate) struct Sent {
-    shape: Digest,
+    shape: [u8; 32],
     count: usize,
-    digest: Digest,
+    digest: [u8; 32],
 }
 
 /// 一条连接上说完的那一轮。
@@ -244,18 +255,18 @@ impl Create {
         };
         // 这几项每轮都变，和上游记着的上下文无关。和 Codex 的 `responses_request_properties_mismatch` 一样。
         let apart = ["input", "client_metadata", "stream_options", "access_programs", "request_country"];
-        let mut shape = Hash::new(&SHA256);
+        let mut shape = Hash::new();
         for (key, value) in self.all.iter().filter(|(key, _)| !apart.contains(&key.as_str())) {
             put(&mut shape, key.as_bytes());
             put(&mut shape, value.get().as_bytes());
         }
         let shape = shape.finish();
-        let last = last.map(|last| &last.0).filter(|last| last.sent.shape.as_ref() == shape.as_ref());
-        let (mut hash, mut same) = (Hash::new(&SHA256), false);
+        let last = last.map(|last| &last.0).filter(|last| last.sent.shape == shape);
+        let (mut hash, mut same) = (Hash::new(), false);
         for (at, item) in input.iter().enumerate() {
             put(&mut hash, item);
             if let Some(last) = last.filter(|last| at + 1 == last.sent.count) {
-                same = hash.clone().finish().as_ref() == last.sent.digest.as_ref();
+                same = hash.clone().finish() == last.sent.digest;
             }
         }
         let sent = Some(Sent { shape, count: input.len(), digest: hash.finish() });
@@ -435,7 +446,7 @@ fn part(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8]) -> io::Result
 fn pack(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8], masked: bool) -> io::Result<()> {
     let mut mask = [0; 4];
     if masked {
-        rand::fill(&mut mask).map_err(|_| io::Error::other("random"))?;
+        random::fill(&mut mask).map_err(|_| io::Error::other("random"))?;
     }
     let flag = u8::from(masked) << 7;
     out.put_u8(u8::from(fin) << 7 | opcode);

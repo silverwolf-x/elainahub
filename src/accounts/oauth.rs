@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
-use aws_lc_rs::digest::{SHA256, digest};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -186,7 +185,7 @@ fn param(query: &str, name: &str) -> Option<String> {
 
 /// 令牌的摘要，能认出是不是同一个，还原不了。
 pub(crate) fn origin(refresh: &str) -> String {
-    URL_SAFE_NO_PAD.encode(&digest(&SHA256, refresh.as_bytes()).as_ref()[..12])
+    URL_SAFE_NO_PAD.encode(&crate::sha256(refresh)[..12])
 }
 
 /// Claude 的 OAuth 访问令牌，登录换来的和 `claude setup-token` 生成的都是这个开头。它只能放在 Bearer 里发。
@@ -683,7 +682,7 @@ impl Logins {
             let _ = listener.await;
         }
         let (sockets, note) = bind(login.port).await;
-        let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()));
+        let challenge = URL_SAFE_NO_PAD.encode(crate::sha256(&verifier));
         let mut fields = vec![
             ("response_type", "code"),
             ("client_id", login.client),

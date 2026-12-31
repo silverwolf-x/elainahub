@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aws_lc_rs::digest;
 use bytes::Bytes;
+use graviola::hashing::sha2::Sha256Context;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Uri};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -95,9 +95,9 @@ pub(crate) struct Snapshot {
 }
 
 fn sha256(text: &str) -> [u8; 32] {
-    let mut out = [0; 32];
-    out.copy_from_slice(digest::digest(&digest::SHA256, text.as_bytes()).as_ref());
-    out
+    let mut hash = Sha256Context::new();
+    hash.update(text.as_bytes());
+    hash.finish()
 }
 
 impl Snapshot {

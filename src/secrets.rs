@@ -8,7 +8,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
-use aws_lc_rs::hmac;
+use graviola::hashing::Sha256;
+use graviola::hashing::hmac::Hmac;
 use serde::Deserialize;
 use serde_json::Value;
 use windows_sys::Win32::Foundation::LocalFree;
@@ -58,7 +59,8 @@ pub struct Secrets {
     writing: Mutex<()>,
     /// 文件或它的备份读不出来、又没能改名留存时，写入会盖掉它，所以一律拒绝。
     blocked: Option<Said>,
-    fingerprint: hmac::Key,
+    /// 已经吃进密钥，每次克隆一份接着算。
+    fingerprint: Hmac<Sha256>,
 }
 
 enum Loaded {
@@ -107,7 +109,7 @@ impl Secrets {
             Some(Secret::ApiKey(hex)) => hex.clone(),
             _ => random_hex(32)?,
         };
-        let fingerprint = hmac::Key::new(hmac::HMAC_SHA256, hex.as_bytes());
+        let fingerprint = Hmac::new(hex.as_bytes());
         slots.insert(HMAC_KEY.into(), Secret::ApiKey(hex));
         let secrets = Secrets {
             path,
@@ -359,16 +361,16 @@ impl Secrets {
 
     /// 能看出“是不是同一个”，看不出是谁。重启后不变。
     pub fn fingerprint(&self, value: &[u8]) -> u64 {
-        let tag = hmac::sign(&self.fingerprint, value);
-        tag.as_ref().iter().take(8).fold(0, |all, b| all << 8 | u64::from(*b))
+        self.derive(value).iter().take(8).fold(0, |all, b| all << 8 | u64::from(*b))
     }
 
     /// 由本机密钥派生一个稳定的 32 字节值。同一个库、同样输入结果不变，换库就不同。
     /// 用于给适配后的请求生成按账号独立的标识，不取自被隐私规则删掉的客户端字段。
     pub(crate) fn derive(&self, value: &[u8]) -> [u8; 32] {
-        let tag = hmac::sign(&self.fingerprint, value);
+        let mut tag = self.fingerprint.clone();
+        tag.update(value);
         let mut out = [0u8; 32];
-        out.copy_from_slice(tag.as_ref());
+        out.copy_from_slice(tag.finish().as_ref());
         out
     }
 }

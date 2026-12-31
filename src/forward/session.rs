@@ -3,11 +3,11 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use elaina_plugin::{class, operation, outcome};
+use graviola::hashing::sha2::Sha256Context;
 use hyper::body::{Body as _, Incoming};
 use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, HeaderValue, LOCATION, UPGRADE};
 use hyper::upgrade::OnUpgrade;
@@ -240,7 +240,7 @@ async fn prepare(
 }
 
 fn authorization_scope(headers: &HeaderMap) -> [u8; 32] {
-    let mut digest = DigestContext::new(&SHA256);
+    let mut digest = Sha256Context::new();
     for name in ["authorization", "x-api-key", "x-goog-api-key", "openai-organization", "openai-project", "x-goog-user-project"] {
         let values = headers.get_all(name);
         digest.update(&(values.iter().count() as u64).to_be_bytes());
@@ -249,9 +249,7 @@ fn authorization_scope(headers: &HeaderMap) -> [u8; 32] {
             digest.update(value.as_bytes());
         }
     }
-    let mut scope = [0; 32];
-    scope.copy_from_slice(digest.finish().as_ref());
-    scope
+    digest.finish()
 }
 
 fn offers_upgrade(headers: &HeaderMap) -> bool {

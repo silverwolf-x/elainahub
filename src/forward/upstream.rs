@@ -619,10 +619,10 @@ fn tcp<R>(mut http: HttpConnector<R>) -> HttpConnector<R> {
 }
 
 fn tls() -> Arc<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(rustls_graviola::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports the default TLS versions")
+        .expect("graviola supports the default TLS versions")
         .with_webpki_roots()
         .with_no_client_auth();
     Arc::new(config)

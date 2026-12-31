@@ -28,7 +28,7 @@ pub fn keep(data_dir: &Path, url: &str, seal: &str) -> Result<PathBuf, String> {
         let size = u32::try_from(url.len() + seal.len()).map_err(|_| "image too large")?;
         let mut id = [0u8; 32];
         id[..4].copy_from_slice(&size.to_be_bytes());
-        aws_lc_rs::rand::fill(&mut id[4..]).map_err(|_| "random unavailable")?;
+        graviola::random::fill(&mut id[4..]).map_err(|_| "random unavailable")?;
         let name = crate::secrets::hex(&id);
         let dir = data_dir.join(DIR);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

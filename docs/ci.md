@@ -40,7 +40,7 @@ node .github/scripts/land.mjs <PR 号>@<审过的提交>… [--dry-run]
 
 ## 配套产物
 
-`build` 包含主程序、测试程序、`tests.json`、测试用的 `sample.dll`、`ui/`、`tray/` 和 `manifest.json`。清单记录检出提交和 PR head、输入键、管理 API 方法和 DTO 的源码摘要、SDK ABI，以及每个组件实际用的工具链和依赖解析记录。Rust 附上编译时的 `Cargo.lock`，界面记录 NSH 版本和已安装组件。除清单自身外，每个文件都有 SHA-256。组包和本机验收还检查 `ui/index.html` 及其 `nsh-app` 数据引用的本地资源，包括首屏生成的 HTML 和样式压缩副本。
+`build` 包含主程序、测试程序、`tests.json`、测试用的 `sample.dll`、每个 crate 的编译耗时报告 `cargo-timing.html`、`ui/`、`tray/` 和 `manifest.json`。清单记录检出提交和 PR head、输入键、管理 API 方法和 DTO 的源码摘要、SDK ABI，以及每个组件实际用的工具链和依赖解析记录。Rust 附上编译时的 `Cargo.lock`，界面记录 NSH 版本和已安装组件。除清单自身外，每个文件都有 SHA-256。组包和本机验收还检查 `ui/index.html` 及其 `nsh-app` 数据引用的本地资源，包括首屏生成的 HTML 和样式压缩副本。
 
 输入未变时，从最近 7 天内同仓成功编出该组件的 CI 运行取回整份源产物。GitHub 下载动作按产物 ID 下载并校验归档摘要。组包器重算输入键，核对来源 ABI 和复用文件的摘要。找不到可复用的产物就在本次运行里现编这个组件，日志里写明；输入匹配但产物缺失或过期的运行记一行日志后跳过。查询失败、摘要无效、下载或校验失败仍然终止组包。每个复用组件保留原工具链、运行、尝试次数及源产物 ID。本次新编的组件记录本次运行和尝试次数，产物 ID 在上传后由 GitHub 分配。
 
@@ -95,7 +95,7 @@ node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目�
 
 检出、工具链和依赖缓存用 `actions/checkout`、`dtolnay/rust-toolchain@stable` 和 `Swatinem/rust-cache`。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，NSH 不存缓存（避免挤掉 Rust 缓存），配套产物按组件输入键查找。
 
-缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR、标签和功能分支只读。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。
+缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。`release` 不用缓存，里面只有调试版的依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
 
 ## 发布版的编法
 

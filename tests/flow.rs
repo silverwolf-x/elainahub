@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "translate")]
-use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-#[cfg(feature = "translate")]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use elainahub::Gateway;
@@ -22,6 +20,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
+#[cfg(feature = "translate")]
+use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};
 
 const SSE: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"model\":\"real-model-20250101\",\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n\
@@ -262,6 +262,15 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
     }
 }
 
+#[cfg(feature = "translate")]
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    let (input, size) = (data.as_ptr(), data.len() as u32);
+    let status = unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, std::ptr::null(), 0, input, size, out.as_mut_ptr(), 20) };
+    assert_eq!(status, 0, "BCryptHash");
+    out
+}
+
 /// 每一步都由测试放行的上游。`Some` 是一段流或一条 WebSocket 消息，`None` 收尾，再接下一个请求。
 #[cfg(feature = "translate")]
 async fn staged(listener: TcpListener, mut steps: tokio::sync::mpsc::UnboundedReceiver<Option<&'static str>>) {
@@ -279,7 +288,7 @@ async fn staged(listener: TcpListener, mut steps: tokio::sync::mpsc::UnboundedRe
                 && name.eq_ignore_ascii_case("sec-websocket-key")
             {
                 let text = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key.trim());
-                accept = Some(STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes())));
+                accept = Some(STANDARD.encode(sha1(text.as_bytes())));
             }
             line.clear();
         }
