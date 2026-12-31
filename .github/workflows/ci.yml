@@ -55,22 +55,25 @@ jobs:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       # 和检出、找旧产物同时做，所以写在检出前面，不能用仓库里的脚本。
-      # 镜像自带的稳定版已是最新时，rustup 只补目标的标准库。
+      # 直接用镜像自带的稳定版，镜像更新它就跟着更新。整套升级要 12 秒，所以只补目标的标准库，版本和自带的 rustc 一致。
+      # 依赖要求更新的 Rust 时，cargo 会报出是哪个包、要哪一版，编译失败。
       # rust-mingw 是官方的 C 运行库和导入库（0.6 MB），rustup 不给 Linux 装，自己解到它该在的位置。
-      # 最后把 rustc 的库读进内存，第一批编译就不用等磁盘。
+      # 同时把 rustc 的库读进内存，第一批编译就不用等磁盘。
       - name: Rust toolchain
         background: true
         run: |
           set -euo pipefail
           target=x86_64-pc-windows-gnullvm
-          rustup toolchain install stable --profile minimal --target $target --no-self-update
           root=$(rustc --print sysroot)
+          cat "$root"/lib/*.so* "$root"/lib/rustlib/x86_64-unknown-linux-gnu/lib/*.r* > /dev/null &
+          warm=$!
+          rustup target add $target
           mingw=rust-mingw-$(rustc -vV | sed -n 's/^release: //p')-$target
           cd "$RUNNER_TEMP"
           curl -sSf --retry 3 --remote-name-all "https://static.rust-lang.org/dist/$mingw.tar.xz" "https://static.rust-lang.org/dist/$mingw.tar.xz.sha256"
           sha256sum -c "$mingw.tar.xz.sha256"
           tar -xJf "$mingw.tar.xz" -C "$root" --strip-components=2 "$mingw/rust-mingw/lib"
-          cat "$root"/lib/*.so* "$root"/lib/rustlib/x86_64-unknown-linux-gnu/lib/*.r* "$root/lib/rustlib/$target"/lib/*.r* > /dev/null
+          wait $warm
       # 版本号要完整历史和标签，组件键要检出和首父提交的树。旧文件内容按需取。
       - uses: actions/checkout@v7
         with:

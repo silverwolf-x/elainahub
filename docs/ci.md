@@ -108,7 +108,7 @@ node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目�
 
 ## 公用动作和缓存
 
-检出和依赖缓存用 `actions/checkout` 和 `Swatinem/rust-cache`。工具链用镜像自带的 `rustup` 装最新稳定版，只装 rustc、cargo 和标准库。Linux 镜像自带的已是最新时只补目标的标准库，装完把 rustc 的库读进内存。Windows 上装到 D 盘。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，NSH 不存缓存（避免挤掉 Rust 缓存），配套产物按组件输入键查找。
+检出和依赖缓存用 `actions/checkout` 和 `Swatinem/rust-cache`。Linux 上直接用镜像自带的稳定版，只补目标的标准库和同一版的 `rust-mingw`，镜像更新它就跟着更新，所以会比最新稳定版晚几周。依赖要求更新的 Rust 时，cargo 报出包名和版本，编译失败。发布版和测试版在 Windows 的 D 盘上装最新稳定版。每次编 Rust 时解析最新依赖并按 lockfile 编译。Rust 缓存只存依赖，NSH 不存缓存（避免挤掉 Rust 缓存），配套产物按组件输入键查找。
 
 缓存只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
 
