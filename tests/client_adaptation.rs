@@ -276,7 +276,7 @@ fn claude_adaptation() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
     let on = last(&seen);
     assert_eq!(on.path, "/claude/v1/messages?beta=true");
-    assert_header_order(&on, &["content-type", "x-app", "anthropic-beta", "authorization", "x-custom"]);
+    assert_header_order(&on, &["content-type", "x-app", "anthropic-beta", "authorization", "x-custom", "x-custom"]);
     assert_eq!(values_of(&on, "x-custom"), ["first", "second"]);
     assert!(on.headers.contains("user-agent=claude-cli/2.1.358 (external, cli)"), "{}", on.headers);
     assert!(on.headers.contains("x-app=mine"), "客户端自己带的头要保留: {}", on.headers);
