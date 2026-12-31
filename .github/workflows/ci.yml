@@ -110,14 +110,16 @@ jobs:
           digest-mismatch: error
       # 下面解析依赖、取缓存只用镜像自带的 cargo 和 rustc，不等目标的标准库装完。
       # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，合并后才会重存。
-      # 输出的键是 rustc 版本和 Cargo.lock 的摘要。这两样变了，cargo 会给 crate 换编号，旧的增量数据就用不上。
+      # 输出两段前缀：rust 是 rustc 版本的摘要，key 再接上 Cargo.lock 的摘要。
+      # rustc 变了，旧的增量数据全用不上。只有 Cargo.lock 变了，cargo 只给依赖变了的 crate 换编号，别的还能用。
       - name: Resolve dependencies
         id: lock
         if: steps.sources.outputs.rust_changed != 'false'
         run: |
           set -euo pipefail
           cargo generate-lockfile
-          echo "key=gnullvm-incremental-$({ rustc -vV; cat Cargo.lock; } | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          rust=gnullvm-incremental-$(rustc -vV | sha256sum | cut -c1-16)-
+          printf '%s\n' "rust=$rust" "key=$rust$(sha256sum < Cargo.lock | cut -c1-16)-" >> "$GITHUB_OUTPUT"
       # 这份只缓存依赖。本仓库的 crate 靠下面的增量数据。
       # shared-key 是缓存名和回退名的开头。依赖或目标平台整批换过才改，旧缓存就不会再被取回。
       # 跑到最后才存，编译失败不存；取到同名的就跳过。PR 存的只有它自己能取。
@@ -134,11 +136,13 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: target/x86_64-pc-windows-gnullvm/debug/incremental
-          key: ${{ steps.lock.outputs.key }}-${{ github.run_id }}
-          restore-keys: ${{ steps.lock.outputs.key }}-
+          key: ${{ steps.lock.outputs.key }}${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.lock.outputs.key }}
+            ${{ steps.lock.outputs.rust }}
       # 等工具链装完。
       - wait-all:
-      # 没取到旧的增量数据，编完就会存一份，所以总是开增量。rust-cache 会把 CARGO_INCREMENTAL 设成 0，要在这一步盖回来。
+      # 没取到依赖也相同的增量数据，编完就会存一份，所以总是开增量。rust-cache 会把 CARGO_INCREMENTAL 设成 0，要在这一步盖回来。
       - name: Build rust ${{ steps.inputs.outputs.rust_key }}
         if: steps.sources.outputs.rust_changed != 'false'
         env:
@@ -169,15 +173,16 @@ jobs:
           include-hidden-files: true
           overwrite: true
           if-no-files-found: error
-      # 产物传完再存，编译或组包失败就不存。dev 和 main 每次都存，别处只在没取到时存，同一个 PR 第二次编就能用上。
+      # 产物传完再存，编译或组包失败就不存。dev 和 main 每次都存。
+      # 别处只在没取到 Cargo.lock 也相同的那份时存，同一个 PR 第二次编就能用上。
       - name: Save incremental data
         if: >-
           steps.sources.outputs.rust_changed != 'false' &&
-          (steps.incremental.outputs.cache-matched-key == '' || contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref))
+          (!startsWith(steps.incremental.outputs.cache-matched-key, steps.lock.outputs.key) || contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref))
         uses: actions/cache/save@v6
         with:
           path: target/x86_64-pc-windows-gnullvm/debug/incremental
-          key: ${{ steps.lock.outputs.key }}-${{ github.run_id }}
+          key: ${{ steps.lock.outputs.key }}${{ github.run_id }}
 
   # 和 build 同时开始，只判断界面要不要编，好让只改 Rust 的 PR 不等 Windows。
   plan:

@@ -60,6 +60,11 @@ EOF
   sed -n '/^const UNIT_DATA = /,/^\];$/p' target/cargo-timings/cargo-timing.html | sed '1s/.*= //; $s/;$//' |
     jq -r 'sort_by(-.duration)[:20][] | "\(.start) 秒开始，用 \(.duration) 秒：\(.name)\(.target)"'
   [ "$failed" = 0 ] || return "$failed"
+  # 取回的增量数据里，换了编号的 crate 留着旧目录，rustc 不会删。这次没用到的删掉，不然每存一次就多一批。
+  local dir
+  for dir in target/$target/debug/incremental/*/; do
+    [ "$dir" -nt dist/rustc-wrapper ] || rm -rf "$dir"
+  done
   # 每个测试程序和它的包目录（测试时的工作目录）。
   jq -s --arg root "$PWD" '[.[] | select(.profile.test and .executable)
     | {file: (.executable | split("/") | last),
