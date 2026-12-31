@@ -86,7 +86,7 @@
 
 ## 构建
 
-由 GitHub Actions 构建（`.github/workflows/ci.yml`），线上仅编译，测试在本机执行。推送 `v*` 标签会生成便携包和安装包并创建草稿发布，本机测试通过后公开到 Releases。仓库不提交 `Cargo.lock`，发布新版本前将依赖和工具链更新到最新版本。详见 [docs/ci.md](docs/ci.md)。
+由 GitHub Actions 构建（`.github/workflows/ci.yml`），线上仅编译，测试在本机执行。推送 `v*` 标签会生成便携包和安装包并创建草稿发布，本机测试通过后公开到 Releases。仓库不提交 `Cargo.lock`，发布新版本前将依赖和工具链更新到最新版本。详见 [docs/ci.md](docs/ci.md)，发版见 [docs/agents/release.md](docs/agents/release.md)。
 
 ## 许可
 
