@@ -1466,7 +1466,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = Request::builder().method(Method::POST).uri(responses.as_str())
             .header("authorization", bearer.as_str())
             .header("content-type", "application/json")
-            .header("user-agent", "codex-test")
+            .header("user-agent", "codex_cli_rs/0.180.0")
             .body(Bytes::from(json!({"model": model, "stream": true, "input": "hi"}).to_string()).into())
             .expect("responses request");
         api.rt.block_on(async {
