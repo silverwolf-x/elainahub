@@ -24,4 +24,6 @@ test -f dist/ui/index.html
 test -f dist/tray/elainahub-tray.exe
 nsh --version > dist/ui/nsh-version.txt
 nsh component list > dist/ui/nsh-components.txt
+# 界面在另一台机器上编，组包时从这里读它用的环境。
+printf '{"node":"%s","runner":"%s"}\n' "$(node --version)" "${ImageVersion:-$OSTYPE}" > dist/ui-build.json
 (cd ui && node ../.github/scripts/first-screen.mjs ../dist/ui)

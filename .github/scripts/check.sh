@@ -30,7 +30,7 @@ export_version() {
 # tests/ 编成一个测试程序（见 tests/main.rs），主库只编一遍。
 # 线上只编译。dist/build 是组包器使用的 Rust 组件。
 job_build() {
-  local root
+  local target=x86_64-pc-windows-gnullvm
   export_version
   # 这些目标在清单里写了 test = false，里面的单元测试不会编，也不会报错。
   if git grep -nE '#\[(cfg\(test|(tokio::)?test)' -- 'plugins/*/src/*' 'sdk/src/*' src/main.rs; then
@@ -41,19 +41,18 @@ job_build() {
   fi
   mkdir -p dist/build
   # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
-  cargo build --locked --workspace --tests --keep-going --timings --features sample,notify --message-format=json-render-diagnostics > dist/build.json
+  cargo build --locked --target $target --workspace --tests --keep-going --timings --features sample,notify --message-format=json-render-diagnostics > dist/build.json
   # tests/plugin.rs 要用这个 DLL。
-  cargo rustc --locked -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
-  root=$(cygpath -m "$PWD")
+  cargo rustc --locked --target $target -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
   # 每个测试程序和它的包目录（测试时的工作目录）。
-  jq -s --arg root "$root" '[.[] | select(.profile.test and .executable)
-    | {file: (.executable | gsub("\\\\"; "/") | split("/") | last),
-       dir: (.manifest_path | gsub("\\\\"; "/") | sub("/Cargo\\.toml$"; "") | ltrimstr($root) | ltrimstr("/"))}]' \
+  jq -s --arg root "$PWD" '[.[] | select(.profile.test and .executable)
+    | {file: (.executable | split("/") | last),
+       dir: (.manifest_path | sub("/Cargo\\.toml$"; "") | ltrimstr($root) | ltrimstr("/"))}]' \
     dist/build.json > dist/build/tests.json
   jq -e 'length > 0' dist/build/tests.json > /dev/null || { echo "::error::没有编出测试程序"; return 1; }
-  jq -r 'select(.profile.test and .executable) | .executable | gsub("\\\\"; "/")' dist/build.json | tr -d '\r' |
+  jq -r 'select(.profile.test and .executable) | .executable' dist/build.json |
     xargs -d '\n' cp -t dist/build
-  cp target/debug/sample.dll target/debug/elainahub.exe target/cargo-timings/cargo-timing.html dist/build/
+  cp target/$target/debug/sample.dll target/$target/debug/elainahub.exe target/cargo-timings/cargo-timing.html dist/build/
 }
 
 # 发布用的主程序只有这一种编法。

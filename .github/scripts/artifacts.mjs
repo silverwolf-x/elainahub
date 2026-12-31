@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, cpSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { readUiEntry } from "./ui-entry.mjs";
 
@@ -139,7 +140,7 @@ async function findSources() {
 
       const names = new Set();
       for await (const job of pages(`runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, "jobs")) {
-        if (job.name === "build" && job.conclusion === "success") {
+        if (["build", "ui"].includes(job.name) && job.conclusion === "success") {
           for (const step of job.steps) if (step.conclusion === "success") names.add(step.name);
         }
       }
@@ -172,6 +173,19 @@ async function findSources() {
   writeJson("dist/build-inputs.json", inputs);
   writeJson("dist/build-sources.json", sources);
   for (const name of components) output(`${name}_changed`, compile[name]);
+}
+
+// 等同一次运行里的 ui 任务做完。它的产物由下一步下载。
+async function waitUi() {
+  const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt } = process.env;
+  for (const start = Date.now(); Date.now() - start < 15 * 60_000; await sleep(3_000)) {
+    for await (const job of pages(`runs/${id}/attempts/${attempt}/jobs?per_page=100`, "jobs")) {
+      if (job.name !== "ui" || job.status !== "completed") continue;
+      if (job.conclusion === "success") return;
+      throw new Error(`界面任务的结果是 ${job.conclusion}：${job.html_url}`);
+    }
+  }
+  throw new Error("等了 15 分钟，界面任务还没做完");
 }
 
 function validateContents(dir, manifest) {
@@ -299,8 +313,7 @@ async function assemble() {
     renameSync("dist/ui", join(dest, "ui"));
     renameSync("dist/tray", join(dest, "tray"));
     result.ui = { key: checkout.keys.ui, source: origin, digest: text(join(dest, "ui/digest.txt")),
-      toolchain: { nsh: text(join(dest, "ui/nsh-version.txt")), node: process.version,
-        runner: process.env.ImageVersion ?? process.platform },
+      toolchain: { nsh: text(join(dest, "ui/nsh-version.txt")), ...json("dist/ui-build.json") },
       dependencies: { nsh_components: text(join(dest, "ui/nsh-components.txt")) } };
   } else {
     const dir = reuse("ui");
@@ -327,7 +340,7 @@ async function assemble() {
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const action = { plan, find: findSources, assemble }[process.argv[2]];
-  if (!action) throw new Error("用法：node .github/scripts/artifacts.mjs <plan|find|assemble>");
+  const action = { plan, find: findSources, wait: waitUi, assemble }[process.argv[2]];
+  if (!action) throw new Error("用法：node .github/scripts/artifacts.mjs <plan|find|wait|assemble>");
   await action();
 }
