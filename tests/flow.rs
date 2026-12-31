@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use elainahub::Gateway;
-use elainahub::forward::upstream::{HttpClient, http_client};
+use base::forward::upstream::{HttpClient, http_client};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -1271,7 +1271,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(mine["ttft_sum_ms"], sum(&|r| ms(&r["tries"][0]["ttft_ms"])), "{mine}");
 
         // 额度仍按上游说完的时刻归档，不跟着交付时间走。没有交付时间的旧记录也显示它。
-        let db = elainahub::store::sqlite::Db::open(&dir.join("telemetry.db"), false).expect("telemetry");
+        let db = base::store::sqlite::Db::open(&dir.join("telemetry.db"), false).expect("telemetry");
         db.busy_timeout(Duration::from_secs(3)).expect("busy timeout");
         for one in [&direct, &converted, &broken, &socket] {
             let (id, end) = (&one["id"], ms(&one["tries"][0]["timing"]["upstream_end_ms"]));

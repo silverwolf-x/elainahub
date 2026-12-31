@@ -3,8 +3,9 @@
 mod shell;
 mod win;
 
-use elainahub::said::{self, Said};
-use elainahub::{Gateway, wide};
+use base::said::{self, Said};
+use base::wide;
+use elainahub::Gateway;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
@@ -27,6 +28,7 @@ struct Args {
 static STOP: OnceLock<mpsc::Sender<()>> = OnceLock::new();
 
 fn main() {
+    elainahub::init();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let headless = args.iter().any(|a| a == "--headless");
     let console = if headless { attach_console() } else { Ok(()) };
@@ -35,7 +37,7 @@ fn main() {
     std::panic::set_hook(Box::new(move |info| {
         // 只有主线程恐慌才会结束进程。别的线程有外壳接住，弹窗会一直卡住它们。
         if std::thread::current().id() != main_thread {
-            elainahub::notice::report_panic(info);
+            base::notice::report_panic(info);
         } else if !headless {
             return shell::message_box(&format!("程序内部错误：{info}"));
         }
@@ -62,7 +64,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             let dir = args.next().ok_or("--data 后面需要一个目录。")?;
             parsed.data = Some(PathBuf::from(dir));
         } else if arg == "--safe" {
-            elainahub::plugins::safe_start();
+            base::plugins::safe_start();
         } else {
             return Err(format!("无法识别的参数：{}", arg.to_string_lossy()));
         }

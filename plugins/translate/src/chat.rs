@@ -869,7 +869,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 context.lose(Field::Reasoning);
             }
         } else if effort == Some(Effort::None) && !forced && !name.contains("minimax") && carry::wanted(context.quirks, context.model) {
-            // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
+            // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `crates/admin/src/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {
             o.str("reasoning_effort", context.send("low"));

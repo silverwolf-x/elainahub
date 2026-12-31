@@ -1,0 +1,23 @@
+[package]
+name = "admin"
+version = "0.0.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "管理接口"
+
+[lib]
+doctest = false
+test = false
+bench = false
+
+[dependencies]
+base = { path = "../base" }
+bytes.workspace = true
+elaina-plugin.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+log.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
