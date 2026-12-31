@@ -10,7 +10,7 @@ import { Icon, type IconName } from "./Icon";
 import { Tap } from "./Line";
 import { pressed } from "./opener";
 import { tip } from "./Tip";
-import { widthOf, RING, UNIT, type Tone as IconTone } from "./tokens";
+import { widthOf, RING, type Tone as IconTone } from "./tokens";
 
 export type Column<T> = TableColumn<T> & { width: number };
 export interface TableColumn<T> {
@@ -23,8 +23,8 @@ export interface TableColumn<T> {
   note?: string;
   width?: number;
   measure?: (row: T, visible: ReadonlySet<string>) => number;
-  /** 数字列两行各自的内容宽，0 表示不是数字。本页最宽的作槽：槽在列里居中，数字在槽里靠右；不是数字的按列居中。 */
-  slots?: (row: T) => [number, number];
+  /** 数字列两行各自的内容宽，0 表示不是数字。单位长短不一的，第一行不算单位，单位宽放第三个，缺的补在右边，小数点才对齐。本页最宽的作槽：槽在列里居中，数字在槽里靠右；不是数字的按列居中。 */
+  slots?: (row: T) => [number, number, number?];
   dependsOn?: string;
   shrinkTo?: number;
   /** 放不下时小的先收起。Infinity 和手动定过宽的不收，再放不下就横向滚动。 */
@@ -153,12 +153,15 @@ export function DataTable<T extends { id: string | number }>(props: {
         const id = c.dependsOn && !visible.has(c.dependsOn) ? c.key + ":inline" : c.key;
         let w = Math.max(maxima.get(id) ?? 0, widthOf(c.title, 12) + (c.sort && sort().key === c.key ? centered(c) ? 32 : 16 : 0));
         if (!measured.has(id)) {
+          const most = [0, 1, 2].map(at => maxima.get(`${c.key}:${at}`) ?? 0);
           for (const row of props.rows) {
-            const slots = c.slots?.(row) ?? [];
-            slots.forEach((slot, at) => widths.set(`${c.key}:${at}`, Math.max(widths.get(`${c.key}:${at}`) ?? maxima.get(`${c.key}:${at}`) ?? 0, slot)));
-            w = Math.max(w, ...slots, c.measure?.(row, visible) ?? (c.slots ? 0 : widthOf(c.text?.(row) ?? "–", 14)));
+            c.slots?.(row).forEach((slot, at) => { most[at] = Math.max(most[at], slot ?? 0); });
+            w = Math.max(w, c.measure?.(row, visible) ?? (c.slots ? 0 : widthOf(c.text?.(row) ?? "–", 14)));
           }
-          for (const at of [0, 1]) maxima.set(`${c.key}:${at}`, widths.get(`${c.key}:${at}`) ?? 0);
+          if (c.slots) {
+            w = Math.max(w, most[0] + most[2], most[1]);
+            most.forEach((slot, at) => { maxima.set(`${c.key}:${at}`, slot); widths.set(`${c.key}:${at}`, slot); });
+          }
           maxima.set(id, w);
           measured.add(id);
         }
@@ -180,10 +183,11 @@ export function DataTable<T extends { id: string | number }>(props: {
             widths.set(key, widths.get(key)! + 1);
           }
         }
-        let excess = Math.min(slack, Math.max(0,total - available));
-        for (const [key, spare] of flex) {
-          const cut = slack ? Math.round(excess * spare / slack) : 0;
-          widths.set(key,widths.get(key)! - cut); excess -= cut; slack -= spare;
+        // 余量不够补满时平分，缺得少的先补满，一条超长的名称不会把别的列挤短。
+        let give = Math.max(0, Math.min(slack, available - total + slack)), left = flex.size;
+        for (const [key, spare] of [...flex].sort((a, b) => a[1] - b[1])) {
+          const got = Math.min(spare, Math.floor(give / left--));
+          widths.set(key,widths.get(key)! - spare + got); give -= got;
         }
         break;
       }
@@ -248,11 +252,19 @@ export function DataTable<T extends { id: string | number }>(props: {
         const first = (one: TableColumn<T>) => {
           if (one.pills) return <If when={one.pills(row()).length} else={<Text class="text-sm text-faint">–</Text>}><Pills list={one.pills(row())} /></If>;
           if (one.cell) return one.cell(row);
-          if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} unitWidth={one.slots && one.amount.kind === "tokens" ? UNIT : undefined} strong={one.amount.strong} tone={one.amount.tone?.(row())} value={one.amount.value(row())} />;
+          if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} strong={one.amount.strong} tone={one.amount.tone?.(row())} value={one.amount.value(row())} />;
           return <Text class={`truncate min-w-0 shrink text-sm text-card-foreground ${center ? "text-center" : ""}`}>{one.text?.(row()) ?? ""}</Text>;
         };
-        const slot = (one: TableColumn<T>, at: 0 | 1, content: JSX.Element) => one.slots
-          ? <View style={{ width: one.slots(row())[at] ? fitted()?.widths.get(`${one.key}:${at}`) : undefined }} class="max-w-full flex-row items-center justify-end">{content}</View> : content;
+        const slot = (one: TableColumn<T>, at: 0 | 1, content: JSX.Element) => {
+          if (!one.slots) return content;
+          const most = (at: number) => fitted()?.widths.get(`${one.key}:${at}`) ?? 0;
+          const style = () => {
+            const own = one.slots!(row());
+            if (!own[at]) return { width: undefined, paddingRight: 0 };
+            return at ? { width: most(1), paddingRight: 0 } : { width: most(0) + most(2), paddingRight: most(2) - (own[2] ?? 0) };
+          };
+          return <View style={style()} class="max-w-full flex-row items-center justify-end">{content}</View>;
+        };
         const lines = (one: TableColumn<T>) => (!props.twoLines || one.whole ? first(one) : (
           <View class={`w-full ${center ? "items-center" : isEnd(one) ? "items-end" : ""}`}>
             <View class={center ? "w-full h-5 flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{slot(one, 0, first(one))}</View>

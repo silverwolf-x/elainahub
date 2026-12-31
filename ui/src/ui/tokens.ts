@@ -61,8 +61,6 @@ export function widthOf(text: string, size: 12 | 14) {
   if (width === undefined) { pen.font = `${size}px "Segoe UI", system-ui`; widths.set(key, width = Math.ceil(pen.measureText(text).width) + 2); }
   return width;
 }
-/** 竖着比的 Token 数给单位留的宽，按最宽的 M。没有单位的也留，个位和小数点才不错位。 */
-export const UNIT = 13;
 /** 粗估一段字多宽，列宽有余地的地方用：中日韩 14，其他 7.5。偏宽。 */
 export const textWidth = (text: string) => [...text].reduce((sum, one) => sum + (one.charCodeAt(0) > 0x2e7f ? 14 : 7.5), 0);
 
