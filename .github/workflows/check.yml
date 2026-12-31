@@ -1,0 +1,85 @@
+name: check
+
+# 推送功能分支后查语法、类型、借用和警告，只跑 cargo check，不出产物。见 docs/ci.md。
+# 单独一个文件：push 的 paths 是整个文件共用的，并进 ci.yml 会让 main 每次推送都触发 build。
+on:
+  push:
+    branches-ignore: [dev, main]
+    # 能影响 cargo check 的文件，include_str! 和 build.rs 读的也算。
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "plugins/**"
+      - "sdk/**"
+      - "tests/**"
+      - "channels/**"
+      - "ui/locales/**"
+      - "installer/icon.ico"
+      - "build.rs"
+      - "**/Cargo.toml"
+      - ".cargo/**"
+      - ".github/workflows/check.yml"
+      - ".github/scripts/check.sh"
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # 名字不能叫 build：land.mjs 和 main 的分支规则按这个名字认编译。
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_WARNINGS: deny
+    steps:
+      # 检查不链接，只补目标的标准库，不装 rust-mingw。和检出、取缓存同时做。
+      - name: Rust toolchain
+        id: toolchain
+        background: true
+        run: rustup target add x86_64-pc-windows-gnullvm
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+        background: true
+      - name: Identify rustc
+        id: rustc
+        run: echo "key=check-incremental-$(rustc -vV | sha256sum | cut -c1-16)-" >> "$GITHUB_OUTPUT"
+      - name: Restore incremental data
+        id: incremental
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/incremental
+          key: ${{ steps.rustc.outputs.key }}${{ github.run_id }}
+          restore-keys: ${{ steps.rustc.outputs.key }}
+        background: true
+      - wait: checkout
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
+      # 检查失败是常事，依赖照样存下来，下一次推送就能用上。
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          cache-on-failure: true
+      - wait: [toolchain, incremental]
+      # rust-cache 会把 CARGO_INCREMENTAL 设成 0，在这一步盖回来。
+      - name: Check
+        env:
+          CARGO_INCREMENTAL: "1"
+        run: bash .github/scripts/check.sh job_check
+      - name: Save incremental data
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/incremental
+          key: ${{ steps.rustc.outputs.key }}${{ github.run_id }}

@@ -1,5 +1,47 @@
-# 编译命令，由 ci.yml 调用：check.sh job_名字。工具链和依赖缓存由公用动作管。
+# 编译命令，由 ci.yml 和 check.yml 调用：check.sh job_名字。工具链和依赖缓存由公用动作管。
 set -euo pipefail
+
+# job_build 和 job_check 共用：编哪个平台、哪些目标和特性。
+TARGET=x86_64-pc-windows-gnullvm
+WORKSPACE=(--locked --target $TARGET --workspace --tests --keep-going --features sample,sample/dll,notify)
+
+# 本仓库的 crate 用多线程的编译前端，线程数等于核数。-Zthreads 还没转正，靠 RUSTC_BOOTSTRAP=1 打开。
+# 只在 rustc 自己的进程里设，依赖和它们的构建脚本看不到。cargo 探测编译器时没有 CARGO_CRATE_NAME，原样放行。
+# 编译器更新后出问题，删掉这个函数和两处调用就恢复。
+parallel_frontend() {
+  mkdir -p dist
+  cat > dist/rustc-wrapper <<'EOF'
+#!/bin/sh
+[ -z "$CARGO_CRATE_NAME" ] || exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads=0
+exec "$@"
+EOF
+  chmod +x dist/rustc-wrapper
+  export RUSTC_WORKSPACE_WRAPPER=$PWD/dist/rustc-wrapper
+}
+
+# 增量数据单独存取，放在 target 外面，见工作流。
+link_incremental() {
+  mkdir -p ~/incremental target/$TARGET/debug
+  rm -rf target/$TARGET/debug/incremental
+  ln -s ~/incremental target/$TARGET/debug/incremental
+}
+
+# check.yml 用：只做语法、类型和借用检查，不生成代码、不链接。
+job_check() {
+  # 版本号只要能编过。固定值不用完整历史，也不让增量数据每次作废。
+  export ELAINA_VERSION=0.0.0-check
+  link_incremental
+  parallel_frontend
+  # 报错印在日志里，同时标到 GitHub 页面的文件和行上。同一处在主目标和测试目标各报一次，只留一份。
+  cargo check "${WORKSPACE[@]}" --message-format=json-diagnostic-rendered-ansi |
+    jq -rs '
+      def esc: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+      [.[] | select(.reason == "compiler-message") | .message | select(.level == "error" or .level == "warning")]
+      | unique_by(.rendered)[]
+      | .rendered,
+        (.message as $text | .spans[] | select(.is_primary)
+          | "::error file=\(.file_name),line=\(.line_start),col=\(.column_start)::\($text | esc)")'
+}
 
 # 版本号只在这里算，规则见 docs/agents/release.md。参数是要编的提交。
 # 基础版本取工作区的 Cargo.toml：和最近的标签相同就补丁号加一。
@@ -42,7 +84,6 @@ job_tag() {
 # tests/ 编成一个测试程序（见 tests/main.rs），主库只编一遍。
 # 线上只编译。dist/build 是组包器使用的 Rust 组件。
 job_build() {
-  local target=x86_64-pc-windows-gnullvm
   # 符号表占 exe 的近一半，去掉后链接、上传和下载都快。代价是调用栈里没有函数名，panic 的文件和行号还在。
   export CARGO_PROFILE_DEV_STRIP=symbols
   export_version
@@ -53,24 +94,13 @@ job_build() {
   elif [ "$?" -ne 1 ]; then
     return 1
   fi
-  mkdir -p dist/build ~/incremental target/$target/debug
-  # 增量数据单独存取，放在 target 外面，见 ci.yml。
-  rm -rf target/$target/debug/incremental
-  ln -s ~/incremental target/$target/debug/incremental
-  # 本仓库的 crate 用多线程的编译前端，线程数等于核数。-Zthreads 还没转正，靠 RUSTC_BOOTSTRAP=1 打开。
-  # 只在 rustc 自己的进程里设，依赖和它们的构建脚本看不到。cargo 探测编译器时没有 CARGO_CRATE_NAME，原样放行。
-  # 编译器更新后出问题，删掉这一段就恢复。
-  cat > dist/rustc-wrapper <<'EOF'
-#!/bin/sh
-[ -z "$CARGO_CRATE_NAME" ] || exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads=0
-exec "$@"
-EOF
-  chmod +x dist/rustc-wrapper
-  export RUSTC_WORKSPACE_WRAPPER=$PWD/dist/rustc-wrapper
+  mkdir -p dist/build
+  link_incremental
+  parallel_frontend
   # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
   # tests/plugin.rs 要用 sample.dll，在这里一起编。单独编一次，特性组合不同，几个依赖要重编。
   local failed=0
-  cargo build --locked --target $target --workspace --tests --keep-going --timings --features sample,sample/dll,notify --message-format=json-render-diagnostics > dist/build.json || failed=$?
+  cargo build "${WORKSPACE[@]}" --timings --message-format=json-render-diagnostics > dist/build.json || failed=$?
   # 成败都把耗时报告里最慢的 20 个单元印在日志里：编译失败、或后面的步骤失败时，不传产物。
   sed -n '/^const UNIT_DATA = /,/^\];$/p' target/cargo-timings/cargo-timing.html | sed '1s/.*= //; $s/;$//' |
     jq -r 'sort_by(-.duration)[:20][] | "\(.start) 秒开始，用 \(.duration) 秒：\(.name)\(.target)"'
@@ -91,7 +121,7 @@ EOF
   # sample 是当依赖编的，cargo 不会把它的 DLL 放到 debug 目录下，路径从编译记录里取。
   jq -r 'select(.target.name == "sample") | .filenames[]? | select(endswith("/sample.dll"))' dist/build.json |
     xargs -d '\n' cp -t dist/build
-  cp target/$target/debug/elainahub.exe target/cargo-timings/cargo-timing.html dist/build/
+  cp target/$TARGET/debug/elainahub.exe target/cargo-timings/cargo-timing.html dist/build/
 }
 
 # 发布用的主程序只有这一种编法，从头编，不用缓存。
