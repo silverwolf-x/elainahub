@@ -417,6 +417,7 @@ pub(crate) async fn realtime(
     headers.insert("sec-websocket-key", key.parse().expect("validated handshake key"));
     headers.remove("sec-websocket-extensions");
     log.this().upstream_ws = true;
+    log.show();
     let index = engine.references.clone();
     let Some(place) = index.reserve(scope, Kind::Realtime) else {
         return reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("error.session_capacity"));

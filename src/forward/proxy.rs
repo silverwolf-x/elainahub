@@ -1457,6 +1457,7 @@ impl Flow {
             let this = self.log.this();
             this.upstream_ws = true;
             this.ws_conn = live.id();
+            self.log.show();
             // 等第一条消息的期限和 `hold` 等首个事件的一样。
             let idle = if self.streaming() {
                 Duration::from_secs(self.snapshot.config.stream_preamble_idle.into())
@@ -1514,6 +1515,7 @@ impl Flow {
         this.ws_conn = 0;
         this.ws_fallback = reason;
         this.ws_error = Some(detail);
+        self.log.show();
     }
 
     /// 这次尝试到此为止。
@@ -1609,6 +1611,7 @@ impl Flow {
         let this = self.log.this();
         this.status = status;
         this.res_headers.clone_from(&head.headers);
+        self.log.show();
         let sticky = self.engine.app.pool.sticky();
         for value in head.headers.get_all(TURN_STATE) {
             sticky.issued(self.header_scope, value.as_bytes(), self.identity);
@@ -1972,6 +1975,7 @@ impl Flow {
         answer.sse = true;
         self.log.tap = Some(Tap::for_api(protocol, self.api));
         self.log.this().transport = Transport::Sse;
+        self.log.show();
     }
 
     fn limit_stream_progress(&mut self) {

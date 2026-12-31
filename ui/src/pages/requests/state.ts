@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { batch, computed, signal, Storage } from "nsh";
-import { call, Failure, getTotals, listen, listRequests, online, type PluginList, type PluginTable, readRequestLog, type RequestQuery, type RequestSort, type Row, type Totals, why } from "../../api";
+import { call, Failure, getTotals, listen, listRequests, online, learn, nameRow, type PluginList, type PluginTable, readRequestLog, type RequestQuery, type RequestSort, type Row, type Totals, why } from "../../api";
 import { paced } from "../../pace";
 import { route, setQuery } from "../../shell/routes";
 import { type Range, span } from "../../span";
@@ -101,15 +101,16 @@ export const inside = signal(false);
 /** 有人指着表格、在看下面的行或开着抽屉时，新来的先不插，免得行跳走。mark 是停住时最上面那条。 */
 export const mark = signal<number | null>(null);
 
-/** 实时行结束后冻结耗时，等数据库记录或等待期结束。 */
-const RECORD_GRACE_MS = 5000;
+/** 实时行结束后冻结耗时，等数据库记录或等待期结束。详情抽屉等记录也用它。 */
+export const RECORD_GRACE_MS = 5000;
 type Flight = { row: Row; since: number; ended: number };
 export const flying = signal(new Map<number, Flight>());
 export const now = signal(Date.now());
 let ticking: ReturnType<typeof setInterval> | undefined;
 const tick = () => now.set(Date.now());
 const NO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0, reasoning: 0 } as Row["usage"];
-const BLANK = { key: "", client: "", upstream_model: "", reported_model: "", model_mismatch: false, upstream_ws: false, effort: null, effort_sent: null, tier: null, tier_used: null, session: null, result: "ok", status: 0, aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, gen_reason: null, usage: NO_USAGE, origin: "client", plugin: "", cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
+/** 结束后才知道的字段。别的都由实时推送给，写法和记录一样。 */
+const BLANK = { reported_model: "", model_mismatch: false, tier_used: null, compact: null, result: "ok", aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, gen_reason: null, usage: NO_USAGE, cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
 // 连接本来就一直开着（横幅要用），在途表在这里记，切到请求页时马上就有。
 listen((event, data) => {
   if (event === "plugin") {
@@ -125,7 +126,14 @@ listen((event, data) => {
   const { rows, ids } = data as { rows: Row[]; ids: number[] };
   const at = Date.now();
   const next = new Map(flying());
-  for (const row of rows) next.set(row.id, { row: { ...BLANK, ...row }, since: at - row.duration_ms, ended: 0 });
+  const unnamed: number[] = [];
+  for (const sent of rows) {
+    const row = nameRow({ ...BLANK, ...sent });
+    if (!row.account && row.account_id) unnamed.push(row.account_id);
+    next.set(row.id, { row, since: at - row.duration_ms, ended: 0 });
+  }
+  // 没起名又还没见过的账号：查到以后补上。
+  if (unnamed.length) void learn(unnamed).then(() => flying.set(new Map([...flying()].map(([id, one]) => [id, { ...one, row: nameRow(one.row) }])))).catch(missed);
   const alive = new Set(ids);
   let finished = false;
   for (const [id, one] of next) {
@@ -142,11 +150,27 @@ listen((event, data) => {
   else { clearInterval(ticking); ticking = undefined; }
   if (finished) list.later();
 });
-/** 进行中的行只认这几种筛选；带着别的条件时不知道它算不算，就不显示。翻到后面也不显示。 */
+/** 进行中就知道答案的筛选，口径同 src/store/query.rs。不在这里的（状态、结果、费用、搜索词）要等结束。 */
+const KNOWN: Partial<Record<string, (row: Row, value: string) => boolean>> = {
+  channel: (row, value) => value === String(row.channel_id),
+  account: (row, value) => value === String(row.account_id),
+  // 归一规则在后端：`model_names` 是这一行归到的官方名。
+  model: (row, value) => value === row.model || value === row.upstream_model || !!row.model_names?.includes(value),
+  protocol: (row, value) => value === row.protocol,
+  client: (row, value) => value === row.client,
+  key: (row, value) => value === row.key,
+  effort: (row, value) => row.effort === (value === "unset" ? "" : value),
+  session: (row, value) => row.session === value.toLowerCase().padStart(16, "0"),
+  class: (row, value) => value === row.class,
+  transport: (row, value) => value === (row.upstream_ws ? "ws" : row.stream ? "stream" : "sync"),
+};
+/** 翻到后面、或看一段已经截止的时间时，不混进进行中的行。 */
 function matches(row: Row) {
-  const { range, sort, asc, own, channel, account, model, protocol, since, page, upto, ...rest } = query();
-  if (since || at() > 1 || !newest() || Object.values(rest).some(Boolean) || (!own && row.origin !== "client")) return false;
-  return (!channel || channel === String(row.channel_id)) && (!account || account === String(row.account_id)) && (!model || model === row.model) && (!protocol || protocol === row.protocol);
+  const { range, sort, asc, own, page, upto, since, until, ...filters } = query();
+  if (at() > 1 || !newest() || until || (since && row.time_ms < Number(since))) return false;
+  // 和接口的 `origin=external` 一样：只藏网关自己发的，插件发的照常显示。
+  if (!own && (row.origin === "probe" || row.origin === "hidden" || row.origin === "test")) return false;
+  return Object.entries(filters).every(([name, value]) => !value || !!KNOWN[name]?.(row, value));
 }
 const saved = computed(() => new Set(all().map((row) => row.id)));
 

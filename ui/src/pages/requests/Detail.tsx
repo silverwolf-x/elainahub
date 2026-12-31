@@ -6,7 +6,7 @@ import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
 import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
-import { all, change, flying, type Kind, merged, open, opened, type Part, reload, rows, sum } from "./state";
+import { all, change, flying, type Kind, merged, open, opened, type Part, RECORD_GRACE_MS, reload, rows, sum } from "./state";
 import { costName } from "./Cost";
 
 const TIMES = [
@@ -449,7 +449,7 @@ export function Detail() {
     }
   };
   // 切换记录或实时行结束时读取详情，加载过程中的信号不触发重取。
-  effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); if (now && !busy) void load(now.id, now.part, inflight() ? 6 : 0); }); });
+  effect(() => { const now = opened(), busy = live(); untracked(() => { full.set(null); failed.set(""); if (now && !busy) void load(now.id, now.part, inflight() ? RECORD_GRACE_MS / 500 : 0); }); });
   const row = (): Row | null => full() ?? merged().find((one) => one.id === opened()?.id) ?? inflight()?.row ?? null;
   const beside = (by: number) => { const at = rows().findIndex((one) => one.id === opened()?.id); return at < 0 ? undefined : rows()[at + by]; };
   const step = (by: number) => { const next = beside(by); if (next) open(next.id); };
@@ -478,7 +478,7 @@ export function Detail() {
               <If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If>
               <If when={guardTip(row())}>{(hint) => <Pill text={t("channels.guard_badge")} tip={hint()} tone="yellow" />}</If>
               <If when={tierOf(row())}>{(tier) => <Pill {...tier()} />}</If>
-              <If when={!row().flying && transportOf(row()) !== "stream"}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If>
+              <If when={transportOf(row()) !== "stream"}><See kind="transport" value={transportOf(row())} name={transportPill(transportOf(row())).text}><Pill {...transportPill(transportOf(row()))} /></See></If>
             </View>
             <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
               <Label size="xs" tone="muted" text={`${T.date(row().time_ms)} ${T.clock(row().time_ms)}`} />
