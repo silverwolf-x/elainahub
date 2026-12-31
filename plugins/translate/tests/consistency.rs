@@ -1118,6 +1118,7 @@ fn carry_on_every_target(kit: &Kit) -> Check {
     .to_string();
     let sent = kit.open((RESPONSES, RESPONSES), "deepseek-v4", false, &marker)?.sent.clone();
     same!(sent["input"][1], thought("想"));
+    holds!(sent["input"][1].get("encrypted_content").is_none(), "{}", sent);
     let kimi = kit.open((RESPONSES, RESPONSES), "kimi-k3", false, &marker.replace("deepseek-v4", "kimi-k3"))?.sent.clone();
     same!(kimi["input"][1], json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "想"}]}));
     let mimo = marker.replace("deepseek-v4", "mimo-v2").replace("elaina:carry:", "");
