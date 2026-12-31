@@ -18,6 +18,13 @@ use tokio::runtime::Runtime;
 use super::tmp;
 
 const SENTENCE: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+const ATTRIBUTION: [(&str, &str); 5] = [
+    ("Http-Referer", "https://editor.example"),
+    ("X-Title", "editor"),
+    ("X-Platform", "desktop"),
+    ("X-Zcode-Client", "editor"),
+    ("X-Os-Name", "desktop-os"),
+];
 const STREAM: &str = "event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":1}}}\n\n\
 event: content_block_start\n\
@@ -129,7 +136,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         let reply = json!({"access_token": format!("sk-ant-oat01-{}", "d".repeat(95))}).to_string();
                         return Ok::<_, Infallible>(Response::new(Split(Some(Bytes::from(reply)), None)));
                     }
-                    if parts.method != Method::POST || !matches!(&*path, "/claude/v1/messages" | "/relay/v1/messages") {
+                    if parts.method != Method::POST
+                        || !matches!(&*path, "/claude/v1/messages" | "/relay/v1/messages" | "/third/v1/messages")
+                    {
                         // 中转地址的探测，和发到任何地方的刷新令牌，都要能查到。
                         if path.starts_with("/relay") || headers.contains("sk-ant-ort") {
                             let body = String::from_utf8_lossy(&body).into_owned();
@@ -225,15 +234,23 @@ fn claude_adaptation() {
         body
     };
     // 默认关：非官方客户端原样发送，不补身份句、不改地址、不改工具名。
+    let mut off_headers = vec![("authorization", auth.as_str()), ("user-agent", "third-party/1.0"), ("anthropic-beta", "custom-beta")];
+    off_headers.extend(ATTRIBUTION);
+    off_headers.push(("x-custom", "keep"));
     let (status, reply) = api.send(
         "POST",
         &messages,
-        &[("authorization", &auth), ("user-agent", "third-party/1.0"), ("anthropic-beta", "custom-beta")],
+        &off_headers,
         ask.to_string(),
     );
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
     let off = last(&seen);
     assert_eq!(off.path, "/claude/v1/messages");
+    for (name, _) in ATTRIBUTION {
+        assert_eq!(header_of(&off, &name.to_ascii_lowercase()), None);
+    }
+    assert_eq!(header_of(&off, "x-custom"), Some("keep"));
+    assert_eq!(header_of(&off, "x-claude-code-session-id"), None);
     assert!(!off.headers.contains("user-agent=claude-cli/"), "{}", off.headers);
     assert!(!off.body.contains(SENTENCE), "{}", off.body);
     assert!(String::from_utf8_lossy(&reply).contains("proxy_Read"), "关着不该还原");
@@ -250,6 +267,7 @@ fn claude_adaptation() {
             ("user-agent", "third-party/1.0"),
             ("anthropic-beta", "custom-beta"),
             ("x-app", "mine"),
+            ("x-claude-code-session-id", "client-session"),
         ],
         ask.to_string(),
     );
@@ -272,6 +290,10 @@ fn claude_adaptation() {
     let user: Value = serde_json::from_str(&user_id).expect("user json");
     assert_eq!(user["device_id"].as_str().map(str::len), Some(64));
     assert!(user["account_uuid"].is_string() && user["session_id"].is_string());
+    let session = header_of(&on, "x-claude-code-session-id").expect("session header");
+    assert_eq!(session.len(), 36);
+    assert_ne!(session, "client-session");
+    assert_eq!(Some(session), user["session_id"].as_str());
     let replied = String::from_utf8_lossy(&reply).into_owned();
     assert!(replied.contains("\"name\":\"Read\""), "响应里还原工具名: {replied}");
     assert!(replied.contains("\"name\":\"proxy_keep\""), "工具参数不能改: {replied}");
@@ -284,7 +306,9 @@ fn claude_adaptation() {
         ask.to_string(),
     );
     assert_eq!(status, 200);
-    let body2: Value = serde_json::from_str(&last(&seen).body).expect("json");
+    let again = last(&seen);
+    assert_eq!(header_of(&again, "x-claude-code-session-id"), Some(session));
+    let body2: Value = serde_json::from_str(&again.body).expect("json");
     assert_eq!(body2["metadata"]["user_id"], body["metadata"]["user_id"]);
 
     // 流式回复也还原工具名。
@@ -362,7 +386,10 @@ fn claude_adaptation() {
         ask.to_string(),
     );
     assert_eq!(status, 200);
-    let other: Value = serde_json::from_str(&last(&seen).body).expect("json");
+    let switched = last(&seen);
+    let switched_session = header_of(&switched, "x-claude-code-session-id").expect("switched session");
+    assert_ne!(switched_session, session);
+    let other: Value = serde_json::from_str(&switched.body).expect("json");
     let other_id = other["metadata"]["user_id"].as_str().expect("user_id");
     assert_ne!(other_id, user_id.as_str());
     api.set(&gateway, &format!("/upstream/{first}/enabled"), &json!(true));
@@ -372,12 +399,13 @@ fn claude_adaptation() {
     let (status, _) = api.send(
         "POST",
         &messages,
-        &[("authorization", &auth), ("user-agent", "claude-cli/9.9.9 (external, cli)")],
+        &[("authorization", &auth), ("user-agent", "claude-cli/9.9.9 (external, cli)"), ("x-claude-code-session-id", "native-session")],
         native_ask.to_string(),
     );
     assert_eq!(status, 200);
     let native = last(&seen);
     assert_eq!(native.path, "/claude/v1/messages");
+    assert_eq!(header_of(&native, "x-claude-code-session-id"), Some("native-session"));
     assert!(!native.headers.contains("claude-cli/2.1.358"), "{}", native.headers);
     assert!(!native.body.contains(SENTENCE), "{}", native.body);
     let native_body: Value = serde_json::from_str(&native.body).expect("json");
@@ -386,7 +414,7 @@ fn claude_adaptation() {
 
     // 3. API 密钥渠道不参与。
     let mock = format!("http://{address}");
-    let prefix = format!("{mock}/claude/v1");
+    let prefix = format!("{mock}/third/v1");
     let third_party = json!({
         "name": "third",
         "base_url": prefix,
@@ -400,15 +428,21 @@ fn claude_adaptation() {
     });
     api.admin(&gateway, "POST", "/api/upstreams", third_party);
     let ask_api = json!({"model": "api-model", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+    let mut third_headers = vec![("authorization", auth.as_str()), ("user-agent", "third-party/1.0")];
+    third_headers.extend(ATTRIBUTION);
     let (status, _) = api.send(
         "POST",
         &messages,
-        &[("authorization", &auth), ("user-agent", "third-party/1.0")],
+        &third_headers,
         ask_api.to_string(),
     );
     assert_eq!(status, 200);
     let third = last(&seen);
-    assert_eq!(third.path, "/claude/v1/messages");
+    assert_eq!(third.path, "/third/v1/messages");
+    for (name, value) in ATTRIBUTION {
+        assert_eq!(header_of(&third, &name.to_ascii_lowercase()), Some(value));
+    }
+    assert_eq!(header_of(&third, "x-claude-code-session-id"), None);
     assert!(!third.headers.contains("user-agent=claude-cli/"), "{}", third.headers);
     assert!(!third.body.contains(SENTENCE), "{}", third.body);
     // 普通密钥两个头都发，不带 OAuth beta。
@@ -709,10 +743,16 @@ fn codex_adaptation() {
     // 账号归属未知时清理历史，协议规范化与身份适配开关无关。
     let mut unknown_headers = vec![("authorization", auth.as_str()), ("user-agent", "third-party/1.0")];
     unknown_headers.extend(traces.map(|name| (name, "unknown-trace")));
+    unknown_headers.extend(ATTRIBUTION);
+    unknown_headers.push(("x-custom", "keep"));
     let (status, _) = api.send("POST", &responses, &unknown_headers, ask.to_string());
     assert_eq!(status, 200);
     let off = last(&seen);
     assert_eq!(off.path, "/codex/v1/responses");
+    for (name, _) in ATTRIBUTION {
+        assert_eq!(header_of(&off, &name.to_ascii_lowercase()), None);
+    }
+    assert_eq!(header_of(&off, "x-custom"), Some("keep"));
     assert!(!off.headers.contains("user-agent=codex_exec/"), "{}", off.headers);
     assert_eq!(header_of(&off, "session-id"), None);
     assert!(off.body.contains("third-party"), "{}", off.body);
