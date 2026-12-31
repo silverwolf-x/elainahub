@@ -90,7 +90,7 @@ fn version_info(version: &str) -> Vec<u8> {
 
 /// 版本信息的一节：总长、值的长度、值是不是文字、名字、值、下一层，各部分按 4 字节对齐。
 fn node(name: &str, text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
-    let mut node = vec![0; 6];
+    let mut node = vec![0_u8; 6];
     node.extend(wide(name));
     align(&mut node);
     node.extend(value);
