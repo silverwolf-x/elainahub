@@ -202,7 +202,7 @@ fn litellm() -> Value {
         "gemini-99": {
             "litellm_provider": "gemini", "mode": "chat", "input_cost_per_token": 3e-7, "output_cost_per_token": 2.5e-6
         },
-        // 过了退役日的，和别家托管的，都不收。
+        // 过了停用日的照收，别家托管的不收。
         "gpt-98": {
             "litellm_provider": "openai", "mode": "chat", "deprecation_date": "2020-01-01",
             "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6
@@ -282,7 +282,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     // 最后那份还存着。用户确认了千倍价，就用它，重启也不变回去。
     let gateway = start();
     let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
-    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、空闲时段、分段价、下线日期。
+    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、空闲时段、分段价、停用日期。
     let want = json!({
         "gpt-99": {
             "vendor": "openai", "in": 5.0, "write": 6.25, "out": 30.0,
@@ -303,7 +303,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
             "vendor": "alibaba", "in": 0.4, "out": 1.6, "more": [{"over": 256_000, "in": 1.2, "out": 4.8}]
         },
         "gemini-99": {"vendor": "google", "in": 0.3, "out": 2.5},
-        "gpt-98": null,
+        "gpt-98": {"vendor": "openai", "in": 1.0, "out": 1.0, "about": [0, 0, 0, 0, 0, 0, 0, "2020-01-01"]},
         "deepseek-v98": null
     });
     for (name, want) in want.as_object().expect("want") {

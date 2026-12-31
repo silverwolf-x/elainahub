@@ -108,7 +108,7 @@ impl Cost {
         } else {
             // LiteLLM 没写日期，用今天的。电脑的钟慢了，也不比内嵌的早。
             let today = date(view.now_ms);
-            litellm::convert(text, &today, today.as_str().max(&self.built))?
+            litellm::convert(text, today.as_str().max(&self.built))?
         };
         let table = Table::parse(Cow::Owned(text))?;
         let ahead = table.day - view.now_ms.div_euclid(DAY_MS);
