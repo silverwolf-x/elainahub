@@ -593,7 +593,7 @@ export interface Banner { code: string; level: string; say: Said; time_ms: numbe
 // ---- 插件页
 /** 插件清单里的文字：直接一串，或者按语言分开写。 */
 export type Words = Record<string, string> | string | undefined;
-export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Words }
+export interface PluginSetting { key: string; type: string; default: unknown; choices?: string[]; label?: Words; note?: Words }
 export interface PluginAction { id: string; slot?: string; label: Words; confirm?: Words }
 export interface Plugin {
   id: string; version: string; form: "builtin" | "dll" | "missing"; enabled: boolean; stopped: Said | null; warning: Said | null; sha256: string; last_error: Said | null;
@@ -608,7 +608,7 @@ export interface PluginList { items: Plugin[]; paused: Said | null; events: Plug
 export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
-  sticky_minutes: number; quota_percent: number; retry_empty: boolean; retry_search: boolean; claude_adaptation: boolean; codex_adaptation: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean; retry_search: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
   stream_header_after: number; stream_keepalive: number; stream_preamble_idle: number; stream_progress_timeout: number;
   image_base_url: string;
   storage: { detail_days: number; finding_days: number; max_mb: number; image_days: number; image_max_mb: number }; data_dir: string; clients: ClientKey[];

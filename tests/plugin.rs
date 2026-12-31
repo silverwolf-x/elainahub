@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use elaina_plugin::{Candidate, event, outcome};
-use elainahub::config::FeatureConfig;
-use elainahub::plugins::{Opening, Plugins};
-use elainahub::secrets::Secrets;
-use elainahub::store::parse::parse;
-use elainahub::store::sqlite::Db;
-use elainahub::types::{AttemptState, PluginView, Protocol, ReqFacts, RequestRecord, RequestState, Transport, Try};
+use base::config::FeatureConfig;
+use base::plugins::{Opening, Plugins};
+use base::secrets::Secrets;
+use base::store::parse::parse;
+use base::store::sqlite::Db;
+use base::types::{AttemptState, PluginView, Protocol, ReqFacts, RequestRecord, RequestState, Transport, Try};
 use hyper::HeaderMap;
 use serde_json::json;
 
@@ -90,7 +90,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
         ("translate".into(), FeatureConfig { enabled: Some(false), ..FeatureConfig::default() }),
         ("sample".into(), FeatureConfig { source: form.into(), ..FeatureConfig::default() }),
     ]);
-    let plugins = Plugins::load(dir, &chosen);
+    let plugins = Plugins::load(dir, elainahub::BUILTIN, &chosen);
     plugins.attach(secrets.clone());
     assert!(!page(&plugins).enabled, "没有启用就在运行");
     settings(&plugins, &mut chosen, "none");
@@ -211,6 +211,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
 
 #[test]
 fn dll_and_builtin_behave_the_same() {
+    elainahub::init();
     let secrets = Arc::new(Secrets::new().expect("secrets"));
     let builtin = run("builtin", Path::new(""), &secrets);
     let dll = run("dll", &sample_dll(), &secrets);

@@ -2,7 +2,7 @@
 //! 先读成中间表示（`ir`），再按目标协议写出。每个协议一个读取函数、一个写出函数。
 //!
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
 use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
@@ -34,6 +34,8 @@ use json::Node;
 struct Settings {
     ai_sdk: bool,
     signature: bool,
+    /// 上游没给签名时给 Claude 客户端的思考补伪造签名。
+    fake_signature: bool,
     reasoning_carry: bool,
     custom_tools: bool,
     cache_marks: bool,
@@ -54,6 +56,7 @@ impl Settings {
         Ok(Settings {
             ai_sdk: on("ai_sdk"),
             signature: on("signature"),
+            fake_signature: on("fake_signature"),
             reasoning_carry: on("reasoning_carry"),
             custom_tools: on("custom_tools"),
             cache_marks: on("cache_marks"),
@@ -145,18 +148,18 @@ fn reader(upstream: u8) -> Box<dyn Reader> {
     }
 }
 
-fn writer(client: u8, ids: Ids, usage_chunk: bool) -> Box<dyn Writer> {
+fn writer(client: u8, ids: Ids, usage_chunk: bool, tools: Option<Arc<responses::ToolSettings>>) -> Box<dyn Writer> {
     match client {
-        protocol::RESPONSES => Box::new(responses::Client::new(ids)),
+        protocol::RESPONSES => Box::new(responses::Client::new(ids, tools)),
         protocol::MESSAGES => Box::new(messages::Client::new(ids)),
         protocol::GEMINI => Box::new(gemini::Client::new(ids)),
         _ => Box::new(chat::Client::new(ids, usage_chunk)),
     }
 }
 
-fn collector(client: u8, ids: Ids) -> Box<dyn Writer> {
+fn collector(client: u8, ids: Ids, tools: Option<Arc<responses::ToolSettings>>) -> Box<dyn Writer> {
     Box::new(Collector::new(
-        ids,
+        ids, tools,
         match client {
             protocol::RESPONSES => responses::answer,
             protocol::MESSAGES => messages::answer,
@@ -182,6 +185,7 @@ struct Translate {
 }
 
 struct Turn {
+    tools: Option<Arc<responses::ToolSettings>>,
     client: u8,
     upstream: u8,
     seed: u64,
@@ -246,7 +250,7 @@ impl Turn {
             }
             event::BODY if self.client == aisdk::CLIENT => return Err("Expected a Chat Completions event stream".into()),
             event::BODY => {
-                flow.whole(collector(self.client, Ids::new(self.seed)));
+                flow.whole(collector(self.client, Ids::new(self.seed), self.tools.take()));
                 self.reader.body(&json::parse(data)?, flow)?;
                 if self.strict {
                     refuse_losses(&flow.losses)?;
@@ -583,6 +587,7 @@ impl Plugin for Translate {
                     logprobs: false,
                     keep_seals: false,
                     carry: settings.reasoning_carry,
+                    forge: false,
                     losses,
                     hide: false,
                     links: None,
@@ -590,6 +595,7 @@ impl Plugin for Translate {
                 Box::new(aisdk::Client::new(Ids::new(seed))),
             );
             let turn = Turn {
+                tools: None,
                 client: aisdk::CLIENT,
                 upstream: protocol::CHAT,
                 seed,
@@ -609,7 +615,7 @@ impl Plugin for Translate {
         let model = view.model.text().unwrap_or_default();
         let model_lower = if client == upstream { String::new() } else { model.to_ascii_lowercase() };
         let mut context = Context {
-            history: carry::Policy::new(settings.reasoning_carry, &body, &quirks, model,
+            history: carry::Policy::new(settings.reasoning_carry, &body, &quirks,
                 upstream == protocol::CHAT && quirks.str("vendor") == Some("mistral")),
             client,
             model,
@@ -650,6 +656,7 @@ impl Plugin for Translate {
         if audio_output {
             return Err(elaina_plugin::said!("audio_output_unsupported").to_string());
         }
+        let tools = (client == protocol::RESPONSES).then(|| Arc::new(responses::ToolSettings::read(&body)));
         let mut request = match client {
             protocol::RESPONSES => responses::read(body, &mut context),
             protocol::MESSAGES => messages::read(body, &mut context),
@@ -724,17 +731,19 @@ impl Plugin for Translate {
                 logprobs: request.logprobs.is_some(),
                 keep_seals: settings.signature,
                 carry: settings.reasoning_carry,
+                forge: settings.fake_signature && settings.signature,
                 losses,
                 hide: request.hide_thoughts,
                 links,
             },
             // 客户端要整段回复、上游却只给流时，事件攒起来最后写一次。
             match view.stream {
-                0 => collector(client, Ids::new(seed)),
-                _ => writer(client, Ids::new(seed), request.usage_chunk),
+                0 => collector(client, Ids::new(seed), tools.clone()),
+                _ => writer(client, Ids::new(seed), request.usage_chunk, tools.clone()),
             },
         );
         let turn = Turn {
+            tools,
             client,
             upstream,
             seed,

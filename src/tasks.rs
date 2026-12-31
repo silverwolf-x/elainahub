@@ -7,14 +7,14 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinSet, block_in_place};
 use tokio::time::{Instant, sleep_until};
 
-use crate::accounts;
-use crate::channels::cloud;
-use crate::channels::discover::{Broken, Step};
-use crate::config::{Config, EditError, Found};
-use crate::notice::{Finder, Trouble};
-use crate::said::Said;
-use crate::types::{Check, Fault};
-use crate::{App, admin, proxy_for, said};
+use base::accounts;
+use base::channels::cloud;
+use base::channels::discover::{Broken, Step};
+use base::config::{Config, EditError, Found};
+use base::notice::{Finder, Trouble};
+use base::said::Said;
+use base::types::{Check, Fault};
+use base::{App, proxy_for, said, usable_key};
 
 /// 每隔多久看一次。
 const WATCH: Duration = Duration::from_secs(2);
@@ -114,7 +114,7 @@ const BALANCES: usize = 4;
 pub(crate) async fn watch_balances(app: Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
-        let now = crate::now_ms();
+        let now = base::now_ms();
         let mut sites = app.pool.wallets_used();
         // 还没有分组的登录站点也要查余额。
         for site in app.config().sites.iter().filter(|site| site.logged()) {
@@ -167,7 +167,7 @@ pub(crate) async fn watch_usage(app: Arc<App>) {
     loop {
         tokio::time::sleep(WATCH).await;
         let mut reads = JoinSet::new();
-        for account in app.pool.usage_due(crate::now_ms()) {
+        for account in app.pool.usage_due(base::now_ms()) {
             let app = app.clone();
             // 失败原因记在账号上。
             reads.spawn(async move { app.pool.limits(&app, account, false).await });
@@ -249,7 +249,7 @@ fn settle(app: &App, job: &mut Job, broken: Option<Broken>) {
     if job.broken.as_ref().is_some_and(|broken| broken.again) {
         let wait = RETRY_FIRST.saturating_mul(1 << job.failed).min(RETRY_LONGEST);
         job.due = Some(Instant::now() + wait);
-        job.retry_ms = crate::now_ms() + i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
+        job.retry_ms = base::now_ms() + i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
         job.failed += 1;
     } else {
         job.retry_ms = 0;
@@ -311,7 +311,7 @@ pub(crate) async fn find_endpoints(app: Arc<App>) {
             if !channel.discovery.endpoints.is_empty() && !partial.contains(&id) {
                 continue;
             }
-            let Some((account, key)) = admin::usable_key(&app, channel) else { continue };
+            let Some((account, key)) = usable_key(&app, channel) else { continue };
             open.insert(id);
             let proxy = proxy_for(&config, channel, "");
             let mark = format!("{}\n{key}\n{proxy}\n{}", channel.base_url, channel.allow_private);

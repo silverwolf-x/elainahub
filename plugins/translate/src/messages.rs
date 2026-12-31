@@ -738,7 +738,15 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
     });
 }
 
-fn stop_at(reason: &str, flow: &mut Flow) {
+fn stop_at(data: &Node<'_>, reason: &str, flow: &mut Flow) {
+    if reason == "refusal" && let Some(details) = data.get("stop_details") {
+        if let Some(text) = details.str("explanation") {
+            flow.refusal(text);
+        }
+        if details.str("category").is_some() {
+            flow.losses.add("response.stop_details.category");
+        }
+    }
     let stop = match reason {
         "pause_turn" => {
             flow.losses.add("response.stop_reason.pause_turn");
@@ -863,8 +871,8 @@ impl Reader for Upstream {
                 if let Some(usage) = data.get("usage") {
                     flow.usage.merge(usage_of(usage));
                 }
-                if let Some(reason) = data.at(&["delta", "stop_reason"]).and_then(Node::text) {
-                    stop_at(reason, flow);
+                if let Some(delta) = data.get("delta") && let Some(reason) = delta.str("stop_reason") {
+                    stop_at(delta, reason, flow);
                 }
             }
             "message_stop" => {
@@ -897,15 +905,8 @@ impl Reader for Upstream {
             flow.usage.merge(usage_of(usage));
         }
         let stop = data.str("stop_reason").unwrap_or_default();
-        if stop == "refusal" && let Some(details) = data.get("stop_details") {
-            if let Some(text) = details.str("explanation") {
-                flow.refusal(text);
-            }
-            if details.str("category").is_some() {
-                flow.losses.add("response.stop_details.category");
-            }
-        }
-        stop_at(stop, flow);
+
+        stop_at(data, stop, flow);
         self.done(flow);
         flow.finish();
         Ok(())

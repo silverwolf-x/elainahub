@@ -4,13 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "translate")]
-use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-#[cfg(feature = "translate")]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use elainahub::Gateway;
-use elainahub::forward::upstream::{HttpClient, http_client};
+use base::forward::upstream::{HttpClient, http_client};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -141,14 +138,63 @@ fn claude_denial(path: &str, body: &[u8]) -> Option<&'static str> {
         .find_map(|(mark, reply)| marked(mark).then_some(reply))
 }
 
+/// 假上游每种回复用官方 zstd 压好的样本，在 zstd.txt 里一行一段：原文的 FNV-1a，再是 base64。隔一段换一种帧头和校验和。
+fn zstd(plain: &[u8]) -> Vec<u8> {
+    let hash = plain.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+    let name = format!("{hash:016x} ");
+    let sample = include_str!("zstd.txt").lines().find_map(|line| line.strip_prefix(name.as_str()));
+    let sample = sample.unwrap_or_else(|| panic!("zstd.txt 里没有这段回复：{}", String::from_utf8_lossy(plain)));
+    STANDARD.decode(sample).expect("base64")
+}
+
+async fn interrupt_upstream(upgraded: hyper::upgrade::OnUpgrade) {
+    use base::forward::ws::{Decoder, TEXT, pack};
+    let mut io = TokioIo::new(upgraded.await.unwrap());
+    let mut decoder = Decoder::default();
+    decoder.masked = true;
+    let mut buffer = [0; 4096];
+    loop {
+        let size = io.read(&mut buffer).await.unwrap();
+        assert_ne!(size, 0);
+        let mut frames = bytes::BytesMut::new();
+        let mut stopped = false;
+        decoder.decode(&buffer[..size], &mut |opcode, data| {
+            assert_eq!(opcode, TEXT);
+            let event: Value = serde_json::from_slice(data).unwrap();
+            if event["type"] == "response.create" {
+                for line in ANSWER.lines().filter_map(|line| line.strip_prefix("data: ")).take(2) {
+                    pack(&mut frames, true, TEXT, line.as_bytes(), false)?;
+                }
+            } else {
+                assert_eq!(event, json!({"type":"response.interrupt","mode":"discard_partial_items","response_id":"resp_answer"}));
+                let cancelled = br#"{"type":"response.cancelled","response":{"id":"resp_answer","status":"cancelled","output":[]}}"#;
+                pack(&mut frames, true, TEXT, cancelled, false)?;
+                stopped = true;
+            }
+            Ok(())
+        }).unwrap();
+        io.write_all(&frames).await.unwrap();
+        if stopped { return; }
+    }
+}
+
 async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate, response_id: &'static str) {
     loop {
         let (stream, _) = listener.accept().await.expect("accept");
         let (seen, gate) = (seen.clone(), gate.clone());
         tokio::spawn(async move {
-            let service = service_fn(move |request: Request<Incoming>| {
+            let service = service_fn(move |mut request: Request<Incoming>| {
                 let (seen, gate) = (seen.clone(), gate.clone());
                 async move {
+                    if request.uri().path() == "/interrupt/v1/responses"
+                        && let Some(key) = request.headers().get("sec-websocket-key").and_then(|key| key.to_str().ok())
+                    {
+                        let accept = base::forward::ws::accept_key(key);
+                        tokio::spawn(interrupt_upstream(hyper::upgrade::on(&mut request)));
+                        return Ok(Response::builder().status(101).header("connection", "upgrade")
+                            .header("upgrade", "websocket").header("sec-websocket-accept", accept)
+                            .body(Full::new(Bytes::new())).unwrap());
+                    }
                     let (parts, body) = request.into_parts();
                     let body = body.collect().await.expect("body").to_bytes();
                     let path = parts.uri.path().to_owned();
@@ -181,6 +227,10 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
                     } else if path.starts_with("/down/") {
                         *response.status_mut() = hyper::StatusCode::BAD_GATEWAY;
+                    } else if path == "/refusal/v1/messages" {
+                        let reply = SSE.replace(r#""stop_reason":"end_turn""#, r#""stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"synthetic refusal"}"#);
+                        *response.body_mut() = Full::new(reply.into());
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.starts_with("/pings/") {
                         *response.body_mut() = Full::new(Bytes::from(PING.repeat(PINGS) + SSE));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -192,6 +242,12 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         *response.body_mut() = Full::new(Bytes::from_static(reply.as_bytes()));
                     } else if path.ends_with("/responses/compact") {
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                    } else if path == "/early-answer/v1/responses" && body.windows(b"\"previous_response_id\"".len()).any(|v| v == b"\"previous_response_id\"") {
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"code":"previous_response_not_found","message":"Missing continuation"}}"#));
+                    } else if path == "/early-answer/v1/responses" && body.windows(12).any(|v| v == br#""bad-prompt""#) {
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"code":"invalid_input","message":"Bad input"}}"#));
                     } else if path == "/early-answer/v1/responses" {
                         *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -242,11 +298,8 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     if parts.headers.get("accept-encoding").is_some_and(|v| v.to_str().is_ok_and(|v| v.contains("zstd"))) {
                         let (mut head, body) = response.into_parts();
                         let body = body.collect().await.expect("reply").to_bytes();
-                        let mut packed = vec![0; zstd_safe::compress_bound(body.len())];
-                        let len = zstd_safe::compress(&mut packed[..], &body, 3).expect("zstd");
-                        packed.truncate(len);
                         head.headers.insert("content-encoding", "zstd".parse().expect("header"));
-                        response = Response::from_parts(head, Full::new(packed.into()));
+                        response = Response::from_parts(head, Full::new(zstd(&body).into()));
                     }
                     seen.lock().expect("lock").push(Seen {
                         path,
@@ -257,9 +310,27 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                 }
             });
             // The client may drop pooled connections at shutdown.
-            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades().await;
         });
     }
+}
+
+#[cfg(feature = "translate")]
+fn sha1(data: &[u8]) -> [u8; 20] {
+    #[link(name = "bcrypt", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn BCryptHash(
+            algorithm: usize, secret: *const u8, secret_size: u32, input: *const u8, input_size: u32, output: *mut u8,
+            output_size: u32,
+        ) -> i32;
+    }
+    /// 系统预留的 SHA-1 句柄，不用先打开算法。
+    const BCRYPT_SHA1_ALG_HANDLE: usize = 0x31;
+    let mut out = [0u8; 20];
+    let (input, size) = (data.as_ptr(), data.len() as u32);
+    let status = unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, std::ptr::null(), 0, input, size, out.as_mut_ptr(), 20) };
+    assert_eq!(status, 0, "BCryptHash");
+    out
 }
 
 /// 每一步都由测试放行的上游。`Some` 是一段流或一条 WebSocket 消息，`None` 收尾，再接下一个请求。
@@ -279,7 +350,7 @@ async fn staged(listener: TcpListener, mut steps: tokio::sync::mpsc::UnboundedRe
                 && name.eq_ignore_ascii_case("sec-websocket-key")
             {
                 let text = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key.trim());
-                accept = Some(STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes())));
+                accept = Some(STANDARD.encode(sha1(text.as_bytes())));
             }
             line.clear();
         }
@@ -401,6 +472,157 @@ fn slow_channel(mock: &str) -> Value {
 
 fn start(dir: &Path) -> Gateway {
     Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start")
+}
+
+#[test]
+fn responses_inbound_websocket() {
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    async fn connect(address: &str, key: &str) -> (String, BufReader<TcpStream>) {
+        let mut socket = BufReader::new(TcpStream::connect(address).await.expect("connect"));
+        let request = format!("GET /v1/responses HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nSession-Id: flow-session\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+        socket.get_mut().write_all(request.as_bytes()).await.expect("handshake");
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(socket.read_line(&mut line).await.expect("handshake line"), 0);
+            if line == "\r\n" { break; }
+            headers.push_str(&line);
+        }
+        (headers, socket)
+    }
+
+    fn masked(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let key = [1, 2, 3, 4];
+        assert!(payload.len() < 126);
+        let mut frame = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+        frame.extend(key);
+        frame.extend(payload.iter().enumerate().map(|(at, byte)| byte ^ key[at % 4]));
+        frame
+    }
+
+    async fn read(socket: &mut BufReader<TcpStream>) -> (u8, Vec<u8>) {
+        let opcode = socket.read_u8().await.expect("opcode");
+        let size = match socket.read_u8().await.expect("length") {
+            126 => socket.read_u16().await.expect("extended length") as usize,
+            127.. => panic!("unexpected frame length"),
+            len => usize::from(len),
+        };
+        let mut payload = vec![0; size];
+        socket.read_exact(&mut payload).await.expect("payload");
+        (opcode, payload)
+    }
+
+    let api = Api { rt: Runtime::new().expect("runtime"), client: http_client() };
+    let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind upstream");
+    let upstream_address = listener.local_addr().expect("upstream address");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    api.rt.spawn(upstream(seen.clone(), listener, Gate::default(), "unused"));
+    let dir = std::env::temp_dir().join(format!("elainahub-responses-ws-{}", std::process::id()));
+    let gateway = start(&dir);
+    let mut responses = channel(format!("http://{upstream_address}/early-answer/v1"));
+    responses["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+    api.admin(&gateway, "POST", "/api/upstreams", responses);
+    let mut native = channel(format!("http://{upstream_address}/interrupt/v1"));
+    native["websocket"] = json!(true);
+    native["discovery"]["models"] = json!(["interrupt-model"]);
+    native["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+    api.admin(&gateway, "POST", "/api/upstreams", native);
+    let key = api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"]
+        .as_str().expect("key").to_owned();
+    let url = gateway.url();
+    let address = url.split_once("/#t=").expect("url").0.trim_start_matches("http://");
+    api.rt.block_on(async {
+        timeout(Duration::from_secs(10), async {
+            let (denied, _) = connect(address, "invalid").await;
+            assert!(denied.starts_with("HTTP/1.1 401 "), "{denied}");
+            let (handshake, mut socket) = connect(address, &key).await;
+            assert!(handshake.starts_with("HTTP/1.1 101 "), "{handshake}");
+            assert!(handshake.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{handshake}");
+            socket.get_mut().write_all(&masked(9, b"ping")).await.expect("ping");
+            assert_eq!(read(&mut socket).await, (0x8a, b"ping".to_vec()));
+
+            for (payload, code) in [
+                (&b"{"[..], "invalid_json"),
+                (&br#"{"type":"response.create","stream":false}"#[..], "invalid_stream"),
+            ] {
+                socket.get_mut().write_all(&masked(1, payload)).await.expect("send invalid");
+                let (opcode, payload) = read(&mut socket).await;
+                assert_eq!(opcode, 0x81);
+                let error: Value = serde_json::from_slice(&payload).expect("error event");
+                assert_eq!(error["type"], "error");
+                assert_eq!(error["status"], 400);
+                assert_eq!(error["error"]["code"], code);
+            }
+
+            let interrupt = masked(1, br#"{"type":"response.interrupt","mode":"discard_partial_items","response_id":"unknown"}"#);
+            socket.get_mut().write_all(&interrupt).await.expect("interrupt");
+            let (_, bytes) = read(&mut socket).await;
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"type":"response.interrupt.failed","response_id":"unknown"}));
+
+            let start = masked(1, br#"{"type":"response.create","model":"interrupt-model","input":"test"}"#);
+            socket.get_mut().write_all(&start).await.unwrap();
+            for kind in ["response.created", "response.output_text.delta"] {
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
+            }
+            let stop = masked(1, br#"{"type":"response.interrupt","mode":"discard_partial_items","response_id":"resp_answer"}"#);
+            socket.get_mut().write_all(&stop).await.unwrap();
+            let (_, bytes) = read(&mut socket).await;
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], "response.cancelled");
+
+            let one = masked(1, br#"{"type":"response.create","model":"real-model","input":"one"}"#);
+            let two = masked(1, br#"{"type":"response.create","model":"real-model","input":"two","stream":true}"#);
+            socket.get_mut().write_all(&[one, two].concat()).await.expect("send two turns");
+            for _ in 0..2 {
+                for kind in ["response.created", "response.output_text.delta", "response.completed"] {
+                    let (opcode, payload) = read(&mut socket).await;
+                    assert_eq!(opcode, 0x81);
+                    let event: Value = serde_json::from_slice(&payload).expect("Responses event");
+                    assert_eq!(event["type"], kind);
+                }
+            }
+            let follow = br#"{"type":"response.create","model":"real-model","input":"three","previous_response_id":"resp_answer"}"#;
+            socket.get_mut().write_all(&masked(1, follow)).await.expect("continue");
+            for kind in ["response.created", "response.output_text.delta", "response.completed"] {
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
+            }
+            let bad = masked(1, br#"{"type":"response.create","model":"real-model","input":"bad-prompt"}"#);
+            for _ in 0..3 {
+                socket.get_mut().write_all(&bad).await.expect("send rejected prompt");
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["status"], 400);
+            }
+            let (_, mut reconnect) = connect(address, &key).await;
+            reconnect.get_mut().write_all(&bad).await.expect("frozen session");
+            let (_, bytes) = read(&mut reconnect).await;
+            let frozen: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(frozen["error"]["code"], "session_frozen");
+            assert!(frozen["error"]["remaining_seconds"].as_u64().unwrap() > 0);
+            socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
+            assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
+        }).await.expect("Responses WebSocket timed out");
+    });
+    let seen = seen.lock().expect("seen");
+    let requests: Vec<Value> = seen.iter().filter(|call| call.path == "/early-answer/v1/responses")
+        .map(|call| {
+            assert!(!call.headers.contains("sec-websocket-"));
+            serde_json::from_str(&call.body).expect("upstream body")
+        }).collect();
+    assert_eq!(requests.len(), 7);
+    assert_eq!(requests[..2], [
+        json!({"model":"real-model","input":"one","stream":true}),
+        json!({"model":"real-model","input":"two","stream":true}),
+    ]);
+    assert_eq!(requests[2]["previous_response_id"], "resp_answer");
+    assert!(requests[3].get("previous_response_id").is_none());
+    assert_eq!(requests[3]["input"][0]["content"], "two");
+    assert_eq!(requests[3]["input"][1]["content"][0]["text"], "hello");
+    assert_eq!(requests[3]["input"][2]["content"], "three");
+    drop(gateway);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -653,6 +875,30 @@ fn failover_stream_usage_and_restart() {
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
     // 只有别家能接时，让原厂压缩的请求要报错，不能得到一段普通回答：客户端会拿它替下整段对话。
     let responses = messages.replace("/messages", "/responses");
+    {
+        let mut one = channel(format!("{mock}/refusal/v1"));
+        one["discovery"]["models"] = json!(["refusal-model"]);
+        api.admin(&gateway, "POST", "/api/upstreams", one);
+        let ask = json!({"model":"refusal-model", "stream":true, "input":"synthetic request",
+            "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+            "tool_choice":{"type":"function","name":"lookup"}, "parallel_tool_calls":false});
+        let (status, body) = api.send("POST", &responses, &headers, ask.to_string());
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let frames: Vec<Value> = std::str::from_utf8(&body).unwrap().lines().filter_map(|s| s.strip_prefix("data: "))
+            .filter(|s| *s != "[DONE]").map(|s| serde_json::from_str(s).unwrap()).collect();
+        let event = |kind: &str| frames.iter().find(|f| f["type"] == kind).expect("expected Responses event");
+        let terminal = &event("response.incomplete")["response"];
+        for snapshot in [&event("response.created")["response"], terminal] {
+            for key in ["tools", "tool_choice", "parallel_tool_calls"] { assert_eq!(snapshot[key], ask[key]); }
+        }
+        let part = json!({"type":"refusal", "refusal":"synthetic refusal"});
+        assert_eq!(event("response.refusal.delta")["delta"], part["refusal"]);
+        assert_eq!(event("response.refusal.done")["refusal"], part["refusal"]);
+        assert!(frames.iter().any(|f| f["type"] == "response.content_part.done" && f["part"] == part));
+        assert_eq!(terminal["incomplete_details"]["reason"], "content_filter");
+        assert_eq!(terminal["output"][0]["content"][0]["text"], "hi");
+        assert_eq!(terminal["output"][1]["content"][0], part);
+    }
     let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
     let (status, body) = api.send("POST", &responses, &headers, trigger.to_string().into());
     assert_eq!(status, 400);
@@ -1277,7 +1523,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(mine["ttft_sum_ms"], sum(&|r| ms(&r["tries"][0]["ttft_ms"])), "{mine}");
 
         // 额度仍按上游说完的时刻归档，不跟着交付时间走。没有交付时间的旧记录也显示它。
-        let db = elainahub::store::sqlite::Db::open(&dir.join("telemetry.db"), false).expect("telemetry");
+        let db = base::store::sqlite::Db::open(&dir.join("telemetry.db"), false).expect("telemetry");
         db.busy_timeout(Duration::from_secs(3)).expect("busy timeout");
         for one in [&direct, &converted, &broken, &socket] {
             let (id, end) = (&one["id"], ms(&one["tries"][0]["timing"]["upstream_end_ms"]));
@@ -1366,7 +1612,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = Request::builder().method(Method::POST).uri(responses.as_str())
             .header("authorization", bearer.as_str())
             .header("content-type", "application/json")
-            .header("user-agent", "codex-test")
+            .header("user-agent", "codex_cli_rs/0.180.0")
             .body(Bytes::from(json!({"model": model, "stream": true, "input": "hi"}).to_string()).into())
             .expect("responses request");
         api.rt.block_on(async {

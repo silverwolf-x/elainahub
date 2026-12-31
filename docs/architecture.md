@@ -37,15 +37,17 @@
 ### 5.1 目录
 
 ```text
-src/            main、shell（托盘）、lib、server、secrets、said（多语言文案）、types、notice、tasks、update
-src/forward/    转发：proxy、relay、upload、scan、tap、outgoing、upstream、compact、ws、adapt
-src/routing/    route（选账号）、rules（失败判定）、sticky（会话粘性）
-src/accounts/   账号状态、冷却、额度、余额、登录、令牌刷新、导入、登录直通
-src/channels/   渠道探测、模型名归类、new-api 和 sub2api 站点导入
-src/store/      请求记录、写线程、查询、清理、脱敏、费用、SQLite
-src/admin/      管理接口和网页
-src/config/     配置读写
-src/plugins/    插件加载和分发
+src/            主程序：main、shell（托盘）、lib（启动）、server（监听和分派）、tasks、webui（网页文件）
+crates/proxy/   转发：选候选、发送、判定、换人；会话和任务接口、登录直通
+crates/admin/   管理接口
+crates/base/    底座，proxy 和 admin 都建在它上面。lib 是 App 和配置快照，下面的目录都在它的 src/ 里
+  forward/      转发的零件：relay、upload、scan、tap、outgoing、upstream、compact、ws、adapt
+  routing/      route（选账号）、rules（失败判定）、sticky（会话粘性）
+  accounts/     账号状态、冷却、额度、余额、登录、令牌刷新、导入
+  channels/     渠道探测、模型名归类、new-api 和 sub2api 站点导入
+  store/        请求记录、写线程、查询、清理、脱敏、费用、SQLite
+  config/       配置读写
+  plugins/      插件加载和分发
 sdk/            插件接口 elaina-plugin
 plugins/        插件，每个目录一个 crate
 channels/       渠道预设
@@ -55,6 +57,10 @@ tests/          公开接口测试
 ```
 
 ### 5.2 依赖方向
+
+主程序只能向下引用：`src/` → `crates/proxy`、`crates/admin` → `crates/base` → `sdk/`。proxy 和 admin 互不引用，cargo 才能同时编它们。
+
+内置插件只由 `src/` 依赖。文案、渠道预设、内置插件表和版本号也只在 `src/`，由 `build.rs` 生成，启动时用 `base::embed` 和 `Plugins::load` 交给底座：改一句文案、换一个提交号，下面的 crate 都不用重编。
 
 插件只依赖 `sdk/`，不引用主程序的类型，互相不依赖代码；要别的插件的数据就读它的表，并在清单 `needs` 里写明。
 
@@ -66,7 +72,7 @@ tests/          公开接口测试
 |---|---|
 | 开关 | 界面插件页，或 `config.toml` 的 `[feature.<id>] enabled` |
 | 编进主程序 | 根 `Cargo.toml` 的 `default` 特性列表 |
-| 外部 DLL | 同一份源码编成 DLL，由 `src/plugins/dll.rs` 加载；同名时用 `use = "dll"` 选外部的。DLL 要用户点启用 |
+| 外部 DLL | 同一份源码编成 DLL，由 `crates/base/src/plugins/dll.rs` 加载；同名时用 `use = "dll"` 选外部的。DLL 要用户点启用 |
 
 内置和外部走同一张 C 函数表（`sdk/src/lib.rs` 的 `VTable`）。现有 13 个插件，`notify` 和 `sample` 默认不编进主程序。插件通过 `Host` 用主程序的能力：日志、查库、渠道列表，以及存取模型画的图的 `keep_image`、`load_image`。主机和插件的接口版本是 `sdk/src/lib.rs` 的 `ABI`，现在是 8（#152 加了图片两个函数，从 7 升到 8），主程序只加载版本和函数表大小都相同的插件，外部 DLL 要按新 SDK 重编。
 
@@ -102,17 +108,17 @@ tests/          公开接口测试
 
 ## 7. 核心类型
 
-跨模块的类型在 `src/types.rs`：协议 `Protocol`（Chat、Responses、Messages、Gemini）、账号种类 `AccountKind`（API 密钥、Codex 登录、Claude 登录、客户端自带登录）、负载均衡策略 `Strategy`、失败结果 `Scope` 和 `Next`。插件看到的视图在 `sdk/src/lib.rs`。
+跨模块的类型在 `crates/base/src/types.rs`：协议 `Protocol`（Chat、Responses、Messages、Gemini）、账号种类 `AccountKind`（API 密钥、Codex 登录、Claude 登录、客户端自带登录）、负载均衡策略 `Strategy`、失败结果 `Scope` 和 `Next`。插件看到的视图在 `sdk/src/lib.rs`。
 
 ## 8. 内部边界
 
 | 边界 | 文件 |
 |---|---|
-| 入口和鉴权 | `src/server.rs`、`src/admin/mod.rs` |
-| 路由表和选账号 | `src/routing/route.rs` |
-| 连上游（代理、地址检查、连接池） | `src/forward/upstream.rs` |
-| 记录入队 | `src/store/mod.rs` |
-| 配置读、改、备份 | `src/config/` |
+| 入口和鉴权 | `src/server.rs`、`crates/admin/src/lib.rs` |
+| 路由表和选账号 | `crates/base/src/routing/route.rs` |
+| 连上游（代理、地址检查、连接池） | `crates/base/src/forward/upstream.rs` |
+| 记录入队 | `crates/base/src/store/mod.rs` |
+| 配置读、改、备份 | `crates/base/src/config/` |
 
 ## 9. 一次请求怎么走
 
@@ -124,6 +130,8 @@ tests/          公开接口测试
 6. 出现内容就提交，`relay.rs` 逐块转发，记录入队。
 
 支持的入口：`/v1/chat/completions`、`/v1/embeddings`、`/v1/images/generations`、`/v1/responses`（含子路径）、`/v1/messages`（含子路径）、`/v1/models`、`/v1beta/models/{模型}:…`。`/v1` 前缀可省。另有 `GET /images/<名字>` 取模型画出来的图，查 `Host`、不要密钥（名字是内容的哈希，猜不到），只认 64 位十六进制加 png、jpg、webp、gif，见 17 节。
+
+`GET /v1/responses` 可在客户端鉴权后升级为 WebSocket。每条 `response.create` 沿用 Responses 流式转发，已有事件作为文本消息发送。一条连接按顺序执行，最多排队 4 条消息，断开时取消正在执行的转发。见 [#259 方案](plans/259-responses-inbound-websocket.md)。
 
 ### 9.1 请求体
 
@@ -137,7 +145,7 @@ tests/          公开接口测试
 
 ### 9.2 提交点
 
-提交前扣住上游前导事件（`src/forward/tap.rs`）。出现有效内容就提交。`ping` 和空思考不限个数，由首个有效内容的时限兜底。前导达到 8 MiB 仍无内容时结束当次尝试，按 R13 判定重试，错误里写明事件数、字节数和最后一个事件的类型。
+提交前扣住上游前导事件（`crates/base/src/forward/tap.rs`）。出现有效内容就提交。`ping` 和空思考不限个数，由首个有效内容的时限兜底。前导达到 8 MiB 仍无内容时结束当次尝试，按 R13 判定重试，错误里写明事件数、字节数和最后一个事件的类型。
 
 - 正常结束但没有内容时，默认原样交给客户端。开启 `retry_empty` 后，仅非流式请求按 R61 换账号。候选用完时交付最近一次空回复。
 - 非流式回复在转换前收完整段，直通超过 32 MiB 可提前提交。
@@ -151,7 +159,7 @@ tests/          公开接口测试
 
 ### 9.3 压缩
 
-上游可以压缩回复，网关解开后再读用量、判断重试和转发，都在 `src/forward/encoding.rs`。
+上游可以压缩回复，网关解开后再读用量、判断重试和转发，都在 `crates/base/src/forward/encoding.rs`。zstd 用 `crates/base/src/forward/zstd.rs` 里自己写的解码器，不带 C 代码；gzip 和 deflate 用 flate2。
 
 - 向上游要的编码是客户端要的和网关会解的（zstd、gzip、deflate）的交集，写法和优先级照抄。客户端没要、交集为空或者是分段下载，就要不压缩的。网关不会解 br，不向上游要。
 - 流式、非流式、失败回复、任务接口和登录目录共用一处解压。客户端收到明文，去掉 `content-encoding` 和 `content-length`。
@@ -159,7 +167,7 @@ tests/          公开接口测试
 - 上游刷出一段就解出一段，不等凑满。每次最多解 16 KiB，下游取走才解下一块，所以很小的压缩包撑不大内存，整段回复的上限按解压后的大小算。zstd 窗口最多 8 MiB（RFC 9659），最多叠两层。
 - 中途断开、校验不对或格式损坏时按断流处理，原因写进请求详情。网关解不了的编码，要读正文的请求报错，非流式直通原样转给客户端，用量记为未知。
 
-插件和网关自己发的请求另外写头，不受影响。对话压缩请求（`/responses/compact`）在上游不支持时由 `src/forward/compact.rs` 改成新写法，见 [plans/94-compaction.md](plans/94-compaction.md)。
+插件和网关自己发的请求另外写头，不受影响。对话压缩请求（`/responses/compact`）在上游不支持时由 `crates/base/src/forward/compact.rs` 改成新写法，见 [plans/94-compaction.md](plans/94-compaction.md)。
 
 ### 9.4 内存上限
 
@@ -175,7 +183,7 @@ tests/          公开接口测试
 
 ### 10.1 模型
 
-渠道列出的模型名归到官方名下（`src/channels/names.rs`），强度后缀（如 `-high`）拆出来，客户端要的强度有带后缀的写法就用它。用户也可以在 `[[model]]` 里定义自己的模型：一串按先后使用的目标（渠道加上游模型名）。
+渠道列出的模型名归到官方名下（`crates/base/src/channels/names.rs`），强度后缀（如 `-high`）拆出来，客户端要的强度有带后缀的写法就用它。用户也可以在 `[[model]]` 里定义自己的模型：一串按先后使用的目标（渠道加上游模型名）。
 
 ### 10.2 选择顺序
 
@@ -188,9 +196,9 @@ tests/          公开接口测试
 
 R31 的账号提示按凭据类型区分。API 密钥显示密钥已失效，Codex 和 Claude 登录提示重新登录，Claude 长期令牌提示重新生成。全部冷却时，客户端收到账号凭据已失效和剩余秒数。
 
-冷却范围：账号、账号加上游模型和操作、渠道加协议地址、地址加上游模型和操作。操作分对话、搜索、数 Token、压缩等，一种失败不停别的。上游给了恢复时间的冷却存盘，重启后仍遵守（`src/accounts/health.rs`）。
+冷却范围：账号、账号加上游模型和操作、渠道加协议地址、地址加上游模型和操作。操作分对话、搜索、数 Token、压缩等，一种失败不停别的。上游给了恢复时间的冷却存盘，重启后仍遵守（`crates/base/src/accounts/health.rs`）。
 
-### 10.3 会话粘性（`src/routing/sticky.rs`）
+### 10.3 会话粘性（`crates/base/src/routing/sticky.rs`）
 
 键是会话标识、模型名和客户端密钥。会话标识先取客户端自己带的头或正文字段（顺序见 [plans/91](plans/91-backend-backlog.md)），都没有才用开头几句算一个。粘性选路和轮次状态归属共用 16,384 格，每次查或记最多探查 8 格。粘性查询不加锁，写入和轮次状态归属查询在锁内执行。需要腾位置时，淘汰探查范围内最早写入的记录。归属保存在当前进程中。粘性记录超过 `sticky_minutes`（默认 60，0 关闭）后不再用于选路。
 
@@ -200,7 +208,7 @@ R31 的账号提示按凭据类型区分。API 密钥显示密钥已失效，Cod
 
 ### 10.5 错误判定表
 
-实现在 `src/routing/rules.rs`。自上而下，先命中先生效，编号写进请求记录。冷却三个数是基数、上限、连续失败几次才开始。
+实现在 `crates/base/src/routing/rules.rs`。自上而下，先命中先生效，编号写进请求记录。冷却三个数是基数、上限、连续失败几次才开始。
 
 | 编号 | 条件 | 范围 | 下一步 | 冷却 |
 |---|---|---|---|---|
@@ -234,7 +242,7 @@ R31 的账号提示按凭据类型区分。API 密钥显示密钥已失效，Cod
 | R44 | 3xx | 无 | 换地址或模型 | 无 |
 | R34 | 其余 403 | 账号 | 换账号 | 5 min / 1 h / 1 |
 | R41 | 加密推理内容被拒，或思考块和这段对话对不上 | 无 | 剥掉后同账号重试一次 | 无 |
-| R47 | 上游要求历史回复带回 thinking（DeepSeek 思考模式） | 无 | 补空的历史思考，同账号重试一次：Messages 补 thinking 块，Chat 补 reasoning_content，跨协议等转成目标协议再补 | 无 |
+| R47 | 上游要求历史回复带回 thinking（DeepSeek 思考模式） | 无 | 补空的历史思考，同账号重试一次：Messages 补 thinking 块，Chat 补 reasoning_content，跨协议等转成目标协议再补。Responses 由转换插件在发送前写好，这里没有补法 | 无 |
 | R46 | 剥掉后仍被拒，对话里有压缩密文 | 无 | 换账号 | 无 |
 | R50 | 503、529，或 5xx 且写明过载 | 地址加模型 | 原候选重试，耗尽后换地址或模型 | 10 s / 5 min / 3，不看 `Retry-After` |
 | R52 | 408，上游可能已执行 | 无 | 原候选重试，耗尽后换候选 | 无 |
@@ -287,21 +295,21 @@ R31 的账号提示按凭据类型区分。API 密钥显示密钥已失效，Cod
 
 ### 11.1 渠道
 
-用户给一个 Base URL，`src/channels/discover.rs` 探测端点和模型，结果缓存在 `discovery.json`，手写的 `endpoints` 和 `models` 优先；渠道页“模型”卡片可增删 `models`，“恢复自动发现”就是删掉手写的列表。new-api 和 sub2api 站点上已有的密钥可以导成渠道（`src/channels/sites.rs`，配置 `[[site]]`），也可以粘贴密钥不登录。对站点只读。同一分组的密钥放进一个 `[[upstream]]`；先把明文读齐，再把站点和渠道一次写进配置；同时只许一个导入或同步，能停止，导过的站点能接着导；同步让本地的分组和账号与站点一致（新增、挪分组、停用和恢复），见 [plans/110](plans/110-site-import-keys.md)。一个 `[[site]]` 在页面上是一个渠道，它的 `[[upstream]]` 是分组；先后仍是全部 `[[upstream]]` 的总顺序，所以不同站点的分组可以交错。站点有自己的名字、开关（关掉时在读配置时算进每个分组，请求路径不变）和排法：按倍率排时，导入和同步后只在它自己占着的位置里从低到高重排，手动时不动。见 [plans/111](plans/111-channel-groups.md)。只有登录账号的渠道没有东西可探测，页面上按账号种类给出官方接口。
+用户给一个 Base URL，`crates/base/src/channels/discover.rs` 探测端点和模型，结果缓存在 `discovery.json`，手写的 `endpoints` 和 `models` 优先；渠道页“模型”卡片可增删 `models`，“恢复自动发现”就是删掉手写的列表。new-api 和 sub2api 站点上已有的密钥可以导成渠道（`crates/base/src/channels/sites.rs`，配置 `[[site]]`），也可以粘贴密钥不登录。对站点只读。同一分组的密钥放进一个 `[[upstream]]`；先把明文读齐，再把站点和渠道一次写进配置；同时只许一个导入或同步，能停止，导过的站点能接着导；同步让本地的分组和账号与站点一致（新增、挪分组、停用和恢复），见 [plans/110](plans/110-site-import-keys.md)。一个 `[[site]]` 在页面上是一个渠道，它的 `[[upstream]]` 是分组；先后仍是全部 `[[upstream]]` 的总顺序，所以不同站点的分组可以交错。站点有自己的名字、开关（关掉时在读配置时算进每个分组，请求路径不变）和排法：按倍率排时，导入和同步后只在它自己占着的位置里从低到高重排，手动时不动。见 [plans/111](plans/111-channel-groups.md)。只有登录账号的渠道没有东西可探测，页面上按账号种类给出官方接口。
 
 ### 11.2 凭据来源
 
-API 密钥；Codex 和 Claude 账号登录（`src/accounts/oauth.rs`，自动刷新见 `refresh.rs`）；导入文件（`import.rs`）；客户端自带登录（`client_login.rs`，只发给官方主机，不保存）。账号可有自己的代理和请求头（界面在账号抽屉的“请求头覆盖”）。请求头值按密钥存（`secret:header.名字.账号`），接口只给末 4 位。它盖过客户端的同名头和账号凭据（客户端自带登录的除外，它最后写）；转发时随后照样过出站隐私过滤，删掉的关联标识头加不回来。
+API 密钥；Codex 和 Claude 账号登录（`crates/base/src/accounts/oauth.rs`，自动刷新见 `refresh.rs`）；导入文件（`import.rs`）；客户端自带登录（`client_login.rs`，只发给官方主机，不保存）。账号可有自己的代理和请求头（界面在账号抽屉的“请求头覆盖”）。请求头值按密钥存（`secret:header.名字.账号`），接口只给末 4 位。它盖过客户端的同名头和账号凭据（客户端自带登录的除外，它最后写）；转发时随后照样过出站隐私过滤，删掉的关联标识头加不回来。
 
 ### 11.3 客户端识别
 
-插件 `agent-claude-code` 和 `agent-codex` 识别客户端并给出它要的模型列表。识别结果也用于客户端特征适配：官方客户端原样透传，只有非官方客户端才补特征（见 14.4）。其余客户端按通用格式处理。网关不写客户端配置。
+插件 `agent-claude-code` 和 `codex-fidelity` 识别客户端并给出它要的模型列表。识别结果也用于客户端特征适配：官方客户端原样透传，只有非官方客户端才补特征（见 14.4）。其余客户端按通用格式处理。网关不写客户端配置。
 
 ## 12. 协议转换
 
 插件 `translate`。清单的 `converts` 列出支持的方向，每对只能有一个插件管。渠道有客户端用的接口就原样转发，没有才挑一个转换；渠道的 `endpoints` 写 `off` 可以关掉一个接口。转不了按 R14 换账号。签名、推理回传、自定义工具、缓存断点和丢失报告见 [plans/12](plans/12-translate-parts.md)。
 
-要求回传历史思考的厂商（DeepSeek、Kimi、GLM、MiMo、MiniMax，渠道 `carry_reasoning` 优先，没写按模型名认）由转换插件补齐历史里的思考字段：同协议 Chat 直通也补 `reasoning_content`，DeepSeek 每条助手消息都补，其余厂商只补带工具调用的回复，正文明确关掉思考时不补；转到 Responses 时，没有本厂签名的历史思考写成 `reasoning.summary`，不带密文。同协议 Messages 缺思考块仍靠 R47 重试时补空块。细节见 [PROTOCOLS.md](../PROTOCOLS.md)。
+要求回传历史思考的厂商（DeepSeek、Kimi、GLM、MiMo、MiniMax，规则在 `crates/base/src/channels/reasoning.toml`，渠道预设优先，没有按型号名认，主程序查好交给插件）由转换插件补齐历史里的思考字段：同协议 Chat 直通也补 `reasoning_content`，DeepSeek 每条助手消息都补，其余厂商只补带工具调用的回复，正文明确关掉思考时不补；发给 Responses 时（直通和跨协议），DeepSeek 和 MiMo 的历史思考写成 `reasoning` 项 `content` 里的 `reasoning_text`，没有明文补一个空格，其余厂商写成 `reasoning.summary`。同协议 Messages 缺思考块仍靠 R47 重试时补空块。细节见 [PROTOCOLS.md](../PROTOCOLS.md)。
 
 跨协议使用原生联网搜索时，选路确定渠道、端点前缀、协议和最终上游模型。Messages API Key 候选可以使用同前缀 `/models` 中该模型的 `capabilities.server_tools.web_search.supported`。探测只读已有模型列表的能力字段。管理员也可在对应的 `[[upstream]]` 下填入已确认的能力。`prefix` 使用实际端点前缀，`models` 的键使用别名改写后的上游模型名。
 
@@ -325,7 +333,7 @@ models = { "upstream-model" = true, "other-model" = false }
 
 未改写的正文复用入口扫描。候选正文触发过滤时，额外时间和空间为 O(n)，n 是正文字节数。
 
-落盘前脱敏（`src/store/redact.rs`），关不掉。默认存原值，只遮下面两类：
+落盘前脱敏（`crates/base/src/store/redact.rs`），关不掉。默认存原值，只遮下面两类：
 
 | 类 | 怎么认 | 存什么 |
 |---|---|---|
@@ -360,7 +368,7 @@ JSON 和网址转义过的值先解开再认。没有固定开头、头名也看
 
 网关在出站前执行账号隔离。客户端 Cookie 从不发给上游。Codex 轮次状态只回给签发它的出站身份，来源未知时删除。同一请求内换号时清除轮次状态和客户端工作区头。关闭插件后这些规则仍然生效。WebSocket 按会话和线程区分连接，线程标识经过出站隐私过滤。网关在发送已登记的 Responses 引用前核对实际账号与工作区。
 
-客户端特征适配（`server/claude_adaptation`、`server/codex_adaptation`）是默认关闭的开关，只对网关里的官方 Claude、Codex 登录账号发往对应官方地址的生成请求生效，真实官方客户端和第三方渠道原样透传。它在隐私过滤和账号隔离之后补网关按本机密钥和账号编号派生的标识，换账号换一组，绝不搬运被删掉的客户端原值；细节见 [plans/191](plans/191-client-adaptation.md)。
+客户端特征适配（`claude_adaptation`、`codex_adaptation`）在默认开启的 `codex-fidelity` 插件下各自默认关闭，只对网关里的官方 Claude、Codex 登录账号发往对应官方地址的生成请求生效，真实官方客户端和第三方渠道原样透传。它在隐私过滤和账号隔离之后补网关按本机密钥和账号编号派生的标识，换账号换一组，绝不搬运被删掉的客户端原值；细节见 [plans/191](plans/191-client-adaptation.md)。
 
 ### 14.5 不做
 
@@ -389,17 +397,17 @@ JSON 和网址转义过的值先解开再认。没有固定开头、头名也看
 
 ### 15.4 写线程
 
-`src/store/writer.rs`：唯一的写者，一批至多 256 条，最多等 10 ms。写不进去时记录留在队列里重试。清理（`clean.rs`）每小时一次，分批删，从不执行 `VACUUM`。
+`crates/base/src/store/writer.rs`：唯一的写者，一批至多 256 条，最多等 10 ms。写不进去时记录留在队列里重试。清理（`clean.rs`）每小时一次，分批删，从不执行 `VACUUM`。
 
 设计阶段用 Node 加 SQLite 原型测得四个方向的头每请求增加 863 字节；现在的表结构没有重测。
 
 ## 16. 配置
 
-TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/read.rs`，默认值在 `src/config/mod.rs`，不认识的键不生效，其余照常，横幅里列出行号和键名；值写错则整份不生效，沿用上一份。接口不能写进新的不认识的键。顶层节：`server`、`window`、`storage`、`update`、`headers`、`client`、`site`、`upstream`、`model`、`name`、`feature`。密钥只写引用 `secret:名字`。手改文件会被发现并载入。规则见 [plans/16](plans/16-config-storage.md)。
+TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `crates/base/src/config/read.rs`，默认值在 `crates/base/src/config/mod.rs`，不认识的键不生效，其余照常，横幅里列出行号和键名；值写错则整份不生效，沿用上一份。接口不能写进新的不认识的键。顶层节：`server`、`window`、`storage`、`update`、`headers`、`client`、`site`、`upstream`、`model`、`name`、`feature`。密钥只写引用 `secret:名字`。手改文件会被发现并载入。规则见 [plans/16](plans/16-config-storage.md)。
 
 ## 17. 存储
 
-`telemetry.db` 用系统的 SQLite。主要的表：`request`（筛选、排序和合计要用的列）、`request_info`（显示时才读的）、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `src/store/writer.rs`。版本记在 `PRAGMA user_version`，版本不同或损坏的库改名后另建，不迁移。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
+`telemetry.db` 用系统的 SQLite。主要的表：`request`（筛选、排序和合计要用的列）、`request_info`（显示时才读的）、`attempt`、`headers`、`header_pair`、`label`、`usage_hourly`、`health_state`、`ft_findings`、`unbilled` 和各插件的表；建表语句在 `crates/base/src/store/writer.rs`。版本记在 `PRAGMA user_version`，版本不同或损坏的库改名后另建，不迁移。默认明细保留 90 天、结论 365 天、总量 512 MB，小时汇总不删。
 数据目录下除数据库外还有 `images/`：模型画出来的图，文件名是内容的 SHA-256 加扩展名，Gemini 的思考签名存在同名 `.sig`。保留 7 天、总量最多 500 MB，随每小时一次的清理先删过期的，再从最旧的删到上限以内；这一步只记一笔错误，不影响其他清理。“存储”页能看到占用，也能清掉。
 
 ## 18. 价格与费用
@@ -410,7 +418,7 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 
 ## 19. 管理接口与界面
 
-接口前缀 `/api/`，请求头 `x-elaina-admin` 带管理令牌（每次启动随机生成）。只有换票和登录页用的 `/api/session`、`/api/session/open` 不要令牌（见 [plans/107](plans/107-sign-in-page.md)）。路由全部列在 `src/admin/mod.rs` 的 `dispatch`：状态和配置、站点、渠道和账号、登录、客户端密钥、更新、请求、用量、对比、事实和结论、存储、价格、插件；另有 `/api/live` 实时推送。请求和用量接口的字段见 [plans/91](plans/91-backend-backlog.md)，请求的翻页（`offset`、`upto`）和筛选见 [plans/105](plans/105-request-filters-and-paging.md)。
+接口前缀 `/api/`，请求头 `x-elaina-admin` 带管理令牌（每次启动随机生成）。只有换票和登录页用的 `/api/session`、`/api/session/open` 不要令牌（见 [plans/107](plans/107-sign-in-page.md)）。路由全部列在 `crates/admin/src/lib.rs` 的 `dispatch`：状态和配置、站点、渠道和账号、登录、客户端密钥、更新、请求、用量、对比、事实和结论、存储、价格、插件；另有 `/api/live` 实时推送。请求和用量接口的字段见 [plans/91](plans/91-backend-backlog.md)，请求的翻页（`offset`、`upto`）和筛选见 [plans/105](plans/105-request-filters-and-paging.md)。
 
 界面是 `ui/` 的 NSH TSX，六页：仪表盘、请求、渠道、模型、插件、设置。托盘打开网页时带一次性访问令牌（60 秒内有效）；登录页在本机能让托盘程序这样打开。见 [plans/93](plans/93-one-ui.md)，托盘面板见 [plans/104](plans/104-tray-panel.md)。
 
@@ -427,7 +435,7 @@ TOML，用 `toml_edit` 保留注释和排版。读取和校验在 `src/config/re
 | 插件及插件动作 | `plugins` 改启用状态或调用声明的动作，`config` 改配置。读回插件状态、动作结果及相应视图 |
 | 客户端访问、手机管理、存储、更新 | 客户端密钥用 `clients` 管理，设置页重取 `state`。其余按 `phone`、`storage`、`update` 和 `config/backups` 读回。托盘打开窗口需要本机管理口令 |
 
-安装版在设置页点一次就更新（`src/update.rs`）：查新版本和下载都走 GitHub 发布页（正式版看 `releases/latest` 跳到哪个标签，预发布版读 `releases.atom`），不用有匿名限额的 API。下载按总大小收满，续传靠 ETag；不再核对 SHA-256，因为它和安装包来自同一个来源，换掉时会一起换，改为依靠 HTTPS、总大小和续传时的 ETag。然后等在途请求结束（最多 5 分钟），静默运行安装包。安装包关掉程序、换好文件，再按原来的参数把程序开回来，没装成也开。打开着的页面用一次性票换新的管理口令，看到版本变了就重新加载。安装包在下次启动半分钟后删掉。便携版不支持。
+安装版在设置页点一次就更新（`crates/base/src/update.rs`）：查新版本和下载都走 GitHub 发布页（正式版看 `releases/latest` 跳到哪个标签，预发布版读 `releases.atom`），不用有匿名限额的 API。下载按总大小收满，续传靠 ETag；不再核对 SHA-256，因为它和安装包来自同一个来源，换掉时会一起换，改为依靠 HTTPS、总大小和续传时的 ETag。然后等在途请求结束（最多 5 分钟），静默运行安装包。安装包关掉程序、换好文件，再按原来的参数把程序开回来，没装成也开。打开着的页面用一次性票换新的管理口令，看到版本变了就重新加载。安装包在下次启动半分钟后删掉。便携版不支持。
 
 ## 20. 安全
 

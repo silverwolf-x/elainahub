@@ -1,6 +1,6 @@
 # elainahub
 
-本地 AI 网关，支持 Windows x64。配置上游 Base URL 和 API 密钥后，客户端统一连接 `http://127.0.0.1:8417`，支持 OpenAI Chat、Responses、Anthropic Messages 和 Gemini 四种 API 格式。点击托盘图标打开托盘面板，管理页在默认浏览器中打开。
+本地 AI 网关，支持 Windows x64。处理器要支持 AVX2 和 ADX 指令，也就是英特尔第 5 代酷睿、AMD 锐龙或更新的型号；第 4 代及更早的酷睿、第 10 代及更早的奔腾和赛扬，以及 N4000、N5105 这类低功耗型号都不能运行。配置上游 Base URL 和 API 密钥后，客户端统一连接 `http://127.0.0.1:8417`，支持 OpenAI Chat、Responses、Anthropic Messages 和 Gemini 四种 API 格式。点击托盘图标打开托盘面板，管理页在默认浏览器中打开。
 
 - **多账号。** 单个渠道支持多个 API 密钥或官方账号登录，按优先级、权重和四种负载均衡策略调度，异常时自动切换。
 - **无感故障转移。** 在收到首段有效内容之前，可切换渠道重试。
@@ -49,7 +49,7 @@
 |---|---|---|---|---|
 | `translate` | 协议转换 | 在不同 API 格式之间转换，例如仅支持 Chat 的中转接入 Claude Code | 渠道仅能服务相同 API 格式的客户端 | 启用 |
 | `agent-claude-code` | Claude Code 识别 | 识别 Claude Code 请求并向其提供模型列表 | 无法识别 Claude Code，且不向其提供模型列表 | 启用 |
-| `agent-codex` | Codex 识别 | 识别 Codex 请求并向其提供模型列表 | 无法识别 Codex，且不向其提供模型列表 | 启用 |
+| `codex-fidelity` | Codex 客户端能力 | 识别 Codex、提供专用模型目录，配置入站版本门槛和官方请求适配 | 使用通用客户端行为 | 启用 |
 
 ### 计费与额度
 
@@ -86,7 +86,7 @@
 
 ## 构建
 
-由 GitHub Actions 构建（`.github/workflows/ci.yml`），线上仅编译，测试在本机执行。推送 `v*` 标签会生成便携包和安装包并创建草稿发布，本机测试通过后公开到 Releases。仓库不提交 `Cargo.lock`，发布新版本前将依赖和工具链更新到最新版本。详见 [docs/ci.md](docs/ci.md)。
+由 GitHub Actions 构建（`.github/workflows/ci.yml`），线上仅编译，测试在本机执行。推送 `v*` 标签会生成便携包和安装包并创建草稿发布，本机测试通过后公开到 Releases。仓库不提交 `Cargo.lock`，发布新版本前将依赖和工具链更新到最新版本。详见 [docs/ci.md](docs/ci.md)，发版见 [docs/agents/release.md](docs/agents/release.md)。
 
 ## 许可
 

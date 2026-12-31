@@ -82,10 +82,10 @@ fn mistral_message(item: &Node<'_>, carry: bool) -> Option<String> {
 }
 
 /// 直通时给助手消息补 reasoning_content。原来就有字面量的留着（空串也算），`null` 换成空串；
-/// 没有的补上，文字写在 `reasoning` 里的照抄过去。带工具调用的回复和 DeepSeek 每条回复都要带。
-fn reasoning_pad(item: &Node<'_>, deepseek: bool) -> Option<String> {
+/// 没有的补上，文字写在 `reasoning` 里的照抄过去。`every` 表示每条回复都要带，否则只补带工具调用的。
+fn reasoning_pad(item: &Node<'_>, every: bool) -> Option<String> {
     let Kind::Object(fields) = &item.kind else { return None };
-    if item.str("role") != Some("assistant") || !deepseek && item.list("tool_calls").is_empty() {
+    if item.str("role") != Some("assistant") || !every && item.list("tool_calls").is_empty() {
         return None;
     }
     let text = match fields.0.iter().find(|(key, _)| key.as_ref() == "reasoning_content") {
@@ -173,9 +173,8 @@ pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<Stri
     let changed: Vec<Option<String>> = if mistral {
         messages.iter().map(|item| mistral_message(item, context.history.plain)).collect()
     } else if context.history.plain {
-        // 要求回传历史思考的厂商，同协议直通也按转发的写法补：带工具调用的回复要带，DeepSeek 每条回复都带。
-        let deepseek = context.history.pad(false);
-        messages.iter().map(|message| reasoning_pad(message, deepseek)).collect()
+        // 要求回传历史思考的厂商，同协议直通也按转发的写法补。
+        messages.iter().map(|message| reasoning_pad(message, context.history.every)).collect()
     } else {
         Vec::new()
     };
@@ -868,8 +867,8 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             } else {
                 context.lose(Field::Reasoning);
             }
-        } else if effort == Some(Effort::None) && !forced && !name.contains("minimax") && carry::wanted(context.quirks, context.model) {
-            // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `src/admin/trial.rs`）。名单和回传历史推理同一份。
+        } else if effort == Some(Effort::None) && !forced && !name.contains("minimax") && context.quirks.get("reasoning_field").is_some() {
+            // DeepSeek、GLM、Kimi、MiMo（mimo.mi.com 的 Deep Thinking）默认开着思考，关要写这个字段（同 `crates/admin/src/trial.rs`）。名单和回传历史推理同一份。
             o.object("thinking", |o| o.str("type", "disabled"));
         } else if kimi && effort == Some(Effort::None) {
             o.str("reasoning_effort", context.send("low"));
