@@ -477,10 +477,13 @@ export interface Account {
   recent: boolean[];
 }
 export interface Endpoint { protocol: Protocol; status: "yes" | "no" | "unknown"; prefix: string; reason: Said; manual: boolean }
-export interface Discovery { base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; latency_ms: number | null; checked_at_ms: number }
+export interface Discovery { messages_web_search?: WebSearchModels; base_url: string; vendor: string; endpoints: Endpoint[]; models: string[]; quota: Said[]; latency_ms: number | null; checked_at_ms: number }
 export interface HiddenCheck { account: number; model: string; tokens: number | null; checked_at_ms: number; error: Said | null; verdict: "signal" | "no_evidence" | "insufficient"; say: Said }
 export interface Spent { spent: number; today: number; estimated: boolean; unpriced_tokens: number; start: string; resets: string | null; price_error: Said | null }
+/** 一个地址下哪些上游模型能联网搜索。 */
+export interface WebSearchModels { prefix: string; models: Record<string, boolean> }
 export interface Channel {
+  web_search: Partial<Record<Protocol, WebSearchModels>>;
   id: number; name: string; enabled: boolean; strategy: Strategy; sticky: boolean; proxy: string;
   own_strategy: Strategy | null; own_sticky: boolean | null;  accounts: Account[]; discovery: Discovery; aliases: Record<string, string>; base_url: string; preset: string; allow_private: boolean;
   websocket: boolean;

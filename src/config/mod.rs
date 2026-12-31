@@ -193,12 +193,11 @@ impl Channel {
         } else {
             None
         };
+        // 手动写的盖过自动发现的。
         let (supported, source) = match (configured, advertised) {
-            (Some(false), _) => (false, "config"),
-            (_, Some(false)) => (false, "models"),
-            (Some(true), _) => (true, "config"),
-            (_, Some(true)) => (true, "models"),
-            _ => return None,
+            (Some(known), _) => (known, "config"),
+            (None, Some(known)) => (known, "models"),
+            (None, None) => return None,
         };
         let max_uses = match protocol {
             Protocol::Messages => true,

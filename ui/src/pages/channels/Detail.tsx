@@ -14,6 +14,7 @@ import { FacesDialog } from "./Faces";
 import { redetect, redetectable } from "./List";
 import { Setup } from "./Setup";
 import { Spend } from "./Spend";
+import { searching, WebSearchDialog } from "./WebSearch";
 import { busy, save, today } from "./state";
 import { keyOf, runOf, test, testable, testing, VERDICT } from "./test";
 
@@ -85,6 +86,7 @@ const tagWidth = (one: Tag) => 40 + widthOf(one.name, 14) + (one.to === undefine
 function Models(props: { channel: Channel }) {
   const word = signal("");
   const adding = signal(false);
+  const marking = signal(false);
   const from = signal("");
   const to = signal("");
   const room = signal(0);
@@ -114,6 +116,7 @@ function Models(props: { channel: Channel }) {
     <Card title={t("channels.models_title", { n: models().length })} icon="models" actions={
       <>
         <If when={models().length > 12}><SearchField class={narrow() ? "w-28" : "w-48"} label={t("channels.find_model")} placeholder={t("channels.find_model")} value={word()} onChange={word.set} /></If>
+        <If when={searching(props.channel).length}><Button size="sm" text={t("channels.web_search")} onPress={() => marking.set(true)} /></If>
         <Button size="sm" icon="plus" text={t("channels.add_alias")} onPress={() => adding.update((now) => !now)} />
       </>
     }>
@@ -132,6 +135,7 @@ function Models(props: { channel: Channel }) {
           </List>
         </View>
       </If>
+      <WebSearchDialog channel={props.channel} open={marking()} onClose={() => marking.set(false)} />
     </Card>
   );
 }
