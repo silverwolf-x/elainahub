@@ -90,6 +90,10 @@ pub struct Parsed {
     pub status: u16,
     pub gw_us: u32,
     pub duration_ms: u32,
+    pub total_ms: u32,
+    /// 只有流式的才有。
+    pub ttft_ms: Option<u32>,
+    pub first_text_ms: Option<u32>,
     pub req_headers: HeaderList,
     /// 发给客户端的头。
     pub res_headers: HeaderList,
@@ -1136,6 +1140,9 @@ pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
         status: r.status,
         gw_us: r.gw_us,
         duration_ms: r.duration_ms,
+        total_ms: r.total_ms,
+        ttft_ms: r.ttft_ms.filter(|_| r.req.stream),
+        first_text_ms: r.first_text_ms.filter(|_| r.req.stream),
         // 凭据在收到时就移走了，记录里补回来，值照样遮住。
         req_headers: redact_pairs(
             r.req

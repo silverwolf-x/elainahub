@@ -20,7 +20,7 @@ use crate::forward::proxy::{Call, Engine, reject};
 use crate::forward::references::{BindError, Kind, Reference, valid_session_id};
 use crate::forward::relay::{Answer, Log, Pipe, Relay};
 use crate::forward::scan::{Scan, member};
-use crate::forward::tap::Frames;
+use crate::forward::tap::{Frames, Output, interaction};
 use crate::forward::upload::{SendBody, Upload};
 use crate::forward::upstream::HttpClient;
 use crate::routing::rules::Lost;
@@ -190,7 +190,7 @@ impl Events {
         if terminal.is_some() {
             return Ok(0);
         }
-        let mut content = false;
+        let (mut content, mut output) = (false, Output::default());
         let mut invalid = None;
         let attempt = log.this();
         let whole = frames.feed(chunk, |event| {
@@ -198,6 +198,10 @@ impl Events {
                 attempt.partial = true;
                 invalid = Some(Said::new("error.session_response_limit"));
                 return false;
+            }
+            if event.name == b"step.start" {
+                output.merge(interaction(event.data));
+                return true;
             }
             let checkpoint = matches!(event.name, b"interaction.status_update" | b"step.stop");
             if !checkpoint && !matches!(event.name,
@@ -290,18 +294,20 @@ impl Events {
                 b"interaction.status_update" | b"step.stop" | b"step.delta" => {
                     let delta = kind == b"step.delta";
                     content |= delta;
+                    if delta {
+                        output.merge(interaction(event.data));
+                    }
                     if let Some(report) = report {
                         value.observe(report, delta, None);
                     }
                 }
                 b"error" => *terminal = Some(Terminal::Failed(Bytes::copy_from_slice(event.data))),
+                b"step.start" => output.merge(interaction(event.data)),
                 _ => {}
             }
             terminal.is_none() && invalid.is_none()
         });
-        if content {
-            log.first_content();
-        }
+        log.stepped(content, output);
         if invalid.is_none() && terminal.is_some() && let Some(query) = query.take() && query.identified {
             backfill(query);
         }

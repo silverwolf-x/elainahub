@@ -4,6 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "translate")]
+use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+#[cfg(feature = "translate")]
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use elainahub::Gateway;
 use elainahub::forward::upstream::{HttpClient, http_client};
@@ -252,6 +256,65 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
     }
 }
 
+/// 每一步都由测试放行的上游。`Some` 是一段流或一条 WebSocket 消息，`None` 收尾，再接下一个请求。
+#[cfg(feature = "translate")]
+async fn staged(listener: TcpListener, mut steps: tokio::sync::mpsc::UnboundedReceiver<Option<&'static str>>) {
+    loop {
+        let (socket, _) = listener.accept().await.expect("staged request");
+        let mut socket = BufReader::new(socket);
+        let (mut line, mut length, mut post, mut accept) = (String::new(), 0, None, None);
+        while socket.read_line(&mut line).await.unwrap_or(0) > 2 {
+            post.get_or_insert(line.starts_with("POST "));
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().expect("content length");
+            } else if let Some((name, key)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("sec-websocket-key")
+            {
+                let text = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key.trim());
+                accept = Some(STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes())));
+            }
+            line.clear();
+        }
+        if let Some(accept) = accept {
+            let head = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            socket.get_mut().write_all(head.as_bytes()).await.expect("staged handshake");
+            socket.read_u8().await.expect("staged message");
+            while let Some(Some(text)) = steps.recv().await {
+                let length = u16::try_from(text.len()).expect("short message").to_be_bytes();
+                let frame = [&[0x81, 126][..], &length, text.as_bytes()].concat();
+                socket.get_mut().write_all(&frame).await.expect("staged frame");
+            }
+            continue;
+        }
+        // 预热和查余额什么时候来不一定。
+        if post != Some(true) {
+            let _ = socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+            continue;
+        }
+        socket.read_exact(&mut vec![0; length]).await.expect("staged body");
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+        socket.get_mut().write_all(head.as_bytes()).await.expect("staged head");
+        while let Some(Some(text)) = steps.recv().await {
+            // 客户端取消后网关已经断开，写不出去是正常的。
+            let _ = socket.get_mut().write_all(format!("{:x}\r\n{text}\r\n", text.len()).as_bytes()).await;
+        }
+        let _ = socket.get_mut().write_all(b"0\r\n\r\n").await;
+    }
+}
+
+/// 一直读到出现这段字。
+#[cfg(feature = "translate")]
+async fn until(body: &mut Incoming, needle: &str) {
+    let mut text = String::new();
+    while !text.contains(needle) {
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.expect("in time");
+        let data = frame.unwrap_or_else(|| panic!("没等到 {needle}：{text}")).expect("frame").into_data().expect("data");
+        text.push_str(std::str::from_utf8(&data).expect("SSE"));
+    }
+}
+
 struct Api {
     rt: Runtime,
     client: HttpClient,
@@ -449,6 +512,13 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(attempt["usage"]["input"], 1);
     }
     assert_eq!(tries[3]["channel_id"], second["id"]);
+    // 请求的首字从收到请求算到交给客户端，含前三次失败；尝试的从它自己发送算起。
+    let ms = |value: &Value| value.as_u64().unwrap_or_else(|| panic!("没有时间：{detail}"));
+    assert!(tries[..3].iter().all(|t| t["ttft_ms"].is_null()), "{detail}");
+    assert!(ms(&detail["ttft_ms"]) >= ms(&tries[3]["timing"]["first_content_ms"]), "{detail}");
+    assert!(ms(&tries[3]["timing"]["sent_ms"]) >= ms(&tries[2]["timing"]["upstream_end_ms"]), "{detail}");
+    assert_eq!(detail["first_text_ms"], detail["ttft_ms"], "{detail}");
+    assert!(ms(&detail["duration_ms"]) >= ms(&detail["ttft_ms"]), "{detail}");
     let req_headers = detail["req_headers"].as_array().expect("request headers");
     let note = req_headers.iter().find(|header| header[0] == "x-note").expect("x-note");
     assert_eq!(note[1], NOTE);
@@ -903,6 +973,238 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(codex_row["tries"][0]["rule"]["key"], "rule.42", "{codex_row}");
     }
 
+    // 首字和总用时以交给客户端为准，上游的首字另记。每一步都等客户端看到了才放下一步，用先后和测得的间隔核对。
+    #[cfg(feature = "translate")]
+    {
+        const THINK: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"staged-model\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n";
+        /// 密文思考算上游的首个内容，Chat 没有地方放，转换后什么都不剩。
+        const SEALED: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"staged-model\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"c2VhbA==\"}}\n\n";
+        const TEXT: &str = "event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+        const TOOL: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"staged-model\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"run\",\"input\":{}}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":\"}}\n\n";
+        const STOP: &str = "event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":1}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+        const BROKEN: &str = "event: error\n\
+data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"staged failure\"}}\n\n";
+        /// 没有参数的工具调用，参数增量是空串。
+        const CALL: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"staged-model\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"run\",\"input\":{}}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+        const WS_CREATED: &str = r#"{"type":"response.created","response":{"id":"resp_staged","status":"in_progress","output":[]}}"#;
+        const WS_BLANK: &str = r#"{"type":"response.output_text.delta","output_index":0,"delta":""}"#;
+        const WS_THINK: &str = r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"hmm"}"#;
+        const WS_TEXT: &str = r#"{"type":"response.output_text.delta","output_index":1,"delta":"hi"}"#;
+        const WS_DONE: &str = r#"{"type":"response.completed","response":{"id":"resp_staged","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":7}}}"#;
+        const PAUSE: Duration = Duration::from_millis(30);
+
+        let listener = api.rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("staged upstream");
+        let mut one = channel(format!("http://{}/staged/v1", listener.local_addr().expect("staged address")));
+        one["discovery"]["models"] = json!(["staged-model", "staged-bare-model"]);
+        let mut two = one.clone();
+        two["name"] = json!("staged-ws");
+        two["key"] = json!("sk-staged-ws");
+        two["discovery"]["models"] = json!(["staged-ws-model"]);
+        two["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+        let (step, steps) = tokio::sync::mpsc::unbounded_channel();
+        api.rt.spawn(staged(listener, steps));
+        let staged_id = api.admin(&gateway, "POST", "/api/upstreams", one)["id"].clone();
+        let two = api.admin(&gateway, "POST", "/api/upstreams", two)["id"].clone();
+        api.set(&gateway, &format!("/upstream/{two}/websocket"), &json!(true));
+        let put = |text| step.send(text).expect("staged step");
+        let chat = messages.replace("/messages", "/chat/completions");
+        let open = async |url: &str, model: &str| {
+            let ask = if url == responses {
+                json!({"model": model, "stream": true, "input": "go"})
+            } else {
+                json!({"model": model, "stream": true, "max_tokens": 32, "messages": [{"role": "user", "content": "go"}]})
+            };
+            let request = Request::builder().method(Method::POST).uri(url)
+                .header("authorization", bearer.as_str()).header("content-type", "application/json")
+                .body(Bytes::from(ask.to_string()).into()).expect("staged request");
+            let response = tokio::time::timeout(Duration::from_secs(5), api.client.request(request)).await.expect("in time").expect("response");
+            assert_eq!(response.status(), 200);
+            response.into_body()
+        };
+        let row = |model: &str, at: usize| -> Value {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let found = api.admin(&gateway, "GET", &format!("/api/requests?model={model}"), json!(null));
+                let rows = found["items"].as_array().expect("requests");
+                if rows.len() == at {
+                    let id = rows.iter().filter_map(|r| r["id"].as_u64()).max().expect("request id");
+                    return api.admin(&gateway, "GET", &format!("/api/requests/{id}"), json!(null));
+                }
+                assert!(Instant::now() < deadline, "请求没有入账：{found}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let ms = |value: &Value| value.as_u64().unwrap_or_else(|| panic!("没有时间：{value}"));
+        // 两个时间各自舍到整毫秒，差最多少 1。
+        let apart = |later: &Value, earlier: &Value, gap: Duration| ms(later) - ms(earlier) + 1 >= gap.as_millis() as u64;
+
+        // 直通：思考先到算首字，正文另记；结束事件交出后上游迟迟不关流，不算进总用时。
+        put(Some(THINK));
+        let (heard, think_gap, text_gap, stopped) = api.rt.block_on(async {
+            let started = Instant::now();
+            let mut body = open(&messages, "staged-model").await;
+            until(&mut body, "hmm").await;
+            let (heard, mark) = (started.elapsed(), Instant::now());
+            tokio::time::sleep(PAUSE).await;
+            let think_gap = mark.elapsed();
+            put(Some(TEXT));
+            until(&mut body, "\"hi\"").await;
+            let mark = Instant::now();
+            tokio::time::sleep(PAUSE).await;
+            let text_gap = mark.elapsed();
+            put(Some(STOP));
+            until(&mut body, "\"message_stop\"").await;
+            let stopped = started.elapsed();
+            tokio::time::sleep(PAUSE).await;
+            put(None);
+            body.collect().await.expect("staged stream");
+            (heard, think_gap, text_gap, stopped)
+        });
+        let direct = row("staged-model", 1);
+        assert_eq!(direct["result"], "ok", "{direct}");
+        assert!(ms(&direct["ttft_ms"]) <= heard.as_millis() as u64, "{direct}");
+        assert!(ms(&direct["ttft_ms"]) >= ms(&direct["tries"][0]["timing"]["first_content_ms"]), "{direct}");
+        assert!(apart(&direct["first_text_ms"], &direct["ttft_ms"], think_gap), "{direct}");
+        assert!(apart(&direct["duration_ms"], &direct["first_text_ms"], text_gap), "{direct}");
+        assert!(ms(&direct["duration_ms"]) <= stopped.as_millis() as u64, "{direct}");
+
+        // 转换吞掉了上游的首个内容：上游首字照记，请求首字等到客户端真拿到正文。
+        put(Some(SEALED));
+        let gap = api.rt.block_on(async {
+            let mut body = open(&chat, "staged-model").await;
+            let mark = Instant::now();
+            tokio::time::sleep(PAUSE).await;
+            let gap = mark.elapsed();
+            put(Some(TEXT));
+            until(&mut body, "\"hi\"").await;
+            put(Some(STOP));
+            put(None);
+            body.collect().await.expect("converted stream");
+            gap
+        });
+        let converted = row("staged-model", 2);
+        assert_eq!(converted["result"], "ok", "{converted}");
+        assert!(apart(&converted["ttft_ms"], &converted["tries"][0]["timing"]["first_content_ms"], gap), "{converted}");
+        assert_eq!(converted["first_text_ms"], converted["ttft_ms"], "{converted}");
+
+        // 只有工具参数也有首字，没有首段正文。客户端中途断开，明细照留。
+        put(Some(TOOL));
+        api.rt.block_on(async { until(&mut open(&messages, "staged-model").await, "partial_json").await });
+        let canceled = row("staged-model", 3);
+        put(None);
+        assert_eq!(canceled["result"], "canceled", "{canceled}");
+        assert!(canceled["first_text_ms"].is_null(), "{canceled}");
+        assert!(ms(&canceled["duration_ms"]) >= ms(&canceled["ttft_ms"]), "{canceled}");
+
+        // 没有参数的工具调用也交给了客户端，直通和转换都有首字。判定和重试照旧，上游首字仍只认参数。
+        for (at, url) in [(1, &messages), (2, &chat)] {
+            put(Some(CALL));
+            put(None);
+            api.rt.block_on(async { open(url, "staged-bare-model").await.collect().await }).expect("bare call");
+            let bare = row("staged-bare-model", at);
+            assert!(bare["ttft_ms"].is_number() && bare["first_text_ms"].is_null(), "{bare}");
+            assert!(bare["tries"][0]["timing"]["first_content_ms"].is_null(), "{bare}");
+            assert_eq!(bare["attempts"], 1, "{bare}");
+        }
+
+        // 上游走 WebSocket：空增量不算，思考算首字，正文另记。
+        for text in [WS_CREATED, WS_BLANK, WS_THINK] {
+            put(Some(text));
+        }
+        let (heard, gap, stopped) = api.rt.block_on(async {
+            let started = Instant::now();
+            let mut body = open(&responses, "staged-ws-model").await;
+            until(&mut body, "hmm").await;
+            let (heard, mark) = (started.elapsed(), Instant::now());
+            tokio::time::sleep(PAUSE).await;
+            let gap = mark.elapsed();
+            put(Some(WS_TEXT));
+            until(&mut body, "\"hi\"").await;
+            put(Some(WS_DONE));
+            body.collect().await.expect("socket stream");
+            put(None);
+            (heard, gap, started.elapsed())
+        });
+        let socket = row("staged-ws-model", 1);
+        assert_eq!((&socket["result"], &socket["upstream_ws"]), (&json!("ok"), &json!(true)), "{socket}");
+        assert!(ms(&socket["ttft_ms"]) <= heard.as_millis() as u64, "{socket}");
+        assert!(ms(&socket["ttft_ms"]) >= ms(&socket["tries"][0]["timing"]["first_content_ms"]), "{socket}");
+        assert!(apart(&socket["first_text_ms"], &socket["ttft_ms"], gap), "{socket}");
+        assert!(ms(&socket["duration_ms"]) <= stopped.as_millis() as u64, "{socket}");
+
+        // 答到一半流内报错。
+        put(Some(THINK));
+        api.rt.block_on(async {
+            let mut body = open(&messages, "staged-model").await;
+            until(&mut body, "hmm").await;
+            put(Some(BROKEN));
+            put(None);
+            body.collect().await.expect("failed stream");
+        });
+        let broken = row("staged-model", 4);
+        assert_eq!(broken["result"], "incomplete", "{broken}");
+        assert!(ms(&broken["duration_ms"]) >= ms(&broken["ttft_ms"]), "{broken}");
+
+        // 平均只算成功的两条。渠道用上游首字，不含选路和转换。
+        let sum = |of: &dyn Fn(&Value) -> u64| of(&direct) + of(&converted);
+        let totals = api.admin(&gateway, "GET", "/api/requests/totals?model=staged-model", json!(null));
+        assert_eq!([&totals["count"], &totals["ttft_n"], &totals["duration_n"]], [4, 2, 2], "{totals}");
+        assert_eq!(totals["ttft_sum_ms"], sum(&|r| ms(&r["ttft_ms"])), "{totals}");
+        assert_eq!(totals["duration_sum_ms"], sum(&|r| ms(&r["duration_ms"])), "{totals}");
+        let usage = api.admin(&gateway, "GET", "/api/usage?by=upstream&from_ms=0", json!(null));
+        let mine = usage["items"].as_array().expect("usage").iter().find(|r| r["key"] == staged_id.to_string()).expect("staged usage");
+        assert_eq!(mine["ttft_n"], 2, "{mine}");
+        assert_eq!(mine["ttft_sum_ms"], sum(&|r| ms(&r["tries"][0]["ttft_ms"])), "{mine}");
+
+        // 额度仍按上游说完的时刻归档，不跟着交付时间走。没有交付时间的旧记录也显示它。
+        let db = elainahub::store::sqlite::Db::open(&dir.join("telemetry.db"), false).expect("telemetry");
+        db.busy_timeout(Duration::from_secs(3)).expect("busy timeout");
+        for one in [&direct, &converted, &broken, &socket] {
+            let (id, end) = (&one["id"], ms(&one["tries"][0]["timing"]["upstream_end_ms"]));
+            let stored = db.int(&format!("SELECT duration_ms FROM request WHERE id = {id}"), &[]).expect("stored");
+            assert_eq!(stored, end as i64, "{one}");
+            assert!(ms(&one["duration_ms"]) >= end, "{one}");
+        }
+        db.exec(&format!("DELETE FROM request_timing WHERE request_id = {}", direct["id"])).expect("old record");
+        let old = api.admin(&gateway, "GET", &format!("/api/requests/{}", direct["id"]), json!(null));
+        assert_eq!(old["duration_ms"], direct["tries"][0]["timing"]["upstream_end_ms"], "{old}");
+        assert!(old["first_text_ms"].is_null(), "{old}");
+    }
+
     for (field, value) in [
         ("stream_header_after", 1),
         ("stream_keepalive", 1),
@@ -1030,6 +1332,10 @@ fn failover_stream_usage_and_restart() {
     assert_eq!(tries[1]["account_id"], channels[1]["accounts"]["added"][0]);
     assert_ne!(tries[0]["account_id"], tries[1]["account_id"]);
     assert_eq!(tries[1]["usage"]["output"], 1);
+    // 提前发出的保活和 `response.created` 都不算首字。
+    assert!(tries[0]["ttft_ms"].is_null(), "{detail}");
+    assert!(detail["ttft_ms"].as_u64() >= tries[1]["timing"]["first_content_ms"].as_u64(), "{detail}");
+    assert!(tries[1]["timing"]["first_content_ms"].is_number(), "{detail}");
     let failed_bill = &detail["bill"][0];
     assert_eq!(failed_bill["seq"], 1);
     assert_eq!(failed_bill["state"], "unknown", "{detail}");
@@ -1055,6 +1361,18 @@ fn failover_stream_usage_and_restart() {
         }
     }
     assert_eq!(seen.lock().unwrap().iter().filter(|s| s.path == "/errors/v1/chat/completions").count(), 4);
+    // 非流式和没有输出就失败的，都没有首字。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let found = api.admin(&gateway, "GET", "/api/requests?model=chat-error-model", json!(null));
+        let rows = found["items"].as_array().expect("requests");
+        assert!(rows.iter().all(|r| r["ttft_ms"].is_null()), "{found}");
+        if rows.len() == 4 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "请求没有入账：{found}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     gateway.shutdown();
     for secret in [CANARY, UNSEEN, "sk-upstream-good", "sk-upstream-bad", "marble", key.as_str()] {

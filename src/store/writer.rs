@@ -51,7 +51,8 @@ const OTHER_VERSION: i32 = -1;
 
 /// 一个请求两行：`request` 是筛选、排序和合计要用的，行小，全表扫一遍也快；`request_info` 是显示时才读的。
 /// `request_info` 里渠道和账号的名字是当时的。`key` 是访问密钥，`client` 是客户端程序。
-/// `sent` 是最后一次发给上游的模型名，和 `model` 一样时是 NULL。`ttft_ms` 只有流式的才有。
+/// `sent` 是最后一次发给上游的模型名，和 `model` 一样时是 NULL。`ttft_ms` 只有流式的才有，是内容交给客户端的时间。
+/// `duration_ms` 到上游说完为止，额度按它归档；交给客户端用的总时间在 `request_timing`，没有那一行就是一样。
 /// `session` 只存客户端自己带来的编号。强度和档位 NULL 是不知道，空串是没有写。
 /// `origin` 见 `Origin::name`，`plugin` 只有插件代发的才有。
 /// `compact` 见 `CompactKind`，NULL 是没有压缩。`compact_before` 和 `compact_out` 是压缩那一轮的输入和输出。
@@ -202,6 +203,15 @@ fn open(path: &Path) -> Result<Db, DbError> {
             request_id INTEGER NOT NULL, seq INTEGER NOT NULL, started_ms INTEGER NOT NULL, error TEXT,
             PRIMARY KEY (request_id, seq)
          ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS request_timing (
+            request_id INTEGER PRIMARY KEY, total_ms INTEGER NOT NULL, first_text_ms INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS usage_upstream_hourly (
+            hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+            model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
+            upstream_sum_ms INTEGER NOT NULL, upstream_n INTEGER NOT NULL,
+            PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS usage_timing_hourly (
             hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
             model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
@@ -350,11 +360,6 @@ fn reported(t: &ParsedTry) -> (&str, bool) {
     (odd.or_else(|| given.next()).unwrap_or_default(), odd.is_some())
 }
 
-/// 首字用了多久。不是流式的，首字和整段回答一起到，不算首字。
-fn first(p: &Parsed) -> Option<u32> {
-    p.tries.last().filter(|_| p.stream).and_then(|t| t.timing.first_content_ms)
-}
-
 /// 输出速率的分子和分母。有推理用量时两边都不算推理：推理多半在首字之前或没有发出来，算进去会虚高。O(1)。
 fn generation(p: &Parsed, t: &ParsedTry) -> Generation {
     let missing = |reason: &str| Generation { gen_reason: Some(reason.to_owned()), ..Generation::default() };
@@ -420,9 +425,9 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         stream: p.stream,
         aborted: matches!(p.outcome, outcome::CANCELED | outcome::INCOMPLETE),
         gw_us: p.gw_us,
-        ttft_ms: first(p),
+        ttft_ms: p.ttft_ms,
         generation: last.map_or_else(Generation::default, |t| generation(p, t)),
-        duration_ms: p.duration_ms,
+        duration_ms: p.total_ms,
         usage: p.usage,
         error: said(p.error.clone()),
         origin: p.origin.name().into(),
@@ -453,7 +458,9 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
 
 fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let last = p.tries.last();
-    let ttft = first(p);
+    let bad = failed(p.status, p.outcome);
+    let ttft = p.ttft_ms.filter(|_| !bad);
+    let upstream = last.filter(|_| !bad).and_then(|t| t.timing.first_content_ms?.checked_sub(t.timing.sent_ms?));
     let generation = last.map_or_else(Generation::default, |t| generation(p, t));
     let key = HourKey {
         hour: request_hour(p.id as i64),
@@ -466,10 +473,12 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     };
     let hour = Hour {
         n: 1,
-        errors: u64::from(failed(p.status, p.outcome)),
+        errors: u64::from(bad),
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
+        upstream_sum: upstream.unwrap_or(0).into(),
+        upstream_n: u64::from(upstream.is_some()),
         gen_ms: generation.gen_ms.into(),
         gen_tokens: generation.gen_tokens,
         ..Hour::default()
@@ -497,6 +506,9 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         status: 0,
         gw_us: 0,
         duration_ms: 0,
+        total_ms: 0,
+        ttft_ms: None,
+        first_text_ms: None,
         body_rules: Vec::new(),
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
@@ -525,6 +537,7 @@ struct Inserts<'a> {
     attempt: Stmt<'a>,
     timing: Stmt<'a>,
     result: Stmt<'a>,
+    delivery: Stmt<'a>,
     headers: Stmt<'a>,
     trace: Stmt<'a>,
     pair: Stmt<'a>,
@@ -546,6 +559,7 @@ impl<'a> Inserts<'a> {
             )?,
             timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?,
             result: tx.cached("INSERT INTO attempt_result VALUES (?1,?2,?3,?4)")?,
+            delivery: tx.cached("INSERT INTO request_timing VALUES (?1,?2,?3)")?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             trace: tx.cached("INSERT INTO header_trace (key, early, ws, send) VALUES (?1,?2,?3,?4)")?,
             pair: tx.cached("INSERT INTO header_pair VALUES (?1,?2,?3)")?,
@@ -610,6 +624,9 @@ impl<'a> Inserts<'a> {
             view.upstream_protocol.map_or(Value::Null, |p| Value::Int(p as i64)),
             Value::Int(view.upstream_ws.into()),
         ])?;
+        if p.first_text_ms.is_some() || p.total_ms != p.duration_ms {
+            self.delivery.run(&[Value::Int(id), Value::Int(p.total_ms.into()), maybe(p.first_text_ms)])?;
+        }
         for t in &p.tries {
             cache.label(tx, 0, t.channel_id, &t.channel)?;
             cache.label(tx, 1, t.account_id, &t.account)?;
@@ -730,6 +747,10 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
         "INSERT INTO usage_timing_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT DO UPDATE SET window_ms = window_ms + ?8, generated_tokens = generated_tokens + ?9",
     )?;
+    let mut upstream = tx.cached(
+        "INSERT INTO usage_upstream_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+         ON CONFLICT DO UPDATE SET upstream_sum_ms = upstream_sum_ms + ?8, upstream_n = upstream_n + ?9",
+    )?;
     for (key, h) in hours {
         let [a, b, c, d, e, f] = tokens(&h.usage);
         upsert.run(&[
@@ -758,6 +779,13 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
                 Value::Int(key.hour), Value::Int(key.channel.into()), Value::Int(key.account.into()),
                 Value::Text(&key.model), Value::Text(&key.client), Value::Int(key.protocol as i64),
                 Value::Int(key.origin.is_own().into()), int(h.gen_ms), int(h.gen_tokens),
+            ])?;
+        }
+        if h.upstream_n != 0 {
+            upstream.run(&[
+                Value::Int(key.hour), Value::Int(key.channel.into()), Value::Int(key.account.into()),
+                Value::Text(&key.model), Value::Text(&key.client), Value::Int(key.protocol as i64),
+                Value::Int(key.origin.is_own().into()), int(h.upstream_sum), int(h.upstream_n),
             ])?;
         }
     }

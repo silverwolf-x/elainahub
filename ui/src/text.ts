@@ -103,11 +103,11 @@ export const level = {
   status: (code: number) => (code >= 500 ? "red" : "yellow"),
 };
 /** 五档的界限写成一句话，放在表头的提示里。 */
-export function bands(kind: keyof typeof CUTS) {
+export function bands(kind: keyof typeof CUTS, note = kind === "first" ? t("common.ttft_note") : "") {
   const show = (cut: number) => (kind === "cache" ? percent(cut) : kind === "speed" ? `${cut} t/s` : `${cut / 1000} s`);
   const [worse, better] = kind === "first" ? [">", "≤"] : ["<", "≥"];
   const ranges = TIERS.map((tone, i) => `${t(`ui.tone_${tone}`)} ${i ? better : worse} ${show(CUTS[kind][Math.max(0, i - 1)])}`).join(" · ");
-  return kind === "first" ? `${t("common.ttft_note")}\n${ranges}` : ranges;
+  return note ? `${note}\n${ranges}` : ranges;
 }
 
 export type AmountKind = "money" | "price" | "tokens" | "count" | "time" | "percent" | "ratio" | "speed";

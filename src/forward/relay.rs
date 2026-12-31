@@ -30,7 +30,7 @@ use crate::forward::proxy::generates;
 use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::session::jobs::{Events, Terminal};
-use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Tap, type_of};
+use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Output, Tap, type_of};
 use crate::forward::upload::Upload;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -78,7 +78,12 @@ pub(crate) struct Log {
     pub(crate) start: Instant,
     live: Option<Live>,
     pub(crate) tap: Option<Tap>,
+    /// 上游说完，或者整段响应准备好的时间。额度归档按它算。
     complete: Option<u32>,
+    /// 最后一段响应交给客户端的时间，或者失败、取消的时间。
+    handed: Option<u32>,
+    /// 这次尝试有没有收到过有效内容、正文。
+    reached: [bool; 2],
     /// 已经有字节交给客户端。
     committed: bool,
     pub(crate) early: Option<Arc<AtomicBool>>,
@@ -96,7 +101,7 @@ impl Log {
         let flight = app.flights.start(&record, start);
         let record = Some(Box::new(record));
         Log {
-            app, record, flight, upload: None, start, live: None, tap: None, complete: None,
+            app, record, flight, upload: None, start, live: None, tap: None, complete: None, handed: None, reached: [false; 2],
             committed: false, early: None, skip_request_body: false, skip_record: false, guesses: 0,
         }
     }
@@ -129,6 +134,7 @@ impl Log {
         let req = &self.record.as_deref().expect("record is only taken in drop").req;
         self.flight.routed(&req.model, req.stream, pick.protocol, pick.channel.id, pick.account.id);
         self.live = Some(Live { pick, began_ms: millis(self.start) });
+        self.reached = [false; 2];
         self.record().tries.push(entry);
     }
 
@@ -239,20 +245,51 @@ impl Log {
         self.complete = at.or_else(|| Some(millis(self.start)));
     }
 
+    /// 刚交出一段响应，后面不会再有内容。再交一段就往后挪。
+    fn handed_last(&mut self) {
+        self.handed = Some(millis(self.start));
+    }
+
+    /// 流到头、失败或取消。已经交完最后一段的不动。
+    fn closed(&mut self) {
+        let start = self.start;
+        self.handed.get_or_insert_with(|| millis(start));
+    }
+
+    /// 首个有效内容、首段正文交给了客户端。
+    fn delivered(&mut self, [content, text]: [bool; 2]) {
+        let now = millis(self.start);
+        let record = self.record.as_deref_mut().expect("record is only taken in drop");
+        if !record.req.stream {
+            return;
+        }
+        if content && record.ttft_ms.is_none() {
+            record.ttft_ms = Some(now);
+            self.flight.first(now);
+        }
+        if text {
+            record.first_text_ms.get_or_insert(now);
+        }
+    }
+
     /// 保留非流正文的计费用标记。
     pub(crate) fn first_body(&mut self) {
         let elapsed = millis(self.start);
         self.this().ttft_ms.get_or_insert(elapsed);
     }
 
-    pub(super) fn first_content(&mut self) {
-        if self.this().ttft_ms.is_none() {
-            let now = millis(self.start);
-            let this = self.this();
-            this.ttft_ms = Some(now);
-            this.timing.first_content_ms = Some(now);
-            self.flight.first(now);
+    /// 交互流的一段。来过增量就留计费用的标记，空增量不算首字。
+    pub(super) fn stepped(&mut self, delta: bool, output: Output) {
+        let now = millis(self.start);
+        let this = self.this();
+        if delta {
+            this.ttft_ms.get_or_insert(now);
         }
+        if output.any() {
+            this.timing.first_content_ms.get_or_insert(now);
+        }
+        self.reached[0] |= output.any() || output.call;
+        self.reached[1] |= output.text;
     }
 
     fn observe(&mut self, chunk: &Bytes, each: impl FnMut(&Event<'_>)) -> Option<usize> {
@@ -260,6 +297,8 @@ impl Log {
         let whole = tap.feed_events(chunk, each);
         let progress = tap.progress();
         let ended = tap.ended() || tap.failed().is_some();
+        self.reached[0] |= progress.blocks != 0 || progress.call;
+        self.reached[1] |= progress.text;
         if progress.blocks != 0 || ended || progress.uncertain || progress.hidden {
             let now = millis(self.start);
             let timing = &mut self.this().timing;
@@ -282,9 +321,6 @@ impl Log {
                 }
                 if first {
                     self.this().ttft_ms = Some(now);
-                    if self.record().req.stream {
-                        self.flight.first(now);
-                    }
                 }
             }
         }
@@ -425,7 +461,9 @@ impl Drop for Log {
             return;
         }
         let Some(mut record) = self.record.take() else { return };
-        record.duration_ms = self.complete.unwrap_or_else(|| millis(self.start));
+        let now = millis(self.start);
+        record.duration_ms = self.complete.unwrap_or(now);
+        record.total_ms = self.handed.unwrap_or(now);
         if self.early() {
             record.status = 200;
             record.res_headers = early_headers();
@@ -597,6 +635,10 @@ pub(crate) struct Answer {
     in_comment: bool,
     /// 回给客户端前要还原工具名前缀时这里有状态。
     pub(super) restore: Option<Restore>,
+    /// 直通时，`ready` 里第几块带着首个有效内容、首段正文，从 1 数，0 是没有。
+    marks: [usize; 2],
+    /// 转换过的看写出去的流。找到首段正文就不用了。
+    outgoing: Option<Box<Tap>>,
 }
 
 impl Answer {
@@ -619,7 +661,43 @@ impl Answer {
             preamble: true,
             in_comment: false,
             restore: None,
+            marks: [0; 2],
+            outgoing: None,
         }
+    }
+
+    /// 要交的内容整个换成一段。
+    pub(super) fn replace(&mut self, body: Bytes) {
+        self.ready = [body].into();
+        self.marks = self.marks.map(|at| at.min(1));
+    }
+
+    /// `before` 之后新收到的首个内容，就在刚放进 `ready` 的最后一块里。
+    fn mark(&mut self, before: [bool; 2], log: &Log) {
+        for ((mark, before), now) in self.marks.iter_mut().zip(before).zip(log.reached) {
+            if now && !before {
+                *mark = self.ready.len();
+            }
+        }
+    }
+
+    /// 取下一块交给客户端，带着首个内容的顺便记时。直通 O(1)，转换过的 O(块长)，找到首段正文为止。
+    fn next(&mut self, log: &mut Log) -> Option<Bytes> {
+        let chunk = self.ready.pop_front()?;
+        let mut found = self.marks.map(|at| at == 1);
+        self.marks = self.marks.map(|at| at.saturating_sub(1));
+        if let Some(tap) = &mut self.outgoing {
+            tap.feed(&chunk);
+            let progress = tap.progress();
+            found = [progress.blocks != 0 || progress.call, progress.text];
+            if progress.text {
+                self.outgoing = None;
+            }
+        }
+        if found != [false; 2] {
+            log.delivered(found);
+        }
+        Some(chunk)
     }
 
     /// 只吃流开头的注释和空行。首个字段即使只到了一个字节也原样留给 SSE 解析器。
@@ -650,6 +728,7 @@ impl Answer {
     }
 
     pub(crate) fn feed(&mut self, chunk: Bytes, log: &mut Log) -> Result<(), Said> {
+        let before = log.reached;
         let whole = self.inspect(&chunk, log)?;
         // WebSocket 不会自己收尾，终止事件由旁路认。
         if let (Some(Source::Socket(live)), Some(tap)) = (&mut self.source, &log.tap)
@@ -667,6 +746,7 @@ impl Answer {
                 chunk
             };
             self.pass(chunk, whole);
+            self.mark(before, log);
             if whole != 0
                 && self.interactions.as_ref().is_some_and(|events| matches!(events.terminal, Some(Terminal::Failed(_))))
             {
@@ -790,7 +870,8 @@ impl Answer {
         let whole = self.ready.make_contiguous().concat();
         let text = String::from_utf8_lossy(&whole);
         if secrets.found_in(&text) {
-            self.ready = VecDeque::from([secrets.mask(text.into_owned()).into()]);
+            let shown = secrets.mask(text.into_owned());
+            self.replace(shown.into());
             self.head.headers.remove(CONTENT_LENGTH);
         }
     }
@@ -798,7 +879,7 @@ impl Answer {
     fn mask_interaction_error(&mut self, log: &mut Log) {
         let raw = self.ready.make_contiguous().concat();
         let shown = log.masked_text(String::from_utf8_lossy(&raw).into_owned(), usize::MAX);
-        self.ready = VecDeque::from([shown.into()]);
+        self.replace(shown.into());
     }
 
     /// 已经收到、还没给客户端的开头几百字节，报错时用。
@@ -817,9 +898,11 @@ impl Answer {
         if self.interactions.is_some() {
             self.feed(blank, log)?;
         } else {
+            let before = log.reached;
             let whole = self.inspect(&blank, log)?;
             if matches!(self.pipe, Pipe::Direct) {
                 self.pass(blank.slice(..whole), whole);
+                self.mark(before, log);
             }
         }
         Ok(true)
@@ -940,9 +1023,13 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
-    pub(crate) fn new(mut log: Log, answer: Answer, keepalive: Duration) -> Relay {
+    pub(crate) fn new(mut log: Log, mut answer: Answer, keepalive: Duration) -> Relay {
         let now = Instant::now();
         log.committed = true;
+        if answer.sse && matches!(answer.pipe, Pipe::Convert(_)) {
+            let req = &log.record().req;
+            answer.outgoing = Some(Box::new(Tap::outgoing(req.protocol, Api::of(&req.path))));
+        }
         let idle = log.stream_timeout();
         let mut relay = Relay {
             log,
@@ -987,7 +1074,11 @@ impl Relay {
                 self.finish();
             }
             if self.emitting || self.answer.source.is_none() {
-                if let Some(chunk) = self.answer.ready.pop_front() {
+                if let Some(chunk) = self.answer.next(&mut self.log) {
+                    // 结束事件之后只剩等上游关流，不算进总用时。
+                    if self.linger.is_some() || self.is_end_stream() {
+                        self.log.handed_last();
+                    }
                     if !self.opened && matches!(self.answer.pipe, Pipe::Convert(_)) {
                         self.opened = chunk.starts_with(b"event: response.created\n");
                     }
@@ -998,6 +1089,7 @@ impl Relay {
                 self.gathered = 0;
             }
             let Some(source) = &mut self.answer.source else {
+                self.log.closed();
                 return Poll::Ready(self.broken.take().map(Err));
             };
             match Pin::new(source).poll_frame(cx) {
@@ -1373,6 +1465,12 @@ fn drain(mut body: Incoming, until: Instant) {
 
 impl Drop for Relay {
     fn drop(&mut self) {
+        // 还有没交出去的，客户端是现在才断开的。
+        if self.answer.ready.is_empty() {
+            self.log.closed();
+        } else {
+            self.log.handed_last();
+        }
         if self.answer.interaction_body.is_some()
             && let Some(Source::Http(body)) = &self.answer.source
             && body.is_end_stream()

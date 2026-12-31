@@ -80,7 +80,8 @@ function rich(req,res,path,body,token){
   const status=Number(/^http-(\d+)$/.exec(scenario)?.[1]??0);
   if(status){json(res,status,{error:{type:'api_error',code:'demo_upstream_'+status,message:'Demo incident at the regional inference endpoint'}});return true;}
   const replyText='The settlement report reconciles 48 invoices across three regions.';
-  const item={type:'message',id:'msg_atlas',role:'assistant',status:'completed',content:[{type:'output_text',text:replyText,annotations:[]}]};
+  const item=scenario==='tool-only'?{type:'function_call',id:'fc_atlas',call_id:'call_atlas',name:'lookup_invoice',arguments:'{"region":"taipei"}',status:'completed'}:
+    {type:'message',id:'msg_atlas',role:'assistant',status:'completed',content:[{type:'output_text',text:replyText,annotations:[]}]};
   const guard=['guard-top-p','guard-safety','guard-model','guard-combined','guard-combined-fast'].includes(scenario);
   const safety=['guard-safety','guard-combined','guard-combined-fast'].includes(scenario);
   const reported=['guard-model','guard-combined','guard-combined-fast'].includes(scenario)?'gpt-6.3-astra-mini':model;
@@ -124,7 +125,14 @@ function rich(req,res,path,body,token){
     res.once('close',()=>clearInterval(beat));
     return true;
   }
-  if(scenario!=='empty'){
+  if(scenario==='tool-only'){
+    timers.push(setTimeout(()=>ev('response.function_call_arguments.delta',{item_id:item.id,output_index:0,delta:'{"region":'}),5));
+    timers.push(setTimeout(()=>ev('response.function_call_arguments.delta',{item_id:item.id,output_index:0,delta:'"taipei"}'}),145));
+  }else if(scenario==='thinking-first'){
+    timers.push(setTimeout(()=>ev('response.reasoning_summary_text.delta',{item_id:'rs_atlas',output_index:0,summary_index:0,delta:'Comparing regional totals'}),5));
+    timers.push(setTimeout(()=>delta('The settlement report '),900));
+    timers.push(setTimeout(()=>delta('reconciles 48 invoices.'),1100));
+  }else if(scenario!=='empty'){
     timers.push(setTimeout(()=>delta('The settlement report '),scenario==='slow'?2300:5));
     timers.push(setTimeout(()=>delta('reconciles 48 invoices.'),scenario==='slow'?5300:145));
   }
@@ -132,7 +140,7 @@ function rich(req,res,path,body,token){
     if(scenario!=='empty')ev('response.output_item.done',{output_index:0,item});
     if(!['incomplete','partial-usage'].includes(scenario))ev('response.completed',{response:answer});
     res.end();
-  },scenario==='slow'?5400:regionalRetry?1500:text.includes('[demo-live]')?1200:180));
+  },scenario==='slow'?5400:scenario==='thinking-first'?1200:regionalRetry?1500:text.includes('[demo-live]')?1200:180));
   res.once('close',()=>timers.forEach(clearTimeout));
   return true;
 }
