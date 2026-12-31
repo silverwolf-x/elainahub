@@ -28,6 +28,23 @@ const changed = (...range) => git("diff", "--name-only", "--no-renames", "-z", .
 const skip = /\s*\[(skip ci|ci skip|no ci|skip actions|actions skip)\]/gi;
 const clean = (title) => title.replace(skip, "");
 
+// 约定式提交的脚注：整行的 Closes: #N 和 Refs: #N。
+const footer = /^(Closes|Refs): #(\d+)\r?$/gm;
+
+// 返回要写进 squash 正文的脚注，写法不对的交给 stop。反引号里的是举例，不算。
+function footers(body, titles, stop) {
+  const text = body.replace(/(`+)[\s\S]*?\1/g, "`");
+  const found = [...text.matchAll(footer)];
+  const issues = (key) => new Set(found.filter(([, word]) => word === key).map(([, , issue]) => issue));
+  const closes = issues("Closes");
+  const refs = issues("Refs");
+  for (const issue of closes) if (refs.has(issue)) stop(`#${issue} 既写了 Closes 又写了 Refs。全做完只留 Closes，否则只留 Refs`);
+  const rest = [text.replace(footer, ""), ...titles].join("\n");
+  for (const [word] of rest.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#\d+/gi)) stop(`标题或正文里的“${word}”不是规定格式。在正文单独一行写 Closes: #编号（做完）或 Refs: #编号（部分或相关），原处删掉`);
+  for (const [, issue] of text.matchAll(/部分解决\s*#(\d+)/g)) if (!refs.has(issue)) stop(`写了“部分解决 #${issue}”但没有脚注。在正文最后单独一行加 Refs: #${issue}`);
+  return [...[...closes].map((issue) => `Closes: #${issue}`), ...[...refs].map((issue) => `Refs: #${issue}`)];
+}
+
 let dev;
 
 function mergeTree(head) {
@@ -114,6 +131,9 @@ async function land(number, reviewed) {
   for (;;) {
     git("fetch", "-q", "origin", "dev", head);
     if (!dry || !dev) dev = git("rev-parse", "origin/dev");
+    // 编之前先查，写错的不白编。
+    const titles = git("log", "--reverse", "--no-merges", "--format=* %s", `${dev}..${head}`).split("\n").map(clean);
+    const notes = footers(pr.body, [clean(pr.title), ...titles], stop);
     const tree = mergeTree(head);
     const job = await built(number, head, stop);
     // PR 编的是它和当时 dev 的合并提交，检出日志里有那个 dev。手动编的只有分支自己，从分叉点算。
@@ -135,8 +155,7 @@ async function land(number, reviewed) {
       continue;
     }
     const subject = `${clean(pr.title)} (#${number})`;
-    const closes = new Set([...pr.body.matchAll(/\bCloses\s+#(\d+)/gi)].map(([, issue]) => `Closes #${issue}`));
-    const body = [...git("log", "--reverse", "--no-merges", "--format=* %s", `${dev}..${head}`).split("\n").map(clean), ...closes].join("\n");
+    const body = [titles.join("\n"), notes.join("\n")].filter(Boolean).join("\n\n");
     if (dry) {
       if (ok) dev = git("commit-tree", tree, "-p", dev, "-m", subject);
       // 没编过的会和现在的 dev 一起编，不用先合。
