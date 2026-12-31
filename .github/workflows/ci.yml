@@ -59,7 +59,8 @@ jobs:
       # rust-mingw 是官方的 C 运行库和导入库（0.6 MB），rustup 不给 Linux 装，自己解到它该在的位置。
       # 镜像的磁盘第一次读很慢，rustc 的库整个读完要十几秒。让它在后台先读着，步骤结束后也继续，不等它。
       # 编译本来就要读这几个文件。没读完或出错，只是编译时自己去读。
-      - name: Rust toolchain
+      - &linux-toolchain
+        name: Rust toolchain
         id: toolchain
         background: true
         run: |
@@ -75,7 +76,8 @@ jobs:
           tar -xJf "$mingw.tar.xz" -C "$root" --strip-components=2 "$mingw/rust-mingw/lib"
       # 版本号要完整历史和标签，组件键要检出和首父提交的树。
       # 整个历史才 9 MB，一次取全。只取用到的文件要多跑两趟：检出一趟，算组件键一趟，每趟约 1 秒。
-      - name: Checkout
+      - &checkout
+        name: Checkout
         id: checkout
         uses: actions/checkout@v7
         with:
@@ -185,7 +187,7 @@ jobs:
           key: ${{ steps.lock.outputs.key }}${{ github.run_id }}
 
   # 手动编一份和正式版编法相同的主程序，只供本机测试。
-  test_build:
+  test_windows:
     if: github.event_name == 'workflow_dispatch' && inputs.test_build
     runs-on: windows-latest
     timeout-minutes: 30
@@ -214,13 +216,35 @@ jobs:
         name: Resolve dependencies
         run: cargo generate-lockfile
       - name: Test build
-        run: bash .github/scripts/check.sh job_exe
+        run: bash .github/scripts/exp.sh old cold
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: test-build
-          path: target/x86_64-pc-windows-msvc/release/elainahub.exe
+          name: exp-${{ runner.os }}
+          path: dist/exp
           retention-days: 7
-          overwrite: true
+          if-no-files-found: error
+
+  test_build:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env: *env
+    steps:
+      - *linux-toolchain
+      - *checkout
+      - wait: [checkout, toolchain]
+      - *lock
+      - name: Test build
+        run: bash .github/scripts/exp.sh old cold threads thin
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: exp-${{ runner.os }}
+          path: dist/exp
+          retention-days: 7
           if-no-files-found: error
 
   # 打标签时从头编发布版。正式版建成草稿，本机测过便携版再公开；beta 传完附件直接公开为预发布版。见 docs/agents/release.md。
