@@ -125,6 +125,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         .collect();
                     // 刷新成功但没写 `expires_in`，到期时间就是不知道。
                     if path == "/claude/token" && String::from_utf8_lossy(&body).contains("refresh-dated") {
+                        seen.lock().expect("lock").push(Seen { path, ..Seen::default() });
                         let reply = json!({"access_token": format!("sk-ant-oat01-{}", "d".repeat(95))}).to_string();
                         return Ok::<_, Infallible>(Response::new(Split(Some(Bytes::from(reply)), None)));
                     }
@@ -542,14 +543,23 @@ fn claude_adaptation() {
     let import = format!("/api/upstreams/{first}/import");
     let id = api.admin(&gateway, "POST", &import, login(&token("o"), renewable))["added"][0].clone();
     let refresh_path = format!("/api/accounts/{id}/refresh");
+    // 假上游每收到一次这个刷新令牌就记一条，不记内容。
+    let refreshed = || seen.lock().expect("lock").iter().filter(|one| one.path == "/claude/token").count();
+    assert_eq!(refreshed(), 0);
     api.admin(&gateway, "POST", &refresh_path, json!(null));
+    assert_eq!(refreshed(), 1);
+    // 能续期的账号不显示令牌末尾。
     let shown = find(&id);
-    assert_eq!((&shown["key_tail"], &shown["token_expires_at_ms"]), (&json!("dddd"), &Value::Null));
+    assert_eq!((&shown["key_tail"], &shown["token_expires_at_ms"]), (&json!(""), &Value::Null));
+    // 不知道到期时间的，导入完会自动刷新一次。刷新令牌丢了就不会有这一次。
     let report = api.admin(&gateway, "POST", &import, dated);
     assert_eq!(report["updated"], json!([id]), "{report}");
-    assert_eq!(find(&id)["token_expires_at_ms"], Value::Null);
+    assert_eq!(refreshed(), 2);
+    let shown = find(&id);
+    assert_eq!((&shown["key_tail"], &shown["token_expires_at_ms"]), (&json!(""), &Value::Null));
     // 刷新令牌还在，还能再刷新。
     api.admin(&gateway, "POST", &refresh_path, json!(null));
+    assert_eq!(refreshed(), 3);
 
     // 环境变量后来换成刷新令牌：转发、检测、查余额都不发出去。
     let leaked = || seen.lock().expect("lock").iter().filter(|one| one.headers.contains("sk-ant-ort")).count();
