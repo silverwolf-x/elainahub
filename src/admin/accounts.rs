@@ -37,7 +37,7 @@ pub(super) fn known_keys(config: &Config, secrets: &Secrets, channel: u32) -> Ha
 }
 
 /// `env:变量` 是引用环境变量，换成它现在的值。别的就是密钥本身。
-pub(super) fn real_key(app: &App, key: &str) -> Result<String, Said> {
+fn real_key(app: &App, key: &str) -> Result<String, Said> {
     if !key.starts_with("env:") {
         return Ok(key.to_owned());
     }
@@ -55,6 +55,8 @@ fn problem(key: &str, value: &str) -> Option<Said> {
     } else if key.starts_with("secret:") {
         Some(Said::new("login.key_reference"))
     } else if let Err(why) = refuse_admin_key(value) {
+        Some(why)
+    } else if let Err(why) = oauth::refuse_refresh(value) {
         Some(why)
     } else if value.contains(odd) {
         Some(Said::new("login.key_spaces"))
@@ -84,14 +86,11 @@ fn recognize(family: &str, value: &str) -> Result<bool, Said> {
         "anthropic" if openai => Err(Said::new("login.key_openai")),
         "openai" | "codex" if anthropic => Err(Said::new("login.key_anthropic")),
         "codex" => Err(Said::new("login.codex_only")),
-        "anthropic" if value.starts_with("sk-ant-ort") => {
-            Err(Said::new("login.refresh_token_given"))
-        }
-        "anthropic" if !value.starts_with("sk-ant-api") && !value.starts_with("sk-ant-oat") => {
+        "anthropic" if !value.starts_with("sk-ant-api") && !oauth::claude_token(value) => {
             Err(Said::new("login.anthropic_credential"))
         }
         "anthropic" if value.len() < 80 => Err(Said::new("login.key_short")),
-        "anthropic" => Ok(value.starts_with("sk-ant-oat")),
+        "anthropic" => Ok(oauth::claude_token(value)),
         _ => Ok(false),
     }
 }
@@ -116,7 +115,7 @@ fn pasted<'a>(app: &App, family: &str, input: &'a str) -> Result<(&'a str, Strin
         }
         if let Some((name, value)) = key.split_once('=') {
             let name = name.trim().trim_start_matches("$env:");
-            if matches!(name, "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN") {
+            if matches!(name, "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_OAUTH_TOKEN" | "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN") {
                 key = unquote(value.trim());
             }
         }
@@ -443,6 +442,10 @@ pub(super) async fn import(app: &Arc<App>, channel: u32, from: Import) -> Outcom
                         }
                     };
                     place(app, draft, channel, account, &mut seen, &mut report)?;
+                }
+                // 登录账号固定发往官方。单独的访问令牌要发往自定义地址，得填在密钥栏里。
+                Ok((_, Secret::OAuth(t))) if t.refresh.is_empty() && family != "anthropic" => {
+                    report.rejected.push((at, Said::new("error.importing.kind")));
                 }
                 Ok(account) => place(app, draft, channel, account, &mut seen, &mut report)?,
                 Err(why) => report.rejected.push((at, why)),

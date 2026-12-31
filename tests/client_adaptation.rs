@@ -57,15 +57,19 @@ impl Api {
         })
     }
 
-    fn admin(&self, gateway: &Gateway, method: &str, path: &str, body: Value) -> Value {
+    fn try_admin(&self, gateway: &Gateway, method: &str, path: &str, body: Value) -> (u16, Bytes) {
         let url = gateway.url();
         let (base, token) = url.split_once("/#t=").expect("url");
-        let (status, bytes) = self.send(
+        self.send(
             method,
             &format!("{base}{path}"),
             &[("host", base.trim_start_matches("http://")), ("x-elaina-admin", token)],
             body.to_string(),
-        );
+        )
+    }
+
+    fn admin(&self, gateway: &Gateway, method: &str, path: &str, body: Value) -> Value {
+        let (status, bytes) = self.try_admin(gateway, method, path, body);
         assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&bytes));
         serde_json::from_slice(&bytes).expect("json")
     }
@@ -114,7 +118,17 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                     let (parts, body) = request.into_parts();
                     let body = body.collect().await.expect("body").to_bytes();
                     let path = parts.uri.path().to_owned();
-                    if parts.method != Method::POST || path != "/claude/v1/messages" {
+                    let headers: String = parts
+                        .headers
+                        .iter()
+                        .map(|(name, value)| format!("{}={}\n", name.as_str(), String::from_utf8_lossy(value.as_bytes())))
+                        .collect();
+                    if parts.method != Method::POST || !matches!(&*path, "/claude/v1/messages" | "/relay/v1/messages") {
+                        // 中转地址的探测，和发到任何地方的刷新令牌，都要能查到。
+                        if path.starts_with("/relay") || headers.contains("sk-ant-ort") {
+                            let body = String::from_utf8_lossy(&body).into_owned();
+                            seen.lock().expect("lock").push(Seen { path, headers, body });
+                        }
                         let mut response = Response::new(Split(Some(Bytes::from_static(b"{}")), None));
                         *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                         return Ok::<_, Infallible>(response);
@@ -135,11 +149,6 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                             .parse()
                             .expect("header"),
                     );
-                    let headers: String = parts
-                        .headers
-                        .iter()
-                        .map(|(name, value)| format!("{}={}\n", name.as_str(), String::from_utf8_lossy(value.as_bytes())))
-                        .collect();
                     let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
                     seen.lock().expect("lock").push(Seen { path: format!("{path}{query}"), headers, body: text });
                     Ok(response)
@@ -314,13 +323,18 @@ fn claude_adaptation() {
     ]});
     let (status, reply) = api.send("POST", &format!("{base}/v1/responses"), &[
         ("authorization", &auth), ("anthropic-version", "test-version"),
-        ("anthropic-beta", "my-beta"), ("x-stainless-lang", "rust"),
+        ("anthropic-beta", "my-beta,oauth-2025-04-20"), ("x-stainless-lang", "rust"),
     ], tools.to_string());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
     let sent = last(&seen);
     assert_eq!(header_of(&sent, "anthropic-version"), Some("test-version"));
     assert_eq!(header_of(&sent, "x-stainless-lang"), Some("rust"));
-    assert!(header_of(&sent, "anthropic-beta").unwrap().contains("my-beta"));
+    let betas = betas_of(&sent);
+    for one in ["my-beta", "oauth-2025-04-20"] {
+        assert_eq!(betas.iter().filter(|beta| **beta == one).count(), 1, "{betas:?}");
+    }
+    assert_eq!(values_of(&sent, "authorization"), ["Bearer claude-access-one"]);
+    assert_eq!(header_of(&sent, "x-api-key"), None);
     let answer: Value = serde_json::from_slice(&reply).unwrap();
     let output = &answer["output"];
     assert_eq!(output[0]["namespace"], "mcp__cal", "{answer}");
@@ -388,10 +402,133 @@ fn claude_adaptation() {
     assert_eq!(third.path, "/claude/v1/messages");
     assert!(!third.headers.contains("user-agent=claude-cli/"), "{}", third.headers);
     assert!(!third.body.contains(SENTENCE), "{}", third.body);
+    // 普通密钥两个头都发，不带 OAuth beta。
+    assert_eq!(values_of(&third, "x-api-key"), ["sk-third-party"]);
+    assert_eq!(values_of(&third, "authorization"), ["Bearer sk-third-party"]);
+    assert!(betas_of(&third).is_empty(), "{}", third.headers);
 
     // 没有无限重试。
     let total = seen.lock().expect("lock").len();
     assert!(total >= 6 && total <= 12, "{total}");
+
+    // 4. 自定义地址手填 Claude OAuth 令牌：检测和转发都只发 Bearer，Messages 另带 OAuth beta，也不补客户端特征。
+    let token = |fill: &str| format!("sk-ant-oat01-{}", fill.repeat(95));
+    let typed = token("t");
+    let bearer = format!("Bearer {typed}");
+    let relay = format!("{mock}/relay");
+    let oauth_only = |expected: &[&str]| {
+        let sent = seen.lock().expect("lock").iter().rev().find(|one| one.path == "/relay/v1/messages").cloned();
+        let sent = sent.expect("relay request");
+        assert_eq!(values_of(&sent, "authorization"), [bearer.as_str()]);
+        assert_eq!(header_of(&sent, "x-api-key"), None, "{}", sent.headers);
+        assert_eq!(betas_of(&sent), expected, "{}", sent.headers);
+        assert!(!sent.headers.contains("user-agent=claude-cli/") && !sent.body.contains(SENTENCE));
+    };
+    api.admin(&gateway, "POST", "/api/discover", json!({"base_url": relay, "key": typed}));
+    oauth_only(&["oauth-2025-04-20"]);
+    for sent in seen.lock().expect("lock").iter().filter(|one| one.path.starts_with("/relay")) {
+        assert_eq!(values_of(sent, "authorization"), [bearer.as_str()], "{}", sent.path);
+        for name in ["x-api-key", "x-goog-api-key"] {
+            assert_eq!(header_of(sent, name), None, "{}", sent.path);
+        }
+    }
+    // 账号引用环境变量，后面换它的值。
+    const KEY: &str = "ELAINAHUB_TEST_RELAY_KEY";
+    // SAFETY: 只在 Windows 上跑，系统自己给环境变量的读写加锁。
+    unsafe { std::env::set_var(KEY, &typed) };
+    let made = api.admin(&gateway, "POST", "/api/upstreams", json!({
+        "name": "relay", "base_url": relay, "key": format!("env:{KEY}"),
+        "discovery": {
+            "base_url": relay, "vendor": "", "models": ["relay-model"], "quota": [], "latency_ms": null, "checked_at_ms": 0,
+            "endpoints": [{"protocol": "messages", "status": "yes", "prefix": format!("{relay}/v1"),
+                "reason": {"key": "detect.manual", "args": {}}}]
+        }
+    }));
+    let ask_relay = json!({"model": "relay-model", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+    let send_relay = |beta: &str| {
+        let headers = [("authorization", auth.as_str()), ("anthropic-beta", beta)];
+        api.send("POST", &messages, &headers, ask_relay.to_string()).0
+    };
+    for beta in ["custom-beta", "custom-beta,oauth-2025-04-20"] {
+        seen.lock().expect("lock").clear();
+        assert_eq!(send_relay(beta), 200);
+        oauth_only(&["custom-beta", "oauth-2025-04-20"]);
+    }
+    seen.lock().expect("lock").clear();
+    let responses = json!({"model": "relay-model", "input": "hi"});
+    let (status, reply) = api.send("POST", &format!("{base}/v1/responses"), &[("authorization", &auth)], responses.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    oauth_only(&["oauth-2025-04-20"]);
+
+    // 刷新令牌不能当密钥收下，单独的访问令牌也不能从导入口进自定义渠道，那样会改发官方。
+    let refresh = format!("sk-ant-ort01-{}", "r".repeat(95));
+    let counts = |report: &Value| ["added", "rejected"].map(|name| report[name].as_array().map_or(0, Vec::len));
+    for (path, body) in [("accounts", json!({"keys": refresh})), ("import", json!({"content": token("c")}))] {
+        let report = api.admin(&gateway, "POST", &format!("/api/upstreams/{}/{path}", made["id"]), body);
+        assert_eq!(counts(&report), [0, 1], "{path}: {report}");
+    }
+    // 官方渠道的几个入口收同一种访问令牌，没有刷新令牌也收。过期的、放错刷新令牌的不收。
+    let login = |access: &str, more: Value| {
+        let mut file = json!({"type": "claude", "access_token": access});
+        file.as_object_mut().expect("file").extend(more.as_object().expect("more").clone());
+        json!({"content": file.to_string()})
+    };
+    let known = json!({"expired": "2099-01-01T00:00:00Z", "account_uuid": "someone", "email": "a@example.com"});
+    let known_id = {
+        let named = json!({"keys": format!("ANTHROPIC_OAUTH_TOKEN={}", token("n"))});
+        let line = json!({"content": token("l")});
+        let file = json!({"content": json!({"claudeAiOauth": {"accessToken": token("f")}}).to_string()});
+        let mut last_id = Value::Null;
+        for (path, body, expected) in [
+            ("accounts", named, [1, 0]),
+            ("import", line, [1, 0]),
+            ("import", login(&token("e"), json!({"expired": "2020-01-01T00:00:00Z"})), [0, 1]),
+            ("import", login(&refresh, json!({})), [0, 1]),
+            // 有刷新令牌的照常去兑换，放错的那个不当访问令牌用。
+            ("import", login(&refresh, json!({"refresh_token": refresh, "expired": "2099-01-01T00:00:00Z"})), [1, 0]),
+            ("import", file, [1, 0]),
+            ("import", login(&token("k"), known.clone()), [1, 0]),
+        ] {
+            let report = api.admin(&gateway, "POST", &format!("/api/upstreams/{first}/{path}"), body);
+            assert_eq!(counts(&report), expected, "{path}: {report}");
+            if expected == [1, 0] {
+                let before = std::mem::replace(&mut last_id, report["added"][0].clone());
+                assert_ne!(before, last_id);
+            }
+        }
+        last_id
+    };
+    let find = |id: &Value| {
+        let state = api.admin(&gateway, "GET", "/api/state", json!(null));
+        let channels = state["channels"].as_array().expect("channels").clone();
+        let mut accounts = channels.iter().flat_map(|c| c["accounts"].as_array().into_iter().flatten());
+        accounts.find(|a| a["id"] == *id).expect("account").clone()
+    };
+    let shown = find(&known_id);
+    assert_eq!(shown["email"], "a@example.com");
+    assert_eq!(shown["token_expires_at_ms"], json!(4_070_908_800_000_i64));
+    // 同一个人的另一个访问令牌换上去，不另建账号；没写到期时间就是不知道。
+    let mut unknown = known;
+    unknown.as_object_mut().expect("known").remove("expired");
+    let report = api.admin(&gateway, "POST", &format!("/api/upstreams/{first}/import"), login(&token("u"), unknown));
+    assert_eq!(report["updated"], json!([known_id]), "{report}");
+    let shown = find(&known_id);
+    assert_eq!(shown["key_tail"], "uuuu");
+    assert_eq!(shown["token_expires_at_ms"], Value::Null);
+
+    // 环境变量后来换成刷新令牌：转发、检测、查余额都不发出去。
+    let leaked = || seen.lock().expect("lock").iter().filter(|one| one.headers.contains("sk-ant-ort")).count();
+    assert_eq!(leaked(), 0);
+    // SAFETY: 同上。
+    unsafe { std::env::set_var(KEY, &refresh) };
+    api.set(&gateway, "/server/retry_delay_ms", &json!(2));
+    assert_ne!(send_relay("custom-beta"), 200);
+    let (status, _) = api.try_admin(&gateway, "POST", "/api/discover", json!({"id": made["id"]}));
+    assert_ne!(status, 200);
+    let account = &made["accounts"]["added"][0];
+    let checked = api.admin(&gateway, "POST", &format!("/api/accounts/{account}/quota"), json!(null));
+    assert!(!checked["balance"]["error"].is_null(), "{checked}");
+    assert_eq!(leaked(), 0);
 }
 
 const CODEX_SSE: &str = "event: response.created\n\
@@ -451,6 +588,14 @@ fn codex_channel(api: &Api, gateway: &Gateway, token: &str) -> (u64, u64) {
     let added = imported["added"].as_array().expect("added");
     assert_eq!(added.len(), 1);
     (id, added[0].as_u64().expect("account id"))
+}
+
+fn values_of<'a>(seen: &'a Seen, name: &str) -> Vec<&'a str> {
+    seen.headers.lines().filter_map(|line| line.split_once('=')).filter(|(key, _)| *key == name).map(|(_, value)| value).collect()
+}
+
+fn betas_of(seen: &Seen) -> Vec<&str> {
+    values_of(seen, "anthropic-beta").into_iter().flat_map(|value| value.split(',')).map(str::trim).collect()
 }
 
 fn header_of<'a>(seen: &'a Seen, name: &str) -> Option<&'a str> {

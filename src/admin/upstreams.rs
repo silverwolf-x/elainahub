@@ -83,7 +83,7 @@ pub(super) struct Address {
 /// 新建渠道前先看看这个地址能做什么。
 pub(super) async fn discover_address(app: &Arc<App>, ask: Address) -> Outcome {
     let config = app.config();
-    let given = ask.key.map(|k| accounts::real_key(app, k.trim())).transpose().map_err(Failure::bad)?;
+    let given = ask.key.map(|k| accounts::checked(app, k.trim())).transpose().map_err(Failure::bad)?;
     let (base_url, found, proxy, private, payer) = match ask.id {
         Some(id) => {
             let channel = config.channel(id).ok_or_else(|| Failure::missing("error.channel_missing"))?;

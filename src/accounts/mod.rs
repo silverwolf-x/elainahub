@@ -19,8 +19,8 @@ use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::ledger::Payer;
 use crate::types::{
-    AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, Origin, Protocol,
-    QuotaWindow, RequestState, ResetCredits, Scope, Secret, Stop,
+    AccountConfig, AccountKind, AccountStatus, AccountView, Cause, Decision, HealthRow, LimitView, OAuthTokens, Origin,
+    Protocol, QuotaWindow, RequestState, ResetCredits, Scope, Secret, Stop,
 };
 use crate::{App, now_ms, routing::rules};
 
@@ -72,7 +72,7 @@ const USAGE_USED_MS: i64 = 600_000;
 const USAGE_IDLE_MS: i64 = 30 * 60_000;
 const USAGE_BACKOFF_MS: i64 = 6 * 3_600_000;
 const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
-const OAUTH_BETA: &str = "oauth-2025-04-20";
+pub(crate) const OAUTH_BETA: &str = "oauth-2025-04-20";
 const CHATGPT_ACCOUNT: HeaderName = HeaderName::from_static("chatgpt-account-id");
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const X_GOOG_API_KEY: HeaderName = HeaderName::from_static("x-goog-api-key");
@@ -129,9 +129,20 @@ impl HeaderSet {
         secret: Option<&Secret>,
     ) -> Result<HeaderSet, AuthError> {
         let bearer = |token: &str| header_value(&format!("Bearer {token}")).map_err(AuthError::Failed);
+        // 环境变量可能换过值，保存时查过也不算数。
+        match secret {
+            Some(Secret::ApiKey(sent)) | Some(Secret::OAuth(OAuthTokens { access: sent, .. })) => {
+                oauth::refuse_refresh(sent).map_err(AuthError::Failed)?;
+            }
+            None => {}
+        }
         let auth = match (config.kind, secret) {
             (AccountKind::ClientLogin, _) => Auth::Client,
             (_, None) => return Err(AuthError::Missing),
+            // 自定义地址和环境变量里的令牌按密钥保存，发送时认令牌本身：发往哪里听渠道的，怎么鉴权听令牌的。
+            (AccountKind::ApiKey, Some(Secret::ApiKey(key))) if oauth::claude_token(key) => {
+                Auth::Claude { bearer: bearer(key)? }
+            }
             (AccountKind::ApiKey, Some(Secret::ApiKey(key))) => Auth::Key {
                 key: header_value(key).map_err(AuthError::Failed)?,
                 bearer: bearer(key)?,
@@ -149,6 +160,7 @@ impl HeaderSet {
             if is_reference(value) {
                 return Err(AuthError::Failed(Said::new("login.header_lost").with("name", name.as_str())));
             }
+            oauth::refuse_refresh(value).map_err(AuthError::Failed)?;
             let mut value = HeaderValue::from_str(value).map_err(|_| wrong())?;
             // 落盘时按密钥遮住。
             value.set_sensitive(true);
@@ -189,7 +201,7 @@ impl HeaderSet {
             Auth::Claude { bearer } => {
                 headers.insert(AUTHORIZATION, bearer.clone());
                 let has = |v: &HeaderValue| memchr::memmem::find(v.as_bytes(), OAUTH_BETA.as_bytes()).is_some();
-                if !headers.get_all(ANTHROPIC_BETA).iter().any(has) {
+                if protocol == Protocol::Messages && !headers.get_all(ANTHROPIC_BETA).iter().any(has) {
                     headers.append(ANTHROPIC_BETA, HeaderValue::from_static(OAUTH_BETA));
                 }
             }
@@ -821,7 +833,7 @@ impl Pool {
             for (channel, config) in channels.iter().flat_map(|c| c.accounts.iter().map(move |a| (c, a))) {
                 let secret = match core.secrets.resolve(&config.secret) {
                     Some(Secret::ApiKey(value)) if config.kind == AccountKind::Claude && config.secret.starts_with("env:") => {
-                        value.starts_with("sk-ant-oat").then(|| oauth::setup_token(value))
+                        oauth::claude_token(&value).then(|| oauth::setup_token(value))
                     }
                     other => other,
                 };
@@ -894,7 +906,9 @@ impl Pool {
         }
         let current = a.headers()?;
         let expires = a.expires_ms.load(Relaxed);
-        if expires == 0 || expires - now_ms() > MARGIN_MS {
+        let left = expires - now_ms();
+        // 续不了的用到到期为止。过期后走刷新那条路停用账号，没有刷新令牌时它不发请求。
+        if expires == 0 || left > MARGIN_MS || left > 0 && a.long_lived() {
             return Ok(current);
         }
         match self.0.refreshed(a, current.version, false).await {
@@ -1525,9 +1539,19 @@ impl Pool {
                 }
                 (Secret::OAuth(new), Some(Secret::OAuth(old))) if oauth::same_account(new, old) => {
                     let usable = !account.stopped.load(Relaxed);
-                    let known =
-                        new.refresh == old.refresh || new.origin == old.origin || self.0.spent(account, &new.refresh);
-                    let older = usable && new.expires_at_ms <= old.expires_at_ms;
+                    let (fixed, was_fixed) = (new.refresh.is_empty(), old.refresh.is_empty());
+                    let known = !fixed && new.refresh == old.refresh
+                        || new.origin == old.origin
+                        || self.0.spent(account, &new.refresh);
+                    let older = usable
+                        && match (fixed, was_fixed) {
+                            // 能续期的不换成不能续期的，反过来总是换。
+                            (true, false) => true,
+                            (false, true) => false,
+                            // 不知道什么时候到期，比不出新旧，听用户的。
+                            (true, true) if new.expires_at_ms == 0 => false,
+                            _ => new.expires_at_ms <= old.expires_at_ms,
+                        };
                     return if known || older { Place::Keep(*id) } else { Place::Update(*id) };
                 }
                 _ => {}

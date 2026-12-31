@@ -189,6 +189,19 @@ pub(crate) fn origin(refresh: &str) -> String {
     URL_SAFE_NO_PAD.encode(&digest(&SHA256, refresh.as_bytes()).as_ref()[..12])
 }
 
+/// Claude 的 OAuth 访问令牌，登录换来的和 `claude setup-token` 生成的都是这个开头。它只能放在 Bearer 里发。
+pub(crate) fn claude_token(key: &str) -> bool {
+    key.starts_with("sk-ant-oat")
+}
+
+/// Claude 的刷新令牌只能拿去换访问令牌。放在请求头里发出去之前，都要在这里拦下。
+pub(crate) fn refuse_refresh(value: &str) -> Result<(), Said> {
+    if value.contains("sk-ant-ort") { Err(Said::new("login.refresh_token_given")) } else { Ok(()) }
+}
+
+/// 没有刷新令牌的账号都记这个套餐名，界面靠它认。
+pub(crate) const SETUP_PLAN: &str = "setup-token";
+
 /// 长期令牌没有刷新令牌，以访问令牌本身去重。
 pub(crate) fn setup_token(access: String) -> Secret {
     Secret::OAuth(OAuthTokens {
@@ -198,7 +211,7 @@ pub(crate) fn setup_token(access: String) -> Secret {
         expires_at_ms: 0,
         subject: String::new(),
         email: String::new(),
-        plan: "setup-token".into(),
+        plan: SETUP_PLAN.into(),
     })
 }
 
