@@ -82,6 +82,15 @@ impl Source {
     }
 }
 
+pub(crate) fn parent_response(raw: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Parent { parent_response_id: String }
+
+    let body: Body<'_> = object(raw)?;
+    let parent: Parent = object(body.client_metadata?.get().as_bytes())?;
+    Some(parent.parent_response_id)
+}
+
 pub(crate) fn classify(headers: Option<&HeaderMap>, raw: &[u8]) -> Option<Role> {
     let body: Body<'_> = object(raw)?;
     let body: Source = match body.client_metadata {

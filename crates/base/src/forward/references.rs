@@ -1,3 +1,6 @@
+mod affinity;
+pub use affinity::Affinity;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -60,6 +63,7 @@ pub struct Owner {
     protocol: Protocol,
     login: u64,
     pub identity: u64,
+    pub affinity: Option<Arc<Affinity>>,
     pub socket: Option<ws::Binding>,
     pub session: Option<Arc<Session>>,
     /// 建出这个引用的请求。后台任务的账补回给它。
@@ -88,6 +92,7 @@ impl Owner {
             protocol,
             login: if account.kind == AccountKind::ClientLogin { login } else { 0 },
             identity: 0,
+            affinity: None,
             socket: None,
             session: None,
             request_id: 0,
@@ -228,6 +233,7 @@ impl References {
             let mut owner = owner.clone();
             if id.0 != Kind::Response {
                 owner.socket = None;
+                owner.affinity = None;
             }
             let key = Key(scope, id);
             let conflicted = index.take(&key).is_some_and(|(old, _)|

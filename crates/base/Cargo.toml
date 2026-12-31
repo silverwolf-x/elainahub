@@ -17,6 +17,7 @@ elaina-plugin.workspace = true
 flate2.workspace = true
 graviola.workspace = true
 http-body-util.workspace = true
+httpdate = "1"
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true

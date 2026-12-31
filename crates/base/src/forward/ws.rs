@@ -61,6 +61,11 @@ const MAX_IDLE: usize = 256;
 /// 握手退回 HTTP 后这么久不再试。
 const COOLDOWN: Duration = Duration::from_secs(30);
 pub const READ: usize = 16 * 1024;
+pub fn official_responses_endpoint(uri: &hyper::Uri) -> bool {
+    uri.host().is_some_and(|host| host.trim_end_matches('.').eq_ignore_ascii_case("api.openai.com"))
+        && uri.port_u16().is_none_or(|port| port == 443) && uri.path().trim_end_matches('/') == "/v1/responses"
+}
+
 pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// 一条连接最多记这么多上一轮的输出，超过就不记，下一轮发全量。最多 `MAX_IDLE` 条连接。
 const KEPT_OUTPUT: usize = 1024 * 1024;
@@ -234,10 +239,13 @@ pub async fn open(
     if official_order {
         order_headers(request.headers_mut(), CODEX_WS_ORDER);
     }
-    let sent = request.headers().clone();
+    let mut sent = request.headers().clone();
+    sent.remove(hyper::header::COOKIE);
     let upgrade = async {
         let mut response = client.request(request).await.map_err(Unopened::Transport)?;
-        *trace = Some((sent, response.headers().clone()));
+        let mut received = response.headers().clone();
+        received.remove(hyper::header::SET_COOKIE);
+        *trace = Some((sent, received));
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(Unopened::Refused(Box::new(response)));
         }
@@ -246,7 +254,7 @@ pub async fn open(
         }
         let inflate = Inflate::negotiated(response.headers()).map_err(Unopened::Upgrade)?;
         let io = hyper::upgrade::on(&mut response).await.map_err(|e| Unopened::Upgrade(io::Error::other(e)))?;
-        Ok::<_, Unopened>((std::mem::take(response.headers_mut()), Socket { io: TokioIo::new(io), inflate }))
+        Ok::<_, Unopened>((std::mem::take(response.headers_mut()), Socket { io: TokioIo::new(io), inflate, affinity: None }))
     };
     timeout(HANDSHAKE, upgrade).await.unwrap_or(Err(Unopened::Timeout))
 }
@@ -1010,6 +1018,7 @@ impl<T> Pool<T> {
 }
 
 pub struct Socket {
+    pub affinity: Option<Arc<super::references::Affinity>>,
     io: TokioIo<Upgraded>,
     inflate: Option<Inflate>,
 }
@@ -1048,6 +1057,7 @@ impl Unopened {
 
 /// 一轮进行中的回答。何时结束由调用方的旁路解析决定；丢掉时完好的连接还回池。
 pub struct Live {
+    pub affinity: Option<Arc<super::references::Affinity>>,
     turn: Option<Turn<TokioIo<Upgraded>>>,
     pool: Arc<Pool<Socket>>,
     key: Option<Key>,
@@ -1064,11 +1074,11 @@ pub struct Live {
 
 impl Live {
     pub fn new(pool: Arc<Pool<Socket>>, key: Option<Key>, conn: Conn<Socket>, message: Message) -> io::Result<Live> {
-        let Conn { io: Socket { io, inflate }, id, born, .. } = conn;
+        let Conn { io: Socket { io, inflate, affinity }, id, born, .. } = conn;
         let Message { text, sent, .. } = message;
         let mut turn = Turn::new(io, text, inflate)?;
         turn.decoder.record = sent.is_some().then(Record::default);
-        Ok(Live { turn: Some(turn), pool, key, id, born, early: None, over: None, sent, interrupt: None })
+        Ok(Live { affinity, turn: Some(turn), pool, key, id, born, early: None, over: None, sent, interrupt: None })
     }
 
     pub fn interrupt_handle(&mut self) -> oneshot::Sender<Interrupt> {
@@ -1169,7 +1179,7 @@ impl Live {
                 Some(Last(Turned { id, sent, output: record.output.into_boxed_slice(), bytes }))
             });
             if let Some((io, inflate)) = turn.reusable() {
-                self.pool.put(key, Conn { io: Socket { io, inflate }, id: self.id, born: self.born, last });
+                self.pool.put(key, Conn { io: Socket { io, inflate, affinity: self.affinity.clone() }, id: self.id, born: self.born, last });
             }
         }
     }

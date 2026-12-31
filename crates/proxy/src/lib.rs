@@ -195,7 +195,37 @@ async fn forward_turn(
         models: Vec::new(),
     };
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
-    if let Some(guard) = turn.as_ref().and_then(|turn| turn.guard.clone()) {
+    let guard = if let Some(turn) = &turn {
+        turn.guard.clone()
+    } else if protocol == Protocol::Responses && method == Method::POST && log.record().req.path == "/responses"
+        && let Some(scope) = scan::session_header(&log.record().req.headers)
+            .map(|id| (app.secrets.fingerprint(client.key.as_bytes()), app.secrets.fingerprint(id)))
+        && let Some(settings) = plugins.active_settings("responses-websocket", |value|
+            <responses::state::Settings as serde::Deserialize>::deserialize(value).ok()).flatten()
+        && settings.session_protection
+    {
+        match engine.sessions.admit(scope, settings.limits) {
+            Ok(guard) => {
+                let success = guard.clone();
+                log.upstream_success = Some(Box::new(move || success.success()));
+                Some(guard)
+            }
+            Err(denied) => {
+                let status = StatusCode::TOO_MANY_REQUESTS;
+                let error = denied.error();
+                let mut response = json_reply(status, &serde_json::json!({"error":error}));
+                response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(denied.seconds()));
+                let record = log.record();
+                record.status = status.as_u16();
+                record.outcome = outcome::ERROR;
+                record.res_headers.clone_from(response.headers());
+                return response;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(guard) = guard {
         log.upstream_failure = Some(Arc::new(move || guard.failure()));
     }
     log.record().credentials = credentials;
@@ -395,6 +425,13 @@ async fn forward_turn(
     } else {
         None
     };
+    let guardian_parent = if guardian_role == Some(guardian::Role::Reviewer) && let Some(scope) = scope {
+        apart(upload.size() as usize, || {
+            let id = guardian::parent_response(&upload.whole())?;
+            if id.is_empty() || id.len() > references::MAX_ID_BYTES { return None; }
+            engine.references.resolve(scope, &[(Kind::Response, id.into())]).ok().flatten()
+        })
+    } else { None };
     let reserved = guardian_settings.filter(|_| guardian_role == Some(guardian::Role::Reviewer))
         .map_or(0, |(slots, _)| slots);
     let generates = generates(&req.path);
@@ -435,6 +472,7 @@ async fn forward_turn(
         guardian_settings,
         guardian_role,
         guardian_wire: false,
+        guardian_parent,
         guardian_tier: None,
         upload,
         protocol,
@@ -758,6 +796,7 @@ struct Flow {
     guardian_settings: Option<(u32, bool)>,
     guardian_role: Option<guardian::Role>,
     guardian_wire: bool,
+    guardian_parent: Option<Bound>,
     guardian_tier: Option<String>,
     upload: Arc<Upload>,
     protocol: Protocol,
@@ -1365,7 +1404,15 @@ impl Flow {
             || bound.kind == Kind::Response && account.kind == AccountKind::Codex);
         let sent = match ready {
             Err(message) => Err((Lost::BadEndpoint, message)),
-            Ok((client, request)) => {
+            Ok((client, mut request)) => {
+                if self.guardian_wire && !moved && let Some(parent) = &self.guardian_parent
+                    && parent.accepts(&account) && parent.owner.identity == identity
+                    && parent.owner.matches(&account, &prefix, target, self.log.record().req.login)
+                    && let Some(cookie) = parent.owner.affinity.as_ref().and_then(|pin| pin.cookie(request.uri()))
+                    && !request.headers().contains_key(hyper::header::COOKIE)
+                {
+                    request.headers_mut().insert(hyper::header::COOKIE, cookie);
+                }
                 if retry_by.is_some_and(|end| Instant::now() >= end) {
                     self.log.end(outcome::ERROR, 17);
                     return Step::Stop;
@@ -1413,7 +1460,13 @@ impl Flow {
                 return self.fail(Seen { lost: Some(lost), ..self.seen() }, None, message).await;
             }
         };
-        self.receive(head, source, pipe, binding).await
+        let affinity = if self.guardian_wire && self.guardian_role.is_none() {
+            match &source {
+                Source::Socket(live) => live.affinity.clone(),
+                _ => references::Affinity::capture(&url, &head.headers),
+            }
+        } else { None };
+        self.receive(head, source, pipe, binding, affinity).await
     }
 
     /// 握手失败或能确认未执行时才退回 HTTP。时间和空间 O(请求体 + 首条消息)。
@@ -1460,6 +1513,7 @@ impl Flow {
             let mut hasher = DefaultHasher::new();
             (url, proxy, &*req.client, session, self.identity).hash(&mut hasher);
             self.scope.hash(&mut hasher);
+            parts.headers.get(hyper::header::COOKIE).hash(&mut hasher);
             let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
                 .chain(["chatgpt-account-id", "openai-beta", "user-agent", "x-codex-guardian", "x-codex-routing-hint", "x-openai-subagent"]);
             hash_headers(&parts.headers, names, &mut hasher);
@@ -1497,7 +1551,12 @@ impl Flow {
                     let end = self.first_deadline().into_iter().chain(retry_by).min();
                     let opened = before(end, ws::open(client, hand, official_order, &mut self.log.this().ws_head)).await;
                     match opened.map_err(|_| (Lost::UnsentTimeout, Said::rule(17)))? {
-                        Ok((headers, io)) => (headers, pool.opened(io)),
+                        Ok((headers, mut io)) => {
+                            if self.guardian_wire && self.guardian_role.is_none() {
+                                io.affinity = references::Affinity::capture(url, &headers);
+                            }
+                            (headers, pool.opened(io))
+                        }
                         Err(ws::Unopened::Refused(response)) if !ws::falls_back(response.status())
                             || needs_socket && (500..=504).contains(&response.status().as_u16()) => {
                             self.log.this().head_send = HeaderSend::Websocket;
@@ -1605,8 +1664,7 @@ impl Flow {
         let mut head = Response::new(()).into_parts().0;
         head.headers = headers;
         let uri = &parts.uri;
-        let unsupported = uri.host().is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
-            && uri.port_u16().is_none_or(|port| port == 443) && uri.path() == "/v1/responses";
+        let unsupported = ws::official_responses_endpoint(uri);
         if let Some(turn) = self.turn.as_ref().filter(|turn| turn.allow_interrupt && !unsupported) {
             turn.bind(live.interrupt_handle());
         }
@@ -1713,8 +1771,10 @@ impl Flow {
         }
     }
 
-    async fn receive(&mut self, mut head: Parts, mut source: Source, pipe: Pipe, binding: Option<ws::Binding>) -> Step {
+    async fn receive(&mut self, mut head: Parts, mut source: Source, pipe: Pipe, binding: Option<ws::Binding>,
+        affinity: Option<Arc<references::Affinity>>) -> Step {
         let status = head.status.as_u16();
+        if self.guardian_wire { head.headers.remove(hyper::header::SET_COOKIE); }
         let this = self.log.this();
         this.status = status;
         this.res_headers.clone_from(&head.headers);
@@ -1771,6 +1831,7 @@ impl Flow {
             answer.publish = self.log.publisher(self.engine.references.clone(), scope, binding);
             if let Some(publish) = &mut answer.publish {
                 publish.owner.identity = self.identity;
+                publish.owner.affinity = affinity;
             }
         }
         self.clock.pause();
