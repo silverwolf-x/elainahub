@@ -2,7 +2,7 @@
 //! 上游给的推理没有签名时，写给客户端的推理块带上 `elaina:carry:`；下一轮读到它就放回去。
 //! 做法来自 pansy `proto/chat.rs:317-319`（MIT，提交 2c32011）。
 use crate::ir::{Losses, Part, Text, Thinking, joined};
-use crate::json::Node;
+use crate::json::{Node, Object};
 
 pub const VENDOR: &str = "carry";
 
@@ -55,6 +55,22 @@ impl Policy {
     pub fn pad(self, calls: bool) -> bool {
         self.pad_all || self.pad_tools && calls
     }
+}
+
+/// Responses 历史思考的文字，所有写给 Responses 上游的明文和占位都走这里。
+/// DeepSeek 只读 `content` 的 `reasoning_text`，空串等于没给，所以没有原文时放一个空格。其余厂商写 `summary`。
+pub fn reasoning(o: &mut Object<'_>, history: Policy, text: &str) {
+    let deepseek = history.pad(false);
+    let (key, kind) = if deepseek { ("content", "reasoning_text") } else { ("summary", "summary_text") };
+    let text = if deepseek && text.is_empty() { " " } else { text };
+    o.list(key, |l| {
+        if !text.is_empty() {
+            l.object(|o| {
+                o.str("type", kind);
+                o.str("text", text);
+            });
+        }
+    });
 }
 
 pub fn plain(t: &Thinking<'_>) -> bool {

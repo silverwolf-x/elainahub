@@ -1006,7 +1006,7 @@ fn reasoning_comes_back(kit: &Kit) -> Check {
     Ok(())
 }
 
-/// 21. 历史思考在直通和 Responses 目标上都按目标厂商的要求补。没有签名的文字转成摘要，不丢弃。
+/// 21. 历史思考在直通和 Responses 目标上都按目标厂商的要求补。没有签名的文字留着：DeepSeek 写成 reasoning_text，其余写成摘要。
 fn carry_on_every_target(kit: &Kit) -> Check {
     // Chat 直通：DeepSeek 每条助手消息都补 reasoning_content，原来的文字留着。
     let body = json!({"model": "deepseek-v4", "messages": [
@@ -1048,6 +1048,7 @@ fn carry_on_every_target(kit: &Kit) -> Check {
     let turn = kit.open((CHAT, CHAT), "gpt-5", false, &plain)?;
     same!(turn.raw.as_str(), plain.as_str());
 
+    let thought = |text: &str| json!({"type":"reasoning","content":[{"type":"reasoning_text","text":text}]});
     let call = json!({"type":"tool_use","id":"c1","name":"run","input":{}});
     let calls = next_turn(std::slice::from_ref(&call));
     for model in ["deepseek-v4", "kimi-k3", "glm-5", "MiMo-V2", "MiniMax-M3"] {
@@ -1058,7 +1059,8 @@ fn carry_on_every_target(kit: &Kit) -> Check {
         let converted = kit.open((CHAT, MESSAGES), model, false, &plain)?;
         same!(converted.sent["messages"][1]["content"][0], json!({"type":"thinking","thinking":""}));
         let converted = kit.open((CHAT, RESPONSES), model, false, &plain)?;
-        same!(converted.sent["input"][1], json!({"type":"reasoning","summary":[]}));
+        let pad = if model == "deepseek-v4" { thought(" ") } else { json!({"type":"reasoning","summary":[]}) };
+        same!(converted.sent["input"][1], pad);
         let mut muted: Value = serde_json::from_str(&calls).unwrap();
         muted["thinking"] = json!({"type":"disabled"});
         let turn = kit.open((MESSAGES, CHAT), model, true, &muted.to_string())?;
@@ -1075,7 +1077,7 @@ fn carry_on_every_target(kit: &Kit) -> Check {
         }
     }
 
-    // 转到 Responses：没有签名的历史思考按摘要发过去，不加密文。
+    // 转到 Responses：没有签名的历史思考按明文发过去，不加密文。
     let history = json!({"model": "deepseek-v4", "messages": [
         {"role": "user", "content": "问"},
         {"role": "assistant", "reasoning_content": "想", "content": "答"},
@@ -1083,7 +1085,7 @@ fn carry_on_every_target(kit: &Kit) -> Check {
     ]})
     .to_string();
     let sent = kit.open((CHAT, RESPONSES), "deepseek-v4", false, &history)?.sent.clone();
-    same!(sent["input"][1], json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "想"}]}));
+    same!(sent["input"][1], thought("想"));
     let turn = kit.open((CHAT, RESPONSES), "gpt-5.6", false, &history)?;
     holds!(
         turn.sent["input"].as_array().is_some_and(|items| items.iter().all(|item| item["type"] != "reasoning")),
@@ -1091,7 +1093,7 @@ fn carry_on_every_target(kit: &Kit) -> Check {
         turn.raw
     );
 
-    // Responses 直通：我们标的无签名推理去掉标记，摘要留着。
+    // Responses 直通：我们标的无签名推理去掉标记，摘要换成 DeepSeek 认的写法。
     let marker = json!({"model": "deepseek-v4", "input": [
         {"role": "user", "content": "问"},
         {"type": "reasoning", "summary": [{"type": "summary_text", "text": "想"}], "encrypted_content": "elaina:carry:"},
@@ -1099,8 +1101,39 @@ fn carry_on_every_target(kit: &Kit) -> Check {
     ]})
     .to_string();
     let sent = kit.open((RESPONSES, RESPONSES), "deepseek-v4", false, &marker)?.sent.clone();
-    same!(sent["input"][1]["summary"][0]["text"], json!("想"));
-    holds!(sent["input"][1].get("encrypted_content").is_none(), "{}", sent);
+    same!(sent["input"][1], thought("想"));
+    let kimi = kit.open((RESPONSES, RESPONSES), "kimi-k3", false, &marker.replace("deepseek-v4", "kimi-k3"))?.sent.clone();
+    same!(kimi["input"][1], json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "想"}]}));
+    // 对话中途从别的渠道切到 DeepSeek：摘要换成明文，密文去掉，只有密文、空的和缺的补一个空格，已经写对的不动。
+    let step = |n: u8| [json!({"type": "function_call", "call_id": n.to_string(), "name": "run", "arguments": "{}"}),
+        json!({"type": "function_call_output", "call_id": n.to_string(), "output": "好"})];
+    let summary = json!([{"type": "summary_text", "text": "想"}]);
+    let histories = [
+        (json!({"type": "reasoning", "summary": summary, "encrypted_content": "SEAL"}), thought("想")),
+        (json!({"type": "reasoning", "summary": summary}), thought("想")),
+        (json!({"type": "reasoning", "summary": [], "encrypted_content": "SEAL"}), thought(" ")),
+        (json!({"type": "reasoning", "summary": summary, "encrypted_content": "elaina:anthropic:SEAL"}), thought(" ")),
+        (json!({"type": "reasoning", "content": [{"type": "reasoning_text", "text": ""}]}), thought(" ")),
+        (thought("原文"), thought("原文")),
+    ];
+    let (mut before, mut after) = (vec![json!({"role": "user", "content": "问"})], vec![json!({"role": "user", "content": "问"})]);
+    for (n, (from, to)) in histories.into_iter().enumerate() {
+        before.push(from);
+        after.push(to);
+        before.extend(step(n as u8));
+        after.extend(step(n as u8));
+    }
+    before.extend(step(9));
+    after.push(thought(" "));
+    after.extend(step(9));
+    let switched = |model: &str| json!({"model": model, "input": before}).to_string();
+    let official = kit.open_with(&json!({"vendor": "deepseek"}), (RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
+    same!(official.sent["input"], json!(after));
+    // 中转站的密文可能是它自己的，留着；别的厂商一个字节都不动。
+    let relay = kit.open((RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
+    same!(relay.sent["input"][1], before[1]);
+    let clean = switched("gpt-5").replace("elaina:anthropic:", "");
+    same!(kit.open((RESPONSES, RESPONSES), "gpt-5", false, &clean)?.raw, clean);
     let mut off: Value = serde_json::from_str(&marker).unwrap();
     off["reasoning"] = json!({"effort":"none"});
     for (model, input) in [("gpt-5", marker), ("deepseek-v4", off.to_string())] {
