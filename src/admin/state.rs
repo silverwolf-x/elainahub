@@ -155,8 +155,6 @@ pub(super) fn state(app: &App) -> Value {
         },
         "retry_empty": config.retry_empty,
         "retry_search": config.retry_search,
-        "claude_adaptation": config.claude_adaptation,
-        "codex_adaptation": config.codex_adaptation,
         "image_base_url": config.image_base_url,
         "max_body_mb": config.max_body_mb,
         "max_total_body_mb": config.max_total_body_mb,
@@ -185,6 +183,9 @@ pub(super) fn state(app: &App) -> Value {
         "plugins": app.snapshot().plugins.listed(),
         "banners": app.notices.list(),
     });
+    // 写在宏外面：上面的 json! 再加键会超过宏展开的递归上限。
+    state["claude_adaptation"] = config.claude_adaptation.into();
+    state["codex_adaptation"] = config.codex_adaptation.into();
     if let (Some(all), Value::Object(totals)) = (state.as_object_mut(), totals(app)) {
         all.extend(totals);
     }
