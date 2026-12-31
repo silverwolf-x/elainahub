@@ -10,24 +10,24 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 | 推功能分支或 dev、开 PR、往 PR 推送、转草稿 | 无 | 不建运行 |
 | 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，存缓存，不传产物 |
 | 手动，任何分支运行 `gh workflow run ci.yml --ref 分支名` | `build` | 编 Rust 和界面，上传一份 `build`，存缓存 |
-| 手动，带 `-f test_build=true` | `test_build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（留 7 天）。不用缓存，不发布 |
-| 标签 `v*` | `release` | 生成发版说明，核对标签、版本和所在分支，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，正式版建成草稿 Release，beta 公开为预发布版 |
+| 手动，带 `-f test_build=true` | `program` | 编一份发布版主程序和外部插件 DLL，和正式版是同一个任务，传产物 `program`（留 7 天，含 `cargo-timing.html`）。不用缓存，不发布 |
+| 标签 `v*` | `program` 和 `release` | `program` 在 Linux 上编主程序和外部插件 DLL。`release` 同时在 Windows 上核对标签、生成发版说明、打包界面，等前者编完，取来产物，打带 `ui/` 目录的便携包和安装包，正式版建成草稿 Release，beta 公开为预发布版 |
 
 - `build` 在 Linux 上交叉编 Windows 程序，所有 PR 都等它。改了界面时，它在后台打包网页和托盘面板，同时编 Rust，两样都好了再组包，界面失败它也失败。只改 Rust 的 PR 不打包界面，从旧运行取。
+- `release` 要等 `program`，但不写 `needs`：那样 Windows 要等主程序编完才开机。它每 3 秒查一次 `program` 的结果，失败就跟着失败。
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
 - 推送不代表写完，所以不触发编译。写完了跑 `node .github/scripts/land.mjs --build <PR 号>`，脚本把 PR 转草稿再转正式，触发一次。发往 dev 和 main 的 PR 一样。同一个 PR 又触发时，取消还没编完的旧运行。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。发往 main 的 PR 触发以后又有新提交，要再触发一次。
 - PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。打包界面时设 `CARGO=none`。`nsh package` 不查类型，类型错误和缺的翻译由 `i18n.mjs` 里的 `nsh check` 拦下。
-- `build` 用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)装工具链、检出代码、取增量数据，三样同时开始。检出完就找旧产物、解析依赖、取依赖缓存，编 Rust 前用 `wait` 等前面的都做完。打包界面也是后台步骤，用 `nice` 降低优先级，组包前用 `wait-all` 等它。界面没改时那一步被跳过，`wait-all` 不等被跳过的步骤。`release` 在后台装 NSH、打包界面、生成发版说明、下载解开 Inno Setup，同时编主程序。等待时任一边失败，任务就失败。
+- `build` 用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)装工具链、检出代码、取增量数据，三样同时开始。检出完就找旧产物、解析依赖、取依赖缓存，编 Rust 前用 `wait` 等前面的都做完。打包界面也是后台步骤，用 `nice` 降低优先级，组包前用 `wait-all` 等它。界面没改时那一步被跳过，`wait-all` 不等被跳过的步骤。`release` 在后台装 NSH、打包界面、生成发版说明、下载解开 Inno Setup，再等 `program` 编完。等待时任一边失败，任务就失败。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的参数。
 
-## 两个编译目标
+## 开发版和发布版
+
+都在 `ubuntu-latest` 上编 `x86_64-pc-windows-gnullvm`，C 运行库用 Windows 自带的 UCRT（`api-ms-win-crt-*`）。
 
 | | PR、手动、合进 main | 发布版、测试版、插件 DLL |
 |---|---|---|
-| 在哪编 | `ubuntu-latest` | `windows-latest` |
-| 目标 | `x86_64-pc-windows-gnullvm` | `x86_64-pc-windows-msvc` |
-| C 运行库 | Windows 自带的 UCRT（`api-ms-win-crt-*`） | 静态链接 |
 | 优化 | 没有 | 有 |
 | 托盘面板 | 用 NSH 的 Windows 运行库链接，版本信息和 manifest 来自 `ui/tray.res` | NSH 官方办法 |
 
@@ -36,8 +36,8 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 - `nsh` 在 Linux 上不能往程序里写资源，所以版本信息和 manifest 放在 `ui/tray.res`，随链接带进去。它取自官方办法打出的托盘程序。NSH 改了 manifest，或 `nsh.json` 改了名字、版本、加了图标，要重新取一份。
 - 链接失败时 `nsh` 只警告，换成一份没有版本信息和 manifest 的预编程序。`ui.sh` 会检查这两样，缺一样就失败。
 - 加依赖时不能带进 C 代码，否则 Linux 上找不到交叉编译器，编译会失败。
-- PR 的产物用了 Rust 还没转正的开关 `-Zthreads`：编本仓库的 crate 时，编译前端用多线程。它靠 `RUSTC_BOOTSTRAP=1` 打开，写在 `check.sh` 的 `job_build` 里，只包住本仓库的 crate。依赖、发布版、测试版和插件 DLL 都不用。编译器更新后若出问题，删掉那一段就恢复。
-- 只在一个目标上出现的问题，另一边测不出来：PR 的产物编过、测过，不等于发布版编得过。发版前在本机测草稿里的便携包。
+- PR 的产物用了 Rust 还没转正的开关 `-Zthreads`：编本仓库的 crate 时，编译前端用多线程。它靠 `RUSTC_BOOTSTRAP=1` 打开，写在 `check.sh` 的 `job_build` 里，只包住本仓库的 crate。依赖、发布版、测试版和插件 DLL 都不用：同一台机器上，发布版主程序开和不开都是 80 秒（运行 52969067713）。编译器更新后若出问题，删掉那一段就恢复。
+- 两边优化不同：PR 的产物编过、测过，不等于发布版没问题。发版前在本机测草稿里的便携包。
 
 ## 编译和合进 dev
 
@@ -101,11 +101,11 @@ node .github/scripts/test-ui.mjs 程序目录 [--only 页面,页面] [--out 目�
 
 ## 现在哪里都不查的
 
-格式、clippy、一个插件都不带的编译、托盘和面板、安装包的安装和升级。外部插件 DLL（`sample` 除外）要到打标签时才编，发布版主程序在打标签或手动带 `test_build` 时编。
+格式、clippy、一个插件都不带的编译、托盘和面板、安装包的安装和升级。外部插件 DLL（`sample` 除外）和发布版主程序在打标签或手动带 `test_build` 时编。
 
 ## 公用动作和缓存
 
-检出和依赖缓存用 `actions/checkout` 和 `Swatinem/rust-cache`。Linux 上直接用镜像自带的稳定版，只补目标的标准库和同一版的 `rust-mingw`，镜像更新它就跟着更新，所以会比最新稳定版晚几周。依赖要求更新的 Rust 时，cargo 报出包名和版本，编译失败。发布版和测试版在 Windows 的 D 盘上装最新稳定版。每次编 Rust 时解析最新依赖并按 lockfile 编译。NSH 不存缓存（两个包 281 MB，会挤掉 Rust 缓存），配套产物按组件输入键查找。
+检出和依赖缓存用 `actions/checkout` 和 `Swatinem/rust-cache`。Linux 上直接用镜像自带的稳定版，只补目标的标准库和同一版的 `rust-mingw`，镜像更新它就跟着更新，所以会比最新稳定版晚几周。依赖要求更新的 Rust 时，cargo 报出包名和版本，编译失败。发布版也用镜像自带的这一版。每次编 Rust 时解析最新依赖并按 lockfile 编译。NSH 不存缓存（两个包 281 MB，会挤掉 Rust 缓存），配套产物按组件输入键查找。
 
 Rust 有两份缓存：
 
@@ -116,7 +116,7 @@ Rust 有两份缓存：
 
 增量数据让 rustc 只重编改过和受影响的部分。它按源码内容比较，检出后文件时间变新不影响。取它不等检出，所以不管 `Cargo.lock` 是否相同，也不管这次要不要编 Rust：不编时白取一次，但不耽误别的。数据放在仓库外的 `~/incremental`，因为检出会清空仓库目录，`job_build` 用符号链接接进 `target`。从头编时开增量会变慢，但没取到依赖也相同的数据时，编完就存，所以总是开着。增量目录按 crate 名加编号命名，编号由包、依赖和 rustc 版本算出，换了编号的不会读到旧数据。旧目录 rustc 不删，`job_build` 编完删掉这次没用到的，免得越存越大。
 
-两份缓存都在传完产物后存，编译或组包失败就不存。依赖缓存同名就不重存。增量数据在 `dev` 和 main 上每次存一份新的，在 PR 和功能分支上只在没取到 `Cargo.lock` 也相同的那份时存。PR 存的只有它自己能取，所以同一个 PR 第二次编就快了；`dev` 和 main 存的，发往它们的 PR 都能取。仓库的缓存上限是 10 GB，满了先删最久没用的。`dev` 攒了不少改动后跑一次 `gh workflow run ci.yml --ref dev`，PR 编得更快。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，`build` 要一分多钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
+两份缓存都在传完产物后存，编译或组包失败就不存。依赖缓存同名就不重存。增量数据在 `dev` 和 main 上每次存一份新的，在 PR 和功能分支上只在没取到 `Cargo.lock` 也相同的那份时存。PR 存的只有它自己能取，所以同一个 PR 第二次编就快了；`dev` 和 main 存的，发往它们的 PR 都能取。仓库的缓存上限是 10 GB，满了先删最久没用的。`dev` 攒了不少改动后跑一次 `gh workflow run ci.yml --ref dev`，PR 编得更快。`program` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，`build` 要一分多钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
 
 比两次运行的快慢，不要直接比总秒数：分到的机器快慢能差 1.6 倍。先用两份 `cargo-timing.html` 里同名、没改过的依赖算出机器差别，再比改过的部分。实测：102db22f 没有缓存，从头编，`build` 52 秒，其中 Rust 24 秒、等界面 15 秒（运行 52950288256，那时界面还在另一台机器上打包）。同样从头编，0c21dd22 是 68 秒，其中 Rust 41 秒（运行 52948317832），那台机器慢 1.36 倍。
 
@@ -124,7 +124,7 @@ Rust 有两份缓存：
 
 ## 发布版的编法
 
-写在 `check.sh` 的 `job_exe` 里：跨 crate 优化由 rust-lld 在链接时做。PR 的产物没有优化，不能用来测速。要测速就编测试版：`gh workflow run ci.yml --ref dev -f test_build=true`，下载 `test-build`。插件 DLL 按 `Cargo.toml` 的 `[profile.release]` 编（fat LTO）。
+写在 `check.sh` 的 `job_exe` 里：`opt-level = 3`，跨 crate 优化（ThinLTO）由 rust-lld 在链接时做，从头编，不开增量。PR 的产物没有优化，不能用来测速。要测速就编测试版：`gh workflow run ci.yml --ref dev -f test_build=true`，下载 `program`。插件 DLL 按 `Cargo.toml` 的 `[profile.release]` 编（fat LTO）。
 
 ## 安装包
 
