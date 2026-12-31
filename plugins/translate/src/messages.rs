@@ -13,7 +13,7 @@ use crate::ir::{
 use crate::json::{self, Kind, List, Node, Object, sse};
 use crate::names::Name;
 use crate::hosted;
-use crate::search::Search;
+use crate::search::{self, Search};
 use crate::{Context, cache_marks, carry, chat, custom_tools, models, signature};
 
 /// Claude Code 放在 system 开头的计费标记，每个请求都变，会让别家的前缀缓存失效。
