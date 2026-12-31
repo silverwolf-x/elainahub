@@ -6,12 +6,12 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 
 | 触发 | 任务 | 做什么 |
 |---|---|---|
-| 发往 dev 或 main 的 PR 转正式（`land.mjs` 发起） | `build` | 只改了文档就失败。按组件输入分流，上传一份 `build`，保留 7 天 |
+| 发往 dev、main 或 release/** 的 PR 转正式（`land.mjs` 发起） | `build` | 只改了文档就失败。按组件输入分流，上传一份 `build`，保留 7 天 |
 | 推功能分支或 dev、开 PR、往 PR 推送、转草稿 | 无 | 不建运行 |
 | 合并进 main，且改了 `Cargo.toml`、`.cargo/`、`ci.yml` 或 `check.sh` | `build` | 编同样的 Rust，存缓存，不传产物 |
 | 手动，任何分支运行 `gh workflow run ci.yml --ref 分支名` | `build` | 编 Rust 和界面，上传一份 `build`，存缓存 |
 | 手动，带 `-f test_build=true` | `test_build` | 只编一份测试版主程序，编译方式和正式版相同，传产物 `test-build`（留 7 天）。不用缓存，不发布 |
-| 标签 `v*` | `release` | 生成发版说明，核对标签和版本，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，建成草稿 Release |
+| 标签 `v*` | `release` | 生成发版说明，核对标签、版本和所在分支，打包界面，编发布版主程序和外部插件 DLL，打带 `ui/` 目录的便携包和安装包，正式版建成草稿 Release，beta 公开为预发布版 |
 
 - `build` 在 Linux 上交叉编 Windows 程序，所有 PR 都等它。改了界面时，它在后台打包网页和托盘面板，同时编 Rust，两样都好了再组包，界面失败它也失败。只改 Rust 的 PR 不打包界面，从旧运行取。
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
@@ -66,17 +66,9 @@ node .github/scripts/land.mjs <PR 号>@<审过的提交>… [--dry-run]
 
 回滚时使用之前的整包。标签运行每次全量编译发布版并生成便携包和安装包。网关启动时从随包界面加载摘要，并在 `GET /api/session` 和 `live` 的 `hello` 里返回。网页以自己加载的界面为准，重连后看到不同摘要时刷新一次。会话存储不可用时，刷新标记随地址保留，直到页面加载了该版本。
 
-## 版本号
+## 版本号和发版
 
-只在 `check.sh` 的 `version` 里算，经环境变量 `ELAINA_VERSION` 交给 `build.rs`，写进 exe 属性的“产品版本”。网页每个界面（侧栏、窄屏底部、登录页）、设置页和托盘面板都显示完整版本号；登录页的版本来自 `GET session`，没登录、通过 Host 检查就能看到。
-
-| 构建 | 版本号 |
-|---|---|
-| 标签 `v0.2.1` | `0.2.1` |
-| PR、测试版 | `0.2.2-dev.28+ga50bc54`：标签之后第 28 个提交。PR 用分支的提交号 |
-| 本机随手编 | `0.2.1-dev` |
-
-`-dev` 前面是下一个版本：`Cargo.toml` 和最近的标签相同就补丁号加一，已经改得更新就直接用。写成 `0.2.1-dev.N` 会比 `0.2.1` 旧，自动更新会把开发版换成更老的正式版。`+` 后面不参与比较。正式版的标签就对应唯一的提交，不用再带提交号；开发版没有标签，才带。发给上游和插件源的版本仍是 `Cargo.toml` 里的，不带提交号。
+见 [docs/agents/release.md](agents/release.md)。
 
 ## 本机测试
 
@@ -137,13 +129,3 @@ Rust 有两份缓存：
 ## 安装包
 
 `release` 每次从官方仓库取 Inno Setup 的最新正式版，按 `installer/elainahub.iss` 打出 64 位安装程序（`SetupArchitecture=x64`），中文用它自带的翻译。取不到、打包失败或有警告都会让发版失败。只在打标签时跑，PR 验不到这一步。
-
-## 发新版
-
-1. 版本号放进发版前最后一个功能 PR，不单独开 PR。全量测试用这个 PR 的产物做。
-2. 开 dev 到 main 的 PR，跑 `land.mjs --build <PR 号>`，等 `build` 组包成功。dev 和测过的代码一样就不重测。
-3. 用普通 merge 合并，合并提交就是新版本的提交：`gh pr merge 号 --merge --subject "release: v版本号"`。标签打在这个提交上，等 `release` 建出草稿。
-4. 下载草稿里的便携包，解到项目的 `tmp/` 里在本机测，测完删掉。
-5. 通过后公开草稿：`gh release edit 标签名 --draft=false`。
-
-发版说明按 `.github/cliff.toml` 自动生成，发布后可以在网页上改。不兼容的提交标题加 `!`，会单列一组。
