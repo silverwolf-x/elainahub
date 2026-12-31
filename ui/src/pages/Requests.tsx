@@ -206,6 +206,8 @@ export function Requests() {
     untracked(() => batch(() => { restoring.set(true); void reload(); }));
   });
   effect(() => { if (!front()) return; filtered(); untracked(() => void sum()); });
+  // 列宽上限换档（窗口或侧栏变了）、换语言会重建表格，建好后滚回原处。
+  effect(() => { locale(); columns.forEach((one) => one.maxWidth); untracked(() => restoring.set(true)); });
   let lastTop = untracked(topRevision);
   effect(() => {
     const next = topRevision();
