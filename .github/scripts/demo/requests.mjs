@@ -32,7 +32,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   }
   record('成功','atlas-settlement',{stream:true},r=>r.result==='ok'&&r.stream);
   record('非流式','atlas-invoice-review',{},r=>r.result==='ok'&&!r.stream);
-  record('取消','atlas-client-cancel',{stream:true},r=>r.result==='canceled','cancel');
+  record('取消','atlas-client-cancel',{stream:true},r=>r.result==='canceled'&&r.cost_state==='partial','cancel');
   record('空回复','atlas-empty-ledger',{stream:true},r=>r.result==='empty','empty');
   record('没写完','atlas-interrupted-export',{stream:true},r=>r.result==='incomplete','incomplete');
   record('长模型名',longModel,{},r=>r.model===longModel&&r.result==='ok');

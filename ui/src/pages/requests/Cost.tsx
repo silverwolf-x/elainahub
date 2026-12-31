@@ -13,6 +13,8 @@ const LABELS = {
 /** 这个状态对应的筛选项；部分、缺用量和未分类没有，列表里不单独标。 */
 export const filterOf = (state: CostState) => COST_FILTERS.find((one) => one === state);
 export const costName = (filter: CostFilter) => t(LABELS[filter]);
+/** 有金额但不准，金额前加“≈”。合计不用它。 */
+export const approximate = (state: CostState, amount: number | null) => amount !== null && (state === "partial" || state === "unclassified");
 
 /** 合计里不准的部分。能点的是明细还在的，明细清理了的只写个数，不上警告色。 */
 export function CostBreakdown(props: { counts: CostCounts; listed?: CostCounts; active?: string; note?: string; onPick: (filter: CostFilter) => void }) {
@@ -36,7 +38,7 @@ export function CostBreakdown(props: { counts: CostCounts; listed?: CostCounts; 
 export function CostValue(props: { amount: number | null; state: CostState; pending: boolean }) {
   const filter = () => filterOf(props.state);
   return <View class="shrink-0 flex-row items-center gap-1">
-    <If when={props.amount === null && filter()} else={<Amount kind="money" digits={4} strong value={props.amount} />}>
+    <If when={props.amount === null && filter()} else={<Amount kind="money" digits={4} strong value={props.amount} approx={approximate(props.state, props.amount)} />}>
       <Pill text={costName(filter()!)} tone={props.state === "unpriced" ? "yellow" : "default"} />
     </If>
     <If when={props.pending && props.state !== "pending"}><Label size="xs" tone="muted" text={costName("pending")} /></If>
