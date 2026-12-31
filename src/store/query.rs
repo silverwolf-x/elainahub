@@ -674,6 +674,8 @@ fn usage_rows(
             gen_ms: small(r, 13),
             gen_tokens: small(r, 14),
             cost: cost::real(r, 15) as i64,
+            // 按渠道和账号分时，上游首字已经放在 ttft 里。
+            ..Hour::default()
         };
         let (id, key, name) = by.merged(r.text(0), r.text(1), rename);
         (id, key, name, sums)
