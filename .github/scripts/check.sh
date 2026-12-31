@@ -39,20 +39,6 @@ job_tag() {
   printf 'version=%s\nprerelease=%s\n' "${GITHUB_REF_NAME#v}" "$pre"
 }
 
-# 本仓库的 crate 用多线程的编译前端，线程数等于核数。-Zthreads 还没转正，靠 RUSTC_BOOTSTRAP=1 打开。
-# 只在 rustc 自己的进程里设，依赖和它们的构建脚本看不到。cargo 探测编译器时没有 CARGO_CRATE_NAME，原样放行。
-# 编译器更新后出问题，删掉这个函数和两处调用就恢复。
-threads() {
-  mkdir -p dist
-  cat > dist/rustc-wrapper <<'EOF'
-#!/bin/sh
-[ -z "$CARGO_CRATE_NAME" ] || exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads=0
-exec "$@"
-EOF
-  chmod +x dist/rustc-wrapper
-  export RUSTC_WORKSPACE_WRAPPER=$PWD/dist/rustc-wrapper
-}
-
 # tests/ 编成一个测试程序（见 tests/main.rs），主库只编一遍。
 # 线上只编译。dist/build 是组包器使用的 Rust 组件。
 job_build() {
@@ -71,7 +57,16 @@ job_build() {
   # 增量数据单独存取，放在 target 外面，见 ci.yml。
   rm -rf target/$target/debug/incremental
   ln -s ~/incremental target/$target/debug/incremental
-  threads
+  # 本仓库的 crate 用多线程的编译前端，线程数等于核数。-Zthreads 还没转正，靠 RUSTC_BOOTSTRAP=1 打开。
+  # 只在 rustc 自己的进程里设，依赖和它们的构建脚本看不到。cargo 探测编译器时没有 CARGO_CRATE_NAME，原样放行。
+  # 编译器更新后出问题，删掉这一段就恢复。
+  cat > dist/rustc-wrapper <<'EOF'
+#!/bin/sh
+[ -z "$CARGO_CRATE_NAME" ] || exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads=0
+exec "$@"
+EOF
+  chmod +x dist/rustc-wrapper
+  export RUSTC_WORKSPACE_WRAPPER=$PWD/dist/rustc-wrapper
   # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
   # tests/plugin.rs 要用 sample.dll，在这里一起编。单独编一次，特性组合不同，几个依赖要重编。
   local failed=0
@@ -104,7 +99,6 @@ job_build() {
 # import-instr-limit 是跨模块内联的上限，默认 100，沿用原来的 30。
 job_exe() {
   export_version
-  threads
   export CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
   export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-Clink-self-contained=yes -Clinker-plugin-lto"
   cargo rustc --release --bin elainahub --target x86_64-pc-windows-gnullvm --timings --config 'profile.release.package."*".codegen-units=1' -- \
