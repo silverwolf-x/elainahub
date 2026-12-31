@@ -1141,6 +1141,15 @@ impl Item {
         item
     }
 
+    fn content(&self, o: &mut Object<'_>, text: &str) {
+        if self.shape == Shape::Refusal {
+            o.str("type", "refusal");
+            o.escaped("refusal", text);
+        } else {
+            write_part(o, text, &self.cites);
+        }
+    }
+
     fn write(&self, o: &mut Object<'_>, done: bool, logprobs: Option<&str>) {
         let kind = match self.shape {
             Shape::WebSearch(_) => "web_search_call",
@@ -1175,17 +1184,12 @@ impl Item {
                 o.list("content", |l| {
                     if done {
                         l.object(|o| {
-                            if self.shape == Shape::Refusal {
-                                o.str("type", "refusal");
-                                o.escaped("refusal", &self.text);
-                            } else {
-                                write_part(o, &self.text, &self.cites);
-                                if let Some(tokens) = logprobs {
-                                    let out = o.key("logprobs");
-                                    out.push('[');
-                                    out.push_str(tokens);
-                                    out.push(']');
-                                }
+                            self.content(o, &self.text);
+                            if self.shape == Shape::Message && let Some(tokens) = logprobs {
+                                let out = o.key("logprobs");
+                                out.push('[');
+                                out.push_str(tokens);
+                                out.push(']');
                             }
                         });
                     }
@@ -1236,7 +1240,26 @@ fn write_summary(o: &mut Object<'_>, text: &str) {
     o.escaped("text", text);
 }
 
+pub struct ToolSettings {
+    tools: String,
+    choice: String,
+    parallel: bool,
+}
+
+impl ToolSettings {
+    pub fn read(body: &Node<'_>) -> Self {
+        // JSON 字符串内的换行已经转义，去掉排版换行才能安全写入单行 SSE。
+        let field = |key, default| body.get(key).map_or(default, |n| n.raw).replace(['\r', '\n'], "");
+        Self {
+            tools: field("tools", "[]"),
+            choice: field("tool_choice", "\"auto\""),
+            parallel: body.get("parallel_tool_calls").and_then(|n| n.as_bool()).unwrap_or(true),
+        }
+    }
+}
+
 struct Head<'h> {
+    tools: Option<&'h ToolSettings>,
     id: &'h str,
     model: &'h str,
     tier: &'h str,
@@ -1272,9 +1295,9 @@ fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option
         }),
         _ => o.raw("incomplete_details", "null"),
     }
-    o.raw("parallel_tool_calls", "true");
-    o.str("tool_choice", "auto");
-    o.raw("tools", "[]");
+    o.put("parallel_tool_calls", head.tools.is_none_or(|t| t.parallel));
+    o.raw("tool_choice", head.tools.map_or("\"auto\"", |t| &t.choice));
+    o.raw("tools", head.tools.map_or("[]", |t| &t.tools));
     if let Some(usage) = usage {
         o.object("usage", |o| {
             o.put("input_tokens", usage.input);
@@ -1297,6 +1320,7 @@ fn status_of(stop: Stop) -> &'static str {
 
 /// 写给 Responses 客户端的流。结尾的快照要完整的输出，所以空间是 O(输出长度)。
 pub struct Client {
+    tools: Option<std::sync::Arc<ToolSettings>>,
     ids: Ids,
     id: String,
     model: String,
@@ -1309,10 +1333,10 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(mut ids: Ids) -> Client {
+    pub fn new(mut ids: Ids, tools: Option<std::sync::Arc<ToolSettings>>) -> Client {
         let id = ids.next("resp_");
         let (model, output) = Default::default();
-        Client { ids, id, model, tier: String::new(), created: now(), sequence: 0, output, index: 0, open: None }
+        Client { ids, tools, id, model, tier: String::new(), created: now(), sequence: 0, output, index: 0, open: None }
     }
 
     fn emit(&mut self, name: &str, out: &mut String, fill: impl FnOnce(&mut Object<'_>)) {
@@ -1345,7 +1369,8 @@ impl Client {
     ) {
         let sequence = self.sequence;
         self.sequence += 1;
-        let head = Head { id: &self.id, model: &self.model, tier: &self.tier, created: self.created, status, output: &self.output };
+        let head = Head { tools: self.tools.as_deref(), id: &self.id, model: &self.model, tier: &self.tier,
+            created: self.created, status, output: &self.output };
         sse(out, name, |o| {
             o.put("sequence_number", sequence);
             o.object("response", |o| write_response(o, &head, stop, usage, error));
@@ -1359,10 +1384,10 @@ impl Client {
             o.put("output_index", index);
             o.object("item", |o| item.write(o, false, None));
         });
-        if item.shape == Shape::Message {
+        if matches!(item.shape, Shape::Message | Shape::Refusal) {
             self.about("response.content_part.added", &item.id, out, |o| {
                 o.put("content_index", 0);
-                o.object("part", |o| write_part(o, "", ""));
+                o.object("part", |o| item.content(o, ""));
             });
         }
         self.open = Some(item);
@@ -1386,14 +1411,16 @@ impl Client {
         let Some(item) = self.open.take() else { return };
         let (id, text) = (&item.id, &item.text);
         match item.shape {
-            Shape::Message => {
-                self.about("response.output_text.done", id, out, |o| {
+            Shape::Message | Shape::Refusal => {
+                let (event, key) = if item.shape == Shape::Refusal { ("response.refusal.done", "refusal") }
+                    else { ("response.output_text.done", "text") };
+                self.about(event, id, out, |o| {
                     o.put("content_index", 0);
-                    o.escaped("text", text);
+                    o.escaped(key, text);
                 });
                 self.about("response.content_part.done", id, out, |o| {
                     o.put("content_index", 0);
-                    o.object("part", |o| write_part(o, text, &item.cites));
+                    o.object("part", |o| item.content(o, text));
                 });
             }
             Shape::Reasoning if !text.is_empty() => {
@@ -1416,7 +1443,7 @@ impl Client {
             Shape::Call(Form::Custom) => {
                 self.about("response.custom_tool_call_input.done", id, out, |o| o.escaped("input", text));
             }
-            Shape::Reasoning | Shape::Refusal | Shape::Image | Shape::Call(_) | Shape::WebSearch(_) => {}
+            Shape::Reasoning | Shape::Image | Shape::Call(_) | Shape::WebSearch(_) => {}
         }
         let index = self.index;
         self.emit("response.output_item.done", out, |o| {
@@ -1444,6 +1471,12 @@ impl Write for Client {
         model.clone_into(&mut self.model);
         self.whole("response.created", "in_progress", Stop::End, None, None, out);
         self.whole("response.in_progress", "in_progress", Stop::End, None, None, out);
+    }
+
+    fn refusal(&mut self, text: &str, out: &mut String) {
+        let item = Item::new(Shape::Refusal, &mut self.ids);
+        self.begin(item, out);
+        self.delta("response.refusal.delta", "content_index", text, out);
     }
 
     fn text_boundary(&mut self, out: &mut String) {
@@ -1619,13 +1652,14 @@ pub fn answer(answer: &Answer, ids: &mut Ids, out: &mut String) {
         json::object(&mut output, |o| item.write(o, true, None));
     }
     let id = ids.next("resp_");
-    let head = Head { id: &id, model: &answer.model, tier: &answer.tier, created: now(), status: status_of(answer.stop), output: &output };
+    let head = Head { tools: answer.tools.as_deref(), id: &id, model: &answer.model, tier: &answer.tier,
+        created: now(), status: status_of(answer.stop), output: &output };
     json::object(out, |o| write_response(o, &head, answer.stop, Some(&answer.usage), None));
 }
 
 /// 流内报错，还没有写过任何东西时用。
 pub fn error(message: &str, code: &str, out: &mut String) {
-    let head = Head { id: "resp_failed", model: "", tier: "", created: now(), status: "failed", output: "" };
+    let head = Head { tools: None, id: "resp_failed", model: "", tier: "", created: now(), status: "failed", output: "" };
     sse(out, "response.failed", |o| {
         o.put("sequence_number", 0);
         o.object("response", |o| write_response(o, &head, Stop::End, None, Some((message, code))));

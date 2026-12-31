@@ -371,7 +371,7 @@ impl Flow {
     }
 
     pub fn refusal(&mut self, text: &str) {
-        if !self.complete_body {
+        if !self.complete_body && self.client != protocol::RESPONSES {
             self.text(text);
         } else if !self.queued(|| Waiting::Refusal(text.to_owned())) {
             self.end_thought();
@@ -760,6 +760,7 @@ pub enum Piece {
 
 #[derive(Default)]
 pub struct Answer {
+    pub tools: Option<std::sync::Arc<crate::responses::ToolSettings>>,
     pub id: String,
     pub model: String,
     pub pieces: Vec<Piece>,
@@ -795,8 +796,8 @@ pub struct Collector {
 }
 
 impl Collector {
-    pub fn new(ids: Ids, write: fn(&Answer, &mut Ids, &mut String)) -> Collector {
-        Collector { answer: Answer::default(), write, ids, fresh: true, boundary: false, sign: None }
+    pub fn new(ids: Ids, tools: Option<std::sync::Arc<crate::responses::ToolSettings>>, write: fn(&Answer, &mut Ids, &mut String)) -> Collector {
+        Collector { answer: Answer { tools, ..Answer::default() }, write, ids, fresh: true, boundary: false, sign: None }
     }
 }
 

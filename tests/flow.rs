@@ -181,6 +181,10 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
                     } else if path.starts_with("/down/") {
                         *response.status_mut() = hyper::StatusCode::BAD_GATEWAY;
+                    } else if path == "/refusal/v1/messages" {
+                        let reply = SSE.replace(r#""stop_reason":"end_turn""#, r#""stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"synthetic refusal"}"#);
+                        *response.body_mut() = Full::new(reply.into());
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.starts_with("/pings/") {
                         *response.body_mut() = Full::new(Bytes::from(PING.repeat(PINGS) + SSE));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -598,6 +602,30 @@ fn failover_stream_usage_and_restart() {
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
     // 只有别家能接时，让原厂压缩的请求要报错，不能得到一段普通回答：客户端会拿它替下整段对话。
     let responses = messages.replace("/messages", "/responses");
+    {
+        let mut one = channel(format!("{mock}/refusal/v1"));
+        one["discovery"]["models"] = json!(["refusal-model"]);
+        api.admin(&gateway, "POST", "/api/upstreams", one);
+        let ask = json!({"model":"refusal-model", "stream":true, "input":"synthetic request",
+            "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+            "tool_choice":{"type":"function","name":"lookup"}, "parallel_tool_calls":false});
+        let (status, body) = api.send("POST", &responses, &headers, ask.to_string());
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let frames: Vec<Value> = std::str::from_utf8(&body).unwrap().lines().filter_map(|s| s.strip_prefix("data: "))
+            .filter(|s| *s != "[DONE]").map(|s| serde_json::from_str(s).unwrap()).collect();
+        let event = |kind: &str| frames.iter().find(|f| f["type"] == kind).expect("expected Responses event");
+        let terminal = &event("response.incomplete")["response"];
+        for snapshot in [&event("response.created")["response"], terminal] {
+            for key in ["tools", "tool_choice", "parallel_tool_calls"] { assert_eq!(snapshot[key], ask[key]); }
+        }
+        let part = json!({"type":"refusal", "refusal":"synthetic refusal"});
+        assert_eq!(event("response.refusal.delta")["delta"], part["refusal"]);
+        assert_eq!(event("response.refusal.done")["refusal"], part["refusal"]);
+        assert!(frames.iter().any(|f| f["type"] == "response.content_part.done" && f["part"] == part));
+        assert_eq!(terminal["incomplete_details"]["reason"], "content_filter");
+        assert_eq!(terminal["output"][0]["content"][0]["text"], "hi");
+        assert_eq!(terminal["output"][1]["content"][0], part);
+    }
     let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
     let (status, body) = api.send("POST", &responses, &headers, trigger.to_string().into());
     assert_eq!(status, 400);
