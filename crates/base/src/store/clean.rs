@@ -32,7 +32,6 @@ const BODIES: &str = "\"ft_bodies\"";
 #[derive(Clone, Copy)]
 enum Step {
     Start,
-    CostHistory,
     Headers,
     Details,
     Findings,
@@ -55,10 +54,10 @@ pub struct Cleaner {
     trimming: bool,
     trimmed: bool,
     removed_details: bool,
-    /// “未定价”重算到的请求编号。`None` 是价格没变过，不用扫。启动时从头扫一遍。
-    unpriced: Option<i64>,
+    /// 缺价请求重算到哪了。`None` 是价格没变过，不用扫。启动时从头扫一遍。
+    recost: Option<owed::Cursor>,
     /// 这一轮有没算成的，下次清理从头再试。
-    unpriced_failed: bool,
+    recost_failed: bool,
 }
 
 impl Cleaner {
@@ -66,7 +65,7 @@ impl Cleaner {
         let next = Instant::now() + FIRST;
         Cleaner {
             next, last: None, step: None, forced: false, trimming: false, trimmed: false, removed_details: false,
-            unpriced: Some(0), unpriced_failed: false,
+            recost: Some(owed::START), recost_failed: false,
         }
     }
 
@@ -99,14 +98,14 @@ impl Cleaner {
 
     /// 价格可能变了：“未定价”的从头重算一遍。
     pub fn recost(&mut self) {
-        self.unpriced = Some(0);
-        self.unpriced_failed = false;
+        self.recost = Some(owed::START);
+        self.recost_failed = false;
         self.soon();
     }
 
     fn done(&mut self) {
         let now = Instant::now();
-        *self = Cleaner { next: now + EVERY, last: Some(now), unpriced: self.unpriced, ..Cleaner::new() };
+        *self = Cleaner { next: now + EVERY, last: Some(now), recost: self.recost, ..Cleaner::new() };
     }
 }
 
@@ -235,19 +234,11 @@ impl Writer {
                     }
                     // 过期的冷却只在同一个账号再出事时才会被盖掉，删掉的账号就永远留着。
                     db.run("DELETE FROM health_state WHERE disabled = 0 AND until_ms <= ?1", &[Value::Int(now)])?;
-                    Step::CostHistory
+                    Step::Headers
                 } else {
                     Step::Trim
                 }
             }
-            Step::CostHistory => match super::cost::recover_history(db)? {
-                Some(true) => Step::CostHistory,
-                Some(false) => {
-                    let _ = self.shared.live.send(None);
-                    Step::Headers
-                }
-                None => Step::Headers,
-            },
             Step::Headers => {
                 let gone = delete_headers(db, header_key(id_at(before(self.headers.keep_days)), 0))?;
                 if gone == CHUNK { Step::Headers } else { Step::Details }
@@ -307,12 +298,12 @@ impl Writer {
             },
             Step::Unpriced => {
                 let plugins = self.plugins.as_ref().filter(|p| p.prices_running());
-                match self.cleaner.unpriced.zip(plugins).map(|(after, p)| owed::recost(db, p, after)) {
+                match self.cleaner.recost.zip(plugins).map(|(from, p)| owed::recost(db, p, from)) {
                     None => Step::Pairs,
-                    Some(Ok((all, last))) => {
+                    Some(Ok((all, next))) => {
                         self.shared.report_plugins(all.errors);
                         if let Some(e) = all.failed {
-                            self.cleaner.unpriced_failed = true;
+                            self.cleaner.recost_failed = true;
                             self.shared.write_errors.fetch_add(1, Relaxed);
                             self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
                         }
@@ -323,11 +314,11 @@ impl Writer {
                             // 发送失败只会是没有人订阅。
                             let _ = self.shared.live.send(None);
                         }
-                        if all.more {
-                            self.cleaner.unpriced = Some(last);
+                        if next.is_some() {
+                            self.cleaner.recost = next;
                             Step::Unpriced
                         } else {
-                            self.cleaner.unpriced = std::mem::take(&mut self.cleaner.unpriced_failed).then_some(0);
+                            self.cleaner.recost = std::mem::take(&mut self.cleaner.recost_failed).then_some(owed::START);
                             Step::Pairs
                         }
                     }

@@ -5,7 +5,7 @@ use elaina_plugin::{operation, outcome};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value as Json, json};
 
-use super::{HourKey, request_hour, writer::state_code};
+use super::{HourKey, writer::state_code};
 use crate::forward::events::ROLLBACK_WHY;
 use crate::plugins::Plugins;
 use crate::said::Said;
@@ -206,100 +206,7 @@ CREATE TRIGGER IF NOT EXISTS request_cost_delete BEFORE DELETE ON request BEGIN
 END;";
 
 pub fn open(tx: &Tx<'_>) -> Result<(), DbError> {
-    tx.exec(TABLES)?;
-    tx.run("INSERT OR IGNORE INTO meta SELECT 'cost_history_end', coalesce(max(id), 0) FROM request", &[])?;
-    tx.run("INSERT OR IGNORE INTO meta VALUES ('cost_history_after', 0)", &[])
-}
-
-/// 从留存的请求和尝试重建分类。只推进本次提交的数据范围。
-pub(super) fn recover_history(db: &Db) -> Result<Option<bool>, DbError> {
-    const CHUNK: usize = 256;
-    let from = db.int("SELECT value FROM meta WHERE key = 'cost_history_after'", &[])?;
-    let stop = db.int("SELECT value FROM meta WHERE key = 'cost_history_end'", &[])?;
-    if from >= stop {
-        return Ok(None);
-    }
-    db.transaction(|tx| {
-        let sql = format!("SELECT r.id, r.cost_nano, r.cost_state, r.operation,
-             r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'),
-             {MULTIPLE_TRIES}, r.outcome
-             FROM request r WHERE r.id > ?2 AND r.id <= ?3 AND NOT EXISTS
-               (SELECT 1 FROM request_cost c WHERE c.request_id = r.id)
-             ORDER BY r.id LIMIT ?4");
-        let rollback = rollback_why();
-        let rows = tx.rows(&sql, &[Value::Text(&rollback), Value::Int(from), Value::Int(stop), Value::Int(CHUNK as i64)], |r| {
-            (r.int(0), (!r.is_null(1)).then(|| r.int(1)), CostState::from_code(r.int(2)), r.int(3) as u8,
-                Cell { channel: r.int(4) as u32, account: r.int(5) as u32, model: r.text(6), key: r.text(7),
-                    protocol: r.int(8) as u8, own: r.int(9) != 0 }, r.int(10) != 0, r.int(11) as u8)
-        })?;
-        let made = made(tx)?;
-        let mut attempts = tx.cached(&format!(
-            "SELECT a.seq, a.status, a.rule, a.ttft_ms, a.usage_state, h.send FROM attempt a
-             {HEAD_TRACE} WHERE a.request_id = ?1 AND a.why <> ?2 ORDER BY a.seq DESC"
-        ))?;
-        for (id, nano, old, op, cell, multiple, result) in &rows {
-            let search = *op == operation::ALPHA_SEARCH;
-            let token_priced = operation::token_priced(*op);
-            let multiple = *multiple && token_priced;
-            let mut billed = false;
-            let mut missing_cancel = None;
-            if search || token_priced {
-                attempts.bind_all(&[Value::Int(*id), Value::Text(&rollback)])?;
-                let mut canceled = *result == outcome::CANCELED;
-                while attempts.step()? {
-                    let status = attempts.int(1) as u16;
-                    let rule = attempts.int(2) as u8;
-                    let has_usage = attempts.int(4) != state_code(UsageState::Missing);
-                    let sent = !confirmed_unsent(&attempts, 5);
-                    let sent_cancel = canceled && sent;
-                    billed = if search {
-                        search_billable(status, rule, *result, sent)
-                    } else {
-                        sent && elaina_plugin::billed(status, rule, !attempts.is_null(3), has_usage, sent_cancel)
-                    };
-                    if billed {
-                        if sent_cancel && (search || status == 0 && rule == 0 && !has_usage) {
-                            missing_cancel = Some(attempts.int(0));
-                        }
-                        break;
-                    }
-                    if search {
-                        break;
-                    }
-                    canceled = false;
-                }
-                attempts.reset();
-            }
-            let observed = settled(tx, *id, billed, made, multiple)?;
-            if let Some(seq) = missing_cancel {
-                // 无用量时不会查长上下文价。已选中的尝试也供账单和重算使用。
-                tx.cached("INSERT OR IGNORE INTO attempt_cost_input VALUES (?1, ?2, 0, ?3)")?
-                    .run(&[Value::Int(*id), Value::Int(seq), Value::Int(*id >> 10)])?;
-                if *old != CostState::Off {
-                    let state = if multiple { CostState::Partial } else { CostState::Unknown };
-                    let before = Cost { nano: *nano, ..Cost::default() };
-                    let now = Cost { state, nano: nano.filter(|&n| n != 0), ..observed };
-                    replace(tx, *id, cell, request_hour(*id), 1, 1, before, now)?;
-                    continue;
-                }
-            }
-            let state = match (nano, observed.state) {
-                (Some(_), state) if *nano == observed.nano => state,
-                (None, CostState::Partial) if observed.nano.is_none() => CostState::Partial,
-                (Some(_), _) if *old == CostState::Partial => CostState::Partial,
-                (Some(_), _) | (None, CostState::Ok | CostState::Partial) => CostState::Unclassified,
-                (None, CostState::Off) if matches!(old, CostState::Off | CostState::Unknown | CostState::Unpriced) => *old,
-                (None, CostState::Off) => CostState::Unclassified,
-                (None, state) => state,
-            };
-            classify(tx, *id, Cost { state, nano: *nano, ..observed })?;
-            count_hour(tx, cell, request_hour(*id), state, 1, 1)?;
-        }
-        let more = rows.len() == CHUNK;
-        let after = if more { rows[CHUNK - 1].0 } else { stop };
-        tx.run("UPDATE meta SET value = ?1 WHERE key = 'cost_history_after'", &[Value::Int(after)])?;
-        Ok(Some(more))
-    })
+    tx.exec(TABLES)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -483,8 +390,7 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
            a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
            EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
            a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
-           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state, i.seq, h.send,
-           a.request_id > (SELECT value FROM meta WHERE key = 'cost_history_end'), a.why <> ?2
+           a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state, i.seq, h.send, a.why <> ?2
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
          LEFT JOIN request_cost rc ON rc.request_id = a.request_id
@@ -515,13 +421,12 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
             let last = r.int(18) != 0;
             let has_usage = r.int(16) != state_code(UsageState::Missing);
             let sent = !confirmed_unsent(r, 21);
-            // 老记录的取消仍可从已落盘的计价输入确认。
-            let sent_cancel = result == outcome::CANCELED && last && (r.is_null(19) || !r.is_null(20));
+            let sent_cancel = result == outcome::CANCELED && last;
             let search = op == operation::ALPHA_SEARCH;
-            let billed = if !sent || r.int(23) == 0 {
+            let billed = if !sent || r.int(22) == 0 {
                 false
-            } else if !r.is_null(19) && r.int(22) != 0 {
-                // 新记录的计价输入覆盖所有尝试，且不随请求头一起过期。
+            } else if !r.is_null(19) {
+                // 计价输入覆盖所有尝试，且不随请求头一起过期。
                 !r.is_null(20)
             } else if search {
                 last && search_billable(status, rule, result, sent && (result != outcome::CANCELED || sent_cancel))

@@ -21,17 +21,20 @@ export const costName = (filter: CostFilter) => t(LABELS[filter]);
 /** 合计里不准的部分。能点的是明细还在的，明细清理了的只写个数，不上警告色。 */
 export function CostBreakdown(props: { counts: CostCounts; listed?: CostCounts; active?: string; onPick: (filter: CostFilter) => void }) {
   const sum = (counts: CostCounts, tag: CostFilter) => (tag === "incomplete" ? INCOMPLETE : [tag]).reduce((all, state) => all + (counts[state] ?? 0), 0);
-  const shown = () => TAGS.filter((tag) => sum(props.counts, tag));
+  const open = (tag: CostFilter) => sum(props.listed ?? props.counts, tag);
+  const lost = (tag: CostFilter) => sum(props.counts, tag) - open(tag);
+  // 明细清理了的缺价填了价也算不了，和费用不全记在一起。
+  const gone = (tag: CostFilter) => (tag === "unpriced" ? 0 : tag === "incomplete" ? lost(tag) + lost("unpriced") : lost(tag));
+  const shown = () => TAGS.filter((tag) => open(tag) || gone(tag));
   return <If when={shown().length > 0}><View class="min-w-0 flex-row flex-wrap items-center gap-x-2 gap-y-1">
     <Each of={shown()} key={(tag) => tag}>{(tag) => {
-      const count = () => sum(props.counts, tag());
-      const listed = () => (props.listed ? sum(props.listed, tag()) : count());
+      const listed = () => open(tag());
       const text = (n: number) => `${costName(tag())} ${T.count(n)}`;
       const tip = () => { const one = tag(); return one === "unpriced" || one === "incomplete" ? t(TIPS[one]) : undefined; };
       return <>
         <If when={listed() > 0}><FilterPill label={t("requests.filter", { name: text(listed()) })} text={text(listed())} tip={tip()}
           tone={tag() === "unpriced" ? "yellow" : "default"} on={props.active === tag()} onPress={() => props.onPick(tag())} /></If>
-        <If when={count() > listed()}><Label size="xs" tone="muted" text={text(count() - listed())} tip={t("common.cost_details_unavailable")} /></If>
+        <If when={gone(tag()) > 0}><Label size="xs" tone="muted" text={text(gone(tag()))} tip={t("common.cost_details_unavailable")} /></If>
       </>;
     }}</Each>
   </View></If>;

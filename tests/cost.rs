@@ -640,11 +640,25 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     sorted.sort_unstable();
     assert_eq!(paged.iter().map(rank).collect::<Vec<_>>(), sorted);
 
-    // 补上单价：只有“未定价”的那条按现价重算，别的金额不动，小时汇总仍等于明细之和。再改一次价也不重算已经算好的。
+    // 两次尝试里一次缺价：请求是“费用不全”，填价后只补缺价的那次。
+    let mut half = record(500, "by-hand", samples[0].0, &plugins);
+    let second = half.tries.remove(0);
+    half.tries.push(Try { model_sent: "half-price".into(), status: 500, ..second.clone() });
+    half.tries.push(Try { seq: 2, ..second });
+    let half_id = half.req.id;
+    store.submit(half);
+    store.write(|_| Ok(())).expect("written");
+    let cost = store.read(|db| cost::of(db, half_id)).expect("of").expect("cost");
+    assert_eq!((cost.state, cost.nano), (CostState::Partial, Some(2_670_000)));
+
+    // 补上单价：缺价的按现价重算，算好的金额不动，小时汇总仍等于明细之和。再改一次价也不重算已经算好的。
     let before = list(&page);
     for (extra, rate) in [("other", "1/1"), ("nobody-knows-this", "3/15/0.3/3.75/6"), ("nobody-knows-this", "300/1500")] {
         let mut priced = feature.clone();
         priced.settings["prices"][extra] = json!(rate);
+        if extra != "other" {
+            priced.settings["prices"]["half-price"] = json!("3/15/0.3/3.75/6");
+        }
         store.configure(StorageConfig::default(), Default::default(), load(&priced));
         if extra == "other" {
             continue;
@@ -656,7 +670,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         }
         let after = list(&page);
         for (old, new) in before.iter().zip(&after) {
-            let want = old.cost_usd.map_or(2_670_000, nano);
+            let want = if old.id == half_id { 5_340_000 } else { old.cost_usd.map_or(2_670_000, nano) };
             assert_eq!((old.id, new.cost_usd.map(nano)), (new.id, Some(want)));
         }
         let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, &|key| key).expect("usage");

@@ -163,14 +163,23 @@ fn attempt(owed: &Owed) -> ParsedTry {
     }
 }
 
-pub fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, backfill: bool) -> Result<Option<Vec<PluginError>>, DbError> {
+/// `unpriced_only` 只把缺价的尝试交给插件，别的尝试的金额不动。
+pub fn reprice(
+    tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, backfill: bool, unpriced_only: bool,
+) -> Result<Option<Vec<PluginError>>, DbError> {
     let Some(before) = cost::of(tx, request as u64)? else { return Ok(None) };
+    // 只在插件的表建好以后才能引用它。
+    let only = if unpriced_only {
+        "AND a.seq IN (SELECT seq FROM ft_cost WHERE time_ms = ?2 >> 10 AND request_id = ?2 AND state = 2)"
+    } else {
+        ""
+    };
     let sql = format!("SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
         i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms,
         {MULTIPLE_TRIES}, r.operation, r.outcome
         FROM attempt_cost_input i JOIN attempt a USING (request_id, seq) JOIN request r ON r.id = i.request_id
-        WHERE i.request_id = ?2 AND a.why <> ?1 ORDER BY i.seq");
+        WHERE i.request_id = ?2 AND a.why <> ?1 {only} ORDER BY i.seq");
     let rollback = rollback_why();
     let rows = tx.rows(&sql, &[Value::Text(&rollback), Value::Int(request)], |r| {
         let text = |column| (!r.is_null(column)).then(|| r.text(column));
@@ -227,7 +236,7 @@ pub fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, backfill: bool
 
 impl Store {
     pub fn reprice(&self, plugins: Arc<Plugins>, id: u64) -> Result<bool, DbError> {
-        let Some(errors) = self.write(move |tx| reprice(tx, &plugins, id as i64, false))? else { return Ok(false) };
+        let Some(errors) = self.write(move |tx| reprice(tx, &plugins, id as i64, false, false))? else { return Ok(false) };
         self.shared.report_plugins(errors);
         let shared = self.shared.clone();
         self.write(move |tx| {
@@ -253,31 +262,58 @@ pub struct Settled {
     pub failed: Option<DbError>,
 }
 
-/// 价格变了以后，把明细还在的“未定价”请求按现价重算。已经有金额的不碰，仍没价的原样留着。
-/// 返回这一块最后看过的编号，下一块从它后面取。一个请求一个事务：金额、尝试、小时汇总和分类一起改，
-/// 中途退出时算过的已经不是“未定价”，下次只剩没算的。走分类索引，整轮 O(未定价请求数)。
-pub fn recost(db: &Db, plugins: &Arc<Plugins>, after: i64) -> Result<(Settled, i64), DbError> {
+/// 重算扫到哪了：先“费用不全”里有缺价尝试的，再“未定价”的，各按请求编号往后。
+pub type Cursor = (CostState, i64);
+pub const START: Cursor = (CostState::Partial, 0);
+
+/// 价格变了以后，把明细还在、缺价的请求按现价重算。已经算好的尝试不交给插件，金额不变；仍没价的原样留着。
+/// “未定价”里没有计价输入、填了价也算不了的，归到“费用不全”。返回下一块从哪取，`None` 是扫完了。
+/// 一个请求一个事务：金额、尝试、小时汇总和分类一起改，中途退出后再扫不会重复算。
+/// 走分类索引和插件表主键，整轮 O(未定价请求数 + 费用不全请求数 × 尝试数)。
+pub fn recost(db: &Db, plugins: &Arc<Plugins>, (state, after): Cursor) -> Result<(Settled, Option<Cursor>), DbError> {
+    let mut all = Settled::default();
+    if !cost::made(db)? {
+        return Ok((all, None));
+    }
     let found = db.rows(
-        "SELECT c.request_id, r.account_id FROM request_cost c JOIN request r ON r.id = c.request_id
-         WHERE c.state = ?1 AND c.request_id > ?2 AND c.pending = 0 AND r.cost_nano IS NULL
-         ORDER BY c.request_id LIMIT ?3",
-        &[Value::Int(CostState::Unpriced as i64), Value::Int(after), Value::Int(CHUNK as i64)],
-        |r| (r.int(0), r.int(1) as u32),
+        "SELECT c.request_id, c.pending = 0 AND (c.state = ?3 OR EXISTS
+           (SELECT 1 FROM ft_cost f WHERE f.time_ms = c.request_id >> 10 AND f.request_id = c.request_id AND f.state = ?3)),
+           r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test')
+         FROM request_cost c JOIN request r ON r.id = c.request_id
+         WHERE c.state = ?1 AND c.request_id > ?2 ORDER BY c.request_id LIMIT ?4",
+        &[
+            Value::Int(state as i64), Value::Int(after), Value::Int(CostState::Unpriced as i64), Value::Int(CHUNK as i64),
+        ],
+        |r| (r.int(0), r.int(1) != 0, Cell {
+            channel: r.int(2) as u32, account: r.int(3) as u32, model: r.text(4), key: r.text(5),
+            protocol: r.int(6) as u8, own: r.int(7) != 0,
+        }),
     )?;
-    let mut all = Settled { more: found.len() == CHUNK, ..Settled::default() };
-    let mut last = after;
-    for (request, account) in found {
+    let next = match found.last() {
+        Some((last, ..)) if found.len() == CHUNK => Some((state, *last)),
+        _ => (state == CostState::Partial).then_some((CostState::Unpriced, 0)),
+    };
+    for (request, _, cell) in found.into_iter().filter(|(_, wanted, _)| *wanted) {
         let priced = db.transaction(|tx| {
-            let errors = reprice(tx, plugins, request, false)?;
-            let changed = cost::of(tx, request as u64)?.is_some_and(|now| now.state != CostState::Unpriced);
-            Ok((errors, changed))
+            let Some(before) = cost::of(tx, request as u64)? else { return Ok((Vec::new(), false)) };
+            let errors = match reprice(tx, plugins, request, false, state == CostState::Partial)? {
+                Some(errors) => errors,
+                None => {
+                    if state == CostState::Unpriced {
+                        let now = cost::Cost { state: CostState::Partial, ..before };
+                        cost::replace(tx, request, &cell, request_hour(request), 1, 1, before, now)?;
+                    }
+                    Vec::new()
+                }
+            };
+            Ok((errors, cost::of(tx, request as u64)? != Some(before)))
         });
         match priced {
             Ok((errors, changed)) => {
-                all.errors.extend(errors.into_iter().flatten());
+                all.errors.extend(errors);
                 if changed {
                     all.done += 1;
-                    all.accounts.insert(account);
+                    all.accounts.insert(cell.account);
                 }
             }
             Err(e) if e.is_environment() => return Err(e),
@@ -288,9 +324,8 @@ pub fn recost(db: &Db, plugins: &Arc<Plugins>, after: i64) -> Result<(Settled, i
                 }
             }
         }
-        last = request;
     }
-    Ok((all, last))
+    Ok((all, next))
 }
 
 fn restore_request(request: i64, first: &Owed, rest: &[Owed], plugins: &Arc<Plugins>) -> Parsed {

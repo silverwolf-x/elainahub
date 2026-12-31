@@ -31,6 +31,8 @@ const LINES = { get input() { return t("common.input"); }, get cache_read() { re
 /** 让金额不准的说明，写进 doubts，不再当普通说明列一遍。 */
 const DOUBTS = ["upstream.incomplete", "bill.no_tier", "bill.capped", "bill.cache_guessed"];
 const unpriced = (bill: Bill) => bill.state === "unpriced" && !bill.pending;
+/** 缺价而且填了价能重算的才上警告色、给填价按钮。 */
+const fillable = (full: Full, bill: Bill) => full.can_reprice && unpriced(bill);
 /** 去现有的填价界面。认得出官方型号的在模型页；搜索单价和认不出的名字只有费用插件的设置能填。 */
 async function fillPrice(search: boolean, model: string) {
   try {
@@ -398,8 +400,8 @@ function Costs(props: { full: Full }) {
             </View>
           </View>
         )}</Each>
-        <If when={doubts(props.full, bill()).length}><Label size="xs" tone={unpriced(bill()) ? "yellow" : "muted"} wrap text={doubts(props.full, bill()).join(" · ")} /></If>
-        <If when={unpriced(bill())}><View class="flex-row"><Button size="sm" icon="edit" text={t("requests.fill_price")} onPress={() => void fillPrice(!!bill().search, tries().get(bill().seq)?.model_sent || props.full.model)} /></View></If>
+        <If when={doubts(props.full, bill()).length}><Label size="xs" tone={fillable(props.full, bill()) ? "yellow" : "muted"} wrap text={doubts(props.full, bill()).join(" · ")} /></If>
+        <If when={fillable(props.full, bill())}><View class="flex-row"><Button size="sm" icon="edit" text={t("requests.fill_price")} onPress={() => void fillPrice(!!bill().search, tries().get(bill().seq)?.model_sent || props.full.model)} /></View></If>
       </View>;
     }}</Each>
   </>;
