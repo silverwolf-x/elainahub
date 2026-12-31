@@ -1,0 +1,36 @@
+# 各家要不要回传历史思考、怎么写。主程序每次尝试查一次，把 `quirks` 交给转换插件，直通和跨协议都照它做。
+# 先按渠道预设 `preset` 找，没有再看型号名里有没有 `model`（小写，不分大小写），中转站上的同款型号也能用。都没有就不回传。
+# 单独放一个文件：MiniMax、MiMo 没有渠道预设，放进 `channels/` 会让界面多出两个渠道。
+#
+# reasoning_field：发给 Responses 时思考写在哪。`reasoning_text` 写进 `content`，缺了补一个空格；`summary_text` 写进 `summary`，缺了写空的。
+#   Chat 一律写 `reasoning_content`，Messages 一律写 thinking 块，缺了都补空串。
+# reasoning_every：每条助手回复缺了都要补。不写就只补带工具调用的。
+# reasoning_sealed：写 false 表示官方地址不认密文，要去掉。只在实际地址属于 `preset` 的域名时生效，中转站的密文照留。
+
+# https://api-docs.deepseek.com/guides/responses_api 、https://api-docs.deepseek.com/guides/thinking_mode
+[[rule]]
+model = "deepseek"
+preset = "deepseek"
+quirks = { reasoning_field = "reasoning_text", reasoning_every = true, reasoning_sealed = false }
+
+# 两种写法都认：https://platform.kimi.ai/docs/api/responses
+[[rule]]
+model = "kimi"
+preset = "kimi"
+quirks = { reasoning_field = "summary_text" }
+
+# 文档没写 Responses 认哪种，没验证。
+[[rule]]
+model = "glm-"
+preset = "zhipu"
+quirks = { reasoning_field = "summary_text" }
+
+# 只列了 reasoning_text，没写缺了收什么，补空格没验证：https://mimo.mi.com/docs/api/chat/responses
+[[rule]]
+model = "mimo"
+quirks = { reasoning_field = "reasoning_text" }
+
+# https://platform.minimax.io/docs/api-reference/responses-create
+[[rule]]
+model = "minimax"
+quirks = { reasoning_field = "summary_text" }

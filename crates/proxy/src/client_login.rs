@@ -26,7 +26,7 @@ const MAX_CATALOGUE: usize = 8 * 1024 * 1024;
 const CATALOGUE_NOTICE: &str = "codex.catalogue";
 
 /// 客户端自带的登录。只有 `ClientLogin` 账号能用，别的地方拿不到。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Login {
     pub authorization: Option<HeaderValue>,
     pub account: Option<HeaderValue>,

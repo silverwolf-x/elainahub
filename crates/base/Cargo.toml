@@ -26,6 +26,7 @@ percent-encoding.workspace = true
 regex-lite.workspace = true
 rustls.workspace = true
 rustls-graviola.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

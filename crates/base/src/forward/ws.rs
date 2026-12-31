@@ -33,6 +33,20 @@ use crate::forward::scan::{items, member};
 use crate::forward::upload::SendBody;
 use crate::forward::upstream::HttpClient;
 
+pub fn offers_upgrade(headers: &HeaderMap) -> bool {
+    headers.get(UPGRADE).is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && headers.get_all(CONNECTION).iter().filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(',')).any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+pub fn client_key<'a>(headers: &HeaderMap, credentials: &'a HeaderMap, body: &Incoming) -> Option<&'a str> {
+    let keys = credentials.get_all("sec-websocket-key");
+    let mut keys = keys.iter();
+    let key = keys.next()?.to_str().ok()?;
+    (keys.next().is_none() && key.len() == 24 && STANDARD.decode(key).is_ok_and(|raw| raw.len() == 16)
+        && offers_upgrade(headers) && headers.get("sec-websocket-version").is_some_and(|v| v == "13")
+        && body.is_end_stream()).then_some(key)
+}
 pub const HANDSHAKE: Duration = Duration::from_secs(15);
 /// 上游限一条连接的寿命，提前关。
 const LIFETIME: Duration = Duration::from_secs(50 * 60);
@@ -44,8 +58,8 @@ const FRAGMENT: usize = 1024 * 1024;
 const MAX_IDLE: usize = 256;
 /// 握手退回 HTTP 后这么久不再试。
 const COOLDOWN: Duration = Duration::from_secs(30);
-const READ: usize = 16 * 1024;
-const MAX_MESSAGE: usize = 8 * 1024 * 1024;
+pub const READ: usize = 16 * 1024;
+pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// 一条连接最多记这么多上一轮的输出，超过就不记，下一轮发全量。最多 `MAX_IDLE` 条连接。
 const KEPT_OUTPUT: usize = 1024 * 1024;
 /// completed 还可能带回 instructions、tools 和整份 output，只临时解析，不计入留存。
@@ -55,8 +69,8 @@ const IDLE_RECORD_BYTES: usize = 32 * KEPT_OUTPUT;
 const CONTINUATION: u8 = 0;
 pub const TEXT: u8 = 1;
 pub const CLOSE: u8 = 8;
-const PING: u8 = 9;
-const PONG: u8 = 10;
+pub const PING: u8 = 9;
+pub const PONG: u8 = 10;
 
 /// 把请求头改成握手头，返回用来核对回应的键。下游带了 `OpenAI-Beta` 就用下游的。
 fn handshake(headers: &mut HeaderMap) -> io::Result<String> {
@@ -159,9 +173,13 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 
 /// 101 回应里的 `sec-websocket-accept` 对不对。
 pub fn accepted(headers: &HeaderMap, key: &str) -> bool {
-    let text = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    let want = STANDARD.encode(sha1(text.as_bytes()));
+    let want = accept_key(key);
     headers.get("sec-websocket-accept").is_some_and(|v| v.as_bytes() == want.as_bytes())
+}
+
+pub fn accept_key(key: &str) -> String {
+    let text = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    STANDARD.encode(sha1(text.as_bytes()))
 }
 
 /// 握手没成。
@@ -451,7 +469,7 @@ fn part(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8]) -> io::Result
     pack(out, fin, opcode, payload, true)
 }
 
-fn pack(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8], masked: bool) -> io::Result<()> {
+pub fn pack(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8], masked: bool) -> io::Result<()> {
     let mut mask = [0; 4];
     if masked {
         random::fill(&mut mask).map_err(|_| io::Error::other("random"))?;
@@ -480,10 +498,10 @@ fn pack(out: &mut BytesMut, fin: bool, opcode: u8, payload: &[u8], masked: bool)
 
 /// 服务端帧的拆解状态，可以在任意字节处断开。
 #[derive(Default)]
-struct Decoder {
+pub struct Decoder {
     header: [u8; 14],
     have: usize,
-    masked: bool,
+    pub masked: bool,
     mask_at: usize,
     /// 帧头读完后是正文剩下的字节数。
     payload: Option<u64>,
@@ -517,7 +535,7 @@ impl Decoder {
         })
     }
 
-    fn decode(&mut self, mut input: &[u8], each: &mut impl FnMut(u8, &[u8]) -> io::Result<()>) -> io::Result<()> {
+    pub fn decode(&mut self, mut input: &[u8], each: &mut impl FnMut(u8, &[u8]) -> io::Result<()>) -> io::Result<()> {
         while !input.is_empty() && self.close.is_none() {
             let Some(left) = self.payload else {
                 self.header[self.have] = input[0];
