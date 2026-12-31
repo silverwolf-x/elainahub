@@ -119,7 +119,9 @@ Rust 有两份缓存：
 
 增量数据让 rustc 只重编改过和受影响的部分。它按源码内容比较，检出后文件时间变新不影响。从头编时开增量会变慢，所以只在取到旧数据、或这次要存时才开。
 
-两份缓存都只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。依赖缓存同名就不重存，增量数据每次都存一份新的，PR 取最近的一份。`dev` 攒了不少改动后跑一次 `gh workflow run ci.yml --ref dev`，PR 编得更快。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，要几分钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
+两份缓存都只在合进 main 后和在 `dev`、main 上手动运行时存，PR 和功能分支只读。依赖缓存同名就不重存，增量数据每次都存一份新的，PR 取最近的一份。`dev` 攒了不少改动后跑一次 `gh workflow run ci.yml --ref dev`，PR 编得更快。`release` 和 `test_build` 不用缓存，里面只有 Linux 上编的调试版依赖。新的 Rust 稳定版出来后旧缓存对不上，PR 会从头编，`build` 要一分多钟：跑一次 `gh workflow run ci.yml --ref main`（`dev` 同理）。整批换依赖时改 `ci.yml` 里的 `shared-key`，免得取回一堆用不上的旧依赖。
+
+比两次运行的快慢，不要直接比总秒数：分到的机器快慢能差 1.6 倍。先用两份 `cargo-timing.html` 里同名、没改过的依赖算出机器差别，再比改过的部分。实测：0c21dd22 没有缓存，从头编，`build` 68 秒，其中 Rust 41 秒（运行 52948317832，分到的是慢的那种机器）。
 
 ## 发布版的编法
 
