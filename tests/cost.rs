@@ -13,6 +13,7 @@ use bytes::Bytes;
 use elaina_plugin::{operation, outcome, uncertain};
 use elainahub::Gateway;
 use base::config::FeatureConfig;
+use base::forward::scan::Scan;
 use base::forward::tap::Tap;
 use base::forward::upstream::http_client;
 use base::plugins::Plugins;
@@ -86,6 +87,7 @@ fn record(n: u64, model: &str, events: &[&'static str], plugins: &Arc<Plugins>) 
         res_headers: HeaderMap::new(),
         events: events.iter().map(|e| Bytes::from_static(e.as_bytes())).collect(),
         interaction: None,
+        received: 0,
         partial: false,
         losses: Vec::new(),
         upstream_ws: false,
@@ -781,6 +783,72 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
             assert_eq!(bill[0]["state"], "ok");
             assert_eq!(bill[0]["usd"], json!(0.0));
         }
+    }
+
+    // 上游没给全用量，按内容估：字节数 ÷ 4 向上取整。两种请求正文的文字都是 400 字节，折 100 个输入：
+    // 7（模型名）+ 4（user）+ 389；7 + 4 + 4（text）+ 369 + 9（image_url）+ 3（url）+ 4（file），两段图片数据不计。
+    let plain = json!({"model":"by-hand","messages":[{"role":"user","content":format!("{}a", "a ".repeat(194))}]}).to_string();
+    let image = json!({"model":"by-hand","messages":[{"role":"user","content":[
+        {"type":"text","text":format!("{}a", "a ".repeat(184))},
+        {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", "A".repeat(900))}},
+        {"type":"file","data":"iVBOR/+0".repeat(250)}]}]}).to_string();
+    // “你好”6 字节，思考写了两遍只算一遍 5 字节，工具参数 9 字节，共 20 字节，折 5 个输出。
+    const REPLY: &str = r#"{"choices":[{"delta":{"content":"\u4f60\u597d","reasoning_content":"abcde","reasoning":"abcde",
+        "tool_calls":[{"function":{"arguments":"{\"a\": 10}"}}]}}]}"#;
+    let reply = REPLY.replace('\n', "");
+    let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":1000,"output_tokens":1}}}"#;
+    let text = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"abcdefghijklmnopqrst"}}"#;
+    let stop = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+    let whole = r#"{"choices":[{"message":{"content":"abcdefghijklmnopqrst"},"finish_reason":"stop"}]}"#;
+    let before = r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":1}}"#;
+    let empty = r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#;
+    for (n, protocol, body, events, result, session, tokens, state, nano) in [
+        // 取消：100×3 + 5×15 = 375
+        (36, Protocol::Chat, &plain, &[reply.as_str()][..], outcome::CANCELED, 0, (100, 0, 5), CostState::Partial, Some(375_000)),
+        // 断流，报过输入：1000×3 + 5×15 = 3075
+        (37, Protocol::Messages, &plain, &[start, text][..], outcome::INCOMPLETE, 0, (1000, 0, 5), CostState::Partial, Some(3_075_000)),
+        // 成功却没给用量，流式和非流式
+        (38, Protocol::Chat, &plain, &[reply.as_str(), stop][..], outcome::OK, 0, (100, 0, 5), CostState::Partial, Some(375_000)),
+        (39, Protocol::Chat, &plain, &[whole][..], outcome::OK, 0, (100, 0, 5), CostState::Partial, Some(375_000)),
+        // 没收到内容
+        (40, Protocol::Chat, &plain, &[empty][..], outcome::CANCELED, 0, (0, 0, 0), CostState::Unknown, None),
+        // 同一会话上一条的输入是 60：60×3 + 1×15 = 195，40×3 + 60×0.3 + 5×15 = 213
+        (41, Protocol::Chat, &plain, &[before][..], outcome::OK, 7, (60, 0, 1), CostState::Ok, Some(195_000)),
+        (42, Protocol::Chat, &plain, &[reply.as_str()][..], outcome::CANCELED, 7, (40, 60, 5), CostState::Partial, Some(213_000)),
+        (43, Protocol::Chat, &image, &[reply.as_str()][..], outcome::CANCELED, 0, (100, 0, 5), CostState::Partial, Some(375_000)),
+    ] {
+        let mut scan = Scan::new(false);
+        // 切在图片数据中间，跨块也要认得出来。
+        let (left, right) = body.as_bytes().split_at(body.len() - (body.len() / 2).min(1500));
+        scan.feed(left).expect("scan");
+        scan.feed(right).expect("scan");
+        let mut r = record(n, "by-hand", &[], &plugins);
+        r.req.protocol = protocol;
+        r.req.facts = scan.facts(&secrets);
+        (r.req.facts.session, r.req.facts.session_known) = (session, session != 0);
+        r.outcome = result;
+        let t = &mut r.tries[0];
+        t.protocol = protocol;
+        if events == [whole] {
+            t.transport = Transport::Http;
+            t.events = vec![Bytes::from_static(whole.as_bytes())];
+        } else {
+            let mut tap = Tap::new(protocol);
+            for event in events {
+                tap.feed(&Bytes::from(format!("data: {event}\n\n")));
+            }
+            t.ttft_ms = tap.content().then_some(1);
+            t.received = tap.received();
+            (t.events, t.partial) = tap.into_events();
+        }
+        let id = r.req.id;
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, id)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, nano), "case {n}");
+        let rows = list(&page);
+        let usage = rows.iter().find(|r| r.id == id).expect("estimated").usage;
+        assert_eq!((usage.input, usage.cache_read, usage.output), tokens, "case {n}");
     }
 
     for (n, send, status, rule, result, state, nano, usd) in [

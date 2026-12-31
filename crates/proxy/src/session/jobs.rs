@@ -227,6 +227,7 @@ pub async fn forward(
         None
     };
     let form = multipart.is_some();
+    let (mut text_bytes, mut background) = (0, false);
     let (create, payload, upload) = if let Some(multipart) = multipart {
         let mut left = (snapshot.config.wait_timeout != 0).then(|| Duration::from_secs(snapshot.config.wait_timeout.into()));
         let reading = Upload::read(body, Scan::new(false), Some(multipart), &snapshot.config, &mut left);
@@ -254,6 +255,11 @@ pub async fn forward(
             Ok(create) => create,
             Err(error) => return unread(StatusCode::BAD_REQUEST, json_error(error)),
         };
+        let mut scan = Scan::new(true);
+        if scan.feed(&bytes).is_ok() {
+            text_bytes = scan.text_bytes();
+        }
+        background = member(&bytes, "background") == Some(b"true");
         (create, Payload::Json(bytes), None)
     } else if matches!(action, Action::Cancel(_)) {
         let bytes = match json_bytes(body, 64 * 1024).await {
@@ -323,6 +329,7 @@ pub async fn forward(
     };
     // 登记的引用记下是哪条请求建的，客户端后来查到后台任务结束时把账补回给它。
     owner.request_id = request_id;
+    log.record().req.facts.text_bytes = text_bytes;
     let sent = log.this().model_sent.clone();
     let renamed = (creating && (model != Some(sent.as_str())
         || video && !form && create.model.is_none())).then_some((field, sent.as_str()));
@@ -380,7 +387,9 @@ pub async fn forward(
         return bad_reply(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response_encoding"));
     }
     if creating && !video {
-        log.this().interaction = Some(Box::default());
+        let mut report = Box::<InteractionUsage>::default();
+        report.background = background;
+        log.this().interaction = Some(report);
     }
     let query = match (&reference, &bound) {
         (Some((_, id)), Some(bound)) if querying && bound.owner.request_id != 0 => Some(Query {
@@ -594,6 +603,7 @@ async fn cancel(
         head_send: HeaderSend::NotSent,
         res_headers: Default::default(),
         interaction: None,
+        received: 0,
         why: ROLLBACK_WHY,
         ..previous
     });

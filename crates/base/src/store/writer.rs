@@ -19,7 +19,7 @@ use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::store::cost::{self, Cost};
-use crate::store::parse::{Parsed, ParsedTry, parse};
+use crate::store::parse::{Parsed, ParsedTry, compact, parse};
 use crate::store::redact::{HeaderList, HeaderRules};
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
 use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Transport, Usage, UsageState};
@@ -887,10 +887,56 @@ impl Extra {
     }
 }
 
+/// 字节数折成 token，向上取整。英文约 4 字节一个，中文 3 字节约 0.75 个。只是近似，不分模型，
+/// 和 new-api 缺用量时在本地估算是同一个思路（cd1e97eb，service/usage_helpr.go）。
+fn approx_tokens(bytes: u64) -> u64 {
+    bytes.div_ceil(4)
+}
+
+/// 同一个会话、同一个上游模型，上一条用量完整的请求有多少输入。走 `request_session`。
+const PREVIOUS: &str = "SELECT in_uncached + in_cache_read + in_cache_write FROM request
+    WHERE session = ?1 AND id < ?2 AND coalesce(sent, model) = ?3 AND usage_state = 0 ORDER BY id DESC LIMIT 1";
+
+/// 可能计费、收到了内容、用量却不全的尝试，按内容补齐，记为不全。上游报过的不改小，报过输入就不估输入。
+/// 估过的 `received` 归零，事务失败重写时不会再估一遍。
+fn estimate(tx: &Tx<'_>, p: &mut Parsed) -> Result<(), DbError> {
+    // 搜索按次计费，不看用量。
+    if !operation::token_priced(p.operation) {
+        return Ok(());
+    }
+    let due: Vec<usize> = p.billable_tries()
+        .filter(|(_, t)| t.received > 0 && t.usage_state != UsageState::Complete)
+        .map(|(at, _)| at)
+        .collect();
+    for at in due {
+        let t = &mut p.tries[at];
+        let mut usage = t.usage;
+        usage.output = usage.output.max(approx_tokens(t.received));
+        if usage.context() == 0 {
+            let input = approx_tokens(p.facts.text_bytes);
+            let previous = if p.facts.session_known && input > 0 {
+                let of = [Value::Int(p.facts.session as i64), Value::Int(p.id as i64), Value::Text(&t.facts.model_sent)];
+                tx.rows(PREVIOUS, &of, |r| r.int(0))?.pop()
+            } else {
+                None
+            };
+            usage.cache_read = previous.map_or(0, |n| u64::try_from(n).unwrap_or(0)).min(input);
+            usage.input = input - usage.cache_read;
+            t.context = input;
+        }
+        (t.usage, t.usage_state, t.received) = (usage, UsageState::Partial, 0);
+        if at + 1 == p.tries.len() {
+            (p.usage, p.usage_state) = (usage, UsageState::Partial);
+            p.compact = compact(p.facts.compact, p.tries.last());
+        }
+    }
+    Ok(())
+}
+
 /// 一个事务：插件的行、记录、小时汇总、冷却。时间 O(记录数 × 尝试数 × 头数)。
 fn save(
     tx: &Tx<'_>,
-    records: &[Box<Parsed>],
+    records: &mut [Box<Parsed>],
     extra: &Extra,
     slot: &mut Option<Cache>,
     keep_headers: bool,
@@ -914,6 +960,7 @@ fn save(
         let mut inserts = Inserts::new(tx)?;
         let mut input = tx.cached("INSERT INTO attempt_cost_input VALUES (?1,?2,?3,?4)")?;
         for p in records {
+            estimate(tx, p)?;
             let (key, mut hour) = hour_of(p);
             // 插件先记，请求那一行就能带上钱。
             let done = p.plugins.record(p, tx);
@@ -1312,7 +1359,7 @@ impl Writer {
         }
         while let Some(p) = self.batch.pop_front() {
             let current = self.current.insert(p);
-            let one = std::slice::from_ref(&*current);
+            let one = std::slice::from_mut(current);
             let extra = Extra::default();
             let result = db.transaction(|tx| save(tx, one, &extra, &mut self.cache, self.headers.enabled));
             if result.is_err() {
@@ -1342,7 +1389,7 @@ impl Writer {
 
     /// 把前 `n` 条和附带的数据放进一个事务。失败时什么都不丢。
     fn commit(&mut self, db: &Db, n: usize) -> Result<(), DbError> {
-        let records = &self.batch.make_contiguous()[..n];
+        let records = &mut self.batch.make_contiguous()[..n];
         let (extra, cache, keep) = (&self.extra, &mut self.cache, self.headers.enabled);
         match db.transaction(|tx| save(tx, records, extra, cache, keep)) {
             Ok(errors) => {

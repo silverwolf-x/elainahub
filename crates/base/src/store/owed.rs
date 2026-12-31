@@ -155,6 +155,7 @@ fn attempt(owed: &Owed) -> ParsedTry {
         usage_state: owed.state,
         compacted: None,
         context: owed.context,
+        received: 0,
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
         stream_headers: HeaderList::new(),

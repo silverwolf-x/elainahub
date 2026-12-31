@@ -571,6 +571,8 @@ pub struct ReqFacts {
     pub prefix: u64,
     /// 这是一次压缩请求。边答边压的要看响应，不在这里。
     pub compact: Option<CompactKind>,
+    /// 正文里字符串值的字节数，不含图片、文件和密文。上游没给用量时估输入用，不入库。
+    pub text_bytes: u64,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
@@ -656,6 +658,8 @@ pub struct Try {
     /// 元数据与结束事件的切片，至多 8 条、256 KiB。
     pub events: Vec<Bytes>,
     pub interaction: Option<Box<crate::store::parse::InteractionUsage>>,
+    /// 流里收到的文字、思考和工具参数有多少 UTF-8 字节。上游没给用量时估输出用，不入库。
+    pub received: u64,
     pub partial: bool,
     pub losses: Vec<Box<str>>,
     /// 这次走的是上游 WebSocket。

@@ -250,6 +250,8 @@ pub struct Output {
     media: bool,
     /// 有名称和调用标识的工具调用，参数可以是空的。只用来算请求首字，不影响判定、计费和速率。
     pub call: bool,
+    /// 文字、思考和工具参数的 UTF-8 字节数，不含 JSON 外壳、图片和密文。
+    pub(super) bytes: u64,
 }
 
 impl Output {
@@ -263,6 +265,7 @@ impl Output {
         self.tool |= other.tool;
         self.media |= other.media;
         self.call |= other.call;
+        self.bytes = self.bytes.saturating_add(other.bytes);
     }
 }
 
@@ -284,7 +287,7 @@ struct Look {
 }
 
 const QUIET: Look = Look {
-    output: Output { text: false, reasoning: false, tool: false, media: false, call: false },
+    output: Output { text: false, reasoning: false, tool: false, media: false, call: false, bytes: 0 },
     finished: false,
     ended: false,
     failed: false,
@@ -305,6 +308,53 @@ fn has(data: &[u8], text: &str) -> bool {
 fn text_of<'a>(object: &'a [u8], key: &str) -> &'a [u8] {
     let quoted = member(object, key).unwrap_or_default();
     quoted.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")).unwrap_or_default()
+}
+
+/// 字符串的原文解开转义后有多少 UTF-8 字节，别的值算 0。O(长度)，不分配。
+fn text_len(value: &[u8]) -> u64 {
+    let Some(raw) = value.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")) else { return 0 };
+    let (mut n, mut i) = (raw.len(), 0);
+    while let Some(at) = raw.get(i..).and_then(|rest| memchr(b'\\', rest)) {
+        i += at + 2;
+        n -= 1;
+        if raw.get(i - 1) == Some(&b'u')
+            && let Some(code) = raw.get(i..i + 4).and_then(|hex| u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok())
+        {
+            // 一对代理合起来是四个字节，各算两个。
+            n = n - 5 + match code {
+                0..0x80 => 1,
+                0x80..0x800 | 0xd800..0xe000 => 2,
+                _ => 3,
+            };
+            i += 4;
+        }
+    }
+    n as u64
+}
+
+/// 工具参数：写成字符串的算内容，直接写成对象的算原文。
+fn args_len(object: &[u8], key: &str) -> u64 {
+    match member(object, key) {
+        Some(value) if value.len() > 2 && matches!(value[0], b'{' | b'[') => value.len() as u64,
+        Some(value) => text_len(value),
+        None => 0,
+    }
+}
+
+/// 一段文字、一个内容块，或者一组这样的东西。
+fn content_len(object: &[u8], key: &str) -> u64 {
+    let one = |value: &[u8]| {
+        if value.starts_with(b"{") {
+            ["text", "refusal"].iter().filter_map(|key| member(value, key)).map(text_len).sum::<u64>()
+        } else {
+            text_len(value)
+        }
+    };
+    match member(object, key) {
+        Some(value) if value.starts_with(b"[") => array_items(value).map(one).sum(),
+        Some(value) => one(value),
+        None => 0,
+    }
 }
 
 /// 这几个键都有非空的字符串。
@@ -347,22 +397,31 @@ fn moderated(protocol: Protocol, data: &[u8]) -> bool {
     marks.iter().any(|mark| has(data, mark))
 }
 
+fn message_block(block: &[u8]) -> Output {
+    match text_of(block, "type") {
+        b"text" | b"text_delta" => {
+            Output { text: any_filled(block, &[b"\"text\""]), bytes: content_len(block, "text"), ..Output::default() }
+        }
+        b"thinking" | b"thinking_delta" | b"redacted_thinking" => Output {
+            reasoning: any_filled(block, &[b"\"thinking\"", b"\"data\""]),
+            bytes: content_len(block, "thinking"),
+            ..Output::default()
+        },
+        b"tool_use" | b"server_tool_use" | b"input_json_delta" => Output {
+            tool: any_filled(block, &[b"\"input\"", b"\"partial_json\""]),
+            call: named(block, ["id", "name"]),
+            bytes: args_len(block, "input") + args_len(block, "partial_json"),
+            ..Output::default()
+        },
+        _ => Output::default(),
+    }
+}
+
 fn messages(kind: &[u8], data: &[u8]) -> Look {
     match kind {
         b"content_block_delta" | b"content_block_start" => {
             let key = if kind == b"content_block_delta" { "delta" } else { "content_block" };
-            let block = member(data, key).unwrap_or_default();
-            let output = match text_of(block, "type") {
-                b"text" | b"text_delta" => Output { text: any_filled(block, &[b"\"text\""]), ..Output::default() },
-                b"thinking" | b"thinking_delta" | b"redacted_thinking" => {
-                    Output { reasoning: any_filled(block, &[b"\"thinking\"", b"\"data\""]), ..Output::default() }
-                }
-                b"tool_use" | b"server_tool_use" | b"input_json_delta" => {
-                    let tool = any_filled(block, &[b"\"input\"", b"\"partial_json\""]);
-                    Output { tool, call: named(block, ["id", "name"]), ..Output::default() }
-                }
-                _ => Output::default(),
-            };
+            let output = message_block(member(data, key).unwrap_or_default());
             let keep = if has(data, "\"fallback\"") { Keep::Yes } else { Keep::No };
             Look { output, keep, ..QUIET }
         }
@@ -381,17 +440,22 @@ fn messages(kind: &[u8], data: &[u8]) -> Look {
 }
 
 fn response_item(item: &[u8]) -> Output {
+    let bytes = || ["text", "refusal", "content", "summary"].iter().map(|key| content_len(item, key)).sum::<u64>();
     match text_of(item, "type") {
         b"message" | b"output_text" | b"refusal" => {
-            Output { text: any_filled(item, &[b"\"text\"", b"\"refusal\""]), ..Output::default() }
+            Output { text: any_filled(item, &[b"\"text\"", b"\"refusal\""]), bytes: bytes(), ..Output::default() }
         }
-        b"reasoning" | b"reasoning_text" | b"summary_text" => {
-            Output { reasoning: any_filled(item, &[b"\"text\"", b"\"encrypted_content\""]), ..Output::default() }
-        }
-        b"function_call" | b"custom_tool_call" => {
-            let tool = any_filled(item, &[b"\"arguments\"", b"\"input\""]);
-            Output { tool, call: named(item, ["call_id", "name"]), ..Output::default() }
-        }
+        b"reasoning" | b"reasoning_text" | b"summary_text" => Output {
+            reasoning: any_filled(item, &[b"\"text\"", b"\"encrypted_content\""]),
+            bytes: bytes(),
+            ..Output::default()
+        },
+        b"function_call" | b"custom_tool_call" => Output {
+            tool: any_filled(item, &[b"\"arguments\"", b"\"input\""]),
+            call: named(item, ["call_id", "name"]),
+            bytes: args_len(item, "arguments") + args_len(item, "input"),
+            ..Output::default()
+        },
         b"image_generation_call" | b"compaction" | b"compaction_summary" | b"context_compaction" => {
             Output { media: any_filled(item, &[b"\"result\"", b"\"encrypted_content\""]), ..Output::default() }
         }
@@ -402,6 +466,7 @@ fn response_item(item: &[u8]) -> Output {
 fn responses(kind: &[u8], data: &[u8], hold: bool) -> Look {
     let done = Look { finished: true, ended: true, keep: Keep::Yes, ..QUIET };
     let delta = || filled(data, b"\"delta\"") == Some(true);
+    let bytes = || args_len(data, "delta");
     let output = match kind {
         b"response.created" | b"response.metadata" | b"response.headers" | b"codex.response.metadata" => {
             return Look { keep: Keep::Yes, ..QUIET };
@@ -422,12 +487,14 @@ fn responses(kind: &[u8], data: &[u8], hold: bool) -> Look {
         }
         b"error" => return Look { failed: true, ..QUIET },
         b"" if is_error(data) => return Look { failed: true, ..QUIET },
-        b"response.output_text.delta" | b"response.refusal.delta" => Output { text: delta(), ..Output::default() },
+        b"response.output_text.delta" | b"response.refusal.delta" => {
+            Output { text: delta(), bytes: bytes(), ..Output::default() }
+        }
         b"response.reasoning_summary_text.delta" | b"response.reasoning_text.delta" => {
-            Output { reasoning: delta(), ..Output::default() }
+            Output { reasoning: delta(), bytes: bytes(), ..Output::default() }
         }
         b"response.function_call_arguments.delta" | b"response.custom_tool_call_input.delta" => {
-            Output { tool: delta(), ..Output::default() }
+            Output { tool: delta(), bytes: bytes(), ..Output::default() }
         }
         b"response.output_audio.delta" | b"response.audio.delta" | b"response.image_generation_call.partial_image" => {
             Output { media: any_filled(data, &[b"\"delta\"", b"\"partial_image_b64\""]), ..Output::default() }
@@ -449,6 +516,8 @@ fn responses(kind: &[u8], data: &[u8], hold: bool) -> Look {
                 text: any_filled(data, &[b"\"text\"", b"\"refusal\""]) && !kind.starts_with(b"response.reasoning"),
                 reasoning: kind.starts_with(b"response.reasoning") && any_filled(data, &[b"\"text\""]),
                 tool: any_filled(data, &[b"\"arguments\"", b"\"input\""]),
+                // 见过内容就不会走到这里，所以不会和增量重复。
+                bytes: ["text", "refusal", "arguments", "input"].iter().map(|key| args_len(data, key)).sum(),
                 ..Output::default()
             }
         }
@@ -488,18 +557,33 @@ fn chat(data: &[u8], first: bool, completion: bool) -> Look {
         finished |= filled(choice, b"\"finish_reason\"") == Some(true);
         if completion {
             output.text |= any_filled(choice, &[b"\"text\""]);
+            output.bytes += content_len(choice, "text");
             continue;
         }
         let delta = member(choice, "delta").or_else(|| member(choice, "message")).unwrap_or_default();
+        let tool_of = |call| member(call, "function").or_else(|| member(call, "custom")).unwrap_or_default();
+        let calls = member(delta, "tool_calls").unwrap_or_default();
+        // 有的上游把同一段思考写进几个字段，只取一个。
+        let thought = ["reasoning_content", "reasoning", "reasoning_details"]
+            .iter()
+            .map(|key| content_len(delta, key))
+            .find(|n| *n > 0)
+            .unwrap_or(0);
         output.merge(Output {
             text: any_filled(delta, &[b"\"content\"", b"\"refusal\""]) || any_filled(choice, &[b"\"text\""]),
             reasoning: any_filled(delta, &[b"\"reasoning_content\"", b"\"reasoning\"", b"\"reasoning_details\""]),
             tool: any_filled(delta, &[b"\"arguments\""]),
             media: any_filled(delta, &[b"\"audio\"", b"\"images\""]),
-            call: array_items(member(delta, "tool_calls").unwrap_or_default()).any(|call| {
-                let tool = member(call, "function").or_else(|| member(call, "custom")).unwrap_or_default();
-                !text_of(call, "id").is_empty() && !text_of(tool, "name").is_empty()
-            }),
+            call: array_items(calls)
+                .any(|call| !text_of(call, "id").is_empty() && !text_of(tool_of(call), "name").is_empty()),
+            bytes: content_len(delta, "content")
+                + content_len(delta, "refusal")
+                + content_len(choice, "text")
+                + thought
+                + member(delta, "function_call").map_or(0, |call| args_len(call, "arguments"))
+                + array_items(calls)
+                    .map(|call| args_len(tool_of(call), "arguments") + args_len(tool_of(call), "input"))
+                    .sum::<u64>(),
         });
     }
     let keep = if first || finished { Keep::Yes } else { Keep::Usage };
@@ -555,6 +639,11 @@ fn gemini(data: &[u8], first: bool) -> Look {
                 tool: any_filled(part, &[b"\"functionCall\"", b"\"executableCode\"", b"\"codeExecutionResult\""]),
                 media: any_filled(part, &[b"\"inlineData\""]),
                 call: false,
+                bytes: content_len(part, "text")
+                    + [("functionCall", "args"), ("executableCode", "code"), ("codeExecutionResult", "output")]
+                        .iter()
+                        .filter_map(|(key, field)| Some(args_len(member(part, key)?, field)))
+                        .sum::<u64>(),
             });
         }
     }
@@ -566,7 +655,10 @@ fn gemini(data: &[u8], first: bool) -> Look {
 /// Interactions 的 `step.start` 和 `step.delta`，字段照官方 OpenAPI 的 Step 和 StepDeltaData。
 /// 空增量和签名没有内容。客户端自己的输入和引用标注里也有 `text`，要排除。
 pub fn interaction(data: &[u8]) -> Output {
-    let part = member(data, "delta").or_else(|| member(data, "step")).unwrap_or_default();
+    interaction_step(member(data, "delta").or_else(|| member(data, "step")).unwrap_or_default())
+}
+
+fn interaction_step(part: &[u8]) -> Output {
     let kind = text_of(part, "type");
     if matches!(kind, b"user_input" | b"system_input" | b"function_result" | b"text_annotation_delta" | b"image_annotation_delta") {
         return Output::default();
@@ -580,6 +672,23 @@ pub fn interaction(data: &[u8]) -> Output {
         tool: any_filled(part, &[b"\"arguments\"", b"\"result\""]),
         media: any_filled(part, &[b"\"data\"", b"\"uri\""]),
         call: named(part, ["id", "name"]),
+        bytes: ["text", "content", "summary"].iter().map(|key| content_len(part, key)).sum::<u64>()
+            + args_len(part, "arguments")
+            + args_len(part, "result"),
+    }
+}
+
+/// 一段完整的非流式回复里有多少文字、思考和工具参数，口径和流式的相同。只在缺用量时才调用，不解析 JSON。O(正文)。
+pub fn body_bytes(protocol: Protocol, interaction: bool, body: &[u8]) -> u64 {
+    let sum = |list: Option<&[u8]>, each: fn(&[u8]) -> Output| {
+        array_items(list.unwrap_or_default()).map(|item| each(item).bytes).sum::<u64>()
+    };
+    match protocol {
+        _ if interaction => sum(member(body, "steps"), interaction_step),
+        Protocol::Messages => sum(member(body, "content"), message_block),
+        Protocol::Responses => sum(member(member(body, "response").unwrap_or(body), "output"), response_item),
+        Protocol::Chat => chat(body, false, false).output.bytes,
+        Protocol::Gemini => gemini(body, false).output.bytes,
     }
 }
 
@@ -606,6 +715,8 @@ struct Watch {
     last: Vec<u8>,
     bytes: usize,
     content: bool,
+    /// 收到的有效内容有多少字节，见 `Output::bytes`。
+    received: u64,
     blocked: bool,
     progress: Progress,
     unknown: Option<Box<str>>,
@@ -686,6 +797,7 @@ impl Watch {
         self.progress.call |= !self.ended && look.output.call;
         if !self.ended && look.output.any() {
             self.content = true;
+            self.received = self.received.saturating_add(look.output.bytes);
             self.progress.blocks = (self.progress.blocks + 1).min(2);
             self.progress.text |= look.output.text;
         }
@@ -860,6 +972,7 @@ impl Tap {
                 last: Vec::new(),
                 bytes: 0,
                 content: false,
+                received: 0,
                 blocked: false,
                 progress: Progress::default(),
                 unknown: None,
@@ -958,6 +1071,10 @@ impl Tap {
 
     pub fn content(&self) -> bool {
         self.watch.content
+    }
+
+    pub fn received(&self) -> u64 {
+        self.watch.received
     }
 
     pub fn progress(&self) -> Progress {
