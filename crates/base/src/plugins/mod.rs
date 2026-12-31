@@ -817,6 +817,12 @@ impl Plugins {
         Ok(())
     }
 
+    /// 读取当前在运行的策略插件已经校验的设置。
+    pub fn active_settings<T>(&self, id: &str, read: impl FnOnce(&serde_json::Value) -> T) -> Option<T> {
+        let plugin = self.all.iter().find(|p| p.id() == id && !p.stopped())?;
+        Some(read(&plugin.settings.lock().unwrap_or_else(PoisonError::into_inner)))
+    }
+
     pub fn body_enabled(&self) -> bool {
         !self.body.is_empty() || self.features.get(PROMPT_RULES).is_some_and(|f| f.enabled == Some(true))
     }

@@ -98,16 +98,18 @@ pub struct Engine {
     pub stopped: tokio::sync::watch::Receiver<bool>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
+    sessions: Arc<responses::Protection>,
 }
 
 impl Engine {
     pub fn new(app: Arc<App>, stopped: tokio::sync::watch::Receiver<bool>) -> Engine {
-        Engine { app, stopped, references: Arc::default(), no_compact: Mutex::default() }
+        Engine { app, stopped, references: Arc::default(), no_compact: Mutex::default(), sessions: Arc::default() }
     }
 
     /// 清掉过期的上游对象引用，由监听循环定时调用。
     pub fn sweep(&self) {
         self.references.sweep();
+        self.sessions.sweep();
     }
 }
 
@@ -150,6 +152,16 @@ pub async fn forward(
     call: Call<'_>,
     body: impl hyper::body::Body<Data = Bytes, Error: std::error::Error + Send> + Send + Unpin + 'static,
 ) -> Response<Body> {
+    forward_turn(engine, snapshot, call, body, None).await
+}
+
+async fn forward_turn(
+    engine: &Arc<Engine>,
+    snapshot: &Arc<Snapshot>,
+    call: Call<'_>,
+    body: impl hyper::body::Body<Data = Bytes, Error: std::error::Error + Send> + Send + Unpin + 'static,
+    turn: Option<Arc<responses::Turn>>,
+) -> Response<Body> {
     let start = call.start;
     let mut clock = Clock { mark: start, spent: Duration::ZERO };
     let app = &engine.app;
@@ -180,6 +192,9 @@ pub async fn forward(
         models: Vec::new(),
     };
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
+    if let Some(guard) = turn.as_ref().and_then(|turn| turn.guard.clone()) {
+        log.upstream_failure = Some(Arc::new(move || guard.failure()));
+    }
     log.record().credentials = credentials;
     if ai_sdk && plugins.ai_sdk_converter().is_none() {
         return reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("error.ai_sdk_converter"));
@@ -395,6 +410,7 @@ pub async fn forward(
     let early = early_at.map(|_| Arc::new(AtomicBool::new(false)));
     log.early.clone_from(&early);
     let flow = Flow {
+        turn,
         engine: engine.clone(),
         snapshot: snapshot.clone(),
         queue: Queue::default(),
@@ -704,6 +720,7 @@ struct EditedBody {
 }
 
 struct Flow {
+    turn: Option<Arc<responses::Turn>>,
     engine: Arc<Engine>,
     snapshot: Arc<Snapshot>,
     queue: Queue,
@@ -1394,13 +1411,15 @@ impl Flow {
         if required.is_some_and(|bound| Some(bound.key) != key) {
             return Ok(Sent::NoContinuation);
         }
-        let mut idle = key.and_then(|key| pool.take(key, required.map(|bound| bound.id)));
+        let fresh = self.turn.as_ref().is_some_and(|turn| turn.replaying);
+        let mut idle = key.filter(|_| !fresh || required.is_some())
+            .and_then(|key| pool.take(key, required.map(|bound| bound.id)));
         if required.is_some() && idle.is_none() {
             return Ok(Sent::NoContinuation);
         }
         // 上游说找不到要续的回复时，只用全量再发一次。
         let mut resend = false;
-        let (mut headers, live) = loop {
+        let (mut headers, mut live) = loop {
             let reused = idle.is_some();
             let (headers, conn) = match idle.take() {
                 Some(conn) => (HeaderMap::new(), conn),
@@ -1521,6 +1540,12 @@ impl Flow {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         let mut head = Response::new(()).into_parts().0;
         head.headers = headers;
+        let uri = &parts.uri;
+        let unsupported = uri.host().is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
+            && uri.port_u16().is_none_or(|port| port == 443) && uri.path() == "/v1/responses";
+        if let Some(turn) = self.turn.as_ref().filter(|turn| turn.allow_interrupt && !unsupported) {
+            turn.bind(live.interrupt_handle());
+        }
         let binding = key.map(|key| ws::Binding { key, id: live.id(), session });
         Ok(Sent::Socket(Box::new(head), Box::new(live), binding))
     }
@@ -2105,6 +2130,11 @@ impl Flow {
 
     /// 这次尝试没有成。定下编号、冷却和下一步。
     async fn fail(&mut self, seen: Seen<'_>, answer: Option<Box<Answer>>, message: Said) -> Step {
+        if seen.status >= 400 || seen.lost.is_none() && !seen.body.is_empty()
+            || matches!(seen.lost, Some(Lost::Connect | Lost::BadEndpoint | Lost::FirstEvent | Lost::Preamble | Lost::Timeout))
+        {
+            self.log.note_upstream_failure();
+        }
         let seen = Seen { stripped: seen.stripped || self.api.is_some(), ..seen };
         let mut decision = classify(&seen);
         self.log.this().error = Some(message.clone());

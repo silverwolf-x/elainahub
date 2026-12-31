@@ -88,6 +88,8 @@ pub struct Log {
     pub early: Option<Arc<AtomicBool>>,
     pub skip_request_body: bool,
     pub skip_record: bool,
+    failure_counted: bool,
+    pub upstream_failure: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -102,6 +104,7 @@ impl Log {
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None, handed: None, reached: [false; 2],
             committed: false, early: None, skip_request_body: false, skip_record: false, guesses: 0,
+            failure_counted: false, upstream_failure: None,
         }
     }
 
@@ -134,6 +137,7 @@ impl Log {
         self.flight.routed(req, &entry.model_sent, pick.protocol, pick.channel.id, pick.account.id);
         self.live = Some(Live { pick, began_ms: millis(self.start) });
         self.reached = [false; 2];
+        self.failure_counted = false;
         self.record().tries.push(entry);
     }
 
@@ -183,8 +187,16 @@ impl Log {
         self.live.as_ref().map_or(AccountKind::ApiKey, |live| live.pick.account.kind)
     }
 
+    pub fn note_upstream_failure(&mut self) {
+        if !self.failure_counted && let Some(failure) = &self.upstream_failure {
+            self.failure_counted = true;
+            failure();
+        }
+    }
+
     /// 响应头成功，但正文或流内事件报了错。内部探测只记录判定，不在这里操作号池。
     pub fn rejection(&mut self, error: &[u8]) -> Decision {
+        self.note_upstream_failure();
         self.classify(rules::normalize(error), &HeaderMap::new(), error, None)
     }
 

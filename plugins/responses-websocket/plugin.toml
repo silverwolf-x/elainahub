@@ -1,0 +1,51 @@
+id = "responses-websocket"
+version = "0.1.0"
+order = 112
+group = "client"
+icon = "client"
+default = true
+name = { zh = "Responses WebSocket", en = "Responses WebSocket" }
+about = { zh = "控制 Responses 入站连接的中断、历史重放和会话保护。", en = "Controls interrupts, history replay and session protection for incoming Responses connections." }
+off = { zh = "客户端仍可发起请求，中断、历史重放和会话保护关闭。", en = "Clients can still create responses. Interrupts, history replay and session protection are disabled." }
+
+[[setting]]
+key = "interrupt"
+type = "bool"
+default = true
+label = { zh = "允许客户端中断当前上游 WebSocket 响应", en = "Allow clients to interrupt the current upstream WebSocket response" }
+
+[[setting]]
+key = "replay"
+type = "bool"
+default = true
+label = { zh = "续接引用丢失时重放一次完整历史", en = "Replay the full history once when a continuation is lost" }
+
+[[setting]]
+key = "session_protection"
+type = "bool"
+default = true
+label = { zh = "上游连续失败时暂时冻结客户端会话", en = "Temporarily freeze a client session after repeated upstream failures" }
+
+[[setting]]
+key = "failure_threshold"
+type = "int"
+default = 3
+min = 1
+max = 65535
+label = { zh = "触发冻结的上游失败次数", en = "Upstream failures required to freeze a session" }
+
+[[setting]]
+key = "window_seconds"
+type = "int"
+default = 600
+min = 1
+max = 604800
+label = { zh = "统计上游失败的时间窗口（秒）", en = "Window for counting upstream failures (seconds)" }
+
+[[setting]]
+key = "freeze_seconds"
+type = "int"
+default = 3600
+min = 1
+max = 604800
+label = { zh = "会话冻结时长（秒）", en = "Session freeze duration (seconds)" }
