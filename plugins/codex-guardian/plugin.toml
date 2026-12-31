@@ -1,0 +1,26 @@
+id = "codex-guardian"
+version = "0.1.0"
+order = 102
+group = "client"
+icon = "client"
+name = { zh = "Guardian 审核", en = "Guardian review" }
+about = { zh = "识别 Codex Guardian 请求，设置审核模型与预留名额。", en = "Identify Codex Guardian requests and configure the review model and reserved slots." }
+off = { zh = "审核请求使用常规模型与并发队列。", en = "Review requests use the regular model and concurrency queue." }
+default = true
+edits = true
+
+[[setting]]
+key = "reserved_concurrency"
+type = "int"
+min = 0
+max = 4294967295
+default = 5
+label = { zh = "预留审核名额", en = "Reserved review slots" }
+note = { zh = "每个 Codex 渠道账号供同步审核同时使用的专用名额。设为 0 时使用常规队列。", en = "Concurrent slots per Codex channel account reserved for synchronous reviews. Set to 0 to use the regular queue." }
+
+[[setting]]
+key = "replace_review_model"
+type = "bool"
+default = true
+label = { zh = "替换审核模型", en = "Replace review model" }
+note = { zh = "同步审核使用 codex-auto-review。关闭时沿用渠道选定的模型。", en = "Use codex-auto-review for synchronous reviews. Turn off to keep the routed model." }

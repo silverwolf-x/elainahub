@@ -1,5 +1,7 @@
 //! 转发：选候选、发送、判定、换人，直到提交。规则见 docs/architecture.md 9.2、10.5、10.6。
 //! 收完正文再选路。时间 O(正文 + 尝试次数 × 候选数)，空间 O(正文 + 候选数 + 缓冲回复)。
+#[path = "../../../plugins/codex-guardian/src/protocol.rs"]
+mod guardian;
 pub mod client_login;
 pub mod responses;
 pub mod session;
@@ -152,7 +154,7 @@ pub async fn forward(
     call: Call<'_>,
     body: impl hyper::body::Body<Data = Bytes, Error: std::error::Error + Send> + Send + Unpin + 'static,
 ) -> Response<Body> {
-    forward_turn(engine, snapshot, call, body, None).await
+    forward_turn(engine, snapshot, call, body, None, None).await
 }
 
 async fn forward_turn(
@@ -161,6 +163,7 @@ async fn forward_turn(
     call: Call<'_>,
     body: impl hyper::body::Body<Data = Bytes, Error: std::error::Error + Send> + Send + Unpin + 'static,
     turn: Option<Arc<responses::Turn>>,
+    frame_role: Option<guardian::Role>,
 ) -> Response<Body> {
     let start = call.start;
     let mut clock = Clock { mark: start, spent: Duration::ZERO };
@@ -380,6 +383,20 @@ async fn forward_turn(
         }
         bound = Some(Bound { kind, ..selected });
     }
+    let guardian_settings = (protocol == Protocol::Responses && method == Method::POST && req.path == "/responses")
+        .then(|| plugins.active_settings("codex-guardian", |settings| {
+            (settings["reserved_concurrency"].as_u64().unwrap_or(5) as u32,
+                settings["replace_review_model"].as_bool().unwrap_or(true))
+        })).flatten();
+    let guardian_role = if guardian_settings.is_none() || turn.is_some() {
+        frame_role
+    } else if upload.scan.codex_metadata() || req.headers.contains_key("x-openai-subagent") {
+        apart(upload.size() as usize, || guardian::classify(Some(&req.headers), &upload.whole()))
+    } else {
+        None
+    };
+    let reserved = guardian_settings.filter(|_| guardian_role == Some(guardian::Role::Reviewer))
+        .map_or(0, |(slots, _)| slots);
     let generates = generates(&req.path);
     let sse = api.is_none() && bound.is_none() && req.stream
         && req.facts.compact.is_none() && req.operation != operation::COMPACT
@@ -413,7 +430,11 @@ async fn forward_turn(
         turn,
         engine: engine.clone(),
         snapshot: snapshot.clone(),
-        queue: Queue::default(),
+        queue: Queue::with_reserved(reserved),
+        guardian_settings,
+        guardian_role,
+        guardian_wire: false,
+        guardian_tier: None,
         upload,
         protocol,
         method,
@@ -733,6 +754,10 @@ struct Flow {
     engine: Arc<Engine>,
     snapshot: Arc<Snapshot>,
     queue: Queue,
+    guardian_settings: Option<(u32, bool)>,
+    guardian_role: Option<guardian::Role>,
+    guardian_wire: bool,
+    guardian_tier: Option<String>,
     upload: Arc<Upload>,
     protocol: Protocol,
     method: Method,
@@ -1012,7 +1037,6 @@ impl Flow {
         let record = self.log.record();
         let seq = record.tries.len() as u32 + 1;
         let req = &record.req;
-        let model_sent = pick.rename.as_deref().unwrap_or(&req.model).to_owned();
         let fidelity = plugins.codex_fidelity();
         let fidelity_enabled = fidelity.is_some();
         let claude = adapt::claude_applies(fidelity.is_some_and(|settings| settings.claude_adaptation), req, account.kind, target, &pick.prefix, self.generates);
@@ -1020,6 +1044,15 @@ impl Flow {
         let responses = target == Protocol::Responses && self.method == Method::POST
             && self.generates && req.operation == operation::GENERATE;
         let codex_wire = responses && (account.kind == AccountKind::Codex || provider_id(&channel) == "codex");
+        self.guardian_wire = codex_wire && self.guardian_settings.is_some();
+        self.guardian_tier = None;
+        let model_sent = if self.guardian_wire && self.guardian_role == Some(guardian::Role::Reviewer)
+            && self.guardian_settings.is_some_and(|(_, replace)| replace)
+        {
+            "codex-auto-review"
+        } else {
+            pick.rename.as_deref().unwrap_or(&req.model)
+        }.to_owned();
         let codex_state = codex_wire || responses && self.protocol == Protocol::Responses && req.agent == agent::CODEX;
         let mut entry = Try {
             seq,
@@ -1281,6 +1314,14 @@ impl Flow {
         if claude {
             adapt::claude_beta_path(&mut path);
         }
+        if self.guardian_wire {
+            guardian::headers(&mut headers, self.guardian_role, &model_sent, self.guardian_tier.as_deref());
+            if self.guardian_role.is_some() {
+                headers.insert("x-openai-subagent", HeaderValue::from_static("guardian"));
+            } else if self.turn.is_some() && headers.get("x-openai-subagent").is_some_and(|v| v == "guardian") {
+                headers.remove("x-openai-subagent");
+            }
+        }
         let url = format!("{prefix}{path}");
         wire_headers(&url, hyper::body::Body::size_hint(&body).exact(), &mut headers);
         let header_order = (fidelity_enabled && target == self.protocol).then(|| official_http_order(target, &prefix)).flatten();
@@ -1408,7 +1449,7 @@ impl Flow {
             (url, proxy, &*req.client, session, self.identity).hash(&mut hasher);
             self.scope.hash(&mut hasher);
             let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
-                .chain(["chatgpt-account-id", "openai-beta", "user-agent"]);
+                .chain(["chatgpt-account-id", "openai-beta", "user-agent", "x-codex-guardian", "x-codex-routing-hint", "x-openai-subagent"]);
             hash_headers(&parts.headers, names, &mut hasher);
             req.headers.get("session_id").hash(&mut hasher);
             req.headers.get("thread_id").hash(&mut hasher);
@@ -2613,6 +2654,21 @@ impl Flow {
             let input = edited.clone().unwrap_or_else(|| self.upload.whole());
             self.codex_request.project(&input).map_err(Unsendable::PrivateMetadata)?.or(edited)
         } else {
+            edited
+        };
+        let edited = if self.guardian_wire && self.guardian_role == Some(guardian::Role::Reviewer) {
+            let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+            let stripped = scan::rewrite_member(&raw, "service_tier", |_| None)
+                .map_err(|_| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "service_tier")))?;
+            stripped.map(Bytes::from).or(edited)
+        } else {
+            if self.guardian_wire && self.guardian_role.is_none()
+                && (edited.is_some() || self.log.record().req.facts.tier.is_some())
+            {
+                let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+                self.guardian_tier = scan::member(&raw, "service_tier")
+                    .and_then(|tier| serde_json::from_slice(tier).ok());
+            }
             edited
         };
         let projected = if let Some(body) = &edited {

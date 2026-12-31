@@ -38,9 +38,26 @@ impl Queues {
     }
 }
 
-impl Account {
-    fn key_in_queue(&self) -> usize {
+#[derive(Default)]
+pub(super) struct Lane {
+    pub(super) count: AtomicU64,
+    head: AtomicU64,
+}
+
+impl Lane {
+    fn key(&self) -> usize {
         std::ptr::from_ref(self) as usize
+    }
+
+}
+
+impl Account {
+    fn lane(&self, reserved: bool) -> &Lane {
+        &self.lanes[usize::from(reserved)]
+    }
+
+    pub(crate) fn queue_key(&self, reserved: bool) -> usize {
+        self.lane(reserved).key()
     }
 
     /// 等任何一个地址或登录恢复。
@@ -49,30 +66,39 @@ impl Account {
     }
 
     pub fn changed(&self) {
-        if self.inflight.load(Acquire) & QUEUED != 0
-            && let Some(line) = lock(&self.queues.0).get(&self.key_in_queue())
-        {
-            for entry in line.values() {
-                entry.wake.notify_one();
+        for lane in &self.lanes {
+            if lane.count.load(Acquire) & QUEUED != 0
+                && let Some(line) = lock(&self.queues.0).get(&lane.key())
+            {
+                for entry in line.values() {
+                    entry.wake.notify_one();
+                }
             }
         }
     }
 
-    fn bounds(&self) -> (u32, u32) {
+    fn bounds(&self, reserved: u32) -> (u32, u32) {
         let packed = self.limits.load(Relaxed);
-        let n = packed as u32;
+        let n = if reserved == 0 { packed as u32 } else { reserved };
         (if n == 0 { u32::MAX } else { n }, (packed >> 32) as u32)
     }
 
+}
+
+impl Lane {
     fn eligible(&self, state: u64, id: u64, limit: u32) -> bool {
         let reserved = u32::from(state & RESERVED != 0);
         (state as u32 - reserved) < limit
             && (state & QUEUED == 0 || id != 0 && self.head.load(Acquire) == id)
     }
 
-    pub fn full(&self, id: u64, now: i64) -> Option<Unfit> {
-        let (limit, rpm) = self.bounds();
-        if !self.eligible(self.inflight.load(Acquire), id, limit) {
+}
+
+impl Account {
+    pub fn full(&self, id: u64, now: i64, reserved: u32) -> Option<Unfit> {
+        let (limit, rpm) = self.bounds(reserved);
+        let lane = self.lane(reserved != 0);
+        if !lane.eligible(lane.count.load(Acquire), id, limit) {
             return Some(Unfit::Busy(now + 1000));
         }
         if rpm != 0 {
@@ -86,14 +112,15 @@ impl Account {
 }
 
 impl InFlight {
-    pub fn take(account: &Arc<Account>, id: u64) -> Option<Self> {
-        let (limit, rpm) = account.bounds();
-        account.inflight.try_update(AcqRel, Acquire, |state| {
-            account.eligible(state, id, limit).then(|| {
+    pub fn take(account: &Arc<Account>, id: u64, reserved: u32) -> Option<Self> {
+        let (limit, rpm) = account.bounds(reserved);
+        let lane = account.lane(reserved != 0);
+        lane.count.try_update(AcqRel, Acquire, |state| {
+            lane.eligible(state, id, limit).then(|| {
                 if state & RESERVED != 0 { state & !RESERVED } else { state + 1 }
             })
         }).ok()?;
-        let guard = Self(account.clone());
+        let guard = Self(account.clone(), reserved != 0);
         if rpm != 0 {
             account.minute.try_update(Relaxed, Relaxed, |packed| {
                 let (window, _) = rpm_window(packed);
@@ -107,15 +134,16 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         let a = &self.0;
-        if a.inflight.try_update(AcqRel, Acquire, |s| (s & QUEUED == 0).then(|| s - 1)).is_ok() {
+        let lane = a.lane(self.1);
+        if lane.count.try_update(AcqRel, Acquire, |s| (s & QUEUED == 0).then(|| s - 1)).is_ok() {
             return;
         }
         let queues = lock(&a.queues.0);
         // 第一个归还者把名额留给队首。其余归还正常减计数，排队标志阻止插队。
-        let old = a.inflight.update(AcqRel, Acquire, |s| {
+        let old = lane.count.update(AcqRel, Acquire, |s| {
             if s & (QUEUED | RESERVED) == QUEUED { s | RESERVED } else { s - 1 }
         });
-        if old & QUEUED != 0 && let Some(line) = queues.get(&a.key_in_queue())
+        if old & QUEUED != 0 && let Some(line) = queues.get(&lane.key())
             && let Some((_, first)) = line.first_key_value()
         {
             first.wake.notify_one();
@@ -126,7 +154,7 @@ impl Drop for InFlight {
 pub struct Ticket {
     pub id: u64,
     pub wake: Arc<Notify>,
-    accounts: HashMap<usize, Arc<Account>>,
+    accounts: HashMap<usize, (Arc<Account>, bool)>,
 }
 
 impl Ticket {
@@ -135,24 +163,25 @@ impl Ticket {
     }
 
     // 登记后必须重新选一次，覆盖从观察到满位到置位之间的释放和配置变化。
-    pub fn sync(&mut self, wanted: HashMap<usize, (Arc<Account>, Arc<Gate>)>) -> bool {
-        let Some(a) = self.accounts.values().next().or_else(|| wanted.values().next().map(|v| &v.0)) else {
+    pub fn sync(&mut self, wanted: HashMap<usize, (Arc<Account>, Arc<Gate>, bool)>) -> bool {
+        let Some(a) = self.accounts.values().next().map(|v| &v.0).or_else(|| wanted.values().next().map(|v| &v.0)) else {
             return false;
         };
         let queues = a.queues.clone();
         let mut lines = lock(&queues.0);
-        self.accounts.retain(|key, account| {
+        self.accounts.retain(|key, (account, reserved)| {
+            let lane = account.lane(*reserved);
             if wanted.contains_key(key) { return true }
             let line = lines.get_mut(key).expect("registered account");
-            let first = account.head.load(Relaxed) == self.id;
+            let first = lane.head.load(Relaxed) == self.id;
             line.remove(&self.id);
             if first {
                 if let Some((&id, entry)) = line.first_key_value() {
-                    account.head.store(id, Release);
+                    lane.head.store(id, Release);
                     entry.wake.notify_one();
                 } else {
-                    account.head.store(0, Release);
-                    account.inflight.update(AcqRel, Acquire, |state| {
+                    lane.head.store(0, Release);
+                    lane.count.update(AcqRel, Acquire, |state| {
                         u64::from(state as u32) - u64::from(state & RESERVED != 0)
                     });
                     lines.remove(key);
@@ -161,13 +190,14 @@ impl Ticket {
             false
         });
         let mut added = false;
-        for (key, (account, gate)) in wanted {
+        for (key, (account, gate, reserved)) in wanted {
+            let lane = account.lane(reserved);
             if self.accounts.contains_key(&key) { continue }
             let line = lines.entry(key).or_default();
             line.insert(self.id, Entry { wake: self.wake.clone(), gate });
-            account.inflight.fetch_or(QUEUED, AcqRel);
-            account.head.store(*line.first_key_value().expect("inserted").0, Release);
-            self.accounts.insert(key, account);
+            lane.count.fetch_or(QUEUED, AcqRel);
+            lane.head.store(*line.first_key_value().expect("inserted").0, Release);
+            self.accounts.insert(key, (account, reserved));
             added = true;
         }
         added

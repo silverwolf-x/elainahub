@@ -965,6 +965,54 @@ fn codex_adaptation() {
     let total = seen.lock().expect("lock").len();
     assert!(total >= 4 && total <= 10, "{total}");
 
+    let plugins = api.admin(&gateway, "GET", "/api/plugins", json!(null));
+    let guardian = plugins["items"].as_array().unwrap().iter().find(|p| p["id"] == "codex-guardian").unwrap();
+    assert_eq!(guardian["enabled"], true);
+    assert_eq!(guardian["settings"]["reserved_concurrency"], 5);
+    let send_guardian = |turn: &str, body_turn: Option<&str>| {
+        let mut body = plain.clone();
+        body["service_tier"] = json!("priority");
+        if let Some(turn) = body_turn {
+            body["client_metadata"] = json!({"x-openai-subagent":"guardian", "x-codex-turn-metadata":turn});
+        }
+        let (status, error) = api.send("POST", &responses, &[
+            ("authorization", &auth), ("user-agent", "codex_exec/0.180.0"),
+            ("x-codex-routing-hint", "spoofed"), ("x-openai-subagent", "guardian"), ("x-codex-turn-metadata", turn),
+        ], body.to_string());
+        assert_eq!(status, 200, "{error:?}");
+        let captured = last(&seen);
+        let body: Value = serde_json::from_str(&captured.body).unwrap();
+        (captured, body)
+    };
+    let review = r#"{"thread_source":"guardian_review"}"#;
+    let classifier = r#"{"thread_source":"guardian_classifier"}"#;
+    let (captured, body) = send_guardian(review, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("reviewer"));
+    assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
+    assert_eq!(body["model"], "codex-auto-review");
+    assert!(body.get("service_tier").is_none());
+    let (captured, body) = send_guardian(classifier, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), Some("classifier"));
+    assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
+    assert_eq!(body["service_tier"], "priority");
+    let (captured, _) = send_guardian(r#"{"turn_trigger":"guardian_housekeeper"}"#, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+    assert_eq!(header_of(&captured, "x-codex-routing-hint"), None);
+    for (turn, body_turn) in [(review, Some(classifier)), ("[]", None)] {
+        let (captured, _) = send_guardian(turn, body_turn);
+        assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+        assert_eq!(header_of(&captured, "x-codex-routing-hint"), Some("model=gpt-6-sol;tier=priority"));
+    }
+    api.set(&gateway, "/feature/codex-guardian/replace_review_model", &json!(false));
+    let (_, body) = send_guardian(review, None);
+    assert_eq!(body["model"], "gpt-6-sol");
+    assert!(body.get("service_tier").is_none());
+    api.admin(&gateway, "POST", "/api/plugins/codex-guardian/disable", json!({}));
+    let (captured, body) = send_guardian(review, None);
+    assert_eq!(header_of(&captured, "x-codex-guardian"), None);
+    assert_eq!(body["service_tier"], "priority");
+    api.admin(&gateway, "POST", "/api/plugins/codex-guardian/enable", json!({}));
+
     // 握手收到 404 时退回 HTTP，两次出站各自使用对应的顺序。
     api.set(&gateway, &format!("/upstream/{first}/websocket"), &json!(true));
     let (status, _) = api.send("POST", &responses, &headers, ask.to_string());

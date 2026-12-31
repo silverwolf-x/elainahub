@@ -166,6 +166,8 @@ impl Session {
             };
             match create(&message) {
                 Ok(body) => {
+                    let frame_role = snapshot.plugins.active_settings("codex-guardian", |_| ())
+                        .and_then(|_| crate::guardian::classify(None, &message));
                     drop(message);
                     let policy = snapshot.plugins.active_settings("responses-websocket", |value|
                         state::Settings::deserialize(value).ok()).flatten().unwrap_or_default();
@@ -194,7 +196,7 @@ impl Session {
                             credentials: self.credentials.clone(), login: self.login.clone(),
                         };
                         let turn = Arc::new(Turn { guard: guard.clone(), replaying, allow_interrupt: policy.interrupt, ..Default::default() });
-                        let response = crate::forward_turn(engine, &snapshot, call, Full::new(request.clone()), Some(turn.clone())).await;
+                        let response = crate::forward_turn(engine, &snapshot, call, Full::new(request.clone()), Some(turn.clone()), frame_role).await;
                         let mut delivery = Delivery {
                             output: &output, turn, can_replay: !replaying && full.is_some(),
                             missing: false, completed: None,
