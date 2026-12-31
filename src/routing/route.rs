@@ -678,7 +678,6 @@ impl Route {
                     return Ok(pick);
                 }
             }
-            }
         }
         let mut soonest: Option<i64> = None;
         for guess in [false, true] {
