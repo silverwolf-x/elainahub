@@ -31,6 +31,8 @@ export_version() {
 # 线上只编译。dist/build 是组包器使用的 Rust 组件。
 job_build() {
   local target=x86_64-pc-windows-gnullvm
+  # 符号表占 exe 的近一半，去掉后链接、上传和下载都快。代价是调用栈里没有函数名，panic 的文件和行号还在。
+  export CARGO_PROFILE_DEV_STRIP=symbols
   export_version
   # 这些目标在清单里写了 test = false，里面的单元测试不会编，也不会报错。
   if git grep -nE '#\[(cfg\(test|(tokio::)?test)' -- 'plugins/*/src/*' 'sdk/src/*' src/main.rs; then
@@ -40,10 +42,24 @@ job_build() {
     return 1
   fi
   mkdir -p dist/build
+  # 本仓库的 crate 用多线程的编译前端，线程数等于核数。-Zthreads 还没转正，靠 RUSTC_BOOTSTRAP=1 打开。
+  # 只在 rustc 自己的进程里设，依赖和它们的构建脚本看不到。cargo 探测编译器时没有 CARGO_CRATE_NAME，原样放行。
+  # 编译器更新后出问题，删掉这一段就恢复。
+  cat > dist/rustc-wrapper <<'EOF'
+#!/bin/sh
+[ -z "$CARGO_CRATE_NAME" ] || exec env RUSTC_BOOTSTRAP=1 "$@" -Zthreads=0
+exec "$@"
+EOF
+  chmod +x dist/rustc-wrapper
+  export RUSTC_WORKSPACE_WRAPPER=$PWD/dist/rustc-wrapper
   # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
-  cargo build --locked --target $target --workspace --tests --keep-going --timings --features sample,notify --message-format=json-render-diagnostics > dist/build.json
-  # tests/plugin.rs 要用这个 DLL。
-  cargo rustc --locked --target $target -p sample --features dll,elaina-plugin/clock,serde_json/raw_value --crate-type cdylib
+  # tests/plugin.rs 要用 sample.dll，在这里一起编。单独编一次，特性组合不同，几个依赖要重编。
+  cargo build --locked --target $target --workspace --tests --keep-going --timings --features sample,sample/dll,notify --message-format=json-render-diagnostics > dist/build.json || {
+    # 失败时不传产物，把耗时报告里最慢的 20 个单元印在日志里。
+    sed -n '/^const UNIT_DATA = /,/^\];$/p' target/cargo-timings/cargo-timing.html | sed '1s/.*= //; $s/;$//' |
+      jq -r 'sort_by(-.duration)[:20][] | "\(.start) 秒开始，用 \(.duration) 秒：\(.name)\(.target)"'
+    return 1
+  }
   # 每个测试程序和它的包目录（测试时的工作目录）。
   jq -s --arg root "$PWD" '[.[] | select(.profile.test and .executable)
     | {file: (.executable | split("/") | last),
@@ -52,7 +68,10 @@ job_build() {
   jq -e 'length > 0' dist/build/tests.json > /dev/null || { echo "::error::没有编出测试程序"; return 1; }
   jq -r 'select(.profile.test and .executable) | .executable' dist/build.json |
     xargs -d '\n' cp -t dist/build
-  cp target/$target/debug/sample.dll target/$target/debug/elainahub.exe target/cargo-timings/cargo-timing.html dist/build/
+  # sample 是当依赖编的，cargo 不会把它的 DLL 放到 debug 目录下，路径从编译记录里取。
+  jq -r 'select(.target.name == "sample") | .filenames[]? | select(endswith("/sample.dll"))' dist/build.json |
+    xargs -d '\n' cp -t dist/build
+  cp target/$target/debug/elainahub.exe target/cargo-timings/cargo-timing.html dist/build/
 }
 
 # 发布用的主程序只有这一种编法。
@@ -72,16 +91,16 @@ job_exe() {
 
 # 插件 DLL 按 Cargo.toml 的 [profile.release] 编，用系统自带的链接器。增量编译和 fat LTO 不能同时用。
 # 单独一个目录：和主程序的编译参数不同，放在一起会互相顶掉。
-# 清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。
+# 除了 sample，清单里平时不写 cdylib，否则编译主程序时每个插件都会多链接一个 DLL。
 job_dll() {
   local id
-  local -a ids=() pick=()
+  local -a ids=() pick=() manifests=()
   export CARGO_INCREMENTAL=0
   unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
   # 只编随安装包和便携版发的外部插件：有特性、又没写进 default 的。dist/external.txt 里是名单。
   mapfile -t ids < dist/external.txt
-  for id in "${ids[@]}"; do pick+=(-p "$id"); done
-  sed -i '/^\[lib\]$/a crate-type = ["cdylib"]' plugins/*/Cargo.toml
+  for id in "${ids[@]}"; do pick+=(-p "$id") manifests+=("plugins/$id/Cargo.toml"); done
+  sed -i '/^\[lib\]$/a crate-type = ["cdylib"]' "${manifests[@]}"
   cargo build --release --target-dir target/dll "${pick[@]}" --features dll
   git checkout -q plugins
   mkdir -p dist/app/data/plugins

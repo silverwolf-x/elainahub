@@ -47,8 +47,8 @@ jobs:
       actions: read
     env:
       CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
+      SAVE_CACHE: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) }}
       # 编译警告判为失败。不用 RUSTFLAGS，它会盖掉 .cargo/config.toml。
       CARGO_BUILD_WARNINGS: deny
       # PR 分支的提交，别的事件里为空。版本号带的是它，见 check.sh 的 version。
@@ -58,22 +58,21 @@ jobs:
       # 直接用镜像自带的稳定版，镜像更新它就跟着更新。整套升级要 12 秒，所以只补目标的标准库，版本和自带的 rustc 一致。
       # 依赖要求更新的 Rust 时，cargo 会报出是哪个包、要哪一版，编译失败。
       # rust-mingw 是官方的 C 运行库和导入库（0.6 MB），rustup 不给 Linux 装，自己解到它该在的位置。
-      # 同时把 rustc 的库读进内存，第一批编译就不用等磁盘。
+      # 镜像的磁盘第一次读很慢，rustc 的库整个读完要十几秒。让它在后台先读着，步骤结束后也继续，不等它。
+      # 编译本来就要读这几个文件。没读完或出错，只是编译时自己去读。
       - name: Rust toolchain
         background: true
         run: |
           set -euo pipefail
           target=x86_64-pc-windows-gnullvm
           root=$(rustc --print sysroot)
-          cat "$root"/lib/*.so* "$root"/lib/rustlib/x86_64-unknown-linux-gnu/lib/*.r* > /dev/null &
-          warm=$!
+          cat "$root"/lib/*.so* > /dev/null 2>&1 &
           rustup target add $target
           mingw=rust-mingw-$(rustc -vV | sed -n 's/^release: //p')-$target
           cd "$RUNNER_TEMP"
           curl -sSf --retry 3 --remote-name-all "https://static.rust-lang.org/dist/$mingw.tar.xz" "https://static.rust-lang.org/dist/$mingw.tar.xz.sha256"
           sha256sum -c "$mingw.tar.xz.sha256"
           tar -xJf "$mingw.tar.xz" -C "$root" --strip-components=2 "$mingw/rust-mingw/lib"
-          wait $warm
       # 版本号要完整历史和标签，组件键要检出和首父提交的树。旧文件内容按需取。
       - uses: actions/checkout@v7
         with:
@@ -113,20 +112,44 @@ jobs:
       # 等工具链装完。
       - wait-all:
       # Cargo.lock 不提交，每次解析最新版本。rust-cache 把它算进缓存名，依赖出了新版，合并后才会重存。
+      # 输出的键是 rustc 版本和 Cargo.lock 的摘要。这两样变了，cargo 会给 crate 换编号，旧的增量数据就用不上。
       - name: Resolve dependencies
+        id: lock
         if: steps.sources.outputs.rust_changed != 'false'
-        run: cargo generate-lockfile
-      # 只缓存依赖。本仓库的 crate 每次重编（cache-workspace-crates 默认 false），改了的代码不会用到旧产物。
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile
+          echo "key=gnullvm-incremental-$({ rustc -vV; cat Cargo.lock; } | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      # 这份只缓存依赖。本仓库的 crate 靠下面的增量数据。
       # shared-key 是缓存名和回退名的开头。依赖或目标平台整批换过才改，旧缓存就不会再被取回。
       # release 不用：里面只有调试版的依赖。
       - if: steps.sources.outputs.rust_changed != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: gnullvm
-          save-if: ${{ contains(fromJSON('["refs/heads/dev", "refs/heads/main"]'), github.ref) }}
+          save-if: ${{ env.SAVE_CACHE }}
+      # 本仓库 crate 的增量数据，rustc 按源码内容判断哪些能复用，和文件时间无关。
+      # rust-cache 存之前会删掉它，取到旧的依赖缓存时也会删，所以单独存取，并且放在 rust-cache 后面。
+      - name: Restore incremental data
+        id: incremental
+        if: steps.sources.outputs.rust_changed != 'false'
+        uses: actions/cache/restore@v6
+        with:
+          path: target/x86_64-pc-windows-gnullvm/debug/incremental
+          key: ${{ steps.lock.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.lock.outputs.key }}-
+      # 从头编时开增量会变慢，所以取到了旧数据、或这次要存，才开。rust-cache 会把 CARGO_INCREMENTAL 设成 0，要在这一步盖回来。
       - name: Build rust ${{ steps.inputs.outputs.rust_key }}
         if: steps.sources.outputs.rust_changed != 'false'
+        env:
+          CARGO_INCREMENTAL: ${{ (steps.incremental.outputs.cache-matched-key != '' || env.SAVE_CACHE == 'true') && '1' || '0' }}
         run: bash .github/scripts/check.sh job_build
+      - name: Save incremental data
+        if: steps.sources.outputs.rust_changed != 'false' && env.SAVE_CACHE == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: target/x86_64-pc-windows-gnullvm/debug/incremental
+          key: ${{ steps.lock.outputs.key }}-${{ github.run_id }}
       # 界面有改动时才等 ui 任务。它失败，这里也失败。
       - name: Wait for ui
         if: steps.sources.outputs.ui_changed == 'true'
@@ -147,6 +170,7 @@ jobs:
         with:
           name: build
           path: dist/bundle
+          compression-level: 1
           retention-days: 7
           include-hidden-files: true
           overwrite: true
