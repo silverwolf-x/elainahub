@@ -175,6 +175,8 @@ pub struct Channel {
     pub wallet: Option<u32>,
     /// 生效的端点和模型：发现结果是缓存，存在 `discovery.json`；配置里手写的 `endpoints` 和 `models` 盖过它。
     pub discovery: Discovery,
+    /// `models` 是配置里手写的，不是发现结果。
+    pub models_written: bool,
     pub web_search: BTreeMap<Protocol, WebSearchModels>,
     /// 隐藏提示词的检测记录。
     pub hidden: Vec<HiddenCheck>,

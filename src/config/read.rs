@@ -430,7 +430,9 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
     if discovery.base_url.is_empty() {
         discovery.base_url = base_url.clone();
     }
-    if let Some(models) = node.list("models")? {
+    let models = node.list("models")?;
+    let models_written = models.is_some();
+    if let Some(models) = models {
         discovery.models = models;
     }
     let admin_key = node.text("admin_key")?;
@@ -485,6 +487,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         spend,
         base_url,
         discovery,
+        models_written,
         web_search: web_search(node)?,
         hidden: found.hidden,
     })

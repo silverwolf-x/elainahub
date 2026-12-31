@@ -125,6 +125,7 @@ fn many_requests_refresh_once_and_save_first() {
         accounts: vec![account],
         base_url: String::new(),
         discovery,
+        models_written: false,
         web_search: BTreeMap::new(),
         hidden: Vec::new(),
         spend: Default::default(),

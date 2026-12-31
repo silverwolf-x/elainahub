@@ -54,6 +54,8 @@ export async function seedAccounts({ F, admin, set, fail, request }) {
   await set({
     ['upstream.'+ids.api+'.aliases']:{'atlas-instruct-latest':model},
     ['name.'+retired+'.enabled']:false,
+    ['upstream.'+ids.api+'.account.'+cedar.accounts[0].id+'.headers']:{'OpenAI-Organization':'org-demo-cedar-research-0001'},
+    ['upstream.'+ids.disabled+'.models']:['harbor-summarizer-v1','harbor-classifier-v1'],
     ['upstream.'+ids.official+'.account.'+report.added[6]+'.enabled']:false,
     ['upstream.'+ids.official+'.endpoints']:{responses:F+'/northstar/v1'},
 

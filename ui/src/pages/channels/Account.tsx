@@ -8,6 +8,7 @@ import { KIND } from "../../text";
 import { Button, Confirm, CopyButton, Drawer, Label, type MenuOption, Pill, Section, StateMark, TextField, toast } from "../../ui";
 import { AccountGuard, Left, PrintLine, ratioText, sharingSite, stateOf, Windows } from "./cells";
 import { Form } from "./Form";
+import { Headers } from "./Headers";
 import { loginTo } from "./Login";
 import { ACCOUNT, accountTarget } from "./settings";
 import { busy, groupOf, load, prints, removeAccounts, run } from "./state";
@@ -101,6 +102,7 @@ export function AccountDrawer(props: { channel: Channel }) {
             <Section title={t("nav.settings")}>
               <Form settings={ACCOUNT} targets={targets()} changes={changes} />
             </Section>
+            <Headers channel={props.channel} account={one()} />
             <Section title={t("channels.secrets")}>
               <If when={one().kind !== "client_login"}>
                 <If when={secret() !== null} else={<View class="flex-row items-center gap-2"><Label mono grow tone="muted" text={`••••${one().key_tail}`} /><Button size="sm" text={t("ui.show")} busy={busy().secret} onPress={reveal} /></View>}>

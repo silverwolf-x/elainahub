@@ -60,6 +60,8 @@ const KEEPALIVE: &str = "data: {\"type\":\"keepalive\"}\n\n";
 
 const CANARY: &str = "canary-5f1e7c0a9b";
 const NOTE: &str = "plain-note";
+/// 账号自定义头的值，按密钥对待。
+const ACCOUNT_HEADER: &str = "tok-custom-header-7f3a9c1e";
 /// 网关和客户端都没见过的密钥，只能靠样子认。值是编的。
 const UNSEEN: &str = "sk-made-up-0f9e8d7c6b5a";
 const LIMITED_STATE: &str = "turn-limited-fixture";
@@ -438,6 +440,21 @@ fn failover_stream_usage_and_restart() {
     for id in [&first["id"], &second["id"]] {
         api.set(&gateway, &format!("/upstream/{id}/aliases"), &json!({"my-alias": "real-model"}));
     }
+    // 账号的自定义头：值进密钥库，接口只给遮住的；遮住的原样交回来不能盖掉真的值。
+    let team = || {
+        let state = api.admin(&gateway, "GET", "/api/state", json!(null));
+        let channels = state["channels"].as_array().expect("channels");
+        let channel = channels.iter().find(|c| c["id"] == second["id"]).expect("channel");
+        let account = &channel["accounts"][0];
+        assert!(!state.to_string().contains(ACCOUNT_HEADER), "{state}");
+        (format!("upstream.{}.account.{}.headers", second["id"], account["id"]), account["headers"].clone())
+    };
+    let path = team().0;
+    api.set(&gateway, &path, &json!({"x-team-token": ACCOUNT_HEADER}));
+    let shown = team().1;
+    api.set(&gateway, &path, &shown);
+    let written = std::fs::read_to_string(dir.join("config.toml")).expect("config");
+    assert!(written.contains("x-team-token") && !written.contains(ACCOUNT_HEADER), "{written}");
     // 删掉再撤销：先后、别名、密钥和探测结果都要原样回来，下面的请求才会先走它再换路。
     api.set(&gateway, &format!("/upstream/{}", first["id"]), &json!(null));
     api.admin(&gateway, "POST", "/api/config/undelete", json!({"ids": [first["id"]]}));
@@ -467,6 +484,7 @@ fn failover_stream_usage_and_restart() {
         let paths: Vec<_> = seen.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["/bad/v1/messages", "/bad/v1/messages", "/bad/v1/messages", "/good/v1/messages"]);
         let good = &seen[3];
+        assert!(good.headers.contains(ACCOUNT_HEADER), "{}", good.headers);
         assert_eq!(good.body, sent.replace("my-alias", "real-model"));
         assert!(good.headers.contains("sk-upstream-good"));
         assert!(good.headers.contains(r#""accept-encoding": "zstd;q=0.9""#), "{}", good.headers);
@@ -530,6 +548,7 @@ fn failover_stream_usage_and_restart() {
     for real in ["content-length", "\"host\"", "authorization"] {
         assert!(shown.contains(real), "{real}");
     }
+    assert!(shown.contains("x-team-token") && !shown.contains(ACCOUNT_HEADER), "{shown}");
     assert!(!shown.contains(CANARY) && !shown.contains("sk-upstream-good") && !shown.contains(UNSEEN));
     let session = check(items);
     for (path, count) in [
