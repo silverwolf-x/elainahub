@@ -468,7 +468,7 @@ async fn forward_turn(
     let flow = Flow {
         turn,
         engine: engine.clone(),
-        version: plugins.codex_fidelity().and_then(|settings| settings.negotiated_version(&client.config.codex_profile)),
+        protocol_version: plugins.codex_fidelity().and_then(|settings| settings.negotiated_version(&client.config.codex_profile)),
         snapshot: snapshot.clone(),
         queue: Queue::with_reserved(reserved),
         guardian_settings,
@@ -793,7 +793,7 @@ struct EditedBody {
 struct Flow {
     turn: Option<Arc<responses::Turn>>,
     engine: Arc<Engine>,
-    version: Option<HeaderValue>,
+    protocol_version: Option<HeaderValue>,
     snapshot: Arc<Snapshot>,
     queue: Queue,
     guardian_settings: Option<(u32, bool)>,
@@ -1321,7 +1321,7 @@ impl Flow {
         if codex {
             self.adapt_codex_headers(&mut headers);
         }
-        if fidelity_enabled && codex_wire && let Some(version) = &self.version {
+        if fidelity_enabled && codex_wire && let Some(version) = &self.protocol_version {
             headers.insert("version", version.clone());
         }
         if account_fields && self.guardian_role.is_none() {
