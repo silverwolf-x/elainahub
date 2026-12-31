@@ -933,6 +933,8 @@ fn codex_client_version_gate() {
         assert_eq!(status, expected, "{ua}: {}", String::from_utf8_lossy(&body));
         let answer: Value = serde_json::from_slice(&body).expect("error");
         assert_eq!(answer["error"]["code"], code);
+        let message = answer["error"]["message"].as_str().expect("localized error");
+        assert!(message.contains("设置 → 转发 → Codex 客户端") || message.contains("Settings → Forwarding → Codex clients"), "{message}");
         answer
     };
 
