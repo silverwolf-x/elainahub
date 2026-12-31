@@ -19,3 +19,17 @@ type = "text"
 default = "[]"
 label = { zh = "隐私规则（JSON 数组）", en = "Privacy rules (JSON array)" }
 note = { zh = "按顺序填写 scope、path、action。on_error 可选 skip_rule 或 reject_request，例子见 docs/plans/259-privacy-rules.md。", en = "Specify scope, path and action in order. Choose skip_rule or reject_request for on_error. See docs/plans/259-privacy-rules.md for examples." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+license = "Apache-2.0"
+path = "backend/crates/providers/openai/src/transport/privacy"
+how = { zh = "基于 codex-proxy-rs v3.71.0，采用精确 JSON Pointer、三副本处理和网关派生的会话账号密钥。", en = "Based on codex-proxy-rs v3.71.0. Adapted carrier handling to exact JSON Pointers and gateway-derived session/account keys." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+license = "Apache-2.0"
+path = "backend/crates/gateway-core/src/settings/privacy.rs"
+how = { zh = "基于 codex-proxy-rs v3.71.0，将作用域、动作和失败策略改为可热更新的插件设置。", en = "Based on codex-proxy-rs v3.71.0. Moved scope, action and failure policy into reloadable plugin settings." }
