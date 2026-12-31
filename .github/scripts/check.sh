@@ -54,12 +54,12 @@ EOF
   export RUSTC_WORKSPACE_WRAPPER=$PWD/dist/rustc-wrapper
   # 默认不开的插件也要编进来，否则到打包时才发现编不过。集成测试会顺带编出 elainahub.exe。
   # tests/plugin.rs 要用 sample.dll，在这里一起编。单独编一次，特性组合不同，几个依赖要重编。
-  cargo build --locked --target $target --workspace --tests --keep-going --timings --features sample,sample/dll,notify --message-format=json-render-diagnostics > dist/build.json || {
-    # 失败时不传产物，把耗时报告里最慢的 20 个单元印在日志里。
-    sed -n '/^const UNIT_DATA = /,/^\];$/p' target/cargo-timings/cargo-timing.html | sed '1s/.*= //; $s/;$//' |
-      jq -r 'sort_by(-.duration)[:20][] | "\(.start) 秒开始，用 \(.duration) 秒：\(.name)\(.target)"'
-    return 1
-  }
+  local failed=0
+  cargo build --locked --target $target --workspace --tests --keep-going --timings --features sample,sample/dll,notify --message-format=json-render-diagnostics > dist/build.json || failed=$?
+  # 成败都把耗时报告里最慢的 20 个单元印在日志里：编译失败、或后面的步骤失败时，不传产物。
+  sed -n '/^const UNIT_DATA = /,/^\];$/p' target/cargo-timings/cargo-timing.html | sed '1s/.*= //; $s/;$//' |
+    jq -r 'sort_by(-.duration)[:20][] | "\(.start) 秒开始，用 \(.duration) 秒：\(.name)\(.target)"'
+  [ "$failed" = 0 ] || return "$failed"
   # 每个测试程序和它的包目录（测试时的工作目录）。
   jq -s --arg root "$PWD" '[.[] | select(.profile.test and .executable)
     | {file: (.executable | split("/") | last),

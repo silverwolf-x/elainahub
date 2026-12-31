@@ -39,7 +39,7 @@ const tables = new Set([...known].map((key) => key.split(".")[0]));
 const word = new RegExp(`"((?:${[...tables].join("|")})\\.[\\w.]*)("|\\{)`, "g");
 const used = new Set();
 const built = [];
-for (const file of ["src", "sdk/src", "plugins"].flatMap((dir) => files(join(root, dir), /\.rs$/))) {
+for (const file of ["src", "crates", "sdk/src", "plugins"].flatMap((dir) => files(join(root, dir), /\.rs$/))) {
   for (const [, key, end] of readFileSync(file, "utf8").matchAll(word)) {
     // config.json 这类文件名、"config." 这类前缀判断不是键。
     if (end !== "{" && !known.has(key) && /\.(json|toml)?$/.test(key)) continue;
