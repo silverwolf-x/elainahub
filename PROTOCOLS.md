@@ -88,7 +88,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 预算与档位 | 0 关闭，正预算依次按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | 已实测（假上游） | #154，559b7eb 只测 5000、5001、15000、15001、30000、30001 到 Responses 的映射。其余只读代码。ir.rs Reasoning，AxonHub anthropic/thinking.go |
 | 不要显示思考 | 传给 Gemini、Claude 上游，回给这两种客户端时滤掉思考文字 | 已实测（假上游） | #144，flow.rs Flow::thinking（假上游只核对了发给 Gemini 的内容） |
 | 历史思考回传 | DeepSeek、Kimi、GLM、MiMo、MiniMax 要求把历史思考放回去，规则只写在 `src/channels/reasoning.toml` 一处：先看渠道预设，没有再按型号名认，主程序每次尝试查一次交给转换插件。同协议 Chat 直通也过转换插件补 `reasoning_content`：原有的字面量保留（空串也算），`null` 换成空串，没有时照抄 `reasoning` 的文字；DeepSeek 每条助手消息都补，其余厂商只补带工具调用的回复。正文明确关掉思考（`reasoning_effort`、`reasoning.effort` 或字符串 `reasoning` 为 `none`，`thinking.type` 为 `disabled`，思考预算 0，`enable_thinking` 为 false）时不补。Chat、Messages 和 Responses 直通及跨协议共用一个策略：关闭回传、显式关闭思考或目标不需要时不恢复 carry 标记。需要回传时保留无签名明文，缺失则按同样规则补占位：Chat 和 Messages 补空的，Responses 见下一行，不用外厂密文。其他厂商的 Chat 直通正文原样发 | 已实测（真实上游）；直通补占位和关掉思考跳过只读过代码 | 251a238 只测 DeepSeek 两轮思考加工具结果。直通补占位见 #233，`chat.rs` reasoning_pad、`carry.rs` muted、`discover.rs` replay、`proxy.rs` outgoing_body，用例 consistency.rs 第 21 条 |
-| 发给 Responses 的历史思考 | 直通和跨协议用同一个写法（`carry.rs` reasoning）。DeepSeek 只读 `content` 里的 `reasoning_text`，不认 `summary` 和密文，所以有明文（包括原来只在 `summary` 里的）就写进 `reasoning_text`，没有明文写一个空格，已经写对的原样留着，思考放在这一步的正文和调用前面。实际发往的地址是 `deepseek.com` 或它的子域名才算 DeepSeek 官方：密文一律去掉，只剩密文的记丢失。其他地址都算中转站，即使模型全是 DeepSeek；没有标记的密文可能是它自己的，那一条原样发。MiMo 也写 `reasoning_text`，只有带工具调用的回复缺了才补一个空格。Kimi、GLM、MiniMax 写 `summary_text`，缺失时写空的 `summary`。别的厂商照旧丢弃历史思考。直通遇到 `elaina:carry:` 时，仅在需要回传时去掉标记并保留文字，否则整条去掉 | 只读过代码 | `responses.rs` write_message、`signature.rs` scrub 和 reasoning_item、`outgoing.rs` quirks，consistency.rs 第 21 条。五家厂商都没打真实上游。[DeepSeek 说明](https://api-docs.deepseek.com/guides/responses_api)。空串和空数组回 400、一个空格回 200，是[别的项目](https://github.com/openJiuwen-ai/iCode/pull/434)报告的实测，我们没复测。[Kimi](https://platform.kimi.ai/docs/api/responses.md) 文档两个字段都认，[MiniMax](https://platform.minimax.io/docs/api-reference/responses-create) 输入写 `summary_text`，[MiMo](https://mimo.mi.com/docs/api/chat/responses) 输入只列了 `reasoning_text`，没写缺了收什么，补空格没验证；GLM 没查到 |
+| 发给 Responses 的历史思考 | 直通和跨协议用同一个写法（`carry.rs` reasoning）。DeepSeek 只读 `content` 里的 `reasoning_text`，不认 `summary` 和密文，所以有明文（包括原来只在 `summary` 里的）就写进 `reasoning_text`，没有明文写一个空格，已经写对的原样留着，思考放在这一步的正文和调用前面。实际发往的地址是 `deepseek.com` 或它的子域名才算 DeepSeek 官方：密文一律去掉，只剩密文的记丢失。其他地址都算中转站，即使模型全是 DeepSeek；没有标记的密文可能是它自己的，那一条原样发。MiMo 也写 `reasoning_text`，只有带工具调用的回复缺了才补一个空格。Kimi、GLM、MiniMax 写 `summary_text`，缺失时写空的 `summary`。别的厂商照旧丢弃历史思考。直通遇到 `elaina:carry:` 时，仅在需要回传时去掉标记并保留文字，否则整条去掉 | 已实测（真实上游），只测了 DeepSeek 官方；其余四家和中转站只读过代码 | `responses.rs` write_message、`signature.rs` scrub 和 reasoning_item、`outgoing.rs` quirks，consistency.rs 第 21 条。DeepSeek 官方 `deepseek-flash` 直接实测，历史是提问、思考、工具调用、工具结果：`reasoning_text` 是真实文字或一个空格回 200；空串、空数组、只有 `summary`、只有密文、整条没有、空格放在正文后面都回 400。经网关把摘要加外来密文、只有外来密文、整条没有各发一次，改之前的 `dev` 全是 400，改之后（ffbf4448）全是 200；流式、Responses WebSocket 入站、Chat 转 Responses 也是 200。[DeepSeek 说明](https://api-docs.deepseek.com/guides/responses_api)。[Kimi](https://platform.kimi.ai/docs/api/responses.md) 文档两个字段都认，[MiniMax](https://platform.minimax.io/docs/api-reference/responses-create) 输入写 `summary_text`，[MiMo](https://mimo.mi.com/docs/api/chat/responses) 输入只列了 `reasoning_text`，没写缺了收什么，补空格没验证；GLM 没查到 |
 | DeepSeek 历史缺思考块 | 转给它的 Claude 接口补空 thinking 块；Chat 接口补空 `reasoning_content`（`null` 换空串）；Responses 接口见上一行 | 已实测（真实上游）；Chat 补法只读过代码 | 经网关打过真实上游：Chat 客户端转它的 Claude 接口，网关补空块，200。Chat 补法见 #233，`scan.rs` with_reasoning_content、`proxy.rs` strip |
 | 结构化输出 | JSON 模式和 JSON Schema 互转。发给 Responses 上游时补一句含 json 的提醒 | 已实测（真实上游） | DeepSeek，251a238（JSON 模式；JSON Schema 没测）；不写严格模式另经 95c3bc8 假上游 |
 | 采样参数 | 型号不收时去掉并记丢失；Claude 的 temperature 超过 1 截到 1 | 只读过代码 | messages.rs sampling；chat.rs write_sampling |
@@ -216,7 +216,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 |---|---|---|---|
 | 缓存命中用量 | 读它自己的字段 | 只读过代码 | chat.rs usage_of |
 | 思考强度 | Chat 写 reasoning_effort。关掉时 Chat 和 Messages 写 thinking.type=disabled，Responses 写 reasoning.effort=none | 已实测（假上游） | #144 只测 Chat 关闭。[Chat 和 Messages](https://api-docs.deepseek.com/guides/thinking_mode)、[Responses](https://api-docs.deepseek.com/api/create-response/) |
-| 历史思考 | 回传；Claude 接口缺了补空 thinking 块，Chat 接口缺了补空 `reasoning_content`，Responses 接口写 `reasoning_text`、缺了补一个空格，关掉思考时不补 | 已实测（真实上游）；Chat 和 Responses 补法只读过代码 | 见第 2 节 |
+| 历史思考 | 回传；Claude 接口缺了补空 thinking 块，Chat 接口缺了补空 `reasoning_content`，Responses 接口写 `reasoning_text`、缺了补一个空格，关掉思考时不补 | 已实测（真实上游）；Chat 补法只读过代码 | 见第 2 节 |
 
 ### 智谱 GLM
 | 功能 | 我们怎么做 | 状态 | 依据 |
@@ -328,13 +328,13 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content，我们照�
 - 切换中转站后旧思考签名让官方 Claude 回 400：靠去掉思考重试和主动写 `drop_block`，只用假上游测过。
 - 大请求在没有分片的路径上的发送、客户端侧长时间空闲的关闭时间。
 - 客户端特征适配的版本号写死在常量里（Claude `2.1.358`、Codex `0.180.0`），不自动跟官方版本；开关在“设置 → 转发 → 官方账号”。
-- 转到 Kimi、GLM、MiniMax Responses 的历史思考只按无签名的 `summary_text` 写。带别家密文的历史切到 DeepSeek 中转站（地址不是 `deepseek.com`）时原样发，中转站要求 `reasoning_text` 的话仍会报 400。历史里有 `web_search_call` 时切到 DeepSeek 官方没验证，[别的项目](https://github.com/yetone/magpie/issues/10186)报告仍会 400。同协议 Messages 缺思考块仍靠 R47 重试补空块，不主动补。
+- 转到 Kimi、GLM、MiniMax Responses 的历史思考只按无签名的 `summary_text` 写。带别家密文的历史切到 DeepSeek 中转站（地址不是 `deepseek.com`）时原样发，中转站要求 `reasoning_text` 的话仍会报 400。历史里有 `web_search_call` 时切到 DeepSeek 官方，只在这一步最前面补一条：后面跟工具调用、跟正文再跟工具调用各实测一次，都是 200。[别的项目](https://github.com/yetone/magpie/issues/10186)报告过 400，更长的历史没测。同协议 Messages 缺思考块仍靠 R47 重试补空块，不主动补。
 
 没验证：
 - 标“只读过代码”的各行只过了编译。
 - 除 DeepSeek 的直连确认外，转换路径没有逐项打真实上游。
 - Claude Code 的自动压缩请求头值没看到。
-- 厂商历史思考的直通补占位、关掉思考跳过和 Responses 写法只读过代码；五家（DeepSeek、Kimi、GLM、MiMo、MiniMax）的 Responses 形状都没打真实上游。
+- 厂商历史思考的 Chat 直通补占位和关掉思考跳过只读过代码；Responses 写法只在 DeepSeek 官方实测过，Kimi、GLM、MiMo、MiniMax 都没打真实上游。
 - #213 的后台任务补账只读过代码，用例 `tests/interactions.rs` 仓库里没有运行记录，没有真实 Gemini Interactions 上游验证。
 - #191 的客户端特征适配没接真实 Claude、Codex 登录账号验证上游是否接受、缓存命中变化；用例 `tests/client_adaptation.rs` 没在本机跑过。
 - #183 的 Mistral 字段清理、思考块写回和错误形状只读过代码：用例在 `plugins/translate/tests/consistency.rs` 第 22 条，仓库里没有本机运行记录，也没打真实 Mistral 或 FastAPI 上游。
