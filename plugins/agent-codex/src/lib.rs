@@ -1,17 +1,13 @@
 //! 认出 Codex 和它要的模型目录的形状。会话和请求类别由主程序读，不管是什么客户端。规则见 docs/plans/10-agents.md。
 //!
-//! 每个请求至多查 3 次头。O(1)，不分配。
+mod client;
+
 use elaina_plugin::{Host, Out, Plugin, RequestView, agent, hook, operation, plugin};
 use serde_json::{Value as Json, json};
 
 /// Codex 给不认识的模型用的提示词。目录里每个模型都必须带提示词，缺一个整份目录就作废。
 /// 来自 openai/codex 的 codex-rs/models-manager/prompt.md，Apache-2.0，Copyright 2025 OpenAI，没有改动。
 const INSTRUCTIONS: &str = include_str!("instructions.md");
-
-fn is_codex(name: &str) -> bool {
-    const NAME: &[u8] = b"codex";
-    name.as_bytes().get(..NAME.len()).is_some_and(|start| start.eq_ignore_ascii_case(NAME))
-}
 
 /// 取值和 Codex 对陌生模型的默认相同，只多了可选的推理强度。
 /// 旧版在 `supports_reasoning_summaries` 是 false 时连推理强度也不发，新版已经没有这一项。
@@ -52,8 +48,7 @@ impl Plugin for Codex {
 
     fn request(&self, view: &RequestView<'_>, out: &Out) -> Result<(), String> {
         let header = |name| view.headers.find(name).filter(|value| !value.is_empty());
-        let named = || ["user-agent", "originator"].into_iter().filter_map(header).any(is_codex);
-        if header("x-codex-turn-metadata").is_none() && !named() {
+        if client::identify(header("user-agent"), header("originator"), view.headers.find("version")).is_none() {
             return Ok(());
         }
         if view.operation == operation::MODELS {
