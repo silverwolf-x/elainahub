@@ -1,10 +1,11 @@
 name: check
 
-# 推送功能分支后查语法、类型、借用和警告，只跑 cargo check，不出产物。见 docs/ci.md。
+# 推送任何分支后查语法、类型、借用和警告，只跑 cargo check，不出产物。见 docs/ci.md。
 # 单独一个文件：push 的 paths 是整个文件共用的，并进 ci.yml 会让 main 每次推送都触发 build。
 on:
   push:
-    branches-ignore: [dev, main]
+    # 只写分支，标签推送不触发，发版自己会编。
+    branches: ["**"]
     # 能影响 cargo check 的文件，include_str! 和 build.rs 读的也算。
     paths:
       - "src/**"
@@ -21,8 +22,9 @@ on:
       - ".github/workflows/check.yml"
       - ".github/scripts/check.sh"
 
+# 功能分支取消旧的。dev 和 main 每次推送单独一组，既不取消正在跑的，也不顶掉排队的。
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
