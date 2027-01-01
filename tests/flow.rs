@@ -709,7 +709,7 @@ fn responses_inbound_websocket() {
     loop {
         let items = api.admin(&gateway, "GET", "/api/requests?model=pi-summary", json!(null))["items"]
             .as_array().expect("Pi summary records").clone();
-        if items.len() == 4 {
+        if items.iter().any(|item| item["status"] == 200) && items.iter().any(|item| item["status"] == 429) {
             assert!(items.iter().all(|item| item["class"] == "compaction"), "{items:?}");
             assert!(items.iter().all(|item| item["upstream_model"] == "claude-summary"), "{items:?}");
             break;
