@@ -24,7 +24,6 @@ use hyper::header::{
 use hyper_util::client::legacy::connect::capture_connection;
 use hyper::http::response::Parts;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use memchr::memmem;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::client_login::Login;
@@ -2533,7 +2532,7 @@ impl Flow {
             && (!same || chat_request || carry_request || tagged || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            if !same || chat_request || carry_request || tagged || memmem::find(&whole, b"elaina:").is_some() {
+            if !same || chat_request || carry_request || tagged || scan::marked(&whole) {
                 let projected = self.project_client_metadata(&whole)?;
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();

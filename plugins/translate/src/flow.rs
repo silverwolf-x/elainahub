@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use elaina_plugin::{Host, protocol};
+use elaina_plugin::{Host, mark, protocol};
 
 use crate::carry;
 use crate::custom_tools::{Decoder, Form};
@@ -553,7 +553,7 @@ impl Flow {
                 protocol::CHAT => self.writer.sign(seal),
                 protocol::MESSAGES | protocol::RESPONSES => {
                     let vendor = if self.upstream == protocol::CHAT { "gemini" } else { &self.vendor };
-                    let tag = format!("{}call@{vendor}:{}:{id}{seal}", signature::TAG, id.len());
+                    let tag = format!("{}call@{vendor}:{}:{id}{seal}", mark::SEAL, id.len());
                     self.start("", "");
                     self.thought = None;
                     self.writer.seal(Some(&tag), &mut self.out);
