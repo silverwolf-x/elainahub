@@ -12,6 +12,7 @@ use crate::ir::{
 };
 use crate::json::{self, Kind, List, Node, Object, sse};
 use crate::names::Name;
+use crate::hosted;
 use crate::search::{self, Search};
 use crate::{Context, cache_marks, carry, chat, custom_tools, models, signature};
 
@@ -218,9 +219,7 @@ fn parts_of<'a>(blocks: Vec<Node<'a>>, prefix: &'static str, context: &mut Conte
 fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) -> Result<Option<Part<'a>>, String> {
     use crate::ir::unsupported;
     let inner = prefix.len() > "messages[].content[]".len();
-    if let Some(text) = search::history(&block) {
-        return Ok(Some(Part::Text(Block::new(text))));
-    }
+    let history = hosted::history(&block);
     let Some(mut fields) = block.into_fields() else {
         context.losses.add(prefix);
         return Ok(None);
@@ -229,6 +228,9 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
     let path =
         if inner { "messages[].content[].content[].cache_control" } else { "messages[].content[].cache_control" };
     let cache = cache_marks::read(&mut fields, path);
+    if let Some(text) = history {
+        return Ok(Some(Part::Hosted(Block { seal: None, text: text.into(), cache }, None)));
+    }
     let part = match &*kind {
         "text" => {
             let text = fields.text("text").unwrap_or_default();
@@ -370,7 +372,7 @@ pub(crate) fn decoded_bytes(data: &str) -> Option<Vec<u8>> {
 
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
-        Part::Missing(_) | Part::Refusal(_) => unreachable!("fit_media"),
+        Part::Missing(_) | Part::Refusal(_) | Part::Hosted(..) => unreachable!("fit_media"),
         Part::Text(block) => write_text(list, block),
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });

@@ -82,7 +82,7 @@ impl Query {
     }
 }
 
-/// 筛选条件，列表和合计共用。`result` 的 error 包括一切没有成功的。
+/// 筛选条件，列表和合计共用。`result` 的 ok、error、canceled 互不重叠，加起来是全部。
 /// 参数和返回的形状见 docs/plans/101-requests-board.md 和 105-request-filters-and-paging.md。
 /// `limit` 超过一页的上限就按上限取；`offset`、`upto` 不是数或装不下的报 400。
 fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
@@ -90,7 +90,7 @@ fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
         "ok" => Ok(ResultFilter::Ok),
         "error" => Ok(ResultFilter::Error),
         "empty" => Ok(ResultFilter::Only(outcome::EMPTY)),
-        "canceled" => Ok(ResultFilter::Only(outcome::CANCELED)),
+        "canceled" => Ok(ResultFilter::Canceled),
         "incomplete" => Ok(ResultFilter::Only(outcome::INCOMPLETE)),
         _ => Err(choice("result", &["ok", "error", "empty", "canceled", "incomplete"])),
     };
