@@ -96,5 +96,5 @@ pass_codes = "502, 520-524"
 ## 没验证的
 
 - 别家的行为只来自读代码。
-- 没有用真实上游验证列表；假上游用例由 PR 编好的程序跑。
+- 实测见 [#321 的记录](https://github.com/silverwolf-x/elainahub/pull/321#issuecomment-8288558362)：假上游和经已配网关的真实渠道都按上文走。登录账号 401 先刷新、关了 retry_search 的付费搜索没测。
 - 本机没有 `nsh`，界面的 `nsh check` 没在本机跑，由 PR 的打包检查。
