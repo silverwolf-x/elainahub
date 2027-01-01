@@ -1,6 +1,6 @@
 //! 粘性会话：记住每个会话上次成功用的账号，下次先用它。规则见 docs/plans/08-affinity.md。
 //!
-//! 粘性选路和轮次状态归属共用固定容量的表，每次查和记只看 8 格。
+//! 粘性选路、轮次状态归属和搜索结果编号的来源共用固定容量的表，每次查和记只看 8 格。
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -102,6 +102,18 @@ impl Sticky {
         let key = self.hasher.hash_one((1u8, scope, value));
         let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         self.get(key).map(|(owner, _)| owner)
+    }
+
+    /// 搜索结果编号是哪个账号给的。编号只在同一个客户端的同一个会话里有效。
+    pub fn cited(&self, client: &str, session: &str, reference: &[u8]) -> Option<u32> {
+        self.get(self.hasher.hash_one((2u8, client, session, reference))).map(|(account, _)| account as u32)
+    }
+
+    /// 记下搜索结果编号是谁给的，给过多次认最近的。
+    pub fn cite(&self, client: &str, session: &str, reference: &[u8], account: u32) {
+        let key = self.hasher.hash_one((2u8, client, session, reference));
+        let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.slot(key).write(key, account.into(), self.now());
     }
 
     pub fn issued(&self, scope: u64, value: &[u8], owner: u64) {
