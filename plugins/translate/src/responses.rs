@@ -24,6 +24,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             return Err(elaina_plugin::said!("stored_chat", key = key).to_string());
         }
     }
+    if body.get("context_management").is_some_and(|value| match &value.kind {
+        Kind::List(items) => !items.is_empty(),
+        Kind::Object(fields) => !fields.0.is_empty(),
+        _ => true,
+    }) {
+        return Err(elaina_plugin::said!("compact_responses").to_string());
+    }
     body.skip(&["model", "stream", "stream_options", "store"]);
     let include_scores = match body.take("include").map(|field| field.kind) {
         Some(Kind::List(fields)) => fields.iter().any(|field| field.text() == Some(logprobs::INCLUDE)),

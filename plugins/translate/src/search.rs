@@ -2,7 +2,7 @@
 //! 客户端回传的合成搜索结果转成历史文字。时间和空间 O(来源总长)。
 use std::collections::HashMap;
 
-use elaina_plugin::{mark, protocol};
+use elaina_plugin::{class, mark, protocol};
 
 use crate::flow::{Flow, SearchStatus, Searched};
 use crate::ir::{Block, Choice, Losses, Request, Text};
@@ -125,6 +125,14 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
     if matches!(request.tool_choice, Some(Choice::None | Choice::Tool(_))) {
         request.search = None;
     }
+    if context.class == class::COMPACTION && request.search.is_some() {
+        if matches!(request.tool_choice, Some(Choice::Search)) {
+            request.tool_choice = None;
+        }
+        context.losses.add("tools[].web_search (compaction)");
+        request.search = None;
+        return Ok(());
+    }
     let Some(search) = &request.search else {
         return if matches!(request.tool_choice, Some(Choice::Search)) {
             Err(elaina_plugin::said!("search_not_declared").to_string())
@@ -139,18 +147,47 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
     };
     let Err(reason) = searchable(request, search, context, upstream, forced) else { return Ok(()) };
     if forced {
-        return Err(reason);
+        return Err(reason.message());
     }
-    context.losses.add("tools[].web_search");
+    context.losses.add(&reason.loss());
     request.search = None;
     request.system.push(Block::new(NOTE));
     Ok(())
 }
 
+enum Blocked {
+    Limits,
+    OffMessages,
+    OffNative,
+    Denied(String),
+}
+
+impl Blocked {
+    fn message(self) -> String {
+        match self {
+            Self::Limits => elaina_plugin::said!("search_limits").to_string(),
+            Self::OffMessages => elaina_plugin::said!("search_off_messages").to_string(),
+            Self::OffNative => elaina_plugin::said!("search_off_native").to_string(),
+            Self::Denied(source) => elaina_plugin::said!("search_denied", source = source).to_string(),
+        }
+    }
+
+    fn loss(self) -> String {
+        let reason = match self {
+            Self::Limits => "search_limits".to_owned(),
+            Self::OffMessages => "search_off_messages".to_owned(),
+            Self::OffNative => "search_off_native".to_owned(),
+            Self::Denied(source) if source.is_empty() => "search_denied".to_owned(),
+            Self::Denied(source) => format!("search_denied:{source}"),
+        };
+        format!("tools[].web_search ({reason})")
+    }
+}
+
 /// 依次看限制和选择能否保留、收费许可、端点能力，不能搜时给出原因。
 fn searchable(
     request: &Request<'_>, search: &Search<'_>, context: &Context<'_>, upstream: u8, forced: bool,
-) -> Result<(), String> {
+) -> Result<(), Blocked> {
     let messages = upstream == protocol::MESSAGES;
     let preserves = !search.cached_only && match upstream {
         protocol::RESPONSES => search.blocked.is_none(),
@@ -160,24 +197,24 @@ fn searchable(
         _ => false,
     };
     if !preserves {
-        return Err(elaina_plugin::said!("search_limits").to_string());
+        return Err(Blocked::Limits);
     }
     if messages && !context.settings.claude_search {
-        return Err(elaina_plugin::said!("search_off_messages").to_string());
+        return Err(Blocked::OffMessages);
     }
     if !messages && !context.settings.paid_search {
-        return Err(elaina_plugin::said!("search_off_native").to_string());
+        return Err(Blocked::OffNative);
     }
     let capability = context.quirks.get("web_search");
     let flag = |key: &str| capability.and_then(|value| value.get(key)).and_then(Node::as_bool);
     // 渠道没说就看价表的 `supports_web_search`。都没说时，必须搜索的照发，由上游决定。
     if !flag("supported").unwrap_or(forced || context.about.can & (1 << 10) != 0) {
         let source = capability.and_then(|value| value.str("source")).unwrap_or_default();
-        return Err(elaina_plugin::said!("search_denied", source = source).to_string());
+        return Err(Blocked::Denied(source.to_owned()));
     }
     // `max_uses` 是 Messages 的标准字段，别的上游要确认能限制次数。
     if search.max_uses.is_some() && !flag("max_uses").unwrap_or(messages) {
-        return Err(elaina_plugin::said!("search_limits").to_string());
+        return Err(Blocked::Limits);
     }
     Ok(())
 }

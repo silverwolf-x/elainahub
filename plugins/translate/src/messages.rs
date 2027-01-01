@@ -32,6 +32,11 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     if body.take("compaction").is_some() {
         return Err(elaina_plugin::said!("compact_messages").to_string());
     }
+    if body.get("context_management").is_some_and(|management| {
+        management.list("edits").iter().any(|edit| edit.str("type").is_some_and(|kind| kind.starts_with("compact_")))
+    }) {
+        return Err(elaina_plugin::said!("compact_messages").to_string());
+    }
     // Anthropic 的快速模式是 `speed`，别家叫 `service_tier: "priority"`（CLIProxyAPI、sub2api、agentgateway 都这么换）。
     let tier = body.text("service_tier");
     let fast = body.text("speed").is_some_and(|speed| speed == "fast");

@@ -76,6 +76,7 @@ impl Settings {
 struct Context<'c> {
     history: carry::Policy,
     client: u8,
+    class: u8,
     /// 上游的模型名。
     model: &'c str,
     model_lower: &'c str,
@@ -670,6 +671,7 @@ impl Plugin for Translate {
             history: carry::Policy::new(settings.reasoning_carry, &body, &quirks,
                 upstream == protocol::CHAT && quirks.str("vendor") == Some("mistral")),
             client,
+            class: view.request.class,
             model,
             model_lower: &model_lower,
             stream: view.stream != 0,
