@@ -1064,6 +1064,8 @@ pub fn ping(protocol: Protocol, client: u8, opened: bool) -> Bytes {
         Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
         // Codex 只认事件。其他 Responses 客户端在 response.created 之前只能收注释。
         Protocol::Responses if opened || client == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
+        // Gemini CLI 用的 @google/genai 1.30.0 遇到注释就切不出后面的事件。官方 Go 库按两个换行切，只发一个会粘坏下一个事件。
+        Protocol::Gemini => b"\n\n",
         _ => b": keepalive\n\n",
     })
 }
