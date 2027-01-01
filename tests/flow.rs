@@ -971,7 +971,7 @@ fn failover_stream_usage_and_restart() {
     let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
     assert_eq!(status, 502);
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
-    // 只有别家能接时，让原厂压缩的请求要报错，不能得到一段普通回答：客户端会拿它替下整段对话。
+    // 只有别家能接时，空的原生压缩触发项没有可摘要历史，不能得到一段普通回答：客户端会拿它替下整段对话。
     let responses = messages.replace("/messages", "/responses");
     {
         let mut one = channel(format!("{mock}/refusal/v1"));
@@ -998,9 +998,11 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(terminal["output"][1]["content"][0], part);
     }
     let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
+    let sent_before = seen.lock().expect("lock").len();
     let (status, body) = api.send("POST", &responses, &headers, trigger.to_string().into());
     assert_eq!(status, 400);
-    assert!(String::from_utf8_lossy(&body).contains("对话压缩仅原厂支持"));
+    assert!(String::from_utf8_lossy(&body).contains("压缩请求的 input 无效，无法转换为新格式"));
+    assert_eq!(seen.lock().expect("lock").len(), sent_before);
     // 上游没有旧压缩接口：同一个账号改用新写法。换了渠道缓存就全掉，回复变错了客户端会丢掉整段对话。
     for name in ["left", "right"] {
         let mut one = channel(format!("{mock}/{name}/v1"));
