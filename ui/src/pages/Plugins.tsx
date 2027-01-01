@@ -137,7 +137,7 @@ function Setting(props: { plugin: Plugin; spec: PluginSetting }) {
     </View>
   );
 }
-const CHOICES = ["audio", "both", "drop", "refuse", "none"];
+const CHOICES = ["audio", "both", "drop", "refuse", "none", "reject", "send"];
 const choice = (value: string) => (CHOICES.includes(value) ? t(`plugins.choice_${value}` as TranslationKey) : value);
 
 const notes = (id: string) => (listing()?.events ?? []).filter((one) => one.plugin === id).slice(-20).reverse();

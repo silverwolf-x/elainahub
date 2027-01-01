@@ -208,8 +208,8 @@ note = { zh = "目标协议无法执行原厂工具时，选择移除工具并�
 [[setting]]
 key = "claude_prefill"
 type = "choice"
-choices = ["refuse", "send"]
-default = "refuse"
+choices = ["reject", "send"]
+default = "reject"
 label = { zh = "Claude 末尾助手消息", en = "Trailing assistant message for Claude" }
 note = { zh = "转换到不收预填的 Claude（4.6 及以上，认不出版本的按最新算）时，对话末尾仍是助手的正文、工具历史或搜索结果：拒绝发送并说明原因，或原样发给上游由它决定。两种都不删内容。末尾只有思考块的照旧去掉并记为丢失。", en = "When converting to a Claude model that rejects prefill (4.6 and later; unrecognized versions count as latest) and the conversation still ends with assistant text, tool history or search results: refuse with a reason, or send it unchanged and let the upstream decide. Neither deletes content. A trailing thinking-only message is still removed and recorded as lost." }
 
