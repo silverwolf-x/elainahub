@@ -128,7 +128,7 @@ async fn prepare(
     let pick = tokio::select! {
         biased;
         _ = stopped.changed() => return Err(reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down"))),
-        picked = wait(&mut left, route.pick(req, &tries, owner, plugins, skipped, budget, &mut queue, |_| {})) => picked,
+        picked = wait(&mut left, route.pick(req, &tries, owner, None, plugins, skipped, budget, &mut queue, |_| {})) => picked,
     };
     queue.finish();
     if bound.and_then(|bound| bound.until).is_some_and(|until| until <= Instant::now()) {

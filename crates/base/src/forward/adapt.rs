@@ -664,13 +664,14 @@ pub fn codex_applies(
     enabled: bool, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool,
 ) -> bool {
     enabled
-        && generates
-        && req.operation == operation::GENERATE
-        && req.facts.compact.is_none()
+        && (req.operation == operation::ALPHA_SEARCH
+            || generates
+                && req.operation == operation::GENERATE
+                && req.facts.compact.is_none()
+                && target == Protocol::Responses)
         && req.agent != agent::CODEX
         && account == AccountKind::Codex
-        && target == Protocol::Responses
-        && oauth::official(AccountKind::Codex, target).is_some_and(|url| &*url == prefix)
+        && oauth::official(AccountKind::Codex, Protocol::Responses).is_some_and(|url| &*url == prefix)
 }
 
 /// 按账号派生的 Codex 关联标识。全部由本机密钥和账号编号派生，不取自客户端被删除的元数据。
