@@ -75,10 +75,15 @@ pub fn item(kind: &str, item: &mut Fields<'_>, status: Option<&str>) -> (String,
     (text, unanswered.then_some(path))
 }
 
+/// `data:[类型][;参数],内容` 形式的数据网址。`data: 42` 这样的普通文字不算。时间 O(文字长度)。
+fn data_url(text: &str) -> bool {
+    text.strip_prefix("data:").and_then(|rest| rest.split_once(',')).is_some_and(|(head, _)| !head.contains(char::is_whitespace))
+}
+
 /// 结果里可读的部分，一段一行。只认列出的键，图片和文件的数据（`data`、`blob`、`encrypted_*`）因此不会带上。
 fn words(node: &Node<'_>, out: &mut String) {
     match &node.kind {
-        Kind::Text(text) if !text.is_empty() && !text.starts_with("data:") => {
+        Kind::Text(text) if !text.is_empty() && !data_url(text) => {
             out.push('\n');
             out.push_str(text);
         }

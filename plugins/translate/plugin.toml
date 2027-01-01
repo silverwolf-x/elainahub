@@ -43,6 +43,7 @@ mcp_servers = { zh = "mcp_servers 仅 Anthropic 支持执行，无法转换", en
 cached_content = { zh = "cachedContent 引用了 Google 侧缓存，无法转换", en = "cachedContent points to a cache stored by Google and cannot be converted" }
 candidate_count = { zh = "格式转换不支持 candidateCount 大于 1", en = "candidateCount above 1 cannot be converted" }
 system_only = { zh = "只有系统提示词，没有对话消息", en = "Only a system prompt, no conversation message" }
+assistant_prefill = { zh = "%{model} 不收以助手消息结尾的对话，网关不会删掉末尾的助手内容。请在末尾加一条用户消息，或到“插件 → 接口格式转换 → 设置 → Claude 末尾助手消息”改为原样发送。", en = "%{model} does not accept a conversation that ends with an assistant message, and the gateway will not delete that content. Add a user message at the end, or set Plugins → API format conversion → Settings → Trailing assistant message for Claude to send as is." }
 unsupported_media = { zh = "目标协议无法保留这条消息的附件，请改用原生渠道或移除附件", en = "The target protocol cannot preserve this attachment. Use a native channel or remove the attachment" }
 audio_output_unsupported = { zh = "跨协议转换无法保留原厂音频输出格式及转写字段", en = "Cross-protocol conversion cannot preserve the upstream audio format and transcript fields" }
 image_output_unsupported = { zh = "目标协议无法保留上游完整回复中的图片", en = "The target protocol cannot preserve the image in the upstream reply" }
@@ -203,6 +204,14 @@ choices = ["refuse", "drop"]
 default = "drop"
 label = { zh = "原厂专属工具", en = "Vendor-only tools" }
 note = { zh = "目标协议无法执行原厂工具时，选择移除工具并记为丢失，或尝试其他渠道。联网搜索单独检查。", en = "When the target protocol cannot run a vendor tool, drop it as a lost field or try another channel. Web search is checked separately." }
+
+[[setting]]
+key = "claude_prefill"
+type = "choice"
+choices = ["refuse", "send"]
+default = "refuse"
+label = { zh = "Claude 末尾助手消息", en = "Trailing assistant message for Claude" }
+note = { zh = "转换到不收预填的 Claude（4.6 及以上，认不出版本的按最新算）时，对话末尾仍是助手的正文、工具历史或搜索结果：拒绝发送并说明原因，或原样发给上游由它决定。两种都不删内容。末尾只有思考块的照旧去掉并记为丢失。", en = "When converting to a Claude model that rejects prefill (4.6 and later; unrecognized versions count as latest) and the conversation still ends with assistant text, tool history or search results: refuse with a reason, or send it unchanged and let the upstream decide. Neither deletes content. A trailing thinking-only message is still removed and recorded as lost." }
 
 [[setting]]
 key = "max_tokens"

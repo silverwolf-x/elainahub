@@ -422,14 +422,17 @@ fn seal_returns(kit: &Kit) -> Check {
         json!([thinking, used("c1"), thinking, used("c2"), text("后说"), text("[Web search: 查过]"),
             text("[Web search: open page https://a.test/]"), text("[Web search: find \"价格\" in https://a.test/]")]));
     same!(next.sent["messages"][2]["content"], json!([result("c1"), result("c2")]));
-    // 收预填的旧型号：去掉没结果的搜索后不能以思考块结尾。
+    // 去掉没结果的搜索后不能以思考块结尾：只剩思考块的整条去掉，拒绝预填的型号也不报错。
     let body = json!({"model": "a", "input": [input[0], input[1], search("incomplete", "没查")]}).to_string();
-    let next = kit.open((RESPONSES, MESSAGES), "claude-opus-4-5", true, &body)?;
-    same!(next.sent["messages"].as_array().map(Vec::len), Some(1));
+    for model in ["claude-opus-4-5", "claude-opus-5-6"] {
+        let next = kit.open((RESPONSES, MESSAGES), model, true, &body)?;
+        same!(next.sent["messages"].as_array().map(Vec::len), Some(1));
+    }
     // 其他内置工具的历史同样留下；没结果的转 Claude 时去掉，按项目类型记损失。
     let body = json!({"model": "a", "input": [input[0],
         {"type": "code_interpreter_call", "status": "completed", "code": "print(1)",
-            "outputs": [{"type": "logs", "logs": "1"}, {"type": "image", "url": "data:image/png;base64,QUJD"}]},
+            "outputs": [{"type": "logs", "logs": "1"}, {"type": "logs", "logs": "data: 42"},
+                {"type": "image", "url": "data:image/png;base64,QUJD"}]},
         {"type": "file_search_call", "status": "completed", "queries": ["价"],
             "results": [{"filename": "a.md", "text": "九元"}]},
         {"type": "mcp_call", "server_label": "s", "name": "f", "arguments": "{}", "error": "坏了"},
@@ -437,7 +440,7 @@ fn seal_returns(kit: &Kit) -> Check {
         {"type": "mcp_call", "server_label": "s", "name": "h", "arguments": "{}", "output": "", "error": null},
         input[0]]}).to_string();
     let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &body)?;
-    same!(next.sent["messages"][1]["content"], json!([text("[Code interpreter]\nprint(1)\n1"),
+    same!(next.sent["messages"][1]["content"], json!([text("[Code interpreter]\nprint(1)\n1\ndata: 42"),
         text("[File search: 价]\na.md\n九元"), text("[MCP tool s/f: {}]\nError:\n坏了"),
         text("[MCP tool s/h: {}]")]));
     same!(next.losses.iter().any(|path| path == "input[].mcp_call"), kit.settings["loss_report"] != false);
@@ -797,18 +800,21 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(turn.losses.iter().any(|path| path == "input[].web_search_call"), kit.settings["loss_report"] != false);
     let turn = kit.open((RESPONSES, CHAT), "m", false, &history)?;
     holds!(turn.raw.contains("[Web search incomplete: 稍后查询]"), "{}", turn.raw);
-    // 拒绝预填的型号去掉末尾的助手消息；4.5 照发，去掉后没有消息的也照发。
+    // 拒绝预填的型号：末尾的助手正文和搜索结果不删，报错；设为原样发送时照发。4.5 照发，只有助手消息的也报错。
     let hi = json!({"role": "user", "content": "hi"});
     let half = json!({"role": "assistant", "content": "半句"});
     let tail = json!({"input": [hi, half, snapshot[1]]}).to_string();
-    let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-4-6", false, &tail)?;
-    same!(turn.sent["messages"], json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]));
-    same!(turn.losses.iter().any(|path| path == "input[].prefill"), kit.settings["loss_report"] != false);
+    same!(kit.open((RESPONSES, MESSAGES), "claude-opus-4-6", false, &tail).err(),
+        Some(elaina_plugin::said!("assistant_prefill", model = "claude-opus-4-6").to_string()));
+    let send = Kit::new(&json!({"claude_prefill": "send"}));
+    let turn = send.open((RESPONSES, MESSAGES), "claude-opus-4-6", false, &tail)?;
+    let texts = |message: &Value| message["content"].as_array().map(|c| c.iter().map(|b| b["text"].clone()).collect::<Vec<_>>());
+    same!(turn.sent["messages"][1]["role"], "assistant");
+    same!(texts(&turn.sent["messages"][1]), Some(vec![json!("半句"), json!("[Web search failed]")]));
     let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-4-5", false, &tail)?;
     same!(turn.sent["messages"][1]["role"], "assistant");
     let alone = json!({"input": [half]}).to_string();
-    let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-5-6", false, &alone)?;
-    same!(turn.sent["messages"][0]["role"], "assistant");
+    holds!(kit.open((RESPONSES, MESSAGES), "claude-opus-5-6", false, &alone).is_err(), "只有助手消息也不能删");
     let turn = kit.open((RESPONSES, RESPONSES), "m", false, &history)?;
     same!(turn.sent["input"][1]["role"], "assistant");
 

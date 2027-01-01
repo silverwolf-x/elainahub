@@ -45,6 +45,8 @@ struct Settings {
     strict: bool,
     /// 只有原厂能执行的工具：拒绝整个请求，还是去掉它继续。
     drop_hosted: bool,
+    /// 拒绝预填的 Claude 型号遇到末尾是助手内容的对话：报错，还是原样发给上游。
+    refuse_prefill: bool,
     claude_search: bool,
     paid_search: bool,
     max_tokens: u64,
@@ -65,6 +67,7 @@ impl Settings {
             loss_report: on("loss_report"),
             strict: all.get("strict").and_then(Node::as_bool) == Some(true),
             drop_hosted: all.str("hosted_tools") == Some("drop"),
+            refuse_prefill: all.str("claude_prefill") != Some("send"),
             claude_search: all.get("claude_search").and_then(Node::as_bool) == Some(true),
             paid_search: all.get("paid_search").and_then(Node::as_bool) == Some(true),
             max_tokens: all.get("max_tokens").and_then(Node::as_u64).unwrap_or(32_000),
@@ -300,7 +303,7 @@ fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
 fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -> Result<bool, String> {
     use ir::Role;
     if target == protocol::MESSAGES {
-        fit_claude(&mut request.messages, context);
+        fit_claude(&mut request.messages, context)?;
     }
     let messages = &mut request.messages;
     let instruction = |role| matches!(role, Role::System | Role::Developer);
@@ -364,9 +367,9 @@ fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -
     Ok(safe_tail)
 }
 
-/// Claude 的历史整理：去掉没有结果的服务端工具历史，拒绝预填的型号去掉末尾的助手消息，收预填的型号去掉它末尾的思考块。
-/// 要在判断缓存断点之前做。时间 O(消息块数)。
-fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
+/// Claude 的历史整理：去掉没有结果的服务端工具历史和末尾助手消息末尾的思考块。拒绝预填的型号遇到末尾还有助手内容时，
+/// 按设置报错或原样发送，不删。要在判断缓存断点之前做。时间 O(消息块数)。
+fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) -> Result<(), String> {
     use ir::Role;
     messages.retain_mut(|message| {
         let parts = &mut message.parts;
@@ -378,35 +381,35 @@ fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
         });
         parts.len() == before || !parts.is_empty()
     });
-    // Anthropic 只有 4.5 及更早的型号收预填，认不出版本的按最新算：
-    // https://platform.claude.com/docs/en/build-with-claude/working-with-messages#putting-words-in-claudes-mouth
-    if models::claude(context.model).is_some_and(|v| v >= (4, 6))
-        && let Some(last) = messages.iter().rposition(|m| m.role != Role::Assistant)
-        && last + 1 < messages.len()
-        // 只剩开头的指令时，提出去以后就没有消息了。
-        && messages[..=last].iter().any(|m| !matches!(m.role, Role::System | Role::Developer))
-    {
-        for mut message in messages.drain(last + 1..) {
-            cache_marks::clear_parts(&mut message.parts, &mut context.losses);
-        }
-        context.losses.add(match context.client {
-            protocol::RESPONSES => "input[].prefill",
-            protocol::GEMINI => "contents[].prefill",
-            _ => "messages[].prefill",
-        });
-    }
     // 上游不收以思考块结尾的助手消息（CLIProxyAPI `stripTrailingClaudeThinkingBlocks`）。去掉历史后可能露出它。
-    let alone = messages.len() == 1;
-    if let Some(last) = messages.last_mut().filter(|m| m.role == Role::Assistant) {
+    // 只剩思考块或是空的整条去掉，去掉后没有对话消息的不去。
+    let talk = |m: &ir::Message<'_>| !matches!(m.role, Role::System | Role::Developer);
+    while let Some((last, rest)) = messages.split_last_mut()
+        && last.role == Role::Assistant
+    {
         let keep = last.parts.iter().rposition(|p| !matches!(p, Part::Thinking(_))).map_or(0, |at| at + 1);
-        if keep < last.parts.len() && (keep > 0 || !alone) {
+        let thinking = last.parts.len() - keep;
+        if keep > 0 && thinking == 0 || keep == 0 && !rest.iter().any(talk) {
+            break;
+        }
+        if thinking > 0 {
             last.parts.truncate(keep);
             context.lose(Field::Thinking);
-            if keep == 0 {
-                messages.pop();
-            }
         }
+        if keep > 0 {
+            break;
+        }
+        messages.pop();
     }
+    // Anthropic 只有 4.5 及更早的型号收预填，认不出版本的按最新算：
+    // https://platform.claude.com/docs/en/build-with-claude/working-with-messages#putting-words-in-claudes-mouth
+    if context.settings.refuse_prefill
+        && models::claude(context.model).is_some_and(|v| v >= (4, 6))
+        && messages.last().is_some_and(|m| m.role == Role::Assistant)
+    {
+        return Err(elaina_plugin::said!("assistant_prefill", model = context.model).to_string());
+    }
+    Ok(())
 }
 
 /// 只有末条用户消息直接提供的附件不可替换。返回是否改写过块，供外层工具结果和缓存判断。
