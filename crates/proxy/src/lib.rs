@@ -476,6 +476,7 @@ async fn forward_turn(
         auto_cache: false,
         no_replay: false,
         drops_thoughts: false,
+        claude_adapted: false,
         restore_tools: None,
         padded_for: None,
         sealed: false,
@@ -812,6 +813,8 @@ struct Flow {
     no_replay: bool,
     /// 本次正文请官方 Claude 丢掉对不上的思考块，要配一个 beta 头。
     drops_thoughts: bool,
+    /// 本次正文按 Claude Code 适配好了，地址要配 `?beta=true`。
+    claude_adapted: bool,
     /// 本次尝试给非官方客户端的工具名加了前缀，回给客户端时要还原。
     restore_tools: Option<adapt::Restore>,
     /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
@@ -1023,6 +1026,7 @@ impl Flow {
         self.auto_cache = false;
         self.no_replay = false;
         self.drops_thoughts = false;
+        self.claude_adapted = false;
         self.restore_tools = None;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
@@ -1292,9 +1296,6 @@ impl Flow {
         };
         let removed = privacy::upstream_headers(&mut headers, &prefix, fidelity_enabled);
         self.log.this().losses.extend(removed);
-        if claude {
-            adapt::claude_headers(&mut headers);
-        }
         if codex {
             self.adapt_codex_headers(&mut headers);
         }
@@ -1352,7 +1353,7 @@ impl Flow {
                 path.push_str(&self.query);
             }
         }
-        if claude {
+        if self.claude_adapted {
             adapt::claude_beta_path(&mut path);
         }
         if self.guardian_wire {
@@ -2469,7 +2470,7 @@ impl Flow {
                 body
             };
             let body = if codex {
-                match adapt::codex_body(&body, adapt::CODEX_ORIGINATOR) {
+                match self.adapt_codex(&body) {
                     Some(adapted) => adapted,
                     None => body,
                 }
@@ -2610,7 +2611,7 @@ impl Flow {
                             body
                         };
                         let body = if codex {
-                            match adapt::codex_body(&body, adapt::CODEX_ORIGINATOR) {
+                            match self.adapt_codex(&body) {
                                 Some(adapted) => adapted,
                                 None => body,
                             }
@@ -2672,13 +2673,13 @@ impl Flow {
         };
         let edited = if codex && self.upload.scan.codex_metadata() {
             match edited {
-                Some(body) => Some(match adapt::codex_body(&body, adapt::CODEX_ORIGINATOR) {
+                Some(body) => Some(match self.adapt_codex(&body) {
                     Some(adapted) => adapted,
                     None => body,
                 }),
                 None => {
                     let body = self.latest();
-                    adapt::codex_body(&body, adapt::CODEX_ORIGINATOR)
+                    self.adapt_codex(&body)
                 }
             }
         } else {
@@ -2689,7 +2690,7 @@ impl Flow {
         Ok((path, body, Pipe::Direct))
     }
 
-    /// 给 Claude Code 适配补会话头和正文身份，工具名加前缀。O(正文)。
+    /// 给 Claude Code 适配改正文，正文没问题才补请求头，免得只改一半。改不了就整项跳过并记下原因。O(正文)。
     fn adapt_claude(&mut self, body: &[u8], headers: &mut HeaderMap) -> Option<Bytes> {
         let carried = adapt::carried_session(body);
         let session = {
@@ -2700,10 +2701,27 @@ impl Flow {
         let secrets = &self.engine.app.secrets;
         let session_id = adapt::claude_session_id(secrets, account.id, session.as_deref(), carried.as_deref());
         let user_id = adapt::claude_user_id(secrets, account.id, &session_id);
+        let adapted = match apart(body.len(), || adapt::claude_body(body, &user_id)) {
+            Ok(adapted) => adapted,
+            Err(invalid) => {
+                self.log.this().losses.push(invalid.into());
+                return None;
+            }
+        };
+        adapt::claude_headers(headers);
         headers.insert("x-claude-code-session-id", HeaderValue::from_str(&session_id).expect("session UUID"));
-        let adapted = apart(body.len(), || adapt::claude_body(body, &user_id));
-        self.restore_tools = adapted.restore;
-        adapted.body
+        self.claude_adapted = true;
+        let (body, restore) = adapted?;
+        self.restore_tools = restore;
+        Some(body)
+    }
+
+    /// 正文的来源名跟请求头对齐。畸形的 `client_metadata` 随后由隐私过滤整块删掉，不会和请求头矛盾，所以只记原因。O(正文)。
+    fn adapt_codex(&mut self, body: &[u8]) -> Option<Bytes> {
+        adapt::codex_body(body, adapt::CODEX_ORIGINATOR).unwrap_or_else(|invalid| {
+            self.log.this().losses.push(invalid.into());
+            None
+        })
     }
 
     /// 给 Codex 登录账号补官方身份和关联头：值都由本机密钥按账号派生。O(头数)。
