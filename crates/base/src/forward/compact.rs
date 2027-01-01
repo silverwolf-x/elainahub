@@ -3,14 +3,125 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use graviola::aead::AesGcm;
 use memchr::memchr;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::forward::scan::{items, member};
 use crate::forward::tap::{Frames, compacted};
+use crate::said::Said;
+use crate::secrets::Secrets;
 
 const TRIGGER: &str = r#"{"type":"compaction_trigger"}"#;
+const CAPSULE_PREFIX: &str = "elaina-compact-v1:";
+const CAPSULE_DOMAIN: &[u8] = b"elainahub.compaction.v1\0";
+const NONCE: usize = 12;
+const TAG: usize = 16;
+const MAX_SUMMARY: usize = 1024 * 1024;
+const MAX_CAPSULE: usize = CAPSULE_PREFIX.len() + (MAX_SUMMARY + NONCE + TAG) * 4 / 3 + 3;
+
+fn invalid_capsule() -> Said {
+    Said::new("attempt.compact_input")
+}
+
+fn binding(identity: &[u8]) -> Result<Vec<u8>, Said> {
+    if identity.is_empty() {
+        return Err(invalid_capsule());
+    }
+    let mut value = Vec::with_capacity(CAPSULE_DOMAIN.len() + identity.len());
+    value.extend_from_slice(CAPSULE_DOMAIN);
+    value.extend_from_slice(identity);
+    Ok(value)
+}
+
+/// 将摘要封成 ``encrypted_content`` 字段可携带的自包含值，绑定下游身份；时间和空间均为 O(摘要)。
+pub fn seal(summary: &str, identity: &[u8], secrets: &Secrets) -> Result<String, Said> {
+    if summary.is_empty() || summary.len() > MAX_SUMMARY {
+        return Err(invalid_capsule());
+    }
+    let aad = binding(identity)?;
+    let key = secrets.derive(&aad);
+    let cipher = AesGcm::new(&key);
+    let mut nonce = [0u8; NONCE];
+    graviola::random::fill(&mut nonce).map_err(|_| Said::new("config.random"))?;
+    let mut ciphertext = summary.as_bytes().to_vec();
+    let mut tag = [0u8; TAG];
+    cipher.encrypt(&nonce, &aad, &mut ciphertext, &mut tag);
+    let mut raw = Vec::with_capacity(NONCE + ciphertext.len() + TAG);
+    raw.extend_from_slice(&nonce);
+    raw.extend_from_slice(&ciphertext);
+    raw.extend_from_slice(&tag);
+    Ok(format!("{CAPSULE_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw)))
+}
+
+/// 只打开本网关写出且认证通过的摘要。其他来源返回 `None`，带本网关前缀但损坏时返回错误；时间和空间均为 O(值)。
+pub fn open(value: &str, identity: &[u8], secrets: &Secrets) -> Result<Option<String>, Said> {
+    let Some(encoded) = value.strip_prefix(CAPSULE_PREFIX) else { return Ok(None) };
+    if value.len() > MAX_CAPSULE {
+        return Err(invalid_capsule());
+    }
+    let mut raw = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid_capsule())?;
+    if raw.len() < NONCE + TAG || raw.len() - NONCE - TAG > MAX_SUMMARY {
+        return Err(invalid_capsule());
+    }
+    let aad = binding(identity)?;
+    let key = secrets.derive(&aad);
+    let cipher = AesGcm::new(&key);
+    let (nonce, rest) = raw.split_at_mut(NONCE);
+    let (ciphertext, tag) = rest.split_at_mut(rest.len() - TAG);
+    let nonce: &[u8; NONCE] = nonce.try_into().map_err(|_| invalid_capsule())?;
+    cipher.decrypt(nonce, &aad, ciphertext, tag).map_err(|_| invalid_capsule())?;
+    let summary = String::from_utf8(ciphertext.to_vec()).map_err(|_| invalid_capsule())?;
+    if summary.is_empty() {
+        return Err(invalid_capsule());
+    }
+    Ok(Some(summary))
+}
+
+/// 原位展开本网关自己的摘要项为普通用户历史；其他来源的项、顺序、角色边界和原有字节保持不动。时间和空间均为 O(正文)。
+pub fn restore(body: &[u8], identity: &[u8], secrets: &Secrets) -> Result<Option<Vec<u8>>, Said> {
+    let Some(input) = member(body, "input") else { return Ok(None) };
+    if input.first() != Some(&b'[') {
+        return Ok(None);
+    }
+    let input_at = input.as_ptr() as usize - body.as_ptr() as usize;
+    let mut edits = Vec::new();
+    for item in items(input) {
+        if member(item, "type") != Some(br#""compaction""#) {
+            continue;
+        }
+        let Some(raw) = member(item, "encrypted_content") else { continue };
+        let Ok(value) = serde_json::from_slice::<String>(raw) else { continue };
+        let Some(summary) = open(&value, identity, secrets)? else { continue };
+        let message = serde_json::to_vec(&json!({
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": format!("Context summary from earlier in this conversation:\n{summary}"),
+            }],
+        }))
+        .map_err(|_| invalid_capsule())?;
+        let start = input_at + (item.as_ptr() as usize - input.as_ptr() as usize);
+        edits.push((start..start + item.len(), message));
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    debug_assert!(edits.windows(2).all(|pair| pair[0].0.end <= pair[1].0.start));
+    let mut out = Vec::with_capacity(body.len() + edits.iter().map(|(_, value)| value.len()).sum::<usize>());
+    let mut from = 0;
+    for (range, value) in edits {
+        out.extend_from_slice(&body[from..range.start]);
+        out.extend_from_slice(&value);
+        from = range.end;
+    }
+    out.extend_from_slice(&body[from..]);
+    Ok(Some(out))
+}
 
 /// 旧写法的正文改成新写法。`official` 是用登录账号发：那边只收不存的请求。`input` 不对返回 `None`。
 pub fn request(body: &[u8], official: bool) -> Option<Vec<u8>> {
