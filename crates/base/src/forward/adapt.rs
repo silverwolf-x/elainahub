@@ -7,7 +7,7 @@ use bytes::Bytes;
 use elaina_plugin::{agent, operation};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use memchr::memmem;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 use crate::accounts::oauth;
@@ -164,9 +164,9 @@ const CODEX_METADATA: Invalid = "codex_adaptation.client_metadata.invalid";
 
 #[derive(Deserialize)]
 struct ClaudeRequest<'a> {
-    #[serde(borrow)]
+    #[serde(borrow, default, deserialize_with = "written")]
     system: Option<&'a RawValue>,
-    #[serde(borrow)]
+    #[serde(borrow, default, deserialize_with = "written")]
     metadata: Option<&'a RawValue>,
     #[serde(borrow)]
     tools: Option<&'a RawValue>,
@@ -174,6 +174,11 @@ struct ClaudeRequest<'a> {
     messages: Option<&'a RawValue>,
     #[serde(borrow)]
     tool_choice: Option<&'a RawValue>,
+}
+
+/// `null` 也算写了这个字段，要原位替换。serde 默认读成 `None`，会再插一个同名键。
+fn written<'de, D: Deserializer<'de>>(value: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(value).map(Some)
 }
 
 type Patch = (usize, usize, Vec<u8>);
@@ -202,7 +207,7 @@ pub fn claude_body(raw: &[u8], user_id: &str) -> Result<Option<(Bytes, Option<Re
                 patches.push(replace(raw, system.get().as_bytes(), new));
             }
         }
-        None => head.push(system_claude(&billing, &block)),
+        None => head.push([&b"\"system\":"[..], &system_claude(&billing, &block)].concat()),
     }
     match request.metadata {
         Some(metadata) => {
@@ -352,9 +357,9 @@ fn first_user_text(messages: &[u8]) -> String {
     String::new()
 }
 
-/// 没有 system 时补的 `"system":[...]`：计费行在前，身份句在后。
+/// 没有 system 时补的数组：计费行在前，身份句在后。
 fn system_claude(billing: &str, identity: &[u8]) -> Vec<u8> {
-    let mut out = b"\"system\":[".to_vec();
+    let mut out = vec![b'['];
     out.extend_from_slice(&billing_block(billing));
     out.push(b',');
     out.extend_from_slice(identity);
@@ -458,6 +463,7 @@ fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<O
             array.push(b']');
             Ok(Some(array))
         }
+        Some(b'n') => Ok(Some(system_claude(billing, identity))),
         _ => Err(()),
     }
 }
@@ -531,7 +537,8 @@ fn billing_value(value: &[u8]) -> bool {
 }
 
 fn metadata_with_user(metadata: &[u8], user_id: &str) -> Result<Option<Vec<u8>>, ()> {
-    let mut map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(metadata).map_err(|_| ())?;
+    let map: Option<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(metadata).map_err(|_| ())?;
+    let mut map = map.unwrap_or_default();
     let value = serde_json::Value::from(user_id);
     if map.get("user_id") == Some(&value) {
         return Ok(None);

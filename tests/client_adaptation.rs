@@ -491,6 +491,21 @@ fn claude_adaptation() {
     let total = seen.lock().expect("lock").len();
     assert!(total >= 6 && total <= 12, "{total}");
 
+    // system 和 metadata 是 null 时原位替换，不多插一个同名键。
+    let mut nulls = ask.clone();
+    nulls["system"] = json!(null);
+    nulls["metadata"] = json!(null);
+    let (status, reply) =
+        api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "third-party/1.0")], nulls.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let filled = last(&seen);
+    for key in ["\"system\":", "\"metadata\":"] {
+        assert_eq!(filled.body.matches(key).count(), 1, "{}", filled.body);
+    }
+    let body: Value = serde_json::from_str(&filled.body).expect("json");
+    assert_eq!(body["system"][1]["text"], SENTENCE);
+    assert!(body["metadata"]["user_id"].is_string(), "{}", filled.body);
+
     // 正文改不了就整项跳过：请求头、会话头、地址、正文和工具名都不改，详情里只写字段名。
     let mut broken = ask.clone();
     broken["metadata"] = json!("third-party");
