@@ -11,7 +11,7 @@ use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
-use crate::routing::rules::{describe, not_upstream};
+use crate::routing::rules::describe;
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::{self, CostCounts, CostState, NANO};
@@ -379,10 +379,8 @@ fn words(filter: &mut Filter, q: &str) {
 
 /// 和小时汇总用的 `super::succeeded`、`super::failed` 是同一个口径。两列都不会是 NULL。
 const SUCCEEDED: &str = succeeded!();
-/// 含空响应和不完整。取消的（3）只有没给过内容、又有尝试败在上游的才算，哪些规则不算见 `not_upstream`。
-/// 只有取消的行才查 `attempt`，走它的主键，每行 O(log 尝试总数 + 这条的尝试数)。
-pub(super) const FAILED: &str = concat!("(CASE r.outcome WHEN 3 THEN r.ttft_ms IS NULL AND r.status <> 101 AND EXISTS (
-    SELECT 1 FROM attempt f WHERE f.request_id = r.id AND f.rule NOT IN (", not_upstream!(sql), ")) ELSE NOT ", succeeded!(), " END)");
+/// 含空响应和不完整，不含取消（3），口径和 `super::failed` 相同。每行 O(1)。
+pub(super) const FAILED: &str = concat!("(r.outcome <> 3 AND NOT ", succeeded!(), ")");
 /// 最后一次尝试走上游 WebSocket 的。条件要和 `writer::open` 里的部分索引一字不差，才用得上它。
 const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
 
@@ -419,7 +417,7 @@ fn conditions(q: &RequestQuery) -> Filter {
         None => {}
         Some(ResultFilter::Ok) => filter.and(SUCCEEDED, []),
         Some(ResultFilter::Error) => filter.and(FAILED, []),
-        Some(ResultFilter::Canceled) => filter.and(&format!("r.outcome = 3 AND NOT {FAILED}"), []),
+        Some(ResultFilter::Canceled) => filter.and("r.outcome = 3", []),
         Some(ResultFilter::Only(code)) => filter.and("r.outcome = ?", [Bound::Int(code.into())]),
     }
     match q.transport {
@@ -753,7 +751,7 @@ fn usage_rows(
     let (source, charges, which) = if by == UsageBy::Minute {
         // 主键的高位就是开始时间，只碰这段里开始的行。列名照小时汇总。
         let rows = format!(
-            "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err, r.outcome = 3 AND NOT {FAILED} AS n_cancel, 0 AS unknown,
+            "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err, r.outcome = 3 AS n_cancel, 0 AS unknown,
               cost_nano IS NULL AS n_unpriced, {TOKENS},
               CASE WHEN {SUCCEEDED} THEN ttft_ms END AS ttft_sum_ms, ttft_ms IS NOT NULL AND {SUCCEEDED} AS ttft_n,
               g.gen_ms AS window_ms, g.gen_tokens AS generated_tokens, cost_nano

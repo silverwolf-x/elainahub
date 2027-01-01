@@ -31,7 +31,6 @@ use tokio::task::block_in_place;
 use crate::forward::events::ROLLBACK_WHY;
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
-use crate::routing::rules::not_upstream;
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::Cost;
@@ -85,7 +84,7 @@ pub struct HourKey {
 struct Hour {
     n: u64,
     errors: u64,
-    /// 取消又不算失败的条数，和 `errors` 不重叠。
+    /// 取消的条数，和 `errors` 不重叠。
     canceled: u64,
     /// 分不出取消的条数，见 `UsageRow::unknown`。
     unknown: u64,
@@ -177,13 +176,10 @@ pub(crate) fn succeeded(status: u16, outcome: u8) -> bool {
     outcome == outcome::OK && (1..400).contains(&status)
 }
 
-/// 取消的一般不算失败。没给过内容、之前又有尝试败在上游的算：上游一直不通，客户端等不及才断的。
-/// 实时会话（101）没有首字，接通了就不算。`rules` 是各次尝试命中的规则。口径和 `query` 的 `FAILED` 相同。O(尝试数)。
-fn failed(status: u16, outcome: u8, ttft_ms: Option<u32>, mut rules: impl Iterator<Item = u8>) -> bool {
-    if outcome != outcome::CANCELED {
-        return !succeeded(status, outcome);
-    }
-    ttft_ms.is_none() && status != 101 && rules.any(|rule| !not_upstream!(has rule))
+/// 按请求的最终结果算，取消的不算失败，中间尝试败在上游的只算在尝试里。网关自己判超时或交出上游错误时结果是
+/// `ERROR`，只有没人给出结果就断开的（客户端走了、退出时中断）才是取消。口径和 `query` 的 `FAILED` 相同。O(1)。
+fn failed(status: u16, outcome: u8) -> bool {
+    outcome != outcome::CANCELED && !succeeded(status, outcome)
 }
 
 /// 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的时间。不算的两个都是 0。
@@ -344,10 +340,8 @@ impl Queue {
             origin: r.origin.clone(),
             protocol: r.req.protocol,
         };
-        let ttft = r.ttft_ms.filter(|_| r.req.stream);
-        let bad = failed(r.status, r.outcome, ttft, r.tries.iter().map(|t| t.rule));
-        let canceled = !bad && r.outcome == outcome::CANCELED;
-        let one = Hour { n: 1, errors: u64::from(bad), canceled: u64::from(canceled), usage, ..Hour::default() };
+        let canceled = r.outcome == outcome::CANCELED;
+        let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), canceled: u64::from(canceled), usage, ..Hour::default() };
         let cost = FoldedCost::of(op, r.outcome, billable, &usage);
         fold_hour(&mut self.lost, &r.plugins, key, &one, cost);
     }

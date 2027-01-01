@@ -63,7 +63,7 @@ const RATE: &str = "CREATE TABLE IF NOT EXISTS usage_rate_hourly (
   model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
   window_ms INTEGER NOT NULL, generated_tokens INTEGER NOT NULL,
   PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)) WITHOUT ROWID";
-/// 取消又不算失败的条数，见 `super::Hour`。主键同 `usage_hourly`，只有取消过的格子才有行。
+/// 取消的条数，见 `super::Hour`。主键同 `usage_hourly`，只有取消过的格子才有行。
 /// `unknown` 是第一次建表时明细已对不上汇总、分不出取消的条数，见 `fill_cancels`。
 const CANCEL: &str = "CREATE TABLE IF NOT EXISTS usage_cancel_hourly (
   hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
@@ -322,7 +322,7 @@ fn migrate(tx: &Tx<'_>) -> Result<(), DbError> {
 }
 
 /// 第一次建 `usage_cancel_hourly` 时按明细补。一格的明细条数和汇总的 `n` 相同，就按现在的口径重算失败数和取消数，
-/// 改正 `n_err`：#295 以前取消算失败，#295 以后取消不算失败却没记取消数。条数不同的（明细过了保留期、删了或丢了）
+/// 改正 `n_err`：以前取消全部或部分算失败，也没记取消数。条数不同的（明细过了保留期、删了或丢了）
 /// 原样留着，整格记进 `unknown`，成功率显示为估计。格子的键和 `hour_of` 一样。O(请求数 + 汇总行数)，只跑一次。
 fn fill_cancels(tx: &Tx<'_>) -> Result<(), DbError> {
     // 拿到写锁后再看一次，别的进程可能刚补完。
@@ -338,7 +338,7 @@ fn fill_cancels(tx: &Tx<'_>) -> Result<(), DbError> {
     tx.exec(&format!(
         "CREATE TEMP TABLE cell AS SELECT (r.id >> 10) / {HOUR_MS} AS hour, r.channel_id, r.account_id,
             coalesce(r.sent, r.model) AS model, r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test') AS own,
-            count(*) AS n, sum({FAILED}) AS n_err, sum(r.outcome = 3 AND NOT {FAILED}) AS n_cancel
+            count(*) AS n, sum({FAILED}) AS n_err, sum(r.outcome = 3) AS n_cancel
          FROM request r GROUP BY 1, 2, 3, 4, 5, 6, 7;
          CREATE UNIQUE INDEX temp.cell_key ON cell (hour, channel_id, account_id, model, key, protocol, own);
          INSERT INTO usage_cancel_hourly SELECT h.hour, h.channel_id, h.account_id, h.model, h.key, h.protocol, h.own,
@@ -537,7 +537,6 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
 fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let last = p.tries.last();
     let good = succeeded(p.status, p.outcome);
-    let bad = failed(p.status, p.outcome, p.ttft_ms, p.tries.iter().map(|t| t.rule));
     let ttft = p.ttft_ms.filter(|_| good);
     let upstream = last.filter(|_| good).and_then(|t| t.timing.first_content_ms?.checked_sub(t.timing.sent_ms?));
     let generation = rate(p);
@@ -552,8 +551,8 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     };
     let hour = Hour {
         n: 1,
-        errors: u64::from(bad),
-        canceled: u64::from(!bad && p.outcome == outcome::CANCELED),
+        errors: u64::from(failed(p.status, p.outcome)),
+        canceled: u64::from(p.outcome == outcome::CANCELED),
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
