@@ -308,14 +308,16 @@ impl Claude {
         });
     }
 
-    pub fn finish(&mut self, flow: &mut Flow) {
+    pub fn finish(&mut self, flow: &mut Flow, paused: bool) {
         self.active = None;
         self.positions.clear();
         for call in self.calls.drain(..).filter(|call| !call.returned) {
-            flow.losses.add("response.server_tool_use.result");
+            if !paused {
+                flow.losses.add("response.server_tool_use.result");
+            }
             flow.searched(Searched {
                 id: call.id, queries: call.query.into_iter().collect(), sources: Vec::new(),
-                status: SearchStatus::Incomplete,
+                status: if paused { SearchStatus::InProgress } else { SearchStatus::Incomplete },
             });
         }
     }
@@ -472,6 +474,7 @@ impl Found {
             let status = match call.status.as_str() {
                 "" | "completed" => SearchStatus::Completed,
                 "failed" => SearchStatus::Failed,
+                "in_progress" | "searching" | "interpreting" | "calling" => SearchStatus::InProgress,
                 _ => SearchStatus::Incomplete,
             };
             let mut sources = call.sources.rows;

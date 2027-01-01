@@ -748,7 +748,7 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
     });
 }
 
-fn stop_at(data: &Node<'_>, reason: &str, flow: &mut Flow) {
+fn stop_at(data: &Node<'_>, reason: &str, flow: &mut Flow) -> bool {
     if reason == "refusal" && let Some(details) = data.get("stop_details") {
         if let Some(text) = details.str("explanation") {
             flow.refusal(text);
@@ -758,10 +758,7 @@ fn stop_at(data: &Node<'_>, reason: &str, flow: &mut Flow) {
         }
     }
     let stop = match reason {
-        "pause_turn" => {
-            flow.losses.add("response.stop_reason.pause_turn");
-            Stop::MaxTokens
-        }
+        "pause_turn" => Stop::Pause,
         "max_tokens" | "model_context_window_exceeded" => Stop::MaxTokens,
         "tool_use" => Stop::ToolUse,
         "stop_sequence" => Stop::Sequence,
@@ -769,6 +766,7 @@ fn stop_at(data: &Node<'_>, reason: &str, flow: &mut Flow) {
         _ => Stop::End,
     };
     flow.stop(stop);
+    stop == Stop::Pause
 }
 
 fn stop_text(stop: Stop) -> &'static str {
@@ -778,6 +776,7 @@ fn stop_text(stop: Stop) -> &'static str {
         Stop::ToolUse => "tool_use",
         Stop::Sequence => "stop_sequence",
         Stop::Refusal => "refusal",
+        Stop::Pause => "pause_turn",
     }
 }
 
@@ -789,6 +788,7 @@ fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
 #[derive(Default)]
 pub struct Upstream {
     searches: search::Claude,
+    paused: bool,
     /// 流里的块编号就是工具调用的编号，只有它是工具时才有结束。
     tools: Vec<u64>,
     /// 签名可能分几段到，块结束时一起封。
@@ -882,7 +882,7 @@ impl Reader for Upstream {
                     flow.usage.merge(usage_of(usage));
                 }
                 if let Some(delta) = data.get("delta") && let Some(reason) = delta.str("stop_reason") {
-                    stop_at(delta, reason, flow);
+                    self.paused |= stop_at(delta, reason, flow);
                 }
             }
             "message_stop" => {
@@ -916,14 +916,14 @@ impl Reader for Upstream {
         }
         let stop = data.str("stop_reason").unwrap_or_default();
 
-        stop_at(data, stop, flow);
+        self.paused |= stop_at(data, stop, flow);
         self.done(flow);
         flow.finish();
         Ok(())
     }
 
     fn done(&mut self, flow: &mut Flow) {
-        self.searches.finish(flow);
+        self.searches.finish(flow, self.paused);
     }
 }
 

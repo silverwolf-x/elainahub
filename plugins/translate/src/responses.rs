@@ -1180,6 +1180,7 @@ impl Item {
         match self.shape {
             Shape::WebSearch(SearchStatus::Failed) if done => o.str("status", "failed"),
             Shape::WebSearch(SearchStatus::Incomplete) if done => o.str("status", "incomplete"),
+            Shape::WebSearch(SearchStatus::InProgress) if done => o.str("status", "in_progress"),
             Shape::Reasoning => {}
             _ => o.str("status", if done { "completed" } else { "in_progress" }),
         }
@@ -1292,6 +1293,9 @@ fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option
     o.put("created_at", head.created);
     o.str("status", head.status);
     o.str("model", head.model);
+    if stop == Stop::Pause {
+        o.put("end_turn", false);
+    }
     if !head.tier.is_empty() {
         o.str("service_tier", head.tier);
     }

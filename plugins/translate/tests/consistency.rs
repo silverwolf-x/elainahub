@@ -790,14 +790,90 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     ]);
     same!(stream.losses, complete.losses);
     let history = json!({"input": [
-        snapshot[1], snapshot[2], {"role": "user", "content": "接着回答"}
+        snapshot[0], snapshot[1], snapshot[2], {"role": "user", "content": "接着回答"}
     ]}).to_string();
     let turn = kit.open((RESPONSES, MESSAGES), "m", false, &history)?;
     holds!(turn.sent.get("tools").is_none(), "{}", turn.raw);
+    holds!(turn.raw.contains("[Web search: 查询]\n- https://example.test/page"), "{}", turn.raw);
     holds!(turn.raw.contains("[Web search failed]") && !turn.raw.contains("稍后查询"), "{}", turn.raw);
     same!(turn.losses.iter().any(|path| path == "input[].web_search_call"), kit.settings["loss_report"] != false);
     let turn = kit.open((RESPONSES, CHAT), "m", false, &history)?;
     holds!(turn.raw.contains("[Web search incomplete: 稍后查询]"), "{}", turn.raw);
+
+    // pause_turn 是合法的暂停：搜索保持进行中，客户端可以原样带回继续，不能算截断或失败。
+    let paused = [search("srvtoolu_pause", json!({"query": "继续查询"}))];
+    let mut events = claude(&paused);
+    let stop = events.pop().ok_or("没有结束事件")?;
+    let mut delta = events.pop().ok_or("没有停止原因")?;
+    delta["delta"]["stop_reason"] = json!("pause_turn");
+    events.extend([delta, stop]);
+    let mut stream = search_kit.open((RESPONSES, MESSAGES), "m", true, &ask(RESPONSES))?;
+    let seen = stream.play(&events)?;
+    let terminal = seen.last().ok_or("没有终止事件")?;
+    same!(terminal["type"], json!("response.completed"));
+    same!(terminal["response"]["status"], json!("completed"));
+    same!(terminal["response"]["end_turn"], json!(false));
+    same!(terminal["response"]["output"][0]["status"], json!("in_progress"));
+    holds!(!stream.losses.iter().any(|loss| loss.contains("server_tool_use.result")), "{:?}", stream.losses);
+    let mut complete = search_kit.open((RESPONSES, MESSAGES), "m", false, &ask(RESPONSES))?;
+    let reply = complete.whole(&json!({"id": "msg_pause", "model": "m", "content": paused,
+        "stop_reason": "pause_turn"}))?;
+    same!(reply["status"], json!("completed"));
+    same!(reply["end_turn"], json!(false));
+    same!(reply["output"][0]["status"], json!("in_progress"));
+
+    // Gemini 自报的每一轮搜索都保留各自的查询和成败；来源归到第一轮，不重复伪造搜索。
+    let gemini_search = json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [
+                {"toolCall": {"toolType": "GOOGLE_SEARCH_WEB", "args": {"queries": ["第一轮"]}, "id": "search_1"}},
+                {"toolResponse": {"toolType": "GOOGLE_SEARCH_WEB", "id": "search_1", "response": {"search_suggestions": "<b>不回传</b>"}}},
+                {"toolCall": {"toolType": "GOOGLE_SEARCH_IMAGE", "args": {"queries": ["第二轮"]}, "id": "search_2"}},
+                {"toolResponse": {"toolType": "GOOGLE_SEARCH_IMAGE", "id": "search_2"}},
+                {"text": "答案"}
+            ]},
+            "groundingMetadata": {
+                "webSearchQueries": ["grounding 查询"],
+                "groundingChunks": [
+                    {"web": {"uri": "https://grounded.test/a", "title": "甲"}},
+                    {"web": {"uri": "https://grounded.test/b", "title": "乙"}}
+                ],
+                "groundingSupports": [{"groundingChunkIndices": [0]}]
+            },
+            "finishReason": "STOP"
+        }],
+        "modelVersion": "gemini", "responseId": "gemini_search"
+    });
+    let mut gemini = search_kit.open((RESPONSES, GEMINI), "m", false, &ask(RESPONSES))?;
+    let reply = gemini.whole(&gemini_search)?;
+    let output = reply["output"].as_array().ok_or("Gemini 搜索输出不是数组")?;
+    let calls: Vec<_> = output.iter().filter(|item| item["type"] == "web_search_call").collect();
+    same!(calls.len(), 2);
+    same!(calls[0]["action"]["query"], json!("第一轮"));
+    same!(calls[0]["action"]["sources"], json!([
+        {"type": "url", "url": "https://grounded.test/a"},
+        {"type": "url", "url": "https://grounded.test/b"}
+    ]));
+    same!(calls[1]["action"]["query"], json!("第二轮"));
+    same!(calls[1]["action"]["sources"], json!([]));
+    same!(output[0]["content"][0]["annotations"], json!([
+        {"type": "url_citation", "url": "https://grounded.test/a", "title": "甲"}
+    ]));
+    holds!(!gemini.losses.iter().any(|loss| loss.contains("groundingSupports")), "{:?}", gemini.losses);
+
+    // Gemini 历史里的服务端搜索保留为可读文字，建议结果 HTML 和内部 ID 不发送给下一家。
+    let gemini_history = json!({"contents": [
+        {"role": "user", "parts": [{"text": "查"}]},
+        {"role": "model", "parts": [
+            {"toolCall": {"toolType": "GOOGLE_SEARCH_WEB", "args": {"queries": ["旧查询"]}, "id": "old"}},
+            {"toolResponse": {"toolType": "GOOGLE_SEARCH_WEB", "id": "old", "response": {"search_suggestions": "<b>建议</b>"}}}
+        ]},
+        {"role": "user", "parts": [{"text": "继续"}]}
+    ]});
+    let turn = search_kit.open((GEMINI, MESSAGES), "m", false, &gemini_history.to_string())?;
+    holds!(turn.raw.contains("[Web search call: 旧查询]") && turn.raw.contains("[Web search result]"), "{}", turn.raw);
+    holds!(!turn.raw.contains("search_suggestions") && !turn.raw.contains("<b>建议</b>"), "{}", turn.raw);
+    holds!(!turn.losses.iter().any(|loss| loss.contains("toolCall") || loss.contains("toolResponse")), "{:?}", turn.losses);
     // 拒绝预填的型号去掉末尾的助手消息；4.5 照发，去掉后没有消息的也照发。
     let hi = json!({"role": "user", "content": "hi"});
     let half = json!({"role": "assistant", "content": "半句"});

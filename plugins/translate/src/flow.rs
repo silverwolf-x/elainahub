@@ -78,6 +78,7 @@ pub enum SearchStatus {
     Completed,
     Failed,
     Incomplete,
+    InProgress,
 }
 
 /// 按客户端的协议写。每个方法都把字节追加到 `out`。块一个一个来，不会交错。
