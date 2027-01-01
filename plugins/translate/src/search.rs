@@ -2,7 +2,7 @@
 //! 客户端回传的合成搜索结果转成历史文字。时间和空间 O(来源总长)。
 use std::collections::HashMap;
 
-use elaina_plugin::protocol;
+use elaina_plugin::{mark, protocol};
 
 use crate::flow::{Flow, SearchStatus, Searched};
 use crate::ir::{Block, Choice, Losses, Request, Text};
@@ -11,8 +11,6 @@ use crate::Context;
 
 /// 只认这两版 Claude 的搜索工具，别的版本按原厂专属工具处理。
 pub const CLAUDE: [&str; 2] = ["web_search_20250305", "web_search_20260209"];
-/// 我们造的搜索块的编号开头。带 `elaina:`：主程序看到它，同协议直通时才交给本插件清洗。
-pub const OURS: &str = "srvtoolu_elaina:";
 /// 去掉可选的搜索时加在系统提示词最后。
 const NOTE: &str = "Web search is unavailable for this request. Do not claim or imply that you searched the web; \
                     if the answer needs a search, say that you could not search.";
@@ -433,7 +431,7 @@ impl Found {
                     *title = titles.get(&bare_url(url)).map_or_else(|| url.clone(), |t| (*t).to_owned());
                 }
             }
-            let id = format!("{OURS}{}", crate::signature::plain_id(&call.id));
+            let id = format!("{}{}", mark::MESSAGES_SEARCH, crate::signature::plain_id(&call.id));
             flow.searched(Searched { id, queries: call.queries, sources, status });
         }
     }

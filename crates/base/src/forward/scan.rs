@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use elaina_plugin::{class, operation};
+use elaina_plugin::{class, mark, operation};
 use hyper::HeaderMap;
 use memchr::{memchr2, memmem};
 use serde_json::Value;
@@ -641,8 +641,8 @@ impl Scan {
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
             Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
             Slot::Seal => {
-                self.tagged_seal |= self.text.starts_with(b"elaina:")
-                    || self.text.first() == Some(&b'\\') && self.decoded().is_some_and(|v| v.starts_with("elaina:"));
+                self.tagged_seal |= self.text.starts_with(mark::SEAL.as_bytes())
+                    || self.text.first() == Some(&b'\\') && self.decoded().is_some_and(|v| v.starts_with(mark::SEAL));
             }
             Slot::System => {
                 self.billing_candidate |= self.text.len() == CAP || super::privacy::might_have_billing(&self.text);
@@ -877,6 +877,22 @@ pub fn rewrite_member(
     }
     body.extend_from_slice(&raw[at..]);
     Ok(Some(body))
+}
+
+/// 正文里有没有转换插件写的标记。标记都在字符串开头，正文只是提到的不算；前缀写成 `\u` 的认不准，照样算有。
+/// 时间 O(正文)，空间 O(1)。
+pub fn marked(body: &[u8]) -> bool {
+    // 前缀可能把每个字母都写成 \uNNNN。
+    const LEAD: usize = 6 * mark::MESSAGES_SEARCH.len();
+    memmem::find_iter(body, mark::SEAL).any(|at| {
+        let from = at.saturating_sub(LEAD);
+        let Some(quote) = body[from..at].iter().rposition(|b| *b == b'"').map(|n| from + n) else { return false };
+        let slashes = body[..quote].iter().rev().take_while(|b| **b == b'\\').count();
+        let text = &body[quote + 1..];
+        slashes % 2 == 0
+            && (mark::ALL.iter().any(|m| text.starts_with(m.as_bytes()))
+                || memmem::find(&body[quote..at], b"\\u").is_some())
+    })
 }
 
 /// 去掉 Responses 请求里未被引用的加密推理，保留压缩历史及其余输入。
