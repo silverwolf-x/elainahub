@@ -1591,16 +1591,61 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     denied.quirks = json!({"web_search": {"supported": false, "source": "models", "max_uses": true}});
     let mut compact = Kit::new(&json!({"hosted_tools": "drop", "claude_search": true, "paid_search": true}));
     compact.about.can = 1 << 10;
-    let turn = compact.open_with(4, &support, target, "m", false, &mixed.to_string())?;
-    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
-    same!(turn.sent["tools"][0]["name"], json!("run"));
+    // 真实 Pi 摘要也带搜索、思考、include 和长度上限。摘要转 Messages 只保留原指令、历史和必要参数。
+    let mut summary = mixed.clone();
+    summary["input"] = json!([
+        {"type":"message","role":"developer","content":[{"type":"input_text",
+            "text":"You are a context summarization assistant. Preserve constraints."}]},
+        {"type":"message","role":"user","content":[{"type":"input_text",
+            "text":"<conversation>permission: read-only</conversation>"}]},
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Noted."}]},
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Summarize in order."}]},
+    ]);
+    summary["max_output_tokens"] = json!(12288);
+    summary["prompt_cache_key"] = json!("pi-summary");
+    summary["reasoning"] = json!({"effort":"low","summary":"auto"});
+    summary["text"] = json!({"format":{"type":"json_schema","name":"summary",
+        "schema":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}},"verbosity":"high"});
+    summary["service_tier"] = json!("priority");
+    summary["tool_choice"] = json!("auto");
+    summary["parallel_tool_calls"] = json!(true);
+    summary["include"] = json!(["reasoning.encrypted_content","web_search_call.action.sources","message.output_text.logprobs"]);
+    summary["top_logprobs"] = json!(2);
+    let turn = compact.open_with(4, &support, target, "claude-opus-4-6", false, &summary.to_string())?;
+    for key in ["tools", "tool_choice", "thinking", "output_config", "speed", "logprobs", "cache_control"] {
+        holds!(turn.sent.get(key).is_none(), "{key}: {}", turn.raw);
+    }
+    same!(turn.sent["max_tokens"], json!(12288));
+    same!(turn.sent["metadata"]["user_id"], json!("pi-summary"));
+    same!(turn.sent["system"].as_array().map(Vec::len), Some(1));
+    holds!(turn.sent["system"][0]["text"].as_str().is_some_and(|text| text.contains("Preserve constraints")),
+        "{}", turn.raw);
+    let history = turn.sent["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+    same!(history.iter().map(|message| message["role"].as_str()).collect::<Vec<_>>(),
+        [Some("user"), Some("assistant"), Some("user")]);
+    same!(history[0]["content"][0]["text"], json!("<conversation>permission: read-only</conversation>"));
+    same!(history[1]["content"][0]["text"], json!("Noted."));
+    same!(history[2]["content"][0]["text"], json!("Summarize in order."));
     holds!(!turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
-    same!(turn.losses, ["tools[].web_search (compaction)"]);
+    same!(turn.losses, ["tools[] (compaction)", "input[].role", "tools[].web_search (compaction)"]);
+    // 普通生成不套用摘要规则，工具、思考和输出格式仍照常转换。
+    let ordinary = compact.open_with(0, &support, target, "claude-opus-4-6", false, &summary.to_string())?;
+    same!(ordinary.sent["tools"].as_array().map(Vec::len), Some(2));
+    holds!(ordinary.sent.get("thinking").is_some(), "{}", ordinary.raw);
+    holds!(ordinary.sent.get("output_config").is_some(), "{}", ordinary.raw);
+    same!(ordinary.sent["system"], turn.sent["system"]);
+    same!(ordinary.sent["messages"], turn.sent["messages"]);
+    same!(ordinary.sent["max_tokens"], turn.sent["max_tokens"]);
+    let direct = compact.open_with(4, &support, (RESPONSES, RESPONSES), "claude-opus-4-6", false,
+        &summary.to_string())?;
+    same!(direct.sent["tools"], summary["tools"]);
+    same!(direct.sent["reasoning"], summary["reasoning"]);
+    same!(direct.sent["text"], summary["text"]);
     mixed["tool_choice"] = json!({"type": "web_search"});
     let turn = compact.open_with(4, &support, target, "m", false, &mixed.to_string())?;
-    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
-    same!(turn.sent["tool_choice"]["type"], json!("auto"));
-    same!(turn.losses, ["tools[].web_search (compaction)"]);
+    same!(turn.sent.get("tools"), None);
+    same!(turn.sent.get("tool_choice"), None);
+    same!(turn.losses, ["tools[] (compaction)", "tools[].web_search (compaction)"]);
     mixed.as_object_mut().expect("object").remove("tool_choice");
     // 能力未知、没有许可、明确不支持，都只去掉搜索。
     for (one, loss) in [

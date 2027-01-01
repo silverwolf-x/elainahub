@@ -679,9 +679,17 @@ fn responses_inbound_websocket() {
             // 都失败时仍回 429，账号恢复后同一会话照常拿到摘要。
             let pi_summary = |input: &str| json!({
                 "model": "pi-summary", "stream": true,
-                "instructions": "You are a context summarization assistant. Summarize the synthetic conversation.",
-                "input": [{"role": "user", "content": input}],
-                "tools": [{"type": "web_search"}]
+                "input": [
+                    {"role": "developer", "content": [{"type": "input_text",
+                        "text": "You are a context summarization assistant. Preserve constraints."}]},
+                    {"role": "user", "content": [{"type": "input_text", "text": input}]}
+                ],
+                "max_output_tokens": 12288,
+                "prompt_cache_key": "pi-summary-session",
+                "store": false,
+                "tools": [{"type": "web_search"}],
+                "reasoning": {"effort": "low", "summary": "auto"},
+                "include": ["reasoning.encrypted_content", "web_search_call.action.sources"]
             });
             let ws_summary = |input: &str| {
                 let mut body = pi_summary(input);
@@ -767,6 +775,18 @@ fn responses_inbound_websocket() {
     for call in summaries {
         let body: Value = serde_json::from_str(&call.body).expect("Claude Messages body");
         assert_eq!(body["model"], "claude-summary", "{}", call.body);
+        assert_eq!(body["max_tokens"], 12288, "{}", call.body);
+        assert_eq!(body["metadata"]["user_id"], "pi-summary-session", "{}", call.body);
+        for field in ["tools", "tool_choice", "thinking", "output_config", "speed", "logprobs", "cache_control"] {
+            assert!(body.get(field).is_none(), "{field}: {}", call.body);
+        }
+        assert_eq!(body["system"].as_array().map(Vec::len), Some(1), "{}", call.body);
+        assert!(body["system"][0]["text"].as_str().is_some_and(|text| text.contains("Preserve constraints")),
+            "{}", call.body);
+        assert_eq!(body["messages"].as_array().map(Vec::len), Some(1), "{}", call.body);
+        assert_eq!(body["messages"][0]["role"], "user", "{}", call.body);
+        assert!(body["messages"][0]["content"][0]["text"].as_str()
+            .is_some_and(|text| text == "drain" || text == "fine"), "{}", call.body);
         assert!(!call.body.contains("web_search"), "{}", call.body);
         assert!(!call.body.contains("Web search is unavailable"), "{}", call.body);
     }
@@ -1237,8 +1257,12 @@ fn failover_stream_usage_and_restart() {
     let mut ask = json!({
         "model": "chat-compact", "stream": true,
         "input": [{"type":"message","role":"user","content":[{"type":"input_text","text":"compact-chat-source"}]}],
+        "max_output_tokens": 12288,
         "tools": [{"type":"function","name":"must-not-run","parameters":{"type":"object"}}, {"type":"web_search"}],
         "tool_choice": {"type":"function","name":"must-not-run"}, "parallel_tool_calls": false,
+        "reasoning": {"effort":"low", "summary":"auto"}, "text": {"format":{"type":"json_object"}},
+        "service_tier": "priority", "include": ["reasoning.encrypted_content"], "top_logprobs": 2,
+        "truncation": "auto",
     });
     ask["input"].as_array_mut().expect("input").push(json!({"type":"compaction_trigger"}));
     let (status, body) = api.send("POST", &responses, &compact_talk, ask.to_string());
@@ -1268,7 +1292,11 @@ fn failover_stream_usage_and_restart() {
         let sent = &seen[before];
         assert_eq!(sent.path, "/chat-compact/v1/chat/completions");
         let body: Value = serde_json::from_str(&sent.body).expect("chat body");
-        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none(), "{body}");
+        assert_eq!(body["max_tokens"], 12288, "{body}");
+        for field in ["tools", "tool_choice", "parallel_tool_calls", "reasoning", "reasoning_effort",
+            "response_format", "service_tier", "logprobs", "top_logprobs"] {
+            assert!(body.get(field).is_none(), "{field}: {body}");
+        }
         assert!(!sent.body.contains("must-not-run") && !sent.body.contains("web_search"), "{}", sent.body);
         assert!(!sent.body.contains("compaction_trigger"), "{}", sent.body);
     }

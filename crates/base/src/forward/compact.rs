@@ -292,7 +292,7 @@ pub fn reply(text: &[u8], original: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 把一次原生压缩请求改成无工具的普通 Responses 摘要请求，历史项除工具声明和触发项外保持原有顺序。
+/// 把一次原生压缩请求改成无工具、无思考、无输出约束的普通 Responses 摘要请求；历史项顺序和长度上限保持不动。
 pub fn summary_request(body: &[u8], stream: bool) -> Option<Vec<u8>> {
     let mut body: Value = serde_json::from_slice(body).ok()?;
     let object = body.as_object_mut()?;
@@ -317,6 +317,13 @@ pub fn summary_request(body: &[u8], stream: bool) -> Option<Vec<u8>> {
         "tool_choice",
         "parallel_tool_calls",
         "max_tool_calls",
+        "reasoning",
+        "text",
+        "service_tier",
+        "include",
+        "top_logprobs",
+        "logprobs",
+        "truncation",
         "context_management",
         "compaction",
         "compaction_trigger",
