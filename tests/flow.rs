@@ -259,6 +259,35 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         let reply = SSE.replace(r#""stop_reason":"end_turn""#, r#""stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"synthetic refusal"}"#);
                         *response.body_mut() = Full::new(reply.into());
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path == "/compacted/v1/messages" {
+                        // 按需压缩整块在开始事件里，阈值压缩是一段增量。
+                        let summary = if body.windows(13).any(|w| w == br#""compaction":"#) {
+                            r#"{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":"recap","signature":"sealed"}}"#
+                        } else {
+                            r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"recap"}}"#
+                        };
+                        let reply = SSE.replace("end_turn", "compaction")
+                            .replace(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#, summary);
+                        *response.body_mut() = Full::new(reply.into());
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path.starts_with("/blank-") {
+                        // 没有内容的回复。前两种跑过压缩但没写出摘要，最后一种只是空的。
+                        let ask: Value = serde_json::from_slice(&body).expect("json");
+                        let kind = ask["messages"][0]["content"].as_str().expect("text");
+                        let round = if kind == "plain" { "message" } else { "compaction" };
+                        let usage = json!({"input_tokens": 0, "output_tokens": 0,
+                            "iterations": [{"type": round, "input_tokens": 144, "output_tokens": 276}]});
+                        let (mime, reply) = if kind == "sse" {
+                            let start = json!({"type": "message_start", "message": {"model": "real-model"}});
+                            let delta = json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": usage});
+                            let stop = json!({"type": "message_stop"});
+                            ("text/event-stream", [start, delta, stop].map(|event| format!("data: {event}\n\n")).concat())
+                        } else {
+                            ("application/json", json!({"type": "message", "role": "assistant", "model": "real-model",
+                                "content": [], "stop_reason": "max_tokens", "usage": usage}).to_string())
+                        };
+                        *response.body_mut() = Full::new(reply.into());
+                        response.headers_mut().insert("content-type", mime.parse().expect("header"));
                     } else if path.starts_with("/pings/") {
                         *response.body_mut() = Full::new(Bytes::from(PING.repeat(PINGS) + SSE));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -1026,6 +1055,52 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(terminal["incomplete_details"]["reason"], "content_filter");
         assert_eq!(terminal["output"][0]["content"][0]["text"], "hi");
         assert_eq!(terminal["output"][1]["content"][0], part);
+    }
+    // Claude 原生压缩的流式回复只有一块摘要：原样交给客户端，算有内容，不记成空回复。
+    {
+        let mut one = channel(format!("{mock}/compacted/v1"));
+        one["discovery"]["models"] = json!(["compacted-model"]);
+        api.admin(&gateway, "POST", "/api/upstreams", one);
+        for (key, value) in [
+            ("compaction", json!({"type": "summarize"})),
+            ("context_management", json!({"edits": [{"type": "compact_20260112"}]})),
+        ] {
+            let mut ask = json!({"model": "compacted-model", "max_tokens": 9, "stream": true,
+                "messages": [{"role": "user", "content": "long talk"}]});
+            ask[key] = value;
+            let (status, body) = api.send("POST", &messages, &headers, ask.to_string());
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains(r#""content":"recap""#) && body.contains(r#""stop_reason":"compaction""#), "{body}");
+            assert_eq!(body.contains(r#""signature":"sealed""#), key == "compaction", "{body}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let spent = loop {
+            let spent: Vec<_> = api.records(&gateway).into_iter().filter(|r| r["model"] == "compacted-model").collect();
+            if spent.len() == 2 || Instant::now() > deadline {
+                break spent;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(spent.len(), 2, "{spent:?}");
+        assert!(spent.iter().all(|r| r["ttft_ms"].is_number()), "{spent:?}");
+    }
+    // 开了空回复重试：压缩那一轮已经计费的不换渠道重发，普通空回复照旧换。
+    {
+        for name in ["blank-one", "blank-two"] {
+            let mut one = channel(format!("{mock}/{name}/v1"));
+            one["discovery"]["models"] = json!(["blank-model"]);
+            api.admin(&gateway, "POST", "/api/upstreams", one);
+        }
+        api.set(&gateway, "/server/retry_empty", &json!(true));
+        for (kind, sends) in [("json", 1), ("sse", 1), ("plain", 2)] {
+            let before = seen.lock().expect("lock").len();
+            let ask = json!({"model": "blank-model", "max_tokens": 9, "messages": [{"role": "user", "content": kind}]});
+            let (status, body) = api.send("POST", &messages, &headers, ask.to_string());
+            assert_eq!(status, 200, "{kind}: {}", String::from_utf8_lossy(&body));
+            assert_eq!(seen.lock().expect("lock").len() - before, sends, "{kind}");
+        }
+        api.set(&gateway, "/server/retry_empty", &json!(false));
     }
     let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
     let sent_before = seen.lock().expect("lock").len();
