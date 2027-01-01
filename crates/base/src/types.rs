@@ -1009,11 +1009,11 @@ pub enum RequestSort {
     Ttft,
 }
 
-/// 请求页按结果筛。`Ok` 和 `Error` 合起来是全部。
+/// 请求页按结果筛。`Ok`、`Error` 和取消合起来是全部。
 #[derive(Clone, Copy, Debug)]
 pub enum ResultFilter {
     Ok,
-    /// 一切没有成功的，口径同 `RequestTotals::failed`。
+    /// 失败的，含空响应和不完整，不含取消。口径同 `RequestTotals::failed`。
     Error,
     /// 只要这一种，编号见 `elaina_plugin::outcome`。
     Only(u8),
@@ -1203,7 +1203,7 @@ pub struct UsageRow {
     /// 渠道和账号的名字，其余为空。
     pub name: String,
     pub requests: u64,
-    /// 没成功的次数。
+    /// 失败的次数，不含取消。
     pub errors: u64,
     pub usage: Usage,
     /// 首字毫秒数的和、有首字的次数，只算成功的。按渠道和账号分时是上游首字，从发送算；其余是请求首字。

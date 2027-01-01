@@ -100,6 +100,7 @@ pub(super) fn history(app: &App, id: u32) -> Outcome {
         // 今天按本地零点算，和界面其余的“今天”一样。
         let today = db.int("SELECT CAST(strftime('%s', 'now', 'localtime', 'start of day', 'utc') AS INTEGER) / 3600", &[])?;
         let one = |check: &HiddenCheck| {
+            // 取消的也算：已经发给上游的照样计输入。
             let sql = "SELECT sum(n - n_err) FROM usage_hourly
                 WHERE hour >= ?1 AND channel_id = ?2 AND account_id = ?3 AND model = ?4 AND own = 0";
             let which =

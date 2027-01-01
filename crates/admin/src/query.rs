@@ -82,7 +82,7 @@ impl Query {
     }
 }
 
-/// 筛选条件，列表和合计共用。`result` 的 error 包括一切没有成功的。
+/// 筛选条件，列表和合计共用。`result` 的 error 包括空响应和不完整，不包括取消。
 /// 参数和返回的形状见 docs/plans/101-requests-board.md 和 105-request-filters-and-paging.md。
 /// `limit` 超过一页的上限就按上限取；`offset`、`upto` 不是数或装不下的报 400。
 fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {

@@ -165,8 +165,14 @@ pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
     all.reasoning = all.reasoning.saturating_add(u.reasoning);
 }
 
-pub(crate) fn failed(status: u16, outcome: u8) -> bool {
-    outcome != elaina_plugin::outcome::OK || status == 0 || status >= 400
+/// 首字、耗时和速率只算成功的。口径和 `query` 的 `succeeded!` 相同。
+pub(crate) fn succeeded(status: u16, outcome: u8) -> bool {
+    outcome == outcome::OK && (1..400).contains(&status)
+}
+
+/// 取消的既不算成功也不算失败。口径和 `query` 的 `FAILED` 相同。
+fn failed(status: u16, outcome: u8) -> bool {
+    outcome != outcome::CANCELED && !succeeded(status, outcome)
 }
 
 /// 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的时间。不算的两个都是 0。
@@ -175,7 +181,7 @@ pub(crate) fn failed(status: u16, outcome: u8) -> bool {
 /// 创建请求很快返回、用量后来才补（见 `interaction.rs`），除出来是假高速。O(1)。
 fn rate(p: &Parsed) -> Generation {
     let rated = p.tries.last().filter(|t| {
-        !failed(p.status, p.outcome)
+        succeeded(p.status, p.outcome)
             && operation::token_priced(p.operation)
             && t.usage_state == UsageState::Complete
             && t.usage.output > 0

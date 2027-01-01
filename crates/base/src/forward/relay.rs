@@ -224,7 +224,7 @@ impl Log {
     /// 回复定下来了，正文不会再重放，放掉它。失败的先算指纹给重发认领用，成功的不算。失败时 O(正文)。
     pub fn release(&mut self, status: u16, outcome: u8) {
         let Some(upload) = &self.upload else { return };
-        if crate::store::failed(status, outcome) && self.asked.is_some()
+        if !crate::store::succeeded(status, outcome) && self.asked.is_some()
             && self.record.as_deref().is_some_and(|record| record.req.facts.session_known)
         {
             self.hashed = resends::hash(upload);
@@ -504,8 +504,8 @@ impl Drop for Log {
             record.error_identifiers = None;
         }
         // 在客户端拿到结果之前记好，它紧接着重发时才认得出。
-        // 流式已经交出过内容才断的不算，和旧库搬迁一个口径。
-        if crate::store::failed(record.status, record.outcome) && record.ttft_ms.is_none()
+        // 客户端等不及取消再重发的也要认。流式已经交出过内容才断的不算，和旧库搬迁一个口径。
+        if !crate::store::succeeded(record.status, record.outcome) && record.ttft_ms.is_none()
             && let (Some(model), Some(upload)) = (self.asked.take(), &self.upload)
         {
             self.app.resends.failed(&record.req, model, self.hashed.or_else(|| resends::hash(upload)));
