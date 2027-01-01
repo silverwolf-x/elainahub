@@ -25,7 +25,7 @@ Pi Desktop 会在启用了原生搜索的模型上自动补入 `web_search`，�
 
 本 PR 对客户端可见的变化仍只有第一条安全边界和下面的搜索状态：提示词压缩不发搜索；请求里的 `context_management` 跨协议时发送前拒绝；丢失报告能分辨原因。顶层 `compaction`、`compaction_trigger` 和 Codex 的不可读 compaction 项继续明确报错。没有把内联压缩改成一次普通摘要请求。
 
-本 PR 已并入跨协议搜索状态提交：Claude Messages 的 `pause_turn` 不再当停止原因损失。它写回 Responses 时保留 `end_turn: false`，没有结果的搜索保持 `in_progress`；写回 Messages 时保留 `pause_turn`。Gemini 响应里的服务端搜索调用和结果按轮保留查询、完成状态与来源，历史中的这类项改为可读文字，不回传建议 HTML 和内部编号。Gemini 轮次用编号索引和未回填队列配对，每个调用和结果最多各进、出队一次，总时间 O(轮次数)，空间 O(轮次数)。
+本 PR 已并入跨协议搜索状态提交：Claude Messages 的 `pause_turn` 不再当停止原因损失。它写回 Responses 时保留 `end_turn: false`，没有结果的搜索保持 `in_progress`；写回 Messages 时保留 `pause_turn`；其他目标协议表达不了时记 `response.stop_reason.pause_turn` 损失。Gemini 响应里的服务端搜索调用和结果按轮保留查询、完成状态与来源，历史中的这类项改为可读文字，不回传建议 HTML 和内部编号。Gemini 轮次用编号索引和未回填队列配对，每个调用和结果最多各进、出队一次，总时间 O(轮次数)，空间 O(轮次数)。`groundingSupports` 里的文字区间没有映射，有值时记 `response.groundingMetadata.groundingSupports[].segment` 损失。
 
 压缩和搜索分开记账。压缩不创建搜索工具、不消耗搜索许可或按次预算；普通搜索仍按自己的许可、能力、并发和成功计费处理。内联压缩增加的采样轮次仍算 Token 和模型速率用量，不算搜索。
 
@@ -51,9 +51,8 @@ Claude 的明文 compaction 历史块若转协议，必须先执行“该摘要�
 
 ## 待实施：本次核查发现
 
-- `pause_turn` 只在 Messages 与 Responses 之间保留。转 Chat、Gemini 或 AI SDK 时仍映射成普通结束，且不记录停止原因损失；这条转换是否需要显式拒绝或记损失，待实施。
-- Gemini `groundingSupports` 目前只用 `groundingChunkIndices` 筛来源，却没有把同项里的文字区间等其他字段记成损失。待明确是否映射文字位置，映射不了就记丢失。
-- 搜索提交只改原有的第 15 条一致性用例，没有新增测试函数。它覆盖 Messages 暂停写回 Responses、暂停时没有搜索完成事件、Gemini 多轮搜索、来源筛选和历史文字化；未覆盖暂停转 Chat/Gemini/AI SDK、重复编号、未知编号的结果及 `groundingSupports` 的其他字段，待实施。
+- `pause_turn` 转 Chat、Gemini 或 AI SDK 时仍写成普通结束，只靠损失记录说明暂停语义丢失，客户端不能据此自动续写；是否改成就近拒绝仍待实施。
+- 搜索提交只改原有的第 15 条一致性用例，没有新增测试函数。它覆盖 Messages 暂停写回 Responses、暂停时没有搜索完成事件、转 Chat 的暂停损失、Gemini 多轮搜索、来源筛选、文字区间损失和历史文字化；未覆盖暂停转 Gemini/AI SDK、重复编号和未知编号的结果，待实施。
 - 新增的压缩摘要函数尚无调用方和测试：`restore` 只认 `type=compaction`，没有处理另两个 compaction 别名，并把摘要写成 user 消息。接线的另一路必须先确定身份来源（已认证下游的稳定摘要，不是原始密钥）、两个别名和角色，再把它接入请求展开与回复封存。建议接线点是 `crates/proxy/src/lib.rs` 的请求发送路径和压缩回复路径；现有 `compact::request/reply/whole` 调用在那里。
 
 ## 数据形态
