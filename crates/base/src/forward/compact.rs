@@ -22,6 +22,7 @@ const NONCE: usize = 12;
 const TAG: usize = 16;
 const MAX_SUMMARY: usize = 1024 * 1024;
 const MAX_CAPSULE: usize = CAPSULE_PREFIX.len() + (MAX_SUMMARY + NONCE + TAG) * 4 / 3 + 3;
+const SUMMARY_INSTRUCTION: &str = "You are performing a context checkpoint compaction. Summarize the conversation history in input so work can continue without losing context. Preserve user requirements and constraints, decisions, important facts, completed work, current state, pending tasks, errors, commands, file paths, and relevant tool results in chronological order. Do not call tools. Return only the summary text.";
 
 fn invalid_capsule() -> Said {
     Said::new("attempt.compact_input")
@@ -288,4 +289,278 @@ pub fn reply(text: &[u8], original: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&output.join(&b","[..]));
     out.extend_from_slice(b"]}");
     Some(out)
+}
+
+/// 把一次原生压缩请求改成无工具的普通 Responses 摘要请求，历史项除工具声明和触发项外保持原有顺序。
+pub fn summary_request(body: &[u8], stream: bool) -> Option<Vec<u8>> {
+    let mut body: Value = serde_json::from_slice(body).ok()?;
+    let object = body.as_object_mut()?;
+    match object.get_mut("input")? {
+        Value::Array(items) => {
+            items.retain(|item| {
+                let kind = item.get("type").and_then(Value::as_str);
+                !matches!(
+                    kind,
+                    Some("compaction_trigger" | "additional_tools" | "tool_search_call" | "tool_search_output" | "namespace")
+                )
+            });
+            if items.is_empty() {
+                return None;
+            }
+        }
+        Value::String(text) if !text.trim().is_empty() => {}
+        _ => return None,
+    }
+    for key in [
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "max_tool_calls",
+        "context_management",
+        "compaction",
+        "compaction_trigger",
+        "background",
+    ] {
+        object.remove(key);
+    }
+    let instructions = match object.remove("instructions") {
+        None | Some(Value::Null) => SUMMARY_INSTRUCTION.to_owned(),
+        Some(Value::String(text)) if text.trim().is_empty() => SUMMARY_INSTRUCTION.to_owned(),
+        Some(Value::String(text)) => format!("{text}\n\n{SUMMARY_INSTRUCTION}"),
+        Some(_) => return None,
+    };
+    object.insert("instructions".into(), Value::String(instructions));
+    object.insert("stream".into(), Value::Bool(stream));
+    object.insert("store".into(), Value::Bool(false));
+    serde_json::to_vec(&body).ok()
+}
+
+struct Completed {
+    id: String,
+    created_at: Option<Value>,
+    model: Option<String>,
+    usage: Option<Value>,
+    summary: String,
+}
+
+fn failed_summary() -> Said {
+    Said::new("attempt.not_compacted")
+}
+
+fn invalid_summary() -> Said {
+    Said::new("attempt.invalid_terminal")
+}
+
+fn completed(response: &Value) -> Result<Completed, Said> {
+    if response.get("status").and_then(Value::as_str) != Some("completed")
+        || response.get("error").is_some_and(|error| !error.is_null())
+        || response.get("incomplete_details").is_some_and(|details| !details.is_null())
+    {
+        return Err(failed_summary());
+    }
+    let id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 1024)
+        .ok_or_else(invalid_summary)?
+        .to_owned();
+    let created_at = match response.get("created_at") {
+        None => None,
+        Some(value) if value.is_u64() => Some(value.clone()),
+        Some(_) => return Err(invalid_summary()),
+    };
+    let model = match response.get("model") {
+        None => None,
+        Some(Value::String(model)) if !model.is_empty() && model.len() <= 1024 => Some(model.clone()),
+        Some(_) => return Err(invalid_summary()),
+    };
+    let usage = match response.get("usage") {
+        None => None,
+        Some(Value::Object(_)) | Some(Value::Null) => response.get("usage").cloned(),
+        Some(_) => return Err(invalid_summary()),
+    };
+    let mut summary = String::new();
+    for item in response.get("output").and_then(Value::as_array).ok_or_else(failed_summary)? {
+        match item.get("type").and_then(Value::as_str) {
+            Some("reasoning") => {}
+            Some("message") if item.get("role").and_then(Value::as_str) == Some("assistant") => {
+                let content = item.get("content").ok_or_else(failed_summary)?;
+                match content {
+                    Value::String(text) => summary.push_str(text),
+                    Value::Array(parts) => {
+                        for part in parts {
+                            if part.get("type").and_then(Value::as_str) != Some("output_text") {
+                                return Err(failed_summary());
+                            }
+                            summary.push_str(part.get("text").and_then(Value::as_str).ok_or_else(failed_summary)?);
+                        }
+                    }
+                    _ => return Err(failed_summary()),
+                }
+            }
+            _ => return Err(failed_summary()),
+        }
+    }
+    if summary.trim().is_empty() {
+        return Err(failed_summary());
+    }
+    Ok(Completed { id, created_at, model, usage, summary })
+}
+
+fn summary(reply: &[u8]) -> Result<Completed, Said> {
+    let body = reply.strip_prefix(b"\xef\xbb\xbf").unwrap_or(reply).trim_ascii_start();
+    if body.first() == Some(&b'{') {
+        let value: Value = serde_json::from_slice(body).map_err(|_| invalid_summary())?;
+        return completed(value.get("response").unwrap_or(&value));
+    }
+    let mut frames = Frames::new(body.len().max(1));
+    let mut response = None;
+    let mut terminal_seen = false;
+    let mut failed = false;
+    let mut error = None;
+    let mut inspect = |event: &crate::forward::tap::Event<'_>| {
+        if error.is_some() {
+            return false;
+        }
+        let result: Result<(), Said> = (|| {
+            if !event.cut.is_empty() {
+                return Err(invalid_summary());
+            }
+            let value: Value = serde_json::from_slice(event.data).map_err(|_| invalid_summary())?;
+            let kind = value.get("type").and_then(Value::as_str).ok_or_else(invalid_summary)?;
+            if !event.name.is_empty() && event.name != kind.as_bytes() {
+                return Err(invalid_summary());
+            }
+            if !matches!(
+                kind,
+                "response.completed"
+                    | "response.incomplete"
+                    | "response.failed"
+                    | "response.cancelled"
+                    | "response.canceled"
+                    | "error"
+            ) {
+                return Ok(());
+            }
+            if terminal_seen {
+                return Err(invalid_summary());
+            }
+            terminal_seen = true;
+            if kind != "response.completed" {
+                failed = true;
+                return Ok(());
+            }
+            response = Some(value.get("response").ok_or_else(invalid_summary)?.clone());
+            Ok(())
+        })();
+        if let Err(message) = result {
+            error = Some(message);
+            return false;
+        }
+        true
+    };
+    let _ = frames.feed(body, &mut inspect);
+    if error.is_none() {
+        let _ = frames.feed(b"\n\n", &mut inspect);
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if failed {
+        return Err(failed_summary());
+    }
+    if !terminal_seen {
+        return Err(invalid_summary());
+    }
+    completed(response.as_ref().ok_or_else(failed_summary)?)
+}
+
+fn response(done: &Completed, status: &str, output: Vec<Value>, with_usage: bool) -> Value {
+    let mut response = serde_json::Map::new();
+    response.insert("id".into(), done.id.clone().into());
+    response.insert("object".into(), "response".into());
+    response.insert("status".into(), status.into());
+    response.insert("output".into(), output.into());
+    if let Some(created_at) = &done.created_at {
+        response.insert("created_at".into(), created_at.clone());
+    }
+    if let Some(model) = &done.model {
+        response.insert("model".into(), model.clone().into());
+    }
+    if with_usage && let Some(usage) = &done.usage {
+        response.insert("usage".into(), usage.clone());
+    }
+    Value::Object(response)
+}
+
+fn event(out: &mut Vec<u8>, name: &str, sequence: u64, value: Value) -> Result<(), Said> {
+    let object = value.as_object().ok_or_else(invalid_summary)?;
+    if object.get("type").and_then(Value::as_str) != Some(name) {
+        return Err(invalid_summary());
+    }
+    let mut value = value;
+    value.as_object_mut().ok_or_else(invalid_summary)?.insert("sequence_number".into(), sequence.into());
+    let data = serde_json::to_vec(&value).map_err(|_| invalid_summary())?;
+    out.extend_from_slice(b"event: ");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"\ndata: ");
+    out.extend_from_slice(&data);
+    out.extend_from_slice(b"\n\n");
+    Ok(())
+}
+
+/// 把常规摘要回复封成旧 /responses/compact 的整包结构，成功时输出只有一个 compaction 条目。
+pub fn summary_body(reply: &[u8], identity: &[u8], secrets: &Secrets) -> Result<Vec<u8>, Said> {
+    let done = summary(reply)?;
+    let item = json!({"type": "compaction", "encrypted_content": seal(&done.summary, identity, secrets)?});
+    let mut body = serde_json::Map::new();
+    body.insert("object".into(), "response.compaction".into());
+    body.insert("id".into(), done.id.clone().into());
+    if let Some(created_at) = &done.created_at {
+        body.insert("created_at".into(), created_at.clone());
+    }
+    if let Some(usage) = &done.usage {
+        body.insert("usage".into(), usage.clone());
+    }
+    body.insert("output".into(), json!([item]));
+    serde_json::to_vec(&Value::Object(body)).map_err(|_| invalid_summary())
+}
+
+/// 把常规摘要回复封成新远程压缩的 SSE：created、in_progress、added、done、completed，且只有一个输出项。
+pub fn summary_stream(reply: &[u8], identity: &[u8], secrets: &Secrets) -> Result<Vec<u8>, Said> {
+    let done = summary(reply)?;
+    let added = json!({"type": "compaction"});
+    let finalized = json!({"type": "compaction", "encrypted_content": seal(&done.summary, identity, secrets)?});
+    let mut out = Vec::new();
+    event(
+        &mut out,
+        "response.created",
+        0,
+        json!({"type": "response.created", "response": response(&done, "in_progress", Vec::new(), false)}),
+    )?;
+    event(
+        &mut out,
+        "response.in_progress",
+        1,
+        json!({"type": "response.in_progress", "response": response(&done, "in_progress", Vec::new(), false)}),
+    )?;
+    event(
+        &mut out,
+        "response.output_item.added",
+        2,
+        json!({"type": "response.output_item.added", "output_index": 0, "item": added}),
+    )?;
+    event(
+        &mut out,
+        "response.output_item.done",
+        3,
+        json!({"type": "response.output_item.done", "output_index": 0, "item": finalized.clone()}),
+    )?;
+    event(
+        &mut out,
+        "response.completed",
+        4,
+        json!({"type": "response.completed", "response": response(&done, "completed", vec![finalized], true)}),
+    )?;
+    Ok(out)
 }
