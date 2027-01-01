@@ -618,7 +618,7 @@ pub fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Config, Ve
     if let Some(server) = root.child("server")? {
         server.known(&[
             "listen", "allowed_hosts", "image_base_url", "proxy", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
-            "retry_search",
+            "retry_search", "sort_models_by_release",
             "strategy", "sticky", "max_tries", "max_same_channel_retries", "retry_delay_ms", "stream_timeout", "first_timeout",
             "stream_header_after", "stream_keepalive", "stream_preamble_idle", "stream_progress_timeout",
             "max_body_mb", "max_total_body_mb", "wait_timeout",
@@ -636,6 +636,7 @@ pub fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Config, Ve
         }
         config.proxy = proxy(&server, secret)?;
         config.auto_enable_models = server.flag("auto_enable_models")?.unwrap_or(true);
+        config.sort_models_by_release = server.flag("sort_models_by_release")?.unwrap_or(true);
         config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
         config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);

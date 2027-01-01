@@ -101,7 +101,7 @@ Codex 的后台任务同样按卡 10 的类别走。
 
 ### 发布日期
 
-模型页每家里按发布日期从新到旧排，日期相同和没有日期的保持名字顺序，没有日期的排在这家最后；抽屉的“能力”里显示发布日期。和 AxonHub 一样排（`internal/server/biz/catalog_filter.go` 的 `sortModelsByReleaseDate`：新的在前，没日期的垫底，同日按名字）；它和 new-api（`web/src/features/pricing` 的 `release_date`）的日期都来自 models.dev。
+模型页每家里按发布日期从新到旧排，日期相同和没有日期的保持名字顺序，没有日期的排在这家最后；抽屉的“能力”里显示发布日期。开关 `server.sort_models_by_release`（页面叫“按发布日期排序”，默认开）存在配置里，由网关排好 `GET /api/state` 的 `names`：开按发布日期，关就是价表的名字顺序（和以前一样）。只排给页面看的名单，不动归类规则的先后：同键时先登记的规则胜出，改它会影响归类和计价。和 AxonHub 一样排（`internal/server/biz/catalog_filter.go` 的 `sortModelsByReleaseDate`：新的在前，没日期的垫底，同日按名字）；它和 new-api（`web/src/features/pricing` 的 `release_date`）的日期都来自 models.dev。
 
 - 来源：`cost` 的第二个 `[[feed]]`，每天查一次 models.dev 的 `api.json`（gzip 约 0.77 MB，解开约 7.5 MB，带 ETag，没变是 304）。`plugins/cost/src/releases.rs` 边读边跳过，只留价表那 12 家官方厂商的型号和 `release_date`，存盘约 9 KB。内嵌的 `releases.json` 垫底，形状和存盘的一样，更新时拿运行中网关数据目录里的 `feeds/cost.releases.data` 替换。
 - 取哪个日期：先看下载的，再看内嵌的，都没有才看主名字末尾的 `-YYYY-MM-DD` 或 `-YYYYMMDD`（厂商写在名字里的快照日期）。`-0807`、`-2512` 猜不出年份或日子，不用。不从同价别名推：同价的不同版本可能不同日发布。只写到月的不收，当成月初会排错。同一家里只差大小写的两个型号日期不同时，两个都当没有日期。

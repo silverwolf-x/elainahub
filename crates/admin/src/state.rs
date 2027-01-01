@@ -92,9 +92,17 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
             }
         }
     }
-    let rules =
-        index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || rule.set.is_some() || !members.is_empty());
-    let names = rules.map(|(rule, members)| {
+    let mut rules: Vec<_> = index
+        .rules
+        .iter()
+        .zip(members)
+        .filter(|(rule, members)| rule.changed || rule.set.is_some() || !members.is_empty())
+        .collect();
+    if snapshot.config.sort_models_by_release {
+        // 发布日期从新到旧。排序稳定：同日的和没有日期的保持名字顺序，没有日期的排在最后。O(n log n)。
+        rules.sort_by(|(a, _), (b, _)| b.released().cmp(&a.released()));
+    }
+    let names = rules.into_iter().map(|(rule, members)| {
         json!({
             "official": &*rule.official,
             "vendor": rule.vendor,
@@ -150,6 +158,7 @@ pub(super) fn state(app: &App) -> Value {
         "allowed_hosts": config.allowed_hosts,
         "proxy": mask_proxy(&config.proxy),
         "auto_enable_models": config.auto_enable_models,
+        "sort_models_by_release": config.sort_models_by_release,
         "sticky_minutes": config.sticky_minutes,
         "quota_percent": config.quota_percent,
         "headers": {

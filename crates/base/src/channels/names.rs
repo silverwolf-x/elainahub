@@ -92,6 +92,11 @@ impl Rule {
             "released": released,
         })
     }
+
+    /// 发布日期，`YYYY-MM-DD`。价表和名字都没说是 `None`。
+    pub fn released(&self) -> Option<&str> {
+        self.about.as_ref().and_then(|card| card.8.as_deref())
+    }
 }
 
 /// 整个匹配干净的名字，不用自己写 `^` 和 `$`。

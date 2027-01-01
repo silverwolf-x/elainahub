@@ -9,7 +9,7 @@ import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { channelName, New, naming } from "./models/Route";
-import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setAuto, setPattern, split, turn } from "./models/state";
+import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setAuto, setPattern, setSort, split, turn } from "./models/state";
 import { Cached } from "./requests/cells";
 
 type Tab = "all" | "off" | "unpriced" | "held" | "loose" | "custom";
@@ -29,11 +29,8 @@ function cleaned(model: string) {
 }
 const literal = (model: string) => cleaned(model).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const rule = (name: string) => literal(name).replace(/(?<!\d)-|-(?!\d)/g, "-?");
-/** 发布日期从新到旧。排序稳定，没有日期的排在后面，保持网关给的名字顺序。O(模型数 × log 模型数)，只在数据变了时排。 */
-const names = computed(() => [...(data()?.names ?? [])].sort((a, b) => {
-  const [x, y] = [a.about?.released ?? "", b.about?.released ?? ""];
-  return x < y ? 1 : x > y ? -1 : 0;
-}));
+/** 网关排好的次序：按“按发布日期排序”开关，发布日期从新到旧或名字顺序。 */
+const names = () => data()?.names ?? [];
 const byName = computed(() => new Map(names().map((one) => [one.official, one])));
 const looseByName = computed(() => new Map((data()?.unnamed ?? []).map((one) => [one.model, one])));
 const heldByName = computed(() => new Map((prices()?.held ?? []).map((one) => [one.name, one])));
@@ -301,6 +298,10 @@ function Toolbar() {
       <View tooltip={tip(t("models.auto_new_help"))} class="flex-row items-center gap-2">
         <Label size="xs" text={t("models.auto_new")} />
         <Switch label={t("models.auto_new")} on={data()!.auto_enable_models} onChange={(on) => void setAuto(on)} />
+      </View>
+      <View tooltip={tip(t("models.sort_release_help"))} class="flex-row items-center gap-2">
+        <Label size="xs" text={t("models.sort_release")} />
+        <Switch label={t("models.sort_release")} on={data()!.sort_models_by_release} onChange={(on) => void setSort(on)} />
       </View>
       <Source />
     </View>

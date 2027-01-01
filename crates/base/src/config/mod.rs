@@ -291,6 +291,8 @@ pub struct Config {
     pub proxy: String,
     /// 没写开关的模型名算启用。关掉后只对外提供模型页里打开的和自定义的。
     pub auto_enable_models: bool,
+    /// 模型页每家里按发布日期从新到旧排。关掉是价表的名字顺序。
+    pub sort_models_by_release: bool,
     /// 会话多少分钟没有请求就不再固定账号，0 是不固定。
     pub sticky_minutes: u32,
     /// 账号额度用到百分之几就先用别的，0 是不管。
@@ -344,6 +346,7 @@ impl Default for Config {
             image_base_url: String::new(),
             proxy: String::new(),
             auto_enable_models: true,
+            sort_models_by_release: true,
             sticky_minutes: 60,
             quota_percent: 95,
             retry_empty: false,

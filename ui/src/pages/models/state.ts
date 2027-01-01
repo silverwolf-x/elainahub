@@ -150,6 +150,14 @@ export const split = (name: string, on: boolean, text: string) =>
 export const setPattern = (one: Official, pattern: string | null, text: string) =>
   change([{ name: one.official, field: "pattern", value: pattern }], [{ name: one.official, field: "pattern", value: one.changed ? one.pattern : null }], text);
 
+/** 网关按发布日期还是名字排好名单，写完重新读一次。撤销写回原来的值。 */
+export async function setSort(on: boolean) {
+  const set = (value: boolean) => ({ [pointer("server", "sort_models_by_release")]: value });
+  const done = await write(set(on));
+  if (!done) return;
+  toast({ text: t(on ? "models.sort_on" : "models.sort_off"), undo: () => void write(set(!on)) });
+}
+
 /** 关掉时，同一次保存把开着的官方名和自定义模型写成明确启用；没关联的名字不写，也就是停用。撤销一次全回去。 */
 export async function setAuto(on: boolean) {
   const now = data()!;
