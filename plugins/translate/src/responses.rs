@@ -24,7 +24,8 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             return Err(elaina_plugin::said!("stored_chat", key = key).to_string());
         }
     }
-    if body.get("context_management").is_some_and(|value| match &value.kind {
+    if body.0.iter().any(|(key, value)| key.as_ref() == "context_management" && match &value.kind {
+        Kind::Null | Kind::Bool(false) => false,
         Kind::List(items) => !items.is_empty(),
         Kind::Object(fields) => !fields.0.is_empty(),
         _ => true,

@@ -32,8 +32,9 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     if body.take("compaction").is_some() {
         return Err(elaina_plugin::said!("compact_messages").to_string());
     }
-    if body.get("context_management").is_some_and(|management| {
-        management.list("edits").iter().any(|edit| edit.str("type").is_some_and(|kind| kind.starts_with("compact_")))
+    if body.0.iter().any(|(key, value)| {
+        key.as_ref() == "context_management"
+            && value.list("edits").iter().any(|edit| edit.str("type").is_some_and(|kind| kind.starts_with("compact_")))
     }) {
         return Err(elaina_plugin::said!("compact_messages").to_string());
     }
