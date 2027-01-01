@@ -1,6 +1,6 @@
 //! 响应的旁路：给 SSE 分帧，认出内容、结束和错误，决定什么时候提交，留下日志要用的事件。
 //! 只认事件名和几个字段，不建 JSON 树。时间 O(响应)，额外空间不超过 8 个事件。
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::mem;
 use std::ops::Range;
 
@@ -692,6 +692,95 @@ pub fn body_bytes(protocol: Protocol, interaction: bool, body: &[u8]) -> u64 {
     }
 }
 
+/// 回复里真的发生过的网页搜索。没搜过时不分配内存。
+#[derive(Default)]
+struct Searches {
+    /// 同一次搜索会出现在几个事件里，按编号只记一遍。
+    ids: HashSet<Box<[u8]>>,
+    /// 用量里报的次数，或只看得出搜过时的 1。和编号数取大的。
+    told: usize,
+}
+
+impl Searches {
+    fn count(&self) -> u32 {
+        u32::try_from(self.told.max(self.ids.len())).unwrap_or(u32::MAX)
+    }
+
+    fn event(&mut self, protocol: Protocol, kind: &[u8], data: &[u8]) {
+        match (protocol, kind) {
+            (Protocol::Messages, b"content_block_start") => self.item(member(data, "content_block").unwrap_or_default()),
+            (Protocol::Responses, b"response.output_item.done") if has(data, "\"web_search_call\"") => {
+                self.item(member(data, "item").unwrap_or_default());
+            }
+            (Protocol::Messages, b"message_delta")
+            | (Protocol::Responses, b"response.completed" | b"response.incomplete")
+            | (Protocol::Chat | Protocol::Gemini, _) => self.reply(protocol, data),
+            _ => {}
+        }
+    }
+
+    /// 一段完整的回复，或结构相同的流式事件。没有搜索字样时只做一次子串查找。
+    fn reply(&mut self, protocol: Protocol, body: &[u8]) {
+        let list = |object, key| array_items(member(object, key).unwrap_or_default());
+        match protocol {
+            Protocol::Responses if has(body, "\"web_search_call\"") => {
+                list(member(body, "response").unwrap_or(body), "output").for_each(|item| self.item(item));
+            }
+            Protocol::Messages if has(body, "\"web_search") => {
+                list(body, "content").for_each(|block| self.item(block));
+                let told = member(body, "usage")
+                    .and_then(|usage| member(member(usage, "server_tool_use")?, "web_search_requests"))
+                    .and_then(|n| std::str::from_utf8(n).ok()?.parse::<usize>().ok());
+                self.told = self.told.max(told.unwrap_or(0));
+            }
+            // 引用只说明搜过，看不出几次。
+            Protocol::Chat if self.told == 0 && has(body, "\"url_citation\"") => {
+                let cited = list(body, "choices").any(|choice| {
+                    member(choice, "delta")
+                        .or_else(|| member(choice, "message"))
+                        .and_then(|message| member(message, "annotations"))
+                        .is_some_and(|all| has(all, "\"url_citation\""))
+                });
+                self.told = usize::from(cited);
+            }
+            Protocol::Gemini if has(body, "\"webSearchQueries\"") => {
+                for candidate in list(body, "candidates") {
+                    let grounding = member(candidate, "groundingMetadata").unwrap_or_default();
+                    self.told = self.told.max(list(grounding, "webSearchQueries").filter(|query| query.len() > 2).count());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn item(&mut self, item: &[u8]) {
+        let searched = match text_of(item, "type") {
+            // 打开网页和页内查找也是这个类型，只数搜完的搜索。
+            b"web_search_call" => {
+                text_of(item, "status") == b"completed"
+                    && matches!(text_of(member(item, "action").unwrap_or_default(), "type"), b"" | b"search")
+            }
+            b"server_tool_use" => text_of(item, "name") == b"web_search",
+            _ => false,
+        };
+        if searched {
+            match text_of(item, "id") {
+                b"" => self.told = self.told.max(1),
+                id => {
+                    self.ids.insert(id.into());
+                }
+            }
+        }
+    }
+}
+
+/// 一段完整的非流式回复里搜了几次网页，口径和流式的相同。O(正文)。
+pub fn body_searches(protocol: Protocol, body: &[u8]) -> u32 {
+    let mut searches = Searches::default();
+    searches.reply(protocol, body);
+    searches.count()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Gate {
     /// 只有前导，继续扣着。
@@ -725,6 +814,7 @@ struct Watch {
     failed: Option<Bytes>,
     /// 见过压缩条目。
     compacted: bool,
+    searches: Searches,
     kept: Vec<Bytes>,
     latest: Option<usize>,
     partial: bool,
@@ -748,6 +838,9 @@ impl Watch {
             self.events += 1;
             self.last.clear();
             self.last.extend_from_slice(&kind[..kind.len().min(MAX_KIND)]);
+        }
+        if !self.outgoing {
+            self.searches.event(self.protocol, kind, event.data);
         }
         let look = match self.protocol {
             Protocol::Messages => {
@@ -980,6 +1073,7 @@ impl Tap {
                 ended: false,
                 failed: None,
                 compacted: false,
+                searches: Searches::default(),
                 kept: Vec::new(),
                 latest: None,
                 partial: false,
@@ -1108,6 +1202,10 @@ impl Tap {
 
     pub fn compacted(&self) -> bool {
         self.watch.compacted
+    }
+
+    pub fn searches(&self) -> u32 {
+        self.watch.searches.count()
     }
 
     /// 上游在流里报的错。

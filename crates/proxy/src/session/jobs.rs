@@ -604,6 +604,7 @@ async fn cancel(
         res_headers: Default::default(),
         interaction: None,
         received: 0,
+        searches: 0,
         why: ROLLBACK_WHY,
         ..previous
     });

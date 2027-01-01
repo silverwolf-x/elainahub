@@ -23,9 +23,10 @@ export const RESULT: Record<Row["result"], { text: string; icon: IconName; tone:
 export const when = (at: number) => (at >= new Date().setHours(0, 0, 0, 0) ? T.clock(at) : `${T.date(at)} ${T.clock(at).slice(0, 5)}`);
 export const only = (kind: Kind, value: string, name: string) => t(query()[kind] === value ? "requests.unfilter" : "requests.filter", { name });
 
-export const compactSize = (row: Row) => (row.compact ? `${T.tokens(row.compact.before)} → ${row.compact.after == null ? t("requests.summary", { n: T.tokens(row.compact.out) }) : T.tokens(row.compact.after)}` : "");
+export const compactSize = (row: Row) => (!row.compact ? "" : row.compact.failed ? t("requests.compaction_failed") : `${T.tokens(row.compact.before)} → ${t("requests.summary", { n: T.tokens(row.compact.out) })}`);
+export const searchText = (row: Row) => (!row.search ? "" : row.search.failed ? t("requests.search_failed") : row.search.count > 1 ? `${t("requests.web_search")} ×${row.search.count}` : t("requests.web_search"));
 
-export const compactLine = (row: Row) => t("requests.compacted_here", { size: compactSize(row).replace(" → ", "→") });
+export const compactLine = (row: Row) => (row.compact?.failed ? compactSize(row) : t("requests.compacted_here", { size: compactSize(row).replace(" → ", "→") }));
 
 /** 说得清结果的状态码。回到一半才断的是 200，写结果。 */
 const codeOf = (row: Row) => (row.result === "ok" || (row.result === "error" && row.status >= 400) ? row.status : 0);
@@ -136,7 +137,7 @@ export const guardTip = (row: Row) => {
     found?.includes("safety") && t("channels.guard_safety"),
   ].filter(Boolean).join("\n");
 };
-const marks = (row: Row) => [guardTip(row), tierOf(row)?.tip, row.compact && compactLine(row), renamed(row) && t("common.pair", { name: t("requests.upstream_name"), value: renamed(row) })].filter(Boolean);
+const marks = (row: Row) => [guardTip(row), tierOf(row)?.tip, row.compact && compactLine(row), searchText(row), renamed(row) && t("common.pair", { name: t("requests.upstream_name"), value: renamed(row) })].filter(Boolean);
 function ModelNotes(props: { row: Row; card?: boolean }) {
   const guard = () => guardTip(props.row);
   const tier = () => tierOf(props.row);
@@ -145,9 +146,14 @@ function ModelNotes(props: { row: Row; card?: boolean }) {
     <View class={`max-w-full shrink-0 flex-row flex-wrap gap-1 ${props.card ? "" : "h-4.5 overflow-hidden"}`}>
       <If when={guard()}>{(hint) => <View class="shrink-0"><Tap label={`${t("channels.guard_badge")}\n${hint()}`} onPress={() => open(props.row.id)}><Pill text={t("channels.guard_badge")} tone="yellow" /></Tap></View>}</If>
       <If when={tier()}>{(one) => <Pill {...one()} />}</If>
-      <If when={!props.card && props.row.compact}>
-        <View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(props.row)}`} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></View>
-        <If when={props.row.compact?.after}>{(after) => <View class="shrink-0"><Label size="xs" tone="muted" text={`→ ${T.tokens(after())}`} tip={compactLine(props.row)} /></View>}</If>
+      <If when={props.row.compact}>
+        <View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(props.row)}`} onPress={() => toggle("class", "compaction")}><Pill text={props.row.compact!.failed ? t("requests.compaction_failed") : t("requests.compaction")} /></Tap></View>
+      </If>
+      <If when={props.row.compact && !props.row.compact.failed}>
+        <View class="shrink-0"><Label size="xs" tone="muted" text={`→ ${t("requests.summary", { n: T.tokens(props.row.compact!.out) })}`} tip={compactLine(props.row)} /></View>
+      </If>
+      <If when={props.row.search}>
+        <View class="shrink-0"><Tap label={`${query().class === "search" ? t("requests.undo_search") : t("requests.only_search")}\n${searchText(props.row)}`} onPress={() => toggle("class", "search")}><Pill text={searchText(props.row)} /></Tap></View>
       </If>
     </View>
     <If when={props.row.error} else={
@@ -238,7 +244,7 @@ export function card(row: () => Row) {
     <View class="gap-1">
       <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><TaskQuery row={row()} /><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Money row={row()} /></View>
       <CostNotes row={row()} card />
-      <If when={guardSignals().has(row().id) || tierOf(row()) || reported(row()) || row().error}><ModelNotes row={row()} card /></If>
+      <If when={guardSignals().has(row().id) || tierOf(row()) || reported(row()) || row().compact || row().search || row().error}><ModelNotes row={row()} card /></If>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={2} value={row().duration_ms} /></View>
       <If when={converted(row())}><View class="flex-row items-center gap-1"><Pill {...direct(row())} /><ProtocolConversion row={row()} /></View></If>
       <If when={row().class === "subagent"}><View class="flex-row items-center gap-1.5">

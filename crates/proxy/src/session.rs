@@ -223,6 +223,7 @@ async fn prepare(
         events: Vec::new(),
         interaction: None,
         received: 0,
+        searches: 0,
         partial: false,
         losses,
         upstream_ws: false,

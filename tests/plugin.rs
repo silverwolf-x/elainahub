@@ -167,6 +167,7 @@ fn walk(form: &str, dir: &Path, secrets: &Arc<Secrets>) -> String {
             events: vec![Bytes::new()],
             interaction: None,
             received: 0,
+            searches: 0,
             partial: false,
             losses: Vec::new(),
             upstream_ws: false,

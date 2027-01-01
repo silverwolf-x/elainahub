@@ -18,7 +18,7 @@ use crate::store::cost::{self, CostCounts, CostState, NANO};
 use crate::store::redact::{HeaderList, read_back};
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
-    AttemptTiming, Compact, CompactKind, CompareRow, Generation, HeaderSend, HeaderTrace, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
+    AttemptTiming, Compact, CompactKind, CompareRow, Generation, HeaderSend, HeaderTrace, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals, Search,
     RequestView, ResultFilter, StorageView, Transport, TransportFilter, TryView, Usage, UsageBy, UsageRow, UsageState,
 };
 
@@ -42,16 +42,12 @@ macro_rules! rated_join {
     };
 }
 pub(super) const RATED: &str = rated_join!();
-/// 按页中编号取请求。压缩后多大，看同一个会话里下一条正常的主对话。
+/// 按页中编号取请求。
 const PAGE: &str = concat!("SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mismatch, r.status, i.attempts, r.stream,
     r.outcome, i.gw_us, r.ttft_ms, coalesce(d.total_ms, r.duration_ms), i.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
     r.in_cache_write_1h, r.out_tokens, r.out_reasoning, i.plugin, r.origin, r.key, r.client, r.channel_id,
     r.account_id, i.account, r.sent, i.sent_protocol, i.transport, r.effort, i.effort_sent, i.tier, i.tier_used,
-    r.session, r.class, r.compact, r.compact_before, i.compact_out, CASE WHEN r.compact IS NULL THEN NULL ELSE (
-        SELECT n.in_uncached + n.in_cache_read + n.in_cache_write
-            - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
-        FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
-            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws,
+    r.session, r.class, r.compact, r.compact_before, i.compact_out, (SELECT n FROM request_search WHERE request_id = r.id), i.upstream_ws,
     r.cost_nano, c.state, c.pending, g.gen_ms, g.gen_tokens, r.operation,
     coalesce(r.tries, i.attempts)
     FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value CROSS JOIN request_info i ON i.id = r.id
@@ -208,11 +204,10 @@ impl<'a> Pairs<'a> {
     }
 }
 
-/// 从第 `at` 列起：种类、压缩前、摘要、压缩后。
-fn compact(row: &Stmt<'_>, at: i32) -> Option<Compact> {
+/// 从第 `at` 列起：种类、压缩前、摘要。
+fn compact(row: &Stmt<'_>, at: i32, failed: bool) -> Option<Compact> {
     let kind = CompactKind::ALL.into_iter().find(|kind| *kind as i64 == row.int(at)).filter(|_| !row.is_null(at))?;
-    let after = (!row.is_null(at + 3)).then(|| small(row, at + 3));
-    Some(Compact { kind, before: small(row, at + 1), out: small(row, at + 2), after })
+    Some(Compact { kind, before: small(row, at + 1), out: small(row, at + 2), failed })
 }
 
 /// `priced` 是花费插件开着。关掉就不显示花费。
@@ -221,7 +216,9 @@ fn view(row: &Stmt<'_>) -> RequestView {
     let own: u32 = small(row, 7);
     let sent = maybe_text(row, 27).unwrap_or_else(|| if own > 0 { model.clone() } else { String::new() });
     let cost = cost::cost(row, 41);
+    let failed = !super::succeeded(small(row, 6), small(row, 9));
     RequestView {
+        search: Search::of(small(row, 46), small(row, 39), !failed),
         id: small(row, 0),
         time_ms: row.int(0) >> 10,
         protocol: protocol(row, 1).unwrap_or(Protocol::Chat),
@@ -246,7 +243,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         key: row.text(22),
         client: row.text(23),
         class: class_name(small(row, 35)),
-        compact: compact(row, 36),
+        compact: compact(row, 36, failed),
         result: result_name(small(row, 9)),
         channel_id: small(row, 24),
         account_id: small(row, 25),
@@ -392,6 +389,7 @@ const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
 fn conditions(q: &RequestQuery) -> Filter {
     // 边答边压的是主对话，按压缩筛时也要有它。
     let kind = if q.class == Some(class::COMPACTION) { "r.compact IS NOT NULL AND ? >= 0" } else { "r.class = ?" };
+    let searched = "(r.operation = ? OR r.id IN (SELECT request_id FROM request_search))";
     let number = |v: Option<i64>| v.map(Bound::Int);
     let text = |v: &Option<String>| v.clone().map(Bound::Text);
     let time = |ms: i64| id_at(ms.min(i64::MAX >> 10));
@@ -408,6 +406,7 @@ fn conditions(q: &RequestQuery) -> Filter {
         (kind, number(q.class.map(i64::from))),
         ("r.session = ?", number(q.session.map(|v| v as i64))),
         ("r.key = ?", text(&q.key)),
+        (searched, q.search.then_some(Bound::Int(operation::ALPHA_SEARCH.into()))),
         ("r.origin = ?", text(&q.origin).filter(|_| q.origin.as_deref() != Some("external"))),
     ];
     let mut filter = Filter { sql: String::from("1"), values: Vec::new() };
@@ -502,7 +501,7 @@ fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning),
          sum(CASE WHEN {SUCCEEDED} THEN ttft_ms END), count(CASE WHEN {SUCCEEDED} THEN ttft_ms END),
          sum(CASE WHEN {SUCCEEDED} THEN coalesce(d.total_ms, r.duration_ms) END), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
-         count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
+         sum(compact IS NOT NULL AND {SUCCEEDED}), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
          count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(g.gen_ms), sum(g.gen_tokens), sum({SUCCEEDED}), {states},
          sum({shown})
          FROM request r LEFT JOIN request_cost c ON c.request_id = r.id
@@ -1008,6 +1007,7 @@ impl Store {
                     if all {
                         tx.run("DELETE FROM attempt_timing", &[])?;
                         tx.run("DELETE FROM attempt_result", &[])?;
+                        tx.run("DELETE FROM request_search", &[])?;
                         tx.run("DELETE FROM attempt", &[])?;
                         tx.run("DELETE FROM request_timing", &[])?;
                         tx.run("DELETE FROM request_info", &[])?;

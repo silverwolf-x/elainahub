@@ -61,6 +61,8 @@ pub struct ParsedTry {
     pub usage_state: UsageState,
     /// 边答边压的那几轮，已经加在 `usage` 里。
     pub compacted: Option<Usage>,
+    /// 回复里发生的网页搜索次数。
+    pub searches: u32,
     /// 最大的一轮有多少输入，含缓存。长上下文价看它。
     pub context: u64,
     /// 用量不全时收到的有效内容有多少字节，写库前拿它估用量，估完归零。
@@ -968,6 +970,10 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         }
         _ => t.received,
     };
+    let searches = match t.events.as_slice() {
+        [body] if t.transport == Transport::Http => t.searches.max(tap::body_searches(t.protocol, body)),
+        _ => t.searches,
+    };
     let name = |value: Option<String>| value.map(|v| redact::text(v, &ctx.known, MAX_NAME));
     let changed = ctx.efforts.iter().find(|(seq, _)| *seq == t.seq);
     let effort = changed.map_or(&ctx.sent.effort, |(_, effort)| effort);
@@ -1034,6 +1040,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         timing,
         usage: found.usage,
         usage_state,
+        searches,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),
         context: found.rounds.map_or(found.usage.context(), |rounds| rounds.context),
         received,
@@ -1116,7 +1123,7 @@ pub(super) fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> O
     let ended = last.is_some_and(|t| t.facts.finish.as_deref() == Some("compaction"));
     let kind = if round.is_some() || ended { CompactKind::Inline } else { asked? };
     let usage = round.or(last.map(|t| t.usage)).unwrap_or_default();
-    Some(Compact { kind, before: usage.context(), out: usage.output, after: None })
+    Some(Compact { kind, before: usage.context(), out: usage.output, failed: false })
 }
 
 /// 时间 O(事件字节 + 正文字节 + 头字节 × 密钥数)。

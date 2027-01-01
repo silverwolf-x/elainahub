@@ -358,6 +358,7 @@ impl Log {
         if let Some(tap) = self.tap.take() {
             self.this().timing.unknown_event = tap.unknown().map(Into::into);
             self.this().received = tap.received();
+            self.this().searches = tap.searches();
             self.keep(tap.into_events());
         }
     }

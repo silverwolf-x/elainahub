@@ -19,6 +19,7 @@ use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::store::cost::{self, Cost};
+use crate::types::{Compact, Search};
 use crate::store::parse::{Parsed, ParsedTry, compact, parse};
 use crate::store::redact::{HeaderList, HeaderRules};
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
@@ -221,6 +222,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
             request_id INTEGER NOT NULL, seq INTEGER NOT NULL, started_ms INTEGER NOT NULL, error TEXT,
             PRIMARY KEY (request_id, seq)
          ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS request_search (request_id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS usage_upstream_hourly (
             hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
             model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
@@ -471,7 +473,8 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         key: p.client.as_ref().to_owned(),
         client: p.app.clone(),
         class: class_name(p.class),
-        compact: p.compact,
+        compact: p.compact.map(|c| Compact { failed: !succeeded(p.status, p.outcome), ..c }),
+        search: Search::of(p.operation, last.map_or(0, |t| t.searches), succeeded(p.status, p.outcome)),
         result: result_name(p.outcome),
         channel_id: p.channel_id,
         account_id: p.account_id,
@@ -576,6 +579,7 @@ struct Inserts<'a> {
     attempt: Stmt<'a>,
     timing: Stmt<'a>,
     result: Stmt<'a>,
+    search: Stmt<'a>,
     delivery: Stmt<'a>,
     headers: Stmt<'a>,
     trace: Stmt<'a>,
@@ -603,6 +607,7 @@ impl<'a> Inserts<'a> {
             )?,
             timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?,
             result: tx.cached("INSERT INTO attempt_result VALUES (?1,?2,?3,?4)")?,
+            search: tx.cached("INSERT INTO request_search VALUES (?1,?2)")?,
             delivery: tx.cached("INSERT INTO request_timing VALUES (?1,?2,?3)")?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             trace: tx.cached("INSERT INTO header_trace (key, early, ws, send) VALUES (?1,?2,?3,?4)")?,
@@ -676,6 +681,9 @@ impl<'a> Inserts<'a> {
             view.upstream_protocol.map_or(Value::Null, |p| Value::Int(p as i64)),
             Value::Int(view.upstream_ws.into()),
         ])?;
+        if let Some(n) = p.tries.last().map(|t| t.searches).filter(|&n| n > 0) {
+            self.search.run(&[Value::Int(id), Value::Int(n.into())])?;
+        }
         if p.first_text_ms.is_some() || p.total_ms != p.duration_ms {
             self.delivery.run(&[Value::Int(id), Value::Int(p.total_ms.into()), maybe(p.first_text_ms)])?;
         }
