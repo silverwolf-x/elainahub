@@ -1125,7 +1125,7 @@ fn failover_stream_usage_and_restart() {
         "input": [{"role": "user", "content": "plain"}, {"type": "compaction_trigger"}]});
     let (status, body) = api.send("POST", &responses, &talk, known_trigger.to_string());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    assert!(body.windows(19).any(|w| w == br#"\"type\":\"compaction\""#));
+    assert!(body.windows(19).any(|w| w == br#""type":"compaction""#));
     {
         let seen = seen.lock().expect("lock");
         let requests = &seen[before..];
