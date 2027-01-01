@@ -865,7 +865,7 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(output[0]["content"][0]["annotations"], json!([
         {"type": "url_citation", "url": "https://grounded.test/a", "title": "甲"}
     ]));
-    same!(gemini.losses.iter().filter(|loss| loss == "response.groundingMetadata.groundingSupports[].segment").count(), 1);
+    same!(gemini.losses.iter().filter(|loss| loss.as_str() == "response.groundingMetadata.groundingSupports[].segment").count(), 1);
 
     // Gemini 历史里的服务端搜索保留为可读文字，建议结果 HTML 和内部 ID 不发送给下一家。
     let gemini_history = json!({"contents": [
