@@ -1204,10 +1204,12 @@ fn failover_stream_usage_and_restart() {
     let before = seen.lock().expect("lock").len();
     let (status, body) = api.send("POST", &responses, &talk, unknown_trigger.to_string());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    let seen = seen.lock().expect("lock");
-    assert_eq!(seen.len() - before, 1);
-    assert!(seen[before].body.contains("context checkpoint compaction"), "{}", seen[before].body);
-    assert!(!seen[before].body.contains("compaction_trigger"), "{}", seen[before].body);
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 1);
+        assert!(seen[before].body.contains("context checkpoint compaction"), "{}", seen[before].body);
+        assert!(!seen[before].body.contains("compaction_trigger"), "{}", seen[before].body);
+    }
     // 客户端自己用新写法：压成了原样给，没压成要报错。普通回答给出去，客户端会拿它替下整段对话。
     for (said, want) in [("sealed", 200), ("plain", 400)] {
         let input = json!([{"role": "user", "content": said}, {"type": "compaction_trigger"}]);
