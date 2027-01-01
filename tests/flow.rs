@@ -1581,7 +1581,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     let created_sent = Arc::new(AtomicBool::new(false));
     let sent_created = created_sent.clone();
     let waiting = api.rt.spawn(async move {
-        let mut cases = ["early-cut", "early-stall"].into_iter().peekable();
+        let mut cases = ["early-cut", "early-stall", "early-gemini"].into_iter().peekable();
         while cases.peek().is_some() {
             let (socket, _) = waiting.accept().await.expect("waiting request");
             let mut socket = BufReader::new(socket);
@@ -1618,7 +1618,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             socket.get_mut().write_all(head.as_bytes()).await.expect("write created");
             sent_created.store(true, Ordering::Release);
             close.notified().await;
-            if name == "early-cut" {
+            if name != "early-stall" {
                 // 省略终止块，模拟上游回 200 后意外断开。
                 socket.get_mut().shutdown().await.expect("disconnect");
             }
@@ -1628,6 +1628,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         ("early-cut", format!("http://{waiting_addr}/early-cut/v1"), "early-retry-model"),
         ("early-answer", format!("{mock}/early-answer/v1"), "early-retry-model"),
         ("early-stall", format!("http://{waiting_addr}/early-stall/v1"), "early-stall-model"),
+        ("early-gemini", format!("http://{waiting_addr}/early-gemini/v1"), "early-gemini-model"),
     ].map(|(name, prefix, model)| {
         let mut one = channel(prefix);
         one["name"] = json!(name);
@@ -1636,43 +1637,56 @@ data: {\"type\":\"message_stop\"}\n\n";
         one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
         api.admin(&gateway, "POST", "/api/upstreams", one)
     });
-    for model in ["early-retry-model", "early-stall-model"] {
-        let request = Request::builder().method(Method::POST).uri(responses.as_str())
+    let mut ids = Vec::new();
+    let gemini = responses.replace("/v1/responses", "/v1beta/models/early-gemini-model:streamGenerateContent?alt=sse");
+    for (model, url, keepalive, ask) in [
+        ("early-retry-model", &responses, KEEPALIVE, json!({"model": "early-retry-model", "stream": true, "input": "hi"})),
+        ("early-stall-model", &responses, KEEPALIVE, json!({"model": "early-stall-model", "stream": true, "input": "hi"})),
+        ("early-gemini-model", &gemini, "\n\n", json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})),
+    ] {
+        let request = Request::builder().method(Method::POST).uri(url.as_str())
             .header("authorization", bearer.as_str())
             .header("content-type", "application/json")
             .header("user-agent", "codex_cli_rs/0.180.0")
-            .body(Bytes::from(json!({"model": model, "stream": true, "input": "hi"}).to_string()).into())
-            .expect("responses request");
+            .body(Bytes::from(ask.to_string()).into())
+            .expect("early request");
         api.rt.block_on(async {
             let response = tokio::time::timeout(Duration::from_secs(2), api.client.request(request))
                 .await.expect("early response headers").expect("responses");
             assert_eq!(response.status(), 200);
             assert_eq!(response.headers()["content-type"], "text/event-stream");
+            let id = response.headers()["x-elaina-request-id"].to_str().expect("request id").to_owned();
             assert!(created_sent.swap(false, Ordering::AcqRel), "upstream did not send response.created first");
             let mut body = response.into_body();
             let ping = tokio::time::timeout(Duration::from_secs(1), body.frame())
                 .await.expect("early keepalive").expect("keepalive frame").expect("read keepalive");
-            assert_eq!(ping.into_data().expect("keepalive data"), KEEPALIVE.as_bytes());
-            if model == "early-retry-model" {
+            assert_eq!(ping.into_data().expect("keepalive data"), keepalive.as_bytes());
+            if model != "early-stall-model" {
                 release.notify_one();
             }
             let bytes = tokio::time::timeout(Duration::from_secs(4), body.collect())
                 .await.expect("stream terminates").expect("read stream").to_bytes();
             if model == "early-retry-model" {
                 assert_eq!(bytes, ANSWER.as_bytes());
+            } else if model == "early-gemini-model" {
+                let stream = std::str::from_utf8(&bytes).expect("SSE");
+                assert!(stream.trim_start().starts_with("data: {\"error\":"), "{stream}");
+                assert!(stream.contains(&format!(" (request id: {id})\"")), "{stream}");
             } else {
                 let stream = std::str::from_utf8(&bytes).expect("SSE");
                 assert!(stream.starts_with(KEEPALIVE), "{stream}");
                 assert!(stream.contains("event: response.failed\n"), "{stream}");
+                assert!(stream.contains(&format!(" (request id: {id})\"")), "{stream}");
                 release.notify_one();
             }
+            ids.push(id);
         });
     }
     api.rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), waiting).await })
         .expect("upstream connections closed").expect("waiting upstream task");
     let deadline = Instant::now() + Duration::from_secs(5);
     let detail = loop {
-        let items = api.admin(&gateway, "GET", "/api/requests?model=early-retry-model", json!(null));
+        let items = api.admin(&gateway, "GET", &format!("/api/requests?q={}", ids[0]), json!(null));
         let records = items["items"].as_array().expect("requests");
         if let [row] = records.as_slice() {
             assert_eq!(row["attempts"], 2);

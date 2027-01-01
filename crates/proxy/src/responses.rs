@@ -26,7 +26,7 @@ use base::config::Role;
 use base::forward::outgoing::HOP_BY_HOP;
 use base::forward::tap::{Event, Frames, MAX_WIRE_EVENT};
 use base::forward::ws::{CLOSE, Decoder, HANDSHAKE, MAX_MESSAGE, PING, PONG, READ, TEXT, accept_key, client_key, pack};
-use base::reply::{Body, error_reply};
+use base::reply::{Body, error_reply, numbered};
 use base::store::next_id;
 use base::types::Protocol;
 
@@ -194,8 +194,9 @@ impl Session {
                     let mut request = body;
                     let mut replaying = false;
                     loop {
+                        let id = next_id();
                         let call = Call {
-                            id: next_id(), start: Instant::now(), client, protocol: Protocol::Responses,
+                            id, start: Instant::now(), client, protocol: Protocol::Responses,
                             agent: self.agent, method: Method::POST, path: "/responses".to_owned(),
                             query: self.query.clone(), headers: self.headers.clone(),
                             credentials: self.credentials.clone(), login: self.login.clone(),
@@ -203,6 +204,7 @@ impl Session {
                         let turn = Arc::new(Turn { replaying, allow_interrupt: policy.interrupt, ..Default::default() });
                         let response = crate::forward_turn(engine, &snapshot, call, Full::new(request.clone()), Some(turn.clone()), frame_role).await;
                         let mut delivery = Delivery {
+                            id,
                             output: &output, turn, can_replay: !replaying && (initial || full.is_some()),
                             continuation: full.is_some(),
                             missing: false, completed: None,
@@ -397,6 +399,8 @@ async fn send(output: &mpsc::Sender<Output>, bytes: Bytes) -> Option<()> {
 }
 
 struct Delivery<'a> {
+    /// 这一轮的请求编号。
+    id: u64,
     output: &'a mpsc::Sender<Output>,
     turn: Arc<Turn>,
     can_replay: bool,
@@ -440,7 +444,7 @@ async fn deliver(response: Response<Body>, delivery: &mut Delivery<'_>) -> Optio
         .and_then(|body| serde_json::from_slice::<Value>(&body.to_bytes()).ok());
     if !status.is_success() {
         let error = body.and_then(|mut value| value.get_mut("error").filter(|error| error.is_object()).map(std::mem::take))
-            .unwrap_or_else(|| json!({"type": "api_error", "message": status.canonical_reason().unwrap_or("Request failed")}));
+            .unwrap_or_else(|| json!({"type": "api_error", "message": numbered(status.canonical_reason().unwrap_or("Request failed"), delivery.id)}));
         if delivery.retry(&error) { return Some(()) }
         return delivery.terminal(error_event(status.as_u16(), error)).await;
     }
@@ -461,7 +465,7 @@ async fn deliver(response: Response<Body>, delivery: &mut Delivery<'_>) -> Optio
             return delivery.terminal(terminal.into()).await;
         }
     }
-    delivery.terminal(failed(None)).await
+    delivery.terminal(failed(None, delivery.id)).await
 }
 
 fn created(response: &Value) -> Option<Bytes> {
@@ -473,10 +477,10 @@ fn created(response: &Value) -> Option<Bytes> {
     }}).to_string().into())
 }
 
-fn failed(id: Option<&str>) -> Bytes {
+fn failed(id: Option<&str>, request: u64) -> Bytes {
     json!({"type":"response.failed", "response": {
         "id":id, "object":"response", "status":"failed", "output":[],
-        "error":{"code":"server_error", "message":"Responses stream ended without a valid terminal event"},
+        "error":{"code":"server_error", "message":numbered("Responses stream ended without a valid terminal event", request)},
     }}).to_string().into()
 }
 
@@ -571,13 +575,13 @@ async fn stream(mut body: Body, delivery: &mut Delivery<'_>) -> Option<()> {
                     }
                 }
                 Ok(None) => break,
-                Err(()) => return delivery.terminal(failed(id.as_deref())).await,
+                Err(()) => return delivery.terminal(failed(id.as_deref(), delivery.id)).await,
             }
             rest = &rest[used..];
         }
         // 终止事件之后仍按普通转发流程收尾和记账。
         if eof {
-            return if ended { Some(()) } else { delivery.terminal(failed(id.as_deref())).await };
+            return if ended { Some(()) } else { delivery.terminal(failed(id.as_deref(), delivery.id)).await };
         }
     }
 }

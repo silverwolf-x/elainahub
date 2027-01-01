@@ -33,6 +33,7 @@ use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Output, Tap, type_of};
 use crate::forward::upload::Upload;
+use crate::reply::numbered;
 use crate::resends;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -1064,6 +1065,8 @@ pub fn ping(protocol: Protocol, client: u8, opened: bool) -> Bytes {
         Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
         // Codex 只认事件。其他 Responses 客户端在 response.created 之前只能收注释。
         Protocol::Responses if opened || client == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
+        // Gemini CLI 用的 @google/genai 1.30.0 遇到注释就切不出后面的事件。官方 Go 库按两个换行切，只发一个会粘坏下一个事件。
+        Protocol::Gemini => b"\n\n",
         _ => b": keepalive\n\n",
     })
 }
@@ -1416,6 +1419,7 @@ impl Relay {
         let text = reason.text(&self.log.language());
         if self.answer.sse {
             let message = self.log.masked(text.clone());
+            let message = numbered(&message, self.log.record().req.id);
             let told = match &mut self.answer.pipe {
                 // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {
