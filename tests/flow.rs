@@ -710,6 +710,11 @@ fn responses_inbound_websocket() {
             .filter(|row| row["model"] == "drain-model").map(|row| row["result"].clone()).collect();
         if merged == [resent.clone()] && drained.len() == 2 {
             assert_eq!(drained, [json!("ok"), json!("error")]);
+            // 同一条链用哪个编号搜，合计都是整条链的原始条数和失败数，显示一行。
+            for id in [&first, &resent] {
+                let totals = api.admin(&gateway, "GET", &format!("/api/requests/totals?q={id}"), json!(null));
+                assert_eq!([&totals["count"], &totals["failed"], &totals["rows"]], [2, 2, 1], "{id}: {totals}");
+            }
             break;
         }
         assert!(Instant::now() < deadline, "{merged:?} {drained:?}");

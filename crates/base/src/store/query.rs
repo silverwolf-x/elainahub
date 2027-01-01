@@ -350,7 +350,7 @@ impl Filter {
 }
 
 /// 搜索的字对得上哪些：模型名、渠道名、账号名、报错，会话编号的开头，或整个请求编号。
-/// 并进重发行的旧编号顺着 `resent_by` 找到列出的那一行，Responses WebSocket 握手的编号找到这条连接的每一轮。
+/// 重发链上任一编号都找到整条链，列表只列其中看得见的那一行；Responses WebSocket 握手的编号找到这条连接的每一轮。
 /// 名字和报错各查一次小表，每条请求只比模型名和编号。
 fn words(filter: &mut Filter, q: &str) {
     let like: String = q.chars().flat_map(|c| [Some('\\').filter(|_| "%_\\".contains(c)), Some(c)]).flatten().collect();
@@ -372,10 +372,13 @@ fn words(filter: &mut Filter, q: &str) {
         values.extend([Bound::Int(low as i64), Bound::Int(high as i64)]);
     }
     if q.len() >= 13 && let Ok(id) = q.parse() {
+        // 链上任一编号都对上整条链：先走到最后一条，再带上并进它的每一条，合计和不筛选时一样按原始条数算。
         // 重发链上的编号只增不减，不会绕圈。O(链长 × log 请求数 + 这条连接的轮数)。
         any.push_str(
-            " OR r.id IN (WITH RECURSIVE chain(id) AS (SELECT ? UNION ALL
-                SELECT p.resent_by FROM chain JOIN request p ON p.id = chain.id WHERE p.resent_by IS NOT NULL)
+            " OR r.id IN (WITH RECURSIVE tail(id) AS (SELECT ? UNION ALL
+                SELECT p.resent_by FROM tail JOIN request p ON p.id = tail.id WHERE p.resent_by IS NOT NULL),
+              chain(id) AS (SELECT max(id) FROM tail UNION ALL
+                SELECT p.id FROM chain JOIN request p ON p.resent_by = chain.id)
               SELECT id FROM chain)
             OR r.id IN (SELECT request_id FROM request_connection WHERE connection = ?)",
         );
