@@ -30,4 +30,4 @@ Pi Desktop 会在启用了原生搜索的模型上自动补入 `web_search`，�
 
 ## 验证
 
-复用 `plugins/translate/tests/consistency.rs` 的第 15 条用例，就地增加请求类别、压缩搜索、压缩策略和原因码输入。远端编译通过后再运行本地便携版验证。真实上游未验证。
+复用 `plugins/translate/tests/consistency.rs` 的第 15 条用例，就地增加请求类别、压缩搜索、压缩策略和原因码输入。PR #312 的构建产物已通过 `conversion_is_consistent`。真实上游未验证。
