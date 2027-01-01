@@ -259,6 +259,17 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         let reply = SSE.replace(r#""stop_reason":"end_turn""#, r#""stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"synthetic refusal"}"#);
                         *response.body_mut() = Full::new(reply.into());
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path == "/compacted/v1/messages" {
+                        // 按需压缩整块在开始事件里，阈值压缩是一段增量。
+                        let summary = if body.windows(13).any(|w| w == br#""compaction":"#) {
+                            r#"{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":"recap","signature":"sealed"}}"#
+                        } else {
+                            r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"recap"}}"#
+                        };
+                        let reply = SSE.replace("end_turn", "compaction")
+                            .replace(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#, summary);
+                        *response.body_mut() = Full::new(reply.into());
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.starts_with("/pings/") {
                         *response.body_mut() = Full::new(Bytes::from(PING.repeat(PINGS) + SSE));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -1026,6 +1037,35 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(terminal["incomplete_details"]["reason"], "content_filter");
         assert_eq!(terminal["output"][0]["content"][0]["text"], "hi");
         assert_eq!(terminal["output"][1]["content"][0], part);
+    }
+    // Claude 原生压缩的流式回复只有一块摘要：原样交给客户端，算有内容，不记成空回复。
+    {
+        let mut one = channel(format!("{mock}/compacted/v1"));
+        one["discovery"]["models"] = json!(["compacted-model"]);
+        api.admin(&gateway, "POST", "/api/upstreams", one);
+        for (key, value) in [
+            ("compaction", json!({"type": "summarize"})),
+            ("context_management", json!({"edits": [{"type": "compact_20260112"}]})),
+        ] {
+            let mut ask = json!({"model": "compacted-model", "max_tokens": 9, "stream": true,
+                "messages": [{"role": "user", "content": "long talk"}]});
+            ask[key] = value;
+            let (status, body) = api.send("POST", &messages, &headers, ask.to_string());
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains(r#""content":"recap""#) && body.contains(r#""stop_reason":"compaction""#), "{body}");
+            assert_eq!(body.contains(r#""signature":"sealed""#), key == "compaction", "{body}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let spent = loop {
+            let spent: Vec<_> = api.records(&gateway).into_iter().filter(|r| r["model"] == "compacted-model").collect();
+            if spent.len() == 2 || Instant::now() > deadline {
+                break spent;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(spent.len(), 2, "{spent:?}");
+        assert!(spent.iter().all(|r| r["ttft_ms"].is_number()), "{spent:?}");
     }
     let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
     let sent_before = seen.lock().expect("lock").len();

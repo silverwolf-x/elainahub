@@ -413,6 +413,12 @@ fn message_block(block: &[u8]) -> Output {
             bytes: args_len(block, "input") + args_len(block, "partial_json"),
             ..Output::default()
         },
+        // 原生压缩的摘要。按需压缩整块写在开始事件里，阈值压缩只发一段增量；没写成摘要时 `content` 是 null，不算内容。
+        b"compaction" | b"compaction_delta" => Output {
+            media: any_filled(block, &[b"\"content\""]),
+            bytes: content_len(block, "content"),
+            ..Output::default()
+        },
         _ => Output::default(),
     }
 }
