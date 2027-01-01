@@ -230,6 +230,15 @@ async fn forward_turn(
     if let Err(unread) = received {
         return cut_short(log, unread);
     }
+    let restored = if protocol == Protocol::Responses {
+        apart(upload.size() as usize, || compact::restore(&upload.whole(), client.id.as_bytes(), &app.secrets))
+    } else {
+        Ok(None)
+    };
+    let restored = match restored {
+        Ok(body) => body.map(Bytes::from),
+        Err(message) => return reject(log, StatusCode::BAD_REQUEST, message),
+    };
 
     if let Some(api @ (Api::Decisions | Api::SystemOne | Api::ImageEdit)) = api
         && upload.form.is_none()
@@ -447,6 +456,7 @@ async fn forward_turn(
         guardian_parent,
         guardian_tier: None,
         upload,
+        restored,
         protocol,
         method,
         query,
@@ -779,6 +789,7 @@ struct Flow {
     guardian_parent: Option<Bound>,
     guardian_tier: Option<String>,
     upload: Arc<Upload>,
+    restored: Option<Bytes>,
     protocol: Protocol,
     method: Method,
     query: String,
@@ -2404,7 +2415,7 @@ impl Flow {
             self.padded_for = matches!(pick.protocol, Protocol::Messages | Protocol::Chat).then_some(pick.account.id);
             return self.padded_for.is_some();
         }
-        let body = self.upload.whole();
+        let body = self.latest();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
         let stripped = match rule {
             47 => match self.protocol {
@@ -2427,7 +2438,7 @@ impl Flow {
 
     /// 完整的正文，改过就是改过的。
     fn latest(&self) -> Bytes {
-        self.retry_body().unwrap_or_else(|| self.upload.whole())
+        self.retry_body().or_else(|| self.restored.clone()).unwrap_or_else(|| self.upload.whole())
     }
 
     fn edit_body(
@@ -2543,7 +2554,12 @@ impl Flow {
         {
             path.replace_range(range.clone(), model);
         }
-        if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
+        let compact = self.log.compacts() == Some(CompactKind::Remote);
+        if target != self.protocol
+            && (converter.is_none()
+                || !matches!(op, operation::GENERATE | operation::COMPACT)
+                || !self.generates && !compact)
+        {
             return Err(Unsendable::Convert(Said::new("attempt.no_converter")));
         }
         let same = target == self.protocol;
@@ -2560,10 +2576,19 @@ impl Flow {
         let tagged = same && matches!(target, Protocol::Messages | Protocol::Responses) && self.upload.scan.tagged_seal;
         // 其他同协议转换只在需清理本地签名标记时调用。
         if let Some(converter) = converter
-            && self.generates
+            && (self.generates || compact)
             && (!same || chat_request || carry_request || tagged || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
+            let rewritten;
+            let whole = if !same && compact && op == operation::COMPACT {
+                rewritten = compact::request(&whole, false)
+                    .map(Bytes::from)
+                    .ok_or_else(|| Unsendable::Convert(Said::new("attempt.compact_input")))?;
+                rewritten
+            } else {
+                whole
+            };
             if !same || chat_request || carry_request || tagged || scan::marked(&whole) {
                 let projected = self.project_client_metadata(&whole)?;
                 let body = projected.as_ref().unwrap_or(&whole);
@@ -2722,7 +2747,7 @@ impl Flow {
         {
             let client = self.log.record().req.client.clone();
             let ids = adapt::codex_ids(&self.engine.app.secrets, account.id, &client, Some(session.as_bytes()), 0);
-            let body = edited.unwrap_or_else(|| self.upload.whole());
+            let body = edited.unwrap_or_else(|| self.latest());
             let derived = scan::rewrite_member(&body, "id", |_| Some(format!("\"{}\"", ids.session).into_bytes()))
                 .map_err(|()| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "id")))?;
             Some(derived.map_or(body, Bytes::from))
@@ -2800,14 +2825,14 @@ impl Flow {
         headers: &mut HeaderMap,
     ) -> Result<SendBody, Unsendable> {
         let edited = if self.codex_request.active() {
-            let input = edited.clone().unwrap_or_else(|| self.upload.whole());
+            let input = edited.clone().unwrap_or_else(|| self.latest());
             self.codex_request.project(&input, headers.get("x-openai-internal-codex-responses-lite")
                 .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"true"))).map_err(Unsendable::PrivateMetadata)?.or(edited)
         } else {
             edited
         };
         let edited = if self.guardian_wire && self.guardian_role == Some(guardian::Role::Reviewer) {
-            let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+            let raw = edited.clone().unwrap_or_else(|| self.latest());
             let stripped = scan::rewrite_member(&raw, "service_tier", |_| None)
                 .map_err(|_| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "service_tier")))?;
             stripped.map(Bytes::from).or(edited)
@@ -2815,7 +2840,7 @@ impl Flow {
             if self.guardian_wire && self.guardian_role.is_none()
                 && (edited.is_some() || self.log.record().req.facts.tier.is_some())
             {
-                let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+                let raw = edited.clone().unwrap_or_else(|| self.latest());
                 self.guardian_tier = scan::member(&raw, "service_tier")
                     .and_then(|tier| serde_json::from_slice(tier).ok());
             }
@@ -2824,7 +2849,7 @@ impl Flow {
         let projected = if let Some(body) = &edited {
             self.project_client_metadata(body)?
         } else if self.upload.scan.codex_metadata() {
-            let body = self.upload.whole();
+            let body = self.latest();
             self.project_client_metadata(&body)?
         } else {
             None
@@ -2833,7 +2858,7 @@ impl Flow {
         let plugins = &self.snapshot.plugins;
         if plugins.wire_enabled() || billing && (edited.is_some() || projected.is_some() || self.upload.scan.billing_candidate()) {
             // 计费行的 cch 按最终字节算：先把模型名换好，再封签，不再交给发送层延后替换。
-            let body = projected.or(edited).unwrap_or_else(|| self.upload.whole());
+            let body = projected.or(edited).unwrap_or_else(|| self.latest());
             let swap = rename.and_then(|(original, name)| {
                 let range = if original.is_empty() {
                     let at = body.len() - body.trim_ascii_start().len() + 1;

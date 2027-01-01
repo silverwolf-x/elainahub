@@ -275,7 +275,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | Guardian 审核 | 默认开启的 `codex-guardian` 识别 Responses HTTP 或每条入站 WebSocket 帧；冲突、畸形或跨来源拼接的分类作普通请求。三类请求都删除路由提示。出站过滤客户端角色声明，不根据分类签发身份。普通请求按出站模型和 service_tier 重建提示。仅同步 reviewer 移除 service_tier；仅在客户已获准使用且模型启用时默认改用 codex-auto-review，设置 replace_review_model 可关。上游 WS 按角色头和路由提示区分连接。父响应按已认证密钥查找。实际所选账号、上游身份、唯一出站 Authorization 摘要、协议与完整端点均匹配时才可沿用父响应的负载均衡 Cookie | 假上游断言见 tests/client_adaptation.rs；真实账号未测 | #259 P5，[设计与 CPR 对照](docs/plans/259-guardian.md) |
 | Codex Responses 正文 | `codex-fidelity` 开启时，仅 Codex 渠道的 Responses 生成请求将输入项的 `system` 改成 `developer`，把两种 `web_search_preview` 别名写成 `web_search`，清除顶层、输入项及其直属 `content`、`output` 块的 `prompt_cache_breakpoint`。跨协议转换已有的搜索工具编码继续使用规范名称 | 源码核对，新增断言见 `tests/client_adaptation.rs` | #259，`crates/base/src/forward/adapt.rs`、`translate/src/search.rs`，[CPR v3.71.0 正文兼容](https://github.com/zyycn/codex-proxy-rs/blob/v3.71.0/backend/crates/providers/openai/src/compat/request.rs) |
 | 启动时自带的无编号内容 | 名单内的按用户文字传 | 只读过代码 | #144，responses.rs |
-| 只有原厂支持的压缩和引用 | 回错误说明原因 | 只读过代码 | plugin.toml 的提示语，responses.rs read |
+| 网关摘要与跨协议压缩 | 入站先按已认证的 `client.id` 验证并解开本网关写出的摘要项，再进入所有后续尝试；摘要认证失败返回 400。压缩不再被代理的跨协议判断拦住，旧 `/responses/compact` 会先生成新式触发请求。非原生转换器仍在拒绝触发项，响应合成尚未接入 | 源码核对，未实测 | #311，`crates/proxy/src/lib.rs` |
 
 ### Claude
 | 功能 | 我们怎么做 | 状态 | 依据 |
