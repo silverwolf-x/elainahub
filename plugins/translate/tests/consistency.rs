@@ -1516,7 +1516,7 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     mixed["tool_choice"] = json!({"type": "web_search"});
     let turn = compact.open_with(4, &support, target, "m", false, &mixed.to_string())?;
     same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
-    same!(turn.sent.get("tool_choice"), None);
+    same!(turn.sent["tool_choice"]["type"], json!("auto"));
     same!(turn.losses, ["tools[].web_search (compaction)"]);
     mixed.as_object_mut().expect("object").remove("tool_choice");
     // 能力未知、没有许可、明确不支持，都只去掉搜索。
