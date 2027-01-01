@@ -482,6 +482,7 @@ async fn forward_turn(
         version: 0,
         left,
         stripped: None,
+        summary: None,
         edited: None,
         body_states: BodyStates::default(),
         private: BodyCache::default(),
@@ -769,6 +770,12 @@ enum Held {
     Lost(Lost, Said),
 }
 
+#[derive(Clone, Copy)]
+enum Summary {
+    Legacy,
+    V2 { stream: bool },
+}
+
 struct EditedBody {
     channel: u32,
     protocol: Protocol,
@@ -819,6 +826,7 @@ struct Flow {
     left: Option<Duration>,
     /// 被拒后改过、用来重试的正文：剥掉了加密推理，或者补了空的 thinking 块。
     stripped: Option<Bytes>,
+    summary: Option<Summary>,
     edited: Option<EditedBody>,
     body_states: BodyStates,
     private: BodyCache,
@@ -1056,6 +1064,7 @@ impl Flow {
         self.drops_thoughts = false;
         self.claude_adapted = false;
         self.restore_tools = None;
+        self.summary = None;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         if let Some(bound) = &self.bound
@@ -1064,6 +1073,13 @@ impl Flow {
             return Step::MissingReference(bound.kind);
         }
         let target = pick.protocol;
+        self.summary = (target != self.protocol && self.log.compacts() == Some(CompactKind::Remote)).then_some(
+            if self.log.record().req.operation == operation::COMPACT {
+                Summary::Legacy
+            } else {
+                Summary::V2 { stream: self.log.record().req.stream }
+            },
+        );
         let cloud_error = if target != Protocol::Chat
             && let Some(cloud) = Cloud::of(&channel.preset)
         {
@@ -1186,7 +1202,7 @@ impl Flow {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
-        self.collect = streams && !self.streaming();
+        self.collect = self.summary.is_some() || streams && !self.streaming();
         if self.collect || self.rewritten {
             self.limit_stream_progress();
         }
@@ -1867,6 +1883,7 @@ impl Flow {
                 self.log.this().partial = self.log.tap.is_none() && answer.source.is_some();
                 Step::Deliver(answer, outcome::OK)
             }
+            Held::Good if self.summary.is_some() => self.summarized(answer).await,
             Held::Good if self.rewritten => self.restore(answer).await,
             Held::Good if self.collect && answer.sse => self.collected(answer).await,
             Held::Good => {
@@ -2140,7 +2157,7 @@ impl Flow {
             let said = Said::new("attempt.stream_preamble_limit").with("events", events).with("bytes", bytes);
             return Some(Held::Lost(Lost::Preamble, said.with("last", last)));
         }
-        if self.log.compacts() == Some(CompactKind::Remote) {
+        if self.log.compacts() == Some(CompactKind::Remote) && self.summary.is_none() {
             // 收完才知道压没压成，中途不提交。
             return match tap.failed() {
                 Some(error) => Some(Held::Failed(error.clone())),
@@ -2224,7 +2241,7 @@ impl Flow {
             self.log.this().ttft_ms = None;
             return Held::Failed(body);
         }
-        if partial || !self.generates && !remote || remote && tap::compacted_body(&body) {
+        if partial || !self.generates && !remote || remote && self.summary.is_none() && tap::compacted_body(&body) {
             return Held::Good;
         }
         let reply = tap::judge_body(self.log.this().protocol, &body);
@@ -2234,7 +2251,7 @@ impl Flow {
         }
         match reply {
             // 让原厂压缩，却没有压缩条目。
-            Reply::Good if remote => Held::Empty,
+            Reply::Good if remote && self.summary.is_none() => Held::Empty,
             Reply::Good => Held::Good,
             Reply::Empty => Held::Empty,
             Reply::Unreadable => Held::Unreadable,
@@ -2258,6 +2275,51 @@ impl Flow {
             self.engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).insert(pick.prefix);
         }
         Step::Deliver(answer, outcome::OK)
+    }
+
+    async fn summarized(&mut self, mut answer: Box<Answer>) -> Step {
+        let ended = match &answer.pipe {
+            Pipe::Convert(_) if answer.sse => answer.end(),
+            Pipe::Convert(_) => answer.convert_body(),
+            Pipe::Direct => {
+                answer.flush();
+                Ok(())
+            }
+        };
+        let reply = match ended {
+            Ok(()) => answer.ready.make_contiguous().concat(),
+            Err(message) => {
+                return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
+            }
+        };
+        let mode = self.summary.expect("summary mode");
+        let made = {
+            let identity = self.log.record().req.client.as_bytes();
+            let secrets = &self.engine.app.secrets;
+            match mode {
+                Summary::Legacy => compact::summary_body(&reply, identity, secrets),
+                Summary::V2 { stream: false } => compact::summary_response(&reply, identity, secrets),
+                Summary::V2 { stream: true } => compact::summary_stream(&reply, identity, secrets),
+            }
+        };
+        let body = match made {
+            Ok(body) => body,
+            Err(message) if message == Said::new("attempt.not_compacted") => return self.uncompacted(answer),
+            Err(message) => {
+                return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, Some(answer), message).await;
+            }
+        };
+        self.log.succeed(&answer.head.headers);
+        self.log.this().losses.extend(answer.take_losses());
+        if matches!(mode, Summary::V2 { stream: true }) {
+            answer.source = None;
+            answer.sse = true;
+            answer.replace(body.into());
+            answer.head.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        } else {
+            plain(&mut answer, body.into());
+        }
+        self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
     }
 
     /// 收完的事件流合成客户端要的那一段 JSON。转换过的由插件攒好，同协议的这里拼。O(回复)。
@@ -2580,12 +2642,12 @@ impl Flow {
             && (!same || chat_request || carry_request || tagged || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            let rewritten;
-            let whole = if !same && compact && op == operation::COMPACT {
-                rewritten = compact::request(&whole, false)
+            let prepared;
+            let whole = if let Some(summary) = self.summary {
+                prepared = compact::summary_request(&whole, matches!(summary, Summary::V2 { stream: true }))
                     .map(Bytes::from)
                     .ok_or_else(|| Unsendable::Convert(Said::new("attempt.compact_input")))?;
-                rewritten
+                prepared
             } else {
                 whole
             };
@@ -2594,7 +2656,8 @@ impl Flow {
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();
                 let req = &self.log.record().req;
-                let stream = req.stream;
+                let stream =
+                    self.summary.map_or(req.stream, |summary| matches!(summary, Summary::V2 { stream: true }));
                 let web_search = if same { None } else { channel.web_search(target, prefix, model, kind) };
                 // 图片展开之前按输入余量给转换器预算，避免短链接绕过上传限制。
                 let limit = [self.snapshot.config.max_body_mb, self.snapshot.config.max_total_body_mb]
