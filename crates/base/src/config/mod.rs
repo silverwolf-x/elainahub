@@ -23,7 +23,8 @@ use crate::said::Said;
 use crate::secrets::hex;
 use crate::store::redact::HeaderRules;
 use crate::types::{
-    AccountConfig, AccountKind, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy, WebSearchModels, WebSearchSupport,
+    AccountConfig, AccountKind, Availability, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy, WebSearchModels,
+    WebSearchSupport,
 };
 
 /// 一个渠道的发现缓存。
