@@ -222,10 +222,17 @@ fn official_model(from: Protocol, model: &str) -> bool {
     official_preset(from).is_some_and(|p| p.login_models.iter().any(|start| model.starts_with(start.as_str())))
 }
 
+/// 官方 Codex 账号自己有搜索接口，原样发，不用转换。别的单次接口没有。
+fn codex_search(req: &RequestState, seat: &Seat) -> bool {
+    req.operation == operation::ALPHA_SEARCH && seat.account.kind == AccountKind::Codex
+}
+
 fn request_block(
     req: &RequestState, lane: &Lane, seat: &Seat, model: &str, native_from: Option<Protocol>, has_unbound_reference: bool,
 ) -> Option<&'static str> {
-    if native_from.is_some_and(|from| seat.protocol != from || seat.account.kind != AccountKind::ApiKey) {
+    if native_from.is_some_and(|from| seat.protocol != from || seat.account.kind != AccountKind::ApiKey)
+        && !codex_search(req, seat)
+    {
         return Some("attempt.not_convertible");
     }
     let session = native_from.is_some() && crate::forward::native::is_native(&req.path);
@@ -306,7 +313,7 @@ impl Lane {
             gate: seat.gate.clone(),
             slot: self.slot(at),
             rename: self.upstream(req).cloned(),
-            protocol: seat.protocol,
+            protocol: if codex_search(req, seat) { req.protocol } else { seat.protocol },
             why,
             guard,
         })
@@ -354,6 +361,8 @@ struct Ask<'a, C> {
     native_api: bool,
     tried: &'a Tried,
     owner: Option<&'a Owner>,
+    /// 给出搜索结果编号的账号，能用就先用它。
+    cited: Option<u32>,
     ticket: u64,
     reserved: u32,
     now_ms: i64,
@@ -420,6 +429,7 @@ impl Route {
         req: &RequestState,
         tried: &Tried,
         owner: Option<&Owner>,
+        cited: Option<u32>,
         plugins: &Plugins,
         skipped: &mut Vec<(u32, Said)>,
         left: Option<Duration>,
@@ -433,7 +443,7 @@ impl Route {
         loop {
             let now = now_ms();
             let ask = Ask {
-                req, native_api, tried, owner, now_ms: now, reserved: *reserved, ticket: ticket.as_ref().map_or(0, |t| t.id),
+                req, native_api, tried, owner, cited, now_ms: now, reserved: *reserved, ticket: ticket.as_ref().map_or(0, |t| t.id),
                 converts: |to| plugins.converter(self.from, to).is_some(),
             };
             let mut scratch = SCRATCH.take();
@@ -527,9 +537,7 @@ impl Route {
             Next::Route => false,
             _ => return,
         };
-        let find = |lane: &Lane| (0..lane.seats.len()).find(|at| lane.slot(*at) == slot);
-        let Some((lane, at)) = self.lanes.iter().find_map(|lane| Some((lane, find(lane)?))) else { return };
-        let gate = &lane.seats[at].gate;
+        let Some((lane, gate)) = self.at(slot) else { return };
         for other in self.lanes.iter().filter(|other| whole || other.rename == lane.rename) {
             for (at, seat) in other.seats.iter().enumerate() {
                 if Arc::ptr_eq(&seat.gate, gate) {
@@ -537,6 +545,24 @@ impl Route {
                 }
             }
         }
+    }
+
+    fn at(&self, slot: u32) -> Option<(&Lane, &Arc<Gate>)> {
+        self.lanes.iter().find_map(|lane| Some((lane, &lane.seats.get(slot.checked_sub(lane.first)? as usize)?.gate)))
+    }
+
+    /// `slot` 超时后，还有没有现在能用、没试过的候选。同一地址的同一模型会一起排除，不算。O(候选数)。
+    pub fn another(&self, req: &RequestState, slot: u32, tried: &Tried, plugins: &Plugins) -> bool {
+        let Some((current, gate)) = self.at(slot) else { return false };
+        let ask = Ask {
+            req, native_api: native_api(req), tried, owner: None, cited: None, ticket: 0, reserved: 0, now_ms: now_ms(),
+            converts: |to| plugins.converter(self.from, to).is_some(),
+        };
+        self.lanes.iter().any(|lane| lane.seats.iter().enumerate().any(|(at, seat)| {
+            !tried.contains(lane.slot(at))
+                && !(Arc::ptr_eq(&seat.gate, gate) && lane.rename == current.rename)
+                && self.skip(&ask, lane, seat, false).is_none()
+        }))
     }
 
     /// 现在能不能用它。`guess` 时越过 R31 以外的推算冷却，出故障的地址还要轮到试探。
@@ -550,7 +576,7 @@ impl Route {
         if let Some(reason) = request_block(req, lane, seat, model, ask.native_api.then_some(self.from), false) {
             return Some(Skip::Never(reason));
         }
-        if seat.protocol != self.from {
+        if seat.protocol != self.from && !codex_search(req, seat) {
             if req.operation != operation::GENERATE {
                 return Some(Skip::Never("attempt.not_convertible"));
             }
@@ -572,7 +598,7 @@ impl Route {
     /// `avoid` 里的账号会不会仍被这条路由用到。和 `choose` 一个规则：第一个有可用候选的渠道里只剩名单上的账号。
     fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &[u32], now_ms: i64, used: &mut BTreeSet<u32>) {
         let ask = Ask {
-            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, reserved: 0, now_ms,
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, cited: None, ticket: 0, reserved: 0, now_ms,
             converts: |to| plugins.converter(self.from, to).is_some(),
         };
         for lane in &self.lanes {
@@ -595,7 +621,7 @@ impl Route {
     /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
         let ask = Ask {
-            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, reserved: 0, now_ms,
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, cited: None, ticket: 0, reserved: 0, now_ms,
             converts: |to| plugins.converter(self.from, to).is_some(),
         };
         let (mut limited, mut login, mut other) = (false, false, false);
@@ -643,13 +669,16 @@ impl Route {
         advise: impl Fn(&[Candidate]) -> Advice,
     ) -> Result<Pick, PickError> {
         let first = ask.tried.is_empty() && skipped.is_empty();
-        let bound = ask.tried.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
+        // 搜索按渠道顺序选，不跟对话的粘性，只认给出结果编号的账号。
+        let search = ask.req.operation == operation::ALPHA_SEARCH;
+        let bound = ask.tried.is_empty()
+            .then(|| if search { ask.cited } else { self.sticky.find(ask.req, self.keep) }).flatten();
         // 记下原因和找会话上次的账号共用这一遍。
         let mut kept: Option<(&Lane, usize)> = None;
         if first || bound.is_some() {
             for lane in &self.lanes {
                 for (at, seat) in lane.seats.iter().enumerate() {
-                    let held = kept.is_none() && lane.channel.sticky && bound == Some(seat.account.id);
+                    let held = kept.is_none() && (search || lane.channel.sticky) && bound == Some(seat.account.id);
                     if !first && !held {
                         continue;
                     }
@@ -667,9 +696,9 @@ impl Route {
         if let Some((lane, at)) = kept {
             scratch.seen.clear();
             scratch.seen.push(lane.candidate(at, ask.now_ms));
-            if advise(&scratch.seen).avoid & 1 == 0
-                && !self.nearly(&scratch.seen[0], ask.now_ms)
-                && let Some(pick) = lane.take(at, ask, "attempt.sticky")
+            let why = if search { "attempt.search_source" } else { "attempt.sticky" };
+            if (search || advise(&scratch.seen).avoid & 1 == 0 && !self.nearly(&scratch.seen[0], ask.now_ms))
+                && let Some(pick) = lane.take(at, ask, why)
             {
                 return Ok(pick);
             }
@@ -724,7 +753,7 @@ impl Route {
     ) -> Option<Result<Pick, usize>> {
         let now_ms = ask.now_ms;
         let Scratch { spots, seen } = scratch;
-        let native = |at: &usize| lane.seats[*at].protocol == self.from;
+        let native = |at: &usize| lane.seats[*at].protocol == self.from || codex_search(ask.req, &lane.seats[*at]);
         if spots.iter().any(native) {
             spots.retain(native);
         }

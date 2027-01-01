@@ -33,7 +33,7 @@ use base::config::{Channel, Config};
 use base::forward::adapt;
 use base::forward::encoding::encoded;
 use base::forward::multipart::Multipart;
-use base::forward::native::{self, Api, SearchReply, generates};
+use base::forward::native::{self, Api, Search, SearchReply, generates};
 use base::forward::outgoing::{
     HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, escaped, native_path, official_http_order,
     order_headers, outgoing_headers, provider_id, quirks, translate_headers, upstream_uri, wire_headers,
@@ -57,9 +57,11 @@ use base::types::{
 use base::{App, Snapshot, apart, now_ms, usable_key};
 
 const MIN_RECOVERY_DELAY: Duration = Duration::from_secs(1);
-/// 一个渠道的搜索最多等这么久。见过的成功搜索最慢 27.7 秒，留一倍余量。
+/// 后面还有能用的渠道时，一个渠道的搜索最多等这么久。
+const SEARCH_SWITCH: Duration = Duration::from_secs(10);
+/// 没有别的渠道可换时，搜索最多等这么久。见过的成功搜索最慢 27.7 秒，留一倍余量。
 const SEARCH_REPLY: Duration = Duration::from_secs(60);
-/// 一次搜索连排队带换渠道最多这么久，够等满两个渠道。Codex 自己不限时，出错后还会重发 4 次。
+/// 一次搜索连排队带换渠道最多这么久。Codex 自己不限时，出错后还会重发 4 次。
 const SEARCH_TOTAL: Duration = Duration::from_secs(120);
 const AUTH_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
 const WORKSPACE_HEADERS: [&str; 3] = ["openai-organization", "openai-project", "x-goog-user-project"];
@@ -430,6 +432,7 @@ async fn forward_turn(
     } else {
         deadline(start, Duration::from_secs(config.stream_progress_timeout.into())).filter(|_| req.stream)
     };
+    let search = (api == Some(Api::AlphaSearch)).then(|| apart(upload.size() as usize, || Search::read(&upload.whole())));
     let early = early_at.map(|_| Arc::new(AtomicBool::new(false)));
     log.early.clone_from(&early);
     let flow = Flow {
@@ -454,6 +457,8 @@ async fn forward_turn(
         bound,
         generates,
         api,
+        search,
+        search_reply: SEARCH_REPLY,
         log,
         clock,
         tried: Tried::default(),
@@ -785,6 +790,9 @@ struct Flow {
     bound: Option<Bound>,
     generates: bool,
     api: Option<Api>,
+    search: Option<Search>,
+    /// 这一次搜索最多等多久。
+    search_reply: Duration,
     log: Log,
     clock: Clock,
     /// 这一轮不再选的账号。
@@ -909,6 +917,11 @@ impl Flow {
             };
 
             let slot = pick.slot;
+            if self.search.is_some() {
+                let more = (max_tries == 0 || self.sent + 1 < max_tries)
+                    && route.another(&self.log.record().req, slot, &self.tried, &self.snapshot.plugins);
+                self.search_reply = if more { SEARCH_SWITCH } else { SEARCH_REPLY };
+            }
             let mut stopped = self.engine.stopped.clone();
             let step = tokio::select! {
                 biased;
@@ -978,7 +991,7 @@ impl Flow {
     }
 
     fn first_deadline(&self) -> Option<Instant> {
-        let search = (self.api == Some(Api::AlphaSearch)).then(|| self.sent_at + SEARCH_REPLY);
+        let search = self.search.as_ref().map(|_| self.sent_at + self.search_reply);
         deadline(self.sent_at, self.log.first_timeout()).into_iter().chain(self.progress_by).chain(search).min()
     }
 
@@ -1005,7 +1018,12 @@ impl Flow {
         };
         let mut stop = self.engine.stopped.clone();
         let owner = self.bound.as_ref().map(|bound| &bound.owner);
-        let picking = route.pick(req, &self.tried, owner, &self.snapshot.plugins, skipped, self.left, &mut self.queue, named);
+        let sticky = self.engine.app.pool.sticky();
+        let cited = self.search.as_ref().and_then(|search| {
+            let session = search.session.as_deref()?;
+            search.references.iter().find_map(|id| sticky.cited(&req.client, session, id.as_bytes()))
+        });
+        let picking = route.pick(req, &self.tried, owner, cited, &self.snapshot.plugins, skipped, self.left, &mut self.queue, named);
         let picked = tokio::select! {
             biased;
             _ = stop.changed() => Err(PickError::Unavailable(0)),
@@ -1793,7 +1811,8 @@ impl Flow {
         }
         if !answer.head.status.is_success() {
             self.clock.pause();
-            let body_error = read_error(&mut answer, &mut self.log, self.progress_by).await;
+            let end = if self.search.is_some() { self.first_deadline() } else { self.progress_by };
+            let body_error = read_error(&mut answer, &mut self.log, end).await;
             self.clock.resume();
             answer.clean_catalog_body();
             self.log.keep((vec![answer.error.clone()], false));
@@ -2163,7 +2182,19 @@ impl Flow {
             };
             let reply = apart(full.len(), || SearchReply::read(&full));
             return match reply {
-                Ok(SearchReply { error: None }) => Held::Good,
+                Ok(SearchReply { error: None }) => {
+                    if let Some(Search { session: Some(session), references }) = &self.search
+                        && let Some(account) = self.log.account()
+                    {
+                        let client = &self.log.record().req.client;
+                        let sticky = self.engine.app.pool.sticky();
+                        // 请求自己带的编号只是被复述，不是这家给的。
+                        apart(full.len(), || native::search_references(&full)
+                            .filter(|id| !references.iter().any(|asked| asked.as_bytes() == *id))
+                            .for_each(|id| sticky.cite(client, session, id, account.id)));
+                    }
+                    Held::Good
+                }
                 Ok(SearchReply { error: Some(_) }) => {
                     self.log.this().ttft_ms = None;
                     Held::Failed(full)
@@ -2684,6 +2715,19 @@ impl Flow {
         } else {
             edited
         };
+        let edited = if self.log.kind() == AccountKind::Codex
+            && let Some(session) = self.search.as_ref().and_then(|search| search.session.as_deref())
+            && let Some(account) = self.log.account()
+        {
+            let client = self.log.record().req.client.clone();
+            let ids = adapt::codex_ids(&self.engine.app.secrets, account.id, &client, Some(session.as_bytes()), 0);
+            let body = edited.unwrap_or_else(|| self.upload.whole());
+            let derived = scan::rewrite_member(&body, "id", |_| Some(format!("\"{}\"", ids.session).into_bytes()))
+                .map_err(|()| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "id")))?;
+            Some(derived.map_or(body, Bytes::from))
+        } else {
+            edited
+        };
         let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
         let body = self.send_body(edited, rename, billing, headers)?;
         Ok((path, body, Pipe::Direct))
@@ -2725,9 +2769,11 @@ impl Flow {
 
     /// 给 Codex 登录账号补官方身份和关联头：值都由本机密钥按账号派生。O(头数)。
     fn adapt_codex_headers(&mut self, headers: &mut HeaderMap) {
+        let searching = self.search.as_ref().and_then(|search| search.session.clone()).map(String::into_bytes);
         let (seed, client, request) = {
             let record = self.log.record();
-            (scan::cache_session(&record.req).map(|session| session.into_owned()), record.req.client.clone(), record.req.id)
+            let session = searching.or_else(|| scan::cache_session(&record.req).map(|session| session.into_owned()));
+            (session, record.req.client.clone(), record.req.id)
         };
         let Some(account) = self.log.account() else { return };
         let ids = adapt::codex_ids(&self.engine.app.secrets, account.id, &client, seed.as_deref(), request);
