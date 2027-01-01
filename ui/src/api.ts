@@ -496,6 +496,8 @@ export interface Channel {
   websocket: boolean;
   own_stream_timeout: number | null;
   own_first_timeout: number | null;
+  /** 写成 "429, 500-599"，空串是只用内置规则。 */
+  retry_codes: string; pass_codes: string;
   /** 官方 Anthropic 渠道才有。 */
   spend: { has_key: boolean; credit: number; credit_day: number; credit_since: string } | null;
   hidden: HiddenCheck[]; check: { state: "waiting" | "running" | "failed"; account: number; reason: Said | null; retry_ms: number } | null;

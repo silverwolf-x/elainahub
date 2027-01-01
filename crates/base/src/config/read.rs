@@ -18,6 +18,7 @@ use crate::accounts::import::refuse_admin_key;
 use crate::channels::cloud::Cloud;
 use crate::channels::discover;
 use crate::channels::names;
+use crate::routing::rules::Codes;
 use crate::said::Said;
 use crate::store::redact::HeaderRules;
 use crate::types::{AccountConfig, AccountKind, Availability, Discovery, Endpoint, Protocol, Secret, StorageConfig, WebSearchModels};
@@ -307,6 +308,8 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "web_search",
         "stream_timeout",
         "first_timeout",
+        "retry_codes",
+        "pass_codes",
         "proxy",
         "allow_private",
         "aliases",
@@ -463,6 +466,11 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
     };
     let own_first_timeout = timeout("first_timeout")?;
     let own_stream_timeout = timeout("stream_timeout")?;
+    let codes = |key: &str| {
+        let text = node.text(key)?;
+        Codes::parse(&text)
+            .map_err(|part| node.wrong(key, Said::new("config.codes").with("key", key).with("part", part)))
+    };
     let own_enabled = node.flag("enabled")?.unwrap_or(true);
     Ok(Channel {
         id,
@@ -479,6 +487,8 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         own_stream_timeout,
         first_timeout: own_first_timeout.unwrap_or(usual.first_timeout),
         own_first_timeout,
+        retry_codes: codes("retry_codes")?,
+        pass_codes: codes("pass_codes")?,
         proxy: proxy(node, secret)?,
         allow_private: node.flag("allow_private")?.unwrap_or(false),
         wallet: None,

@@ -1,6 +1,8 @@
 //! 失败判定。一次尝试的结果按表自上而下，先命中的那一行决定冷却范围和下一步。
 //! 编号和参数见 docs/architecture.md 10.5，R35 见 docs/plans/07-failover-commit.md。
+//! 渠道自己填的状态码只改普通的下一步，见 [`steer`]。
 //! 时间 O(行数 + 错误正文)，只在失败时跑。
+use std::fmt;
 use std::sync::LazyLock;
 
 use elaina_plugin::operation;
@@ -565,6 +567,88 @@ pub fn classify(seen: &Seen<'_>) -> Decision {
     };
     let next = if rule.id == 32 && seen.status == 503 { Next::Retry } else { rule.next };
     Decision { rule: rule.id, scope, next, until_ms }
+}
+
+/// 渠道填的一张状态码表，400 到 599 每个码一位。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Codes([u64; 4]);
+
+impl Codes {
+    const FIRST: u16 = 400;
+    const LAST: u16 = 599;
+
+    /// `429, 500-599` 这样的一行，逗号、分号、顿号、换行和空白都能分隔。写错的那一段交回去报给用户。
+    /// 时间 O(文字长度 + 200)，只在读配置时跑。
+    pub fn parse(text: &str) -> Result<Codes, &str> {
+        let code = |part: &str| part.trim().parse::<u16>().ok().filter(|one| (Self::FIRST..=Self::LAST).contains(one));
+        let mut codes = Codes::default();
+        for part in text.split([',', '，', ';', '；', '、', '\n']).map(str::trim).filter(|part| !part.is_empty()) {
+            let spans: Vec<(&str, &str)> = match part.split_once('-') {
+                Some(span) => vec![span],
+                None => part.split_whitespace().map(|one| (one, one)).collect(),
+            };
+            for (low, high) in spans {
+                match (code(low), code(high)) {
+                    (Some(low), Some(high)) if low <= high => (low..=high).for_each(|one| codes.insert(one)),
+                    _ => return Err(part),
+                }
+            }
+        }
+        Ok(codes)
+    }
+
+    fn insert(&mut self, code: u16) {
+        let at = code - Self::FIRST;
+        self.0[usize::from(at / 64)] |= 1 << (at % 64);
+    }
+
+    pub fn has(self, code: u16) -> bool {
+        let at = code.wrapping_sub(Self::FIRST);
+        at <= Self::LAST - Self::FIRST && self.0[usize::from(at / 64)] >> (at % 64) & 1 == 1
+    }
+}
+
+/// 写成 `429, 500-599`，界面回显用。
+impl fmt::Display for Codes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut code = Self::FIRST;
+        let mut first = true;
+        while code <= Self::LAST {
+            if !self.has(code) {
+                code += 1;
+                continue;
+            }
+            let low = code;
+            while code < Self::LAST && self.has(code + 1) {
+                code += 1;
+            }
+            f.write_str(if first { "" } else { ", " })?;
+            if low == code { write!(f, "{low}")? } else { write!(f, "{low}-{code}")? }
+            first = false;
+            code += 1;
+        }
+        Ok(())
+    }
+}
+
+/// 渠道的两张表改这次失败的下一步：`pass` 里的原样交给客户端，优先；`retry` 里的原地重试，次数用完照内置规则走。
+/// 没改返回 `None`。冷却、编号和统计不动。只管上游回了 400 到 599、下一步是停下、换人或重试的规则：
+/// 客户端自己的登录（R2）、读不了的旧密文（R46），以及网关先修再发的（刷新登录、剥推理、换写法压缩、去缓存标记）不听它的；
+/// 没有状态码的取消、断线、已交付后断流也不听。按次收费已经发出的由调用方再压成停下。时间 O(规则数)，只在失败时跑。
+pub fn steer(decision: &Decision, seen: &Seen<'_>, retry: Codes, pass: Codes) -> Option<Next> {
+    let plain = rule(decision.rule)
+        .is_some_and(|r| matches!(r.next, Next::Stop | Next::Candidate | Next::Route | Next::Endpoint | Next::Retry));
+    if seen.lost.is_some() || !plain || matches!(decision.rule, 2 | 46) {
+        return None;
+    }
+    let next = if pass.has(seen.status) {
+        Next::Stop
+    } else if retry.has(seen.status) {
+        Next::Retry
+    } else {
+        return None;
+    };
+    (next != decision.next).then_some(next)
 }
 
 pub fn rule(id: u8) -> Option<&'static Rule> {

@@ -56,6 +56,8 @@ export const CHANNEL: Setting<Channel>[] = [
   { name: "sticky", label: () => t("channels.sticky"), help: () => t("channels.sticky_help"), control: { kind: "select", choices: () => [follow(), { value: true, text: t("common.enable") }, { value: false, text: t("common.disable") }] }, read: (one) => one.own_sticky },
   { name: "first_timeout", label: () => t("settings.first_timeout"), help: () => t("settings.first_timeout_note"), control: { kind: "timeout", key: "first_timeout" }, read: (one) => one.own_first_timeout },
   { name: "stream_timeout", label: () => t("settings.stream_timeout"), help: () => t("settings.stream_timeout_note"), control: { kind: "timeout", key: "stream_timeout" }, read: (one) => one.own_stream_timeout },
+  { name: "retry_codes", label: () => t("channels.retry_codes"), help: () => t("channels.retry_codes_help"), control: { kind: "text", mono: true, placeholder: () => t("channels.builtin_rules") }, read: (one) => one.retry_codes },
+  { name: "pass_codes", label: () => t("channels.pass_codes"), help: () => t("channels.pass_codes_help"), control: { kind: "text", mono: true, placeholder: () => t("channels.builtin_rules") }, read: (one) => one.pass_codes },
 ];
 
 // ---- 账号

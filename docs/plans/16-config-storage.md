@@ -29,6 +29,8 @@ priority = 0                   # 相同即同层
 weight = 1
 strategy = "weighted"          # priority | weighted | least_used | least_inflight
 sticky = true
+retry_codes = ""               # 例如 "429, 500-599"，原地重试后照内置规则
+pass_codes = ""                # 直接把上游原话交给客户端，两边都有时以它为准
 proxy = ""
 allow_private = false
 aliases = { "sonnet" = "claude-sonnet-x" }
