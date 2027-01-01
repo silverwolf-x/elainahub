@@ -641,8 +641,7 @@ impl Scan {
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
             Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
             Slot::Seal => {
-                self.tagged_seal |= self.text.starts_with(mark::SEAL.as_bytes())
-                    || self.text.first() == Some(&b'\\') && self.decoded().is_some_and(|v| v.starts_with(mark::SEAL));
+                self.tagged_seal |= starts_marked(&self.text, &[mark::SEAL]);
             }
             Slot::System => {
                 self.billing_candidate |= self.text.len() == CAP || super::privacy::might_have_billing(&self.text);
@@ -879,19 +878,54 @@ pub fn rewrite_member(
     Ok(Some(body))
 }
 
-/// 正文里有没有转换插件写的标记。标记都在字符串开头，正文只是提到的不算；前缀写成 `\u` 的认不准，照样算有。
+const LONGEST_MARK: usize = mark::MESSAGES_SEARCH.len();
+
+/// JSON 字符串原文解开转义后是不是以某个标记开头。只解开头最多 `LONGEST_MARK` 个字：
+/// 标记只有 ASCII 字母、下划线和冒号，遇到别的字、闭引号或不完整的转义就停。时间和空间 O(1)。
+fn starts_marked(raw: &[u8], marks: &[&str]) -> bool {
+    let mut lead = [0; LONGEST_MARK];
+    let (mut len, mut i) = (0, 0);
+    while len < LONGEST_MARK {
+        let c = match raw.get(i) {
+            Some(b'\\') => {
+                let Some(code) = raw.get(i + 2..i + 6).filter(|_| raw.get(i + 1) == Some(&b'u'))
+                    .and_then(|hex| hex.iter().try_fold(0, |n, c| Some(n * 16 + char::from(*c).to_digit(16)?)))
+                else { break };
+                i += 6;
+                code
+            }
+            Some(c) => {
+                i += 1;
+                u32::from(*c)
+            }
+            None => break,
+        };
+        if c == u32::from(b'"') || c >= 0x80 {
+            break;
+        }
+        lead[len] = c as u8;
+        len += 1;
+    }
+    marks.iter().any(|m| lead[..len].starts_with(m.as_bytes()))
+}
+
+/// 正文里有没有转换插件写的标记。标记都在字符串开头，正文只是提到的不算；前缀里的 `\uNNNN` 先解开再比。
 /// 时间 O(正文)，空间 O(1)。
 pub fn marked(body: &[u8]) -> bool {
-    // 前缀可能把每个字母都写成 \uNNNN。
-    const LEAD: usize = 6 * mark::MESSAGES_SEARCH.len();
-    memmem::find_iter(body, mark::SEAL).any(|at| {
-        let from = at.saturating_sub(LEAD);
-        let Some(quote) = body[from..at].iter().rposition(|b| *b == b'"').map(|n| from + n) else { return false };
-        let slashes = body[..quote].iter().rev().take_while(|b| **b == b'\\').count();
-        let text = &body[quote + 1..];
-        slashes % 2 == 0
-            && (mark::ALL.iter().any(|m| text.starts_with(m.as_bytes()))
-                || memmem::find(&body[quote..at], b"\\u").is_some())
+    // 前缀可能把每个字都写成 \uNNNN。
+    const LEAD: usize = 6 * LONGEST_MARK;
+    let quote_before = |from: usize, at: usize| body[from..at].iter().rposition(|b| *b == b'"').map(|n| from + n);
+    let opens_mark = |quote: usize| body[..quote].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 0
+        && starts_marked(&body[quote + 1..], &mark::ALL);
+    if memmem::find_iter(body, mark::SEAL).any(|at| quote_before(at.saturating_sub(LEAD), at).is_some_and(opens_mark)) {
+        return true;
+    }
+    // 转义写的标记在字符串开头 LEAD 字节内必有 \u。只往回找到上一个 \u 为止，每个字节最多看一次。
+    let mut seen = 0;
+    memmem::find_iter(body, b"\\u").any(|at| {
+        let from = at.saturating_sub(LEAD).max(seen);
+        seen = at;
+        quote_before(from, at).is_some_and(opens_mark)
     })
 }
 
