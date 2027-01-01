@@ -11,7 +11,7 @@ use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
-use crate::routing::rules::describe;
+use crate::routing::rules::{describe, not_upstream};
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::{self, CostCounts, CostState, NANO};
@@ -23,9 +23,9 @@ use crate::types::{
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
-macro_rules! failed {
+macro_rules! succeeded {
     () => {
-        "(r.outcome <> 0 OR r.status = 0 OR r.status >= 400)"
+        "(r.outcome = 0 AND r.status BETWEEN 1 AND 399)"
     };
 }
 /// 接上算进输出速率的那次尝试，不算的 `gen_ms`、`gen_tokens` 是 NULL。口径和 `super::rate` 是同一个，改一处要改另一处。
@@ -35,7 +35,7 @@ macro_rules! rated_join {
         concat!(
             "LEFT JOIN (SELECT request_id, seq, model_sent AS gen_model, duration_ms AS gen_ms, out_tokens AS gen_tokens,
                 protocol AS gen_protocol, finish AS gen_finish, usage_state AS gen_state FROM attempt) g ON g.request_id = r.id
-                AND g.seq = (SELECT attempts FROM request_info WHERE id = r.id) AND NOT ", failed!(), "
+                AND g.seq = (SELECT attempts FROM request_info WHERE id = r.id) AND ", succeeded!(), "
                 AND r.operation IN (0, 2) AND g.gen_state = 0 AND g.gen_tokens > 0 AND g.gen_ms > 0
                 AND (g.gen_protocol <> 3 OR g.gen_finish IS NOT NULL)"
         )
@@ -380,8 +380,12 @@ fn words(filter: &mut Filter, q: &str) {
     filter.and(&format!("({any})"), values);
 }
 
-/// 没有成功的，含取消、空响应和不完整。和小时汇总用的 `super::failed` 是同一个口径。三列都不会是 NULL。
-const FAILED: &str = failed!();
+/// 和小时汇总用的 `super::succeeded`、`super::failed` 是同一个口径。两列都不会是 NULL。
+const SUCCEEDED: &str = succeeded!();
+/// 含空响应和不完整。取消的（3）只有没给过内容、又有尝试败在上游的才算，哪些规则不算见 `not_upstream`。
+/// 只有取消的行才查 `attempt`，走它的主键，每行 O(log 尝试总数 + 这条的尝试数)。
+const FAILED: &str = concat!("(CASE r.outcome WHEN 3 THEN r.ttft_ms IS NULL AND r.status <> 101 AND EXISTS (
+    SELECT 1 FROM attempt f WHERE f.request_id = r.id AND f.rule NOT IN (", not_upstream!(sql), ")) ELSE NOT ", succeeded!(), " END)");
 /// 最后一次尝试走上游 WebSocket 的。条件要和 `writer::open` 里的部分索引一字不差，才用得上它。
 const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
 
@@ -414,8 +418,9 @@ fn conditions(q: &RequestQuery) -> Filter {
     }
     match q.result {
         None => {}
-        Some(ResultFilter::Ok) => filter.and(&format!("NOT {FAILED}"), []),
+        Some(ResultFilter::Ok) => filter.and(SUCCEEDED, []),
         Some(ResultFilter::Error) => filter.and(FAILED, []),
+        Some(ResultFilter::Canceled) => filter.and(&format!("r.outcome = 3 AND NOT {FAILED}"), []),
         Some(ResultFilter::Only(code)) => filter.and("r.outcome = ?", [Bound::Int(code.into())]),
     }
     match q.transport {
@@ -495,10 +500,10 @@ fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
     let sql = format!(
         "SELECT count(*), sum({FAILED}), sum(in_uncached), sum(in_cache_read),
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning),
-         sum(CASE WHEN NOT {FAILED} THEN ttft_ms END), count(CASE WHEN NOT {FAILED} THEN ttft_ms END),
-         sum(CASE WHEN NOT {FAILED} THEN coalesce(d.total_ms, r.duration_ms) END), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
+         sum(CASE WHEN {SUCCEEDED} THEN ttft_ms END), count(CASE WHEN {SUCCEEDED} THEN ttft_ms END),
+         sum(CASE WHEN {SUCCEEDED} THEN coalesce(d.total_ms, r.duration_ms) END), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
          count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
-         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(g.gen_ms), sum(g.gen_tokens), sum(NOT {FAILED}), {states},
+         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(g.gen_ms), sum(g.gen_tokens), sum({SUCCEEDED}), {states},
          sum({shown})
          FROM request r LEFT JOIN request_cost c ON c.request_id = r.id
          LEFT JOIN request_timing d ON d.request_id = r.id {RATED} WHERE {}",
@@ -750,7 +755,7 @@ fn usage_rows(
         let rows = format!(
             "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
               cost_nano IS NULL AS n_unpriced, {TOKENS},
-              CASE WHEN NOT {FAILED} THEN ttft_ms END AS ttft_sum_ms, ttft_ms IS NOT NULL AND NOT {FAILED} AS ttft_n,
+              CASE WHEN {SUCCEEDED} THEN ttft_ms END AS ttft_sum_ms, ttft_ms IS NOT NULL AND {SUCCEEDED} AS ttft_n,
               g.gen_ms AS window_ms, g.gen_tokens AS generated_tokens, cost_nano
               FROM request r {RATED}
               WHERE r.id BETWEEN ?1 AND ?2 AND (origin IN ('probe', 'hidden', 'test')) = ?3)"
@@ -847,9 +852,11 @@ fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
     let mut groups: HashMap<(u32, u32, String), (CompareRow, Vec<u32>)> = HashMap::new();
     while stmt.step()? {
         let (row, ttft) = groups.entry((small(&stmt, 0), small(&stmt, 1), stmt.text(2))).or_default();
-        let ok = (200..400).contains(&stmt.int(3)) && stmt.int(4) == 0;
+        let (status, rule) = (stmt.int(3), stmt.int(4));
+        let ok = (200..400).contains(&status) && rule == 0;
         row.tries += 1;
-        row.errors += u64::from(!ok);
+        // 没收到回复又没命中失败规则的是取消。
+        row.errors += u64::from(!ok && (status, rule) != (0, 0));
         row.usage_missing += u64::from(ok && usage_state(stmt.int(6)) == UsageState::Missing);
         add_usage(&mut row.usage, &usage(&stmt, 7));
         ttft.extend(maybe(&stmt, 5));

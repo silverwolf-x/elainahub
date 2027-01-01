@@ -146,7 +146,7 @@ export const requestsAt = (query: Record<string, string> = {}) => "requests" + s
 export function toRequests(query: Record<string, string> = {}) {
   clean(() => (route().page === "requests" ? turn : put)("#/" + requestsAt(query)));
 }
-/** 只看没成功的，条数和各处的失败数一致。 */
+/** 只看失败的，条数和各处的失败数一致。 */
 export const FAILURES = { result: "error" };
 /** 只换这一页的条件，页名后面的参数不给就留着。push 留一条历史，浏览器后退能回来；边打字边改的用 replace。 */
 export function setQuery(query: Record<string, string>, history: "push" | "replace" = "push", args = route().args.filter(Boolean)) {

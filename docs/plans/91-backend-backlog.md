@@ -38,7 +38,7 @@
 | `protocol` | 客户端用的接口：`chat`、`responses`、`messages`、`gemini` |
 | `stream` | `1` 或 `0` |
 | `effort` | 客户端要的强度；`unset` 是没有写的 |
-| `result` | `ok`、`error`、`empty`、`canceled`、`incomplete`。`error` 是一切没有成功的 |
+| `result` | `ok`、`error`、`empty`、`canceled`、`incomplete`。`error` 含空响应、不完整，和上游先失败、没等到内容就取消的；`canceled` 是其余的取消。`ok`、`error`、`canceled` 加起来是全部 |
 | `session` | 一行里的 `session` |
 | `class` | 请求类别：`main`、`subagent`、`workflow`、`compaction`、`auxiliary`、`unknown`。`compaction` 是一切 `compact` 不为空的，含边答边压的主对话 |
 | `origin` | `client`、`plugin`、`probe`、`hidden`、`test` |

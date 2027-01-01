@@ -13,7 +13,7 @@ use elaina_plugin::{operation, outcome};
 
 use super::clean::Cleaner;
 use super::query::{RATED, result_name, said};
-use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour};
+use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour, succeeded};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
@@ -494,9 +494,9 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
 
 fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let last = p.tries.last();
-    let bad = failed(p.status, p.outcome);
-    let ttft = p.ttft_ms.filter(|_| !bad);
-    let upstream = last.filter(|_| !bad).and_then(|t| t.timing.first_content_ms?.checked_sub(t.timing.sent_ms?));
+    let good = succeeded(p.status, p.outcome);
+    let ttft = p.ttft_ms.filter(|_| good);
+    let upstream = last.filter(|_| good).and_then(|t| t.timing.first_content_ms?.checked_sub(t.timing.sent_ms?));
     let generation = rate(p);
     let key = HourKey {
         hour: request_hour(p.id as i64),
@@ -509,7 +509,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     };
     let hour = Hour {
         n: 1,
-        errors: u64::from(bad),
+        errors: u64::from(failed(p.status, p.outcome, p.ttft_ms, p.tries.iter().map(|t| t.rule))),
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
