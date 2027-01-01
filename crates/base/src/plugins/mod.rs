@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
-use elaina_plugin::{BodyView, Entry, RuleHit, Str, hook, status};
+use elaina_plugin::{BodyView, Entry, RuleHit, Str, hook, operation, status};
 use hyper::Uri;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,7 @@ use tokio::sync::Notify;
 
 use crate::channels::{discover, names::Model};
 use crate::config::FeatureConfig;
+use crate::reply::numbered;
 use crate::said::{self as locale, Said};
 use crate::secrets::Secrets;
 use crate::store::parse::Parsed;
@@ -722,8 +723,12 @@ impl Plugins {
             if let Err(why) = result
                 && plugin.must_not_skip()
             {
-                let error =
-                    json!({"type": "error", "error": {"type": "gateway_error", "message": failure(plugin, &why).text(&self.core.language())}});
+                let mut message = failure(plugin, &why).text(&self.core.language());
+                // 取模型列表没有请求记录。
+                if req.operation != operation::MODELS {
+                    message = numbered(&message, req.id);
+                }
+                let error = json!({"type": "error", "error": {"type": "gateway_error", "message": message}});
                 return Some(Reply {
                     status: 500,
                     content_type: "application/json".into(),

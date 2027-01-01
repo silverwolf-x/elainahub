@@ -105,12 +105,23 @@ pub fn json_reply(status: StatusCode, value: &Value) -> Response<Body> {
     reply(status, "application/json", Bytes::from(value.to_string()))
 }
 
-/// 推理接口上由网关自己产生的错误，用客户端那种协议的形状。
-pub fn error_reply(protocol: Protocol, status: StatusCode, message: &str) -> Response<Body> {
-    coded_reply(protocol, status, message, None)
+/// 挂在回复上：请求页里没有这条请求，不能给客户端编号。
+#[derive(Clone)]
+pub struct Unrecorded;
+
+/// 网关自己写的错误文字，末尾带上请求编号，写法和 new-api 一样。客户端靠前面的字判断，只能加在最后。
+pub fn numbered(message: &str, id: u64) -> String {
+    format!("{message} (request id: {id})")
 }
 
-/// 同上，带上上游给的错误码。只有 OpenAI 的两种形状有 `code`。
+/// 还没开始记录就拒绝时的错误，用客户端那种协议的形状。
+pub fn error_reply(protocol: Protocol, status: StatusCode, message: &str) -> Response<Body> {
+    let mut response = coded_reply(protocol, status, message, None);
+    response.extensions_mut().insert(Unrecorded);
+    response
+}
+
+/// 推理接口上由网关自己产生的错误，带上上游给的错误码。只有 OpenAI 的两种形状有 `code`。
 pub fn coded_reply(protocol: Protocol, status: StatusCode, message: &str, code: Option<String>) -> Response<Body> {
     let kind = match status.as_u16() {
         401 => "authentication_error",
