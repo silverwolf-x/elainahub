@@ -5,8 +5,6 @@
 ## 没做和没验证的
 
 <!--
-最后一段写关联 issue，一行一个，写在注释外面。功能和修复要关联 issue，漏了只提醒；杂活（chore）不用开。
+最后一段写关联 issue，一行一个，写在注释外面。当场能改完的小修和杂活不用开 issue；规则见 docs/agents/pr.md 的“issue 和 PR”。
 Closes: #123
-Refs: #456
-Closes 表示合并后关掉；分几个 PR 做时，前几个写 Refs，最后一个写 Closes。
--->
+Refs: #456-->

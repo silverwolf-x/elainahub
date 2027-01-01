@@ -24,16 +24,11 @@
   - squash 的正文是分支里每个提交的标题（合并提交不算），一行一个，中间不空行，不附提交正文，去掉 `[skip ci]`（留着会让进 main 的检查被跳过）。有关联的 issue，空一行后写脚注，格式见“issue 和 PR”。`land.mjs` 照这个格式写。
   - `ci.yml` 的 `build` 会让只改文档的 PR 失败，main 的分支规则会拒绝没通过它的合并和直接推送。不要绕过，也不要为了通过而顺手改一行代码。
 - **PR 正文。** 只写给人看的内容，不许混进命令输出和工具提示。`gh` 会往错误输出写一段 `hint: …`，读正文只取标准输出：`gh pr view <号> --json body --jq .body 2>/dev/null`，不然改完写回去就进了正文。写完再读一遍确认。
-- **issue 和 PR。**
-  - 功能和修复要关联 issue，`Closes` 或 `Refs` 都行。杂活（`chore`）不用开 issue，PR 就是记录。
-  - 漏了关联，`land.mjs` 只提醒，不拦。
-  - 开了 issue 的，分支用 `gh issue develop <号> --base dev --name <分支名>` 建，自动挂到 issue 上。
-  - 命令行建 issue 不经过表单：正文照 `.github/ISSUE_TEMPLATE/` 里对应表单的小标题写，带 `--type Bug`、`Feature` 或 `Task`。
-  - 分类只用类型。模块用标签，一个 issue 选一个主要的：`模块: 转发`、`模块: 协议转换`、`模块: 渠道账号`、`模块: 费用记录`、`模块: 界面`、`模块: 构建发布`。`question` 标签表示等用户定。
-  - 进度不用 Project：没挂分支是没开始，挂了分支或 PR 是进行中，关了是做完。整版看里程碑。
-  - 里程碑表示放进哪一版，没有里程碑就是候选。
-  - 一个 issue 只讲一件事。顺手发现的小问题能在当前 PR 里修就直接修，写进说明；要另外花工夫的才开 issue。
-  - 一个 issue 分几个 PR 做：前几个写 `Refs`，最后一个写 `Closes`。只有几块能各自独立完成时才拆子 issue（`--parent`）。先后依赖用 `--blocked-by`。
-  - 关闭要选理由：做完（`--reason completed`）、不做（`--reason "not planned"`，写原因）、重复（`--duplicate-of`）。
-  - PR 正文最后一段写脚注，一行一个，`land.mjs` 抄进 squash 正文。推荐写 `Closes: #编号`，写 `Fixes` 也能用。
-  - 合进 `dev` 时 GitHub 自动关关联的 issue，不等发版。又出问题再重开。
+- **issue 和 PR。** issue 和 PR 的规则只写在这一节，改规则只改这里。小标题以 `.github/ISSUE_TEMPLATE/` 为准，标签和里程碑以 GitHub 上的为准。
+  - 要讨论、要排期、一次做不完的先开 issue。当场能改完的小修和杂活直接开 PR。线上急事先修先合，原因值得记才补 issue。
+  - 命令行建 issue 会绕过表单：正文照表单小标题写，带 `--type` 和一个“模块: …”标签，选根源所在的那个。`question` 标签表示等用户定。里程碑是放进哪一版，没挂是候选。
+  - 进度不用 Project：没挂分支是没开始，挂了分支或 PR 是进行中，关了是做完。分支用 `gh issue develop <号> --base dev --name <分支名>` 建。
+  - 脚注写在 PR 正文最后，一行一个。做完写 `Closes: #编号`，合进 `dev` 由 GitHub 自动关；只做了一部分写 `Refs: #编号`。一个 issue 分几个 PR，前几个 `Refs`，最后一个 `Closes`。一个 PR 解决几个就写几行 `Closes`。
+  - 能各自独立完成的才拆子 issue（`--parent`），先后依赖用 `--blocked-by`。
+  - 关闭选理由：做完（`--reason completed`）、不做（`--reason "not planned"`，写原因）、重复（`--duplicate-of`）。没修好就重开原来的；现象一样原因不同的新开，并提到旧的。PR 不要了就关 PR，issue 另行决定留或关。
+  - issue 相关的检查只提醒，不挡合并。`land.mjs` 列出的缺类型、缺模块的 issue，由当时负责合并的人当场补上。

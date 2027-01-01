@@ -4,6 +4,7 @@
 // 提交已经编成功就直接用，正在编就等，没编过才触发一次。
 // 没编成或合不了的打印原因，接着合下一个，最后退出 1。不强推，不碰工作树。
 // issue 的事只提醒不拦。关联的 issue 由 GitHub 在合并时关掉，这里只核对，没关只警告。
+// 合并命令处理完后列出缺类型或缺“模块: ”标签的开着的 issue，查不到只打印原因。
 // --dry-run 不编译、不推送、不合并，列出每个 PR 的全部问题、将要写的标题正文和要关的 issue，后面的按前面能合的已经合了来算。
 import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
@@ -45,6 +46,18 @@ async function closed(issues) {
     if (Date.now() - start >= 30_000) break;
   }
   for (const issue of issues) console.log(open.includes(issue) ? `  警告：没确认 #${issue} 已关。查看 gh issue view ${issue}，要手动关就跑 gh issue close ${issue} --reason completed` : `  #${issue} 已关`);
+}
+
+// 查漏：开着的 issue 要有类型和“模块: ”标签。
+function unsorted() {
+  try {
+    for (const { number, title, labels, issueType } of JSON.parse(gh("issue", "list", "--state", "open", "--limit", "1000", "--json", "number,title,labels,issueType"))) {
+      const missing = [!issueType && "类型", !labels.some(({ name }) => name.startsWith("模块: ")) && "模块标签"].filter(Boolean);
+      if (missing.length) console.log(`提醒：#${number} ${title}，缺${missing.join("和")}`);
+    }
+  } catch (error) {
+    console.log(`提醒：没查成开着的 issue 缺不缺类型和模块：${error.message}`);
+  }
 }
 
 // 返回要写进 squash 正文的脚注，同一编号两种都写时只留 Closes。反引号和 HTML 注释里的是举例，不算。
@@ -222,5 +235,8 @@ for (const [number, job] of jobs) {
     console.log(`  #${number} ${only ? "没编成" : "没合好"}：${error.message}`);
   }
 }
-if (!only) console.log(`${jobs.length} 个 PR，${dry ? "能合" : "合了"} ${done} 个`);
+if (!only) {
+  console.log(`${jobs.length} 个 PR，${dry ? "能合" : "合了"} ${done} 个`);
+  unsorted();
+}
 if (done < jobs.length) process.exitCode = 1;
