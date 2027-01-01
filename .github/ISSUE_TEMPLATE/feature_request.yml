@@ -1,0 +1,32 @@
+name: 功能
+description: 新功能或对现有功能的改动
+type: Feature
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 要做什么
+      description: 要增加或改变的行为。
+    validations:
+      required: true
+  - type: textarea
+    id: current
+    attributes:
+      label: 现在的情况
+      description: 现在怎么做，哪里不够。
+    validations:
+      required: true
+  - type: textarea
+    id: others
+    attributes:
+      label: 别的网关怎么做
+      description: AxonHub、sub2api、new-api、magpie 等的做法和叫法。
+    validations:
+      required: false
+  - type: textarea
+    id: done
+    attributes:
+      label: 做完的标准
+      description: 怎样算做完，怎么验证。
+    validations:
+      required: true

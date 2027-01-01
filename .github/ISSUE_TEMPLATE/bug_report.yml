@@ -1,0 +1,46 @@
+name: 缺陷
+description: 已有功能的行为不对
+type: Bug
+body:
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 现象
+      description: 看到了什么，本来应该是什么。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 怎么重现
+      description: 按顺序写出步骤。不能稳定重现就写出现的条件和次数。
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 版本和环境
+      description: 程序版本、系统、客户端、上游协议。
+    validations:
+      required: true
+  - type: textarea
+    id: cause
+    attributes:
+      label: 原因和证据
+      description: 日志、请求详情、代码位置。
+    validations:
+      required: false
+  - type: textarea
+    id: done
+    attributes:
+      label: 做完的标准
+      description: 怎样算修好，怎么验证。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 已去掉密钥、上游域名和个人信息
+          required: true

@@ -21,12 +21,15 @@
   - 只改文档的提交和 PR 不进 `dev` 和 main，包括交接摘要、计划、研究记录、错别字和格式。文档跟着它说明的那个功能，放进同一个 PR。
   - 没有功能可跟的文档改动，留在分支上等下一个功能 PR，不单独开。
   - 不直接推 `dev` 和 main，不强制推送。
-  - squash 的正文是分支里每个提交的标题（合并提交不算），一行一个，中间不空行，不附提交正文，去掉 `[skip ci]`（留着会让进 main 的检查被跳过）。有关联的 issue，空一行后写脚注，格式见“关联 issue”。`land.mjs` 照这个格式写。
+  - squash 的正文是分支里每个提交的标题（合并提交不算），一行一个，中间不空行，不附提交正文，去掉 `[skip ci]`（留着会让进 main 的检查被跳过）。有关联的 issue，空一行后写脚注，格式见“issue 和 PR”。`land.mjs` 照这个格式写。
   - `ci.yml` 的 `build` 会让只改文档的 PR 失败，main 的分支规则会拒绝没通过它的合并和直接推送。不要绕过，也不要为了通过而顺手改一行代码。
 - **PR 正文。** 只写给人看的内容，不许混进命令输出和工具提示。`gh` 会往错误输出写一段 `hint: …`，读正文只取标准输出：`gh pr view <号> --json body --jq .body 2>/dev/null`，不然改完写回去就进了正文。写完再读一遍确认。
-- **关联 issue。** 按约定式提交 1.0.0 的脚注格式，写在功能 PR 正文的最后一段，一行一个，`land.mjs` 抄进 squash 正文，写错格式的不合。
-  - `Closes: #编号`：issue 说的问题已经解决就写，分几个 PR 做的由解决它的那个 PR 写。没测到的写进 PR，不拦着关。剩下的小项，还要做就另开 issue，不做就写明理由。
-  - `Refs: #编号`：主要问题还没解决，或只是相关。在正文里写清做了哪几条、还差什么。合并后主审给做完的项打勾并注明 PR 号。
-  - 一个 issue 只讲一件事，顺带发现的另开。总清单除外。
-  - 合进 `dev` 就关，不等发版，由 `land.mjs` 关。又出问题再重开。
-  - 不用 `Fixes`、`Resolves` 和“部分解决”。漏写的在发版 PR 正文里补。审 PR 时要查，该写没写的不合。
+- **issue 和 PR。**
+  - 先有 issue 再开分支和 PR。分支用 `gh issue develop <号> --base dev --name <分支名>` 建，自动挂到 issue 上。
+  - 命令行建 issue 不经过表单：正文照 `.github/ISSUE_TEMPLATE/` 里对应表单的小标题写，带 `--type Bug`、`Feature` 或 `Task`。
+  - 分类只用类型，不用 `bug`、`enhancement`、`documentation` 标签。`question` 标签只表示等用户定。
+  - 里程碑表示放进哪一版，没有里程碑就是候选。
+  - 大 issue 拆子 issue（`--parent`），每个 PR 关掉自己的那个，不靠正文勾选框记进度。先后依赖用 `--blocked-by`。
+  - 关闭要选理由：做完（`--reason completed`）、不做（`--reason "not planned"`，写原因）、重复（`--duplicate-of`）。
+  - PR 正文最后一段写脚注，一行一个，`land.mjs` 抄进 squash 正文。发往 dev 的 PR 至少一个 `Closes: #编号`（`chore(release)` 除外），`Refs: #编号` 只表示相关。不用 `Fixes`、`Resolves` 和“部分解决”。
+  - 合进 `dev` 时 GitHub 自动关 `Closes` 的 issue，不等发版。又出问题再重开。
