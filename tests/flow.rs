@@ -1636,6 +1636,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
         api.admin(&gateway, "POST", "/api/upstreams", one)
     });
+    let mut ids = Vec::new();
     for model in ["early-retry-model", "early-stall-model"] {
         let request = Request::builder().method(Method::POST).uri(responses.as_str())
             .header("authorization", bearer.as_str())
@@ -1648,6 +1649,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 .await.expect("early response headers").expect("responses");
             assert_eq!(response.status(), 200);
             assert_eq!(response.headers()["content-type"], "text/event-stream");
+            let id = response.headers()["x-elaina-request-id"].to_str().expect("request id").to_owned();
             assert!(created_sent.swap(false, Ordering::AcqRel), "upstream did not send response.created first");
             let mut body = response.into_body();
             let ping = tokio::time::timeout(Duration::from_secs(1), body.frame())
@@ -1664,15 +1666,17 @@ data: {\"type\":\"message_stop\"}\n\n";
                 let stream = std::str::from_utf8(&bytes).expect("SSE");
                 assert!(stream.starts_with(KEEPALIVE), "{stream}");
                 assert!(stream.contains("event: response.failed\n"), "{stream}");
+                assert!(stream.contains(&format!(" (request id: {id})\"")), "{stream}");
                 release.notify_one();
             }
+            ids.push(id);
         });
     }
     api.rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), waiting).await })
         .expect("upstream connections closed").expect("waiting upstream task");
     let deadline = Instant::now() + Duration::from_secs(5);
     let detail = loop {
-        let items = api.admin(&gateway, "GET", "/api/requests?model=early-retry-model", json!(null));
+        let items = api.admin(&gateway, "GET", &format!("/api/requests?q={}", ids[0]), json!(null));
         let records = items["items"].as_array().expect("requests");
         if let [row] = records.as_slice() {
             assert_eq!(row["attempts"], 2);
