@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::App;
-use crate::accounts::{Account, Job, op_of};
+use crate::accounts::{Account, Job, Sent, op_of};
 use crate::flights::Flight;
 use crate::forward::adapt::Restore;
 use crate::forward::encoding::{self, Decoded};
@@ -68,6 +68,7 @@ pub(crate) fn millis(since: Instant) -> u32 {
 pub struct Live {
     pick: Pick,
     began_ms: u32,
+    sent: Sent,
 }
 
 /// 一个请求的记录。无论正常结束、出错还是客户端断开，都在 Drop 里交一次。
@@ -140,7 +141,8 @@ impl Log {
     pub fn begin(&mut self, pick: Pick, entry: Try) {
         let req = &self.record.as_deref().expect("record is only taken in drop").req;
         self.flight.routed(req, &entry.model_sent, pick.protocol, pick.channel.id, pick.account.id);
-        self.live = Some(Live { pick, began_ms: millis(self.start) });
+        let sent = pick.account.sent(entry.started_ms);
+        self.live = Some(Live { pick, began_ms: millis(self.start), sent });
         self.reached = [false; 2];
         self.record().tries.push(entry);
     }
@@ -421,8 +423,7 @@ impl Log {
                 Next::Stop | Next::Retry | Next::StripOnce | Next::RefreshOnce | Next::CompactOnce
             );
         let guessed = decision.rule != 31 && decision.scope != Scope::None && decision.until_ms.is_none();
-        let last = self.record.as_deref().and_then(|r| r.tries.last()).map(|t| (t.status, t.started_ms));
-        let Some((status, started_ms)) = last else { return };
+        let Some(status) = self.record.as_deref().and_then(|r| r.tries.last()).map(|t| t.status) else { return };
         // 连不上和明说服务不了的，错不在请求，不限次数。
         let counted = guessed && decision.rule != 10 && !rules::unavailable(decision.rule, status);
         if harmless || counted && self.guesses >= MAX_GUESSES {
@@ -431,7 +432,7 @@ impl Log {
         self.guesses += u8::from(counted);
         let Some(live) = &self.live else { return };
         let Some(job) = self.job(&live.pick) else { return };
-        self.app.pool.punish(&live.pick.account, &live.pick.gate, &job, decision, started_ms);
+        self.app.pool.punish(&live.pick.account, &live.pick.gate, &job, decision, live.sent);
     }
 
     /// 当前这次尝试结束，每次尝试只有第一次调用有效。返回归还的候选。
