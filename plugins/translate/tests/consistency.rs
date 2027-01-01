@@ -814,6 +814,7 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(terminal["response"]["status"], json!("completed"));
     same!(terminal["response"]["end_turn"], json!(false));
     same!(terminal["response"]["output"][0]["status"], json!("in_progress"));
+    same!(seen.iter().filter(|event| event["type"] == "response.web_search_call.completed").count(), 0);
     holds!(!stream.losses.iter().any(|loss| loss.contains("server_tool_use.result")), "{:?}", stream.losses);
     let mut complete = search_kit.open((RESPONSES, MESSAGES), "m", false, &ask(RESPONSES))?;
     let reply = complete.whole(&json!({"id": "msg_pause", "model": "m", "content": paused,

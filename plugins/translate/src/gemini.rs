@@ -631,6 +631,8 @@ pub struct Upstream {
     found: Vec<(String, String)>,
     seen: std::collections::HashSet<String>,
     rounds: Vec<ServerSearch>,
+    round_ids: HashMap<String, VecDeque<usize>>,
+    pending_rounds: VecDeque<usize>,
 }
 
 struct ServerSearch {
@@ -663,14 +665,29 @@ fn server_search_queries(args: Option<&Node<'_>>) -> Vec<String> {
     args.str("query").filter(|query| !query.is_empty()).map(str::to_owned).into_iter().collect()
 }
 
+fn next_unreturned(rounds: &[ServerSearch], queue: &mut VecDeque<usize>) -> Option<usize> {
+    while let Some(at) = queue.pop_back() {
+        if !rounds[at].returned {
+            return Some(at);
+        }
+    }
+    None
+}
+
 impl Upstream {
     fn server_call(&mut self, call: &Node<'_>, flow: &mut Flow) {
         if !server_search_kind(call) {
             flow.losses.add("candidates[].content.parts[].toolCall");
             return;
         }
+        let at = self.rounds.len();
+        let id = call.str("id").unwrap_or_default().to_owned();
+        if !id.is_empty() {
+            self.round_ids.entry(id.clone()).or_default().push_back(at);
+        }
+        self.pending_rounds.push_back(at);
         self.rounds.push(ServerSearch {
-            id: call.str("id").unwrap_or_default().to_owned(),
+            id,
             queries: server_search_queries(call.get("args")),
             returned: false,
         });
@@ -683,13 +700,15 @@ impl Upstream {
             return;
         }
         let id = done.str("id").unwrap_or_default();
-        let round = if id.is_empty() {
-            self.rounds.iter_mut().rev().find(|round| !round.returned)
+        let at = if id.is_empty() {
+            next_unreturned(&self.rounds, &mut self.pending_rounds)
         } else {
-            self.rounds.iter_mut().rev().find(|round| !round.returned && round.id == id)
+            self.round_ids
+                .get_mut(id)
+                .and_then(|queue| next_unreturned(&self.rounds, queue))
         };
-        if let Some(round) = round {
-            round.returned = true;
+        if let Some(at) = at {
+            self.rounds[at].returned = true;
         } else {
             flow.losses.add("candidates[].content.parts[].toolResponse");
         }
