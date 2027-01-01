@@ -178,12 +178,12 @@ export async function live(build = process.argv[2], { limit = 20 } = {}) {
     };
 
     // 原样发一条。不自动重试。
-    const post = async (path, body) => {
+    const post = async (path, body, headers = {}) => {
       if (used >= limit) throw new Error(`到了请求数上限 ${limit}（含探测 ${probes} 条）`);
       used++;
       const response = await fetch(base + path, {
         method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(TIMEOUT),
-        headers: { authorization: `Bearer ${client.key}`, "content-type": "application/json", "anthropic-version": "2023-06-01" },
+        headers: { authorization: `Bearer ${client.key}`, "content-type": "application/json", "anthropic-version": "2023-06-01", ...headers },
       });
       const text = await response.text();
       return { status: response.status, text, record: await recordOf() };
