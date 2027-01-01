@@ -176,6 +176,10 @@ fn bad_body(detail: impl Into<serde_json::Value>) -> Said {
     Said::new("error.body_invalid").with("detail", detail)
 }
 
+fn bad_block(index: usize) -> Said {
+    bad_body(format!("system[{index}] must be a text block with string text"))
+}
+
 /// system 数组成员：必须是对象，`type` 为 `text`，`text` 是字符串，其它键照留。
 #[derive(Deserialize)]
 struct SystemText<'a> {
@@ -444,7 +448,7 @@ fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<O
             for (index, block) in blocks.iter().enumerate() {
                 let text = match serde_json::from_slice::<SystemText<'_>>(block) {
                     Ok(SystemText { kind, text }) if block.first() == Some(&b'{') && kind == "text" => text,
-                    _ => return Err(bad_body(format!("system[{index}] must be a text block with string text"))),
+                    _ => return Err(bad_block(index)),
                 };
                 if billing_at.is_none() && is_billing(&text) {
                     billing_at = Some(index);
@@ -463,11 +467,11 @@ fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<O
             }
             for (index, block) in blocks.iter().enumerate() {
                 if billing_at == Some(index) {
-                    let unreadable = || bad_body(format!("system[{index}].text must be written without escaped key names"));
-                    let text: String = scan::member(block, "text").and_then(|raw| serde_json::from_slice(raw).ok()).ok_or_else(unreadable)?;
+                    let text: String = scan::member(block, "text").and_then(|raw| serde_json::from_slice(raw).ok())
+                        .ok_or_else(|| bad_block(index))?;
                     let rest = split_billing(&text).unwrap_or("");
                     let line = if rest.is_empty() { billing.to_owned() } else { format!("{billing}\n{rest}") };
-                    let patched = replace_text(block, &line).ok_or_else(unreadable)?;
+                    let patched = replace_text(block, &line).ok_or_else(|| bad_block(index))?;
                     changed |= patched.as_slice() != *block;
                     out.push(patched);
                     if identity_at.is_none() {
@@ -496,7 +500,7 @@ fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<O
     }
 }
 
-/// 只换文本块里的 text，其它字段和写法不动。
+/// 只换文本块里的 text，其它字段和写法不动。键名写成 `\u` 转义也按解码后的名字认。
 fn replace_text(block: &[u8], text: &str) -> Option<Vec<u8>> {
     let value = scan::member(block, "text")?;
     let at = offset(block, value);

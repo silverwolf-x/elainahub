@@ -558,6 +558,17 @@ fn claude_adaptation() {
     }
     assert_eq!(seen.lock().expect("lock").len(), before, "本地 400 不能发上游");
 
+    // 键名写成 \u 转义是合法 JSON：按解码后的名字认，照常改写计费行，其它块不动。
+    let escaped = format!(r#"{head},"system":[{{"typ\u0065":"text","t\u0065xt":"{BILLING}"}},{{"type":"text","text":"keep"}}]}}"#);
+    let (status, reply) = api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "third-party/1.0")], escaped);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let sent = last(&seen);
+    assert!(sent.body.contains(r#""t\u0065xt":"x-anthropic-billing-header: cc_version=2.1.358."#), "{}", sent.body);
+    let body: Value = serde_json::from_str(&sent.body).expect("json");
+    assert_eq!(body["system"][1]["text"], SENTENCE);
+    assert_eq!(body["system"][2]["text"], "keep");
+    assert_eq!(body["system"].as_array().map(Vec::len), Some(3));
+
     // 关掉开关不校验：system 和 metadata 类型不对也原样发给上游。
     api.set(&gateway, "/feature/codex-fidelity/claude_adaptation", &json!(false));
     let saved = std::fs::read_to_string(dir.join("config.toml")).expect("config");
