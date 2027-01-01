@@ -794,7 +794,8 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     ]}).to_string();
     let turn = kit.open((RESPONSES, MESSAGES), "m", false, &history)?;
     holds!(turn.sent.get("tools").is_none(), "{}", turn.raw);
-    holds!(turn.raw.contains("[Web search: 查询]\n- https://example.test/page"), "{}", turn.raw);
+    same!(turn.sent["messages"][0]["content"][0]["text"].as_str(),
+        Some("[Web search: 查询]\n- https://example.test/page"));
     holds!(turn.raw.contains("[Web search failed]") && !turn.raw.contains("稍后查询"), "{}", turn.raw);
     same!(turn.losses.iter().any(|path| path == "input[].web_search_call"), kit.settings["loss_report"] != false);
     let turn = kit.open((RESPONSES, CHAT), "m", false, &history)?;
