@@ -296,23 +296,28 @@ fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
     }
 }
 
-/// 提示词压缩只生成一段摘要文字。工具、思考、输出约束和服务档位都不能改变这次总结的结果或价钱，
-/// 跨协议时一并去掉；原摘要指令、历史、采样和长度限制保持不动。时间和空间 O(1)。
-fn settle_compaction(request: &mut Request<'_>, context: &mut Context<'_>) {
-    if context.class != class::COMPACTION {
+/// Pi 的摘要请求收到工具调用就报错，所以去掉它的普通工具和附带的选择，逐项记丢失；搜索由 `search::settle` 去掉。
+/// 别的客户端压缩时照普通生成转换。时间 O(系统文字块数 + 消息数)，额外空间 O(1)。
+fn drop_pi_tools(request: &mut Request<'_>, context: &mut Context<'_>) {
+    use ir::Role;
+    let opens = |text: &str| text.trim_ascii_start().starts_with(class::PI_SUMMARY);
+    let pi = context.class == class::COMPACTION
+        && (request.system.iter().any(|block| opens(&block.text))
+            || request.messages.iter().filter(|m| matches!(m.role, Role::System | Role::Developer))
+                .flat_map(|m| &m.parts).any(|part| matches!(part, Part::Text(block) if opens(&block.text))));
+    if !pi {
         return;
     }
     if !request.tools.is_empty() {
         context.losses.add("tools[] (compaction)");
+        request.tools.clear();
     }
-    request.tools.clear();
-    request.tool_choice = None;
-    request.parallel = None;
-    request.reasoning = None;
-    request.format = None;
-    request.verbosity = None;
-    request.tier = None;
-    request.logprobs = None;
+    if request.tool_choice.take().is_some() {
+        context.lose(Field::Choice);
+    }
+    if request.parallel.take().is_some() {
+        context.lose(Field::Parallel);
+    }
 }
 
 /// 顶层指令只取连续前缀。中途指令保留时序，Claude 还要检查相邻轮次。
@@ -736,9 +741,7 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
-        if client != upstream {
-            settle_compaction(&mut request, &mut context);
-        }
+        drop_pi_tools(&mut request, &mut context);
         if request.reasoning.is_some_and(|r| r.off()) {
             context.history = Default::default();
         }
@@ -769,7 +772,6 @@ impl Plugin for Translate {
         let auto = upstream == protocol::MESSAGES
             && safe_tail
             && client != protocol::MESSAGES
-            && context.class != class::COMPACTION
             && settings.cache_marks
             && settings.auto_cache
             && context.quirk("auto_cache") != Some(false)

@@ -777,7 +777,8 @@ fn responses_inbound_websocket() {
         assert_eq!(body["model"], "claude-summary", "{}", call.body);
         assert_eq!(body["max_tokens"], 12288, "{}", call.body);
         assert_eq!(body["metadata"]["user_id"], "pi-summary-session", "{}", call.body);
-        for field in ["tools", "tool_choice", "thinking", "output_config", "speed", "logprobs", "cache_control"] {
+        assert!(body.get("thinking").is_some(), "{}", call.body);
+        for field in ["tools", "tool_choice", "speed", "cache_control"] {
             assert!(body.get(field).is_none(), "{field}: {}", call.body);
         }
         assert_eq!(body["system"].as_array().map(Vec::len), Some(1), "{}", call.body);
@@ -1161,7 +1162,8 @@ fn failover_stream_usage_and_restart() {
     translated["discovery"]["models"] = json!(["translated-summary"]);
     api.admin(&gateway, "POST", "/api/upstreams", translated);
     let before = seen.lock().expect("lock").len();
-    let translated_compact = json!({"model": "translated-summary", "input": "summarize this"});
+    let translated_compact = json!({"model": "translated-summary", "input": "summarize this",
+        "reasoning": {"effort": "low"}});
     let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, translated_compact.to_string());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let body: Value = serde_json::from_slice(&body).expect("json");
@@ -1171,6 +1173,7 @@ fn failover_stream_usage_and_restart() {
         let requests = &seen[before..];
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].path, "/translated/v1/messages");
+        assert!(requests[0].body.contains("\"thinking\""), "{}", requests[0].body);
         assert!(requests[0].body.contains("context checkpoint compaction"), "{}", requests[0].body);
         assert!(!requests[0].body.contains("compaction_trigger"), "{}", requests[0].body);
     }
@@ -1261,7 +1264,7 @@ fn failover_stream_usage_and_restart() {
         "tools": [{"type":"function","name":"must-not-run","parameters":{"type":"object"}}, {"type":"web_search"}],
         "tool_choice": {"type":"function","name":"must-not-run"}, "parallel_tool_calls": false,
         "reasoning": {"effort":"low", "summary":"auto"}, "text": {"format":{"type":"json_object"}},
-        "service_tier": "priority", "include": ["reasoning.encrypted_content"], "top_logprobs": 2,
+        "service_tier": "priority", "include": ["reasoning.encrypted_content"],
         "truncation": "auto",
     });
     ask["input"].as_array_mut().expect("input").push(json!({"type":"compaction_trigger"}));
@@ -1293,8 +1296,9 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(sent.path, "/chat-compact/v1/chat/completions");
         let body: Value = serde_json::from_str(&sent.body).expect("chat body");
         assert_eq!(body["max_tokens"], 12288, "{body}");
-        for field in ["tools", "tool_choice", "parallel_tool_calls", "reasoning", "reasoning_effort",
-            "response_format", "service_tier", "logprobs", "top_logprobs"] {
+        assert_eq!(body["service_tier"], "priority", "{body}");
+        assert_eq!(body["response_format"]["type"], "json_object", "{body}");
+        for field in ["tools", "tool_choice", "parallel_tool_calls"] {
             assert!(body.get(field).is_none(), "{field}: {body}");
         }
         assert!(!sent.body.contains("must-not-run") && !sent.body.contains("web_search"), "{}", sent.body);

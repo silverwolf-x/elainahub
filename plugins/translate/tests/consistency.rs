@@ -1591,7 +1591,7 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     denied.quirks = json!({"web_search": {"supported": false, "source": "models", "max_uses": true}});
     let mut compact = Kit::new(&json!({"hosted_tools": "drop", "claude_search": true, "paid_search": true}));
     compact.about.can = 1 << 10;
-    // 真实 Pi 摘要也带搜索、思考、include 和长度上限。摘要转 Messages 只保留原指令、历史和必要参数。
+    // Pi 摘要去掉工具和搜索并逐项上报，其余和普通生成一样转换。
     let mut summary = mixed.clone();
     summary["input"] = json!([
         {"type":"message","role":"developer","content":[{"type":"input_text",
@@ -1609,11 +1609,16 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     summary["service_tier"] = json!("priority");
     summary["tool_choice"] = json!("auto");
     summary["parallel_tool_calls"] = json!(true);
-    summary["include"] = json!(["reasoning.encrypted_content","web_search_call.action.sources","message.output_text.logprobs"]);
-    summary["top_logprobs"] = json!(2);
+    summary["include"] = json!(["reasoning.encrypted_content","web_search_call.action.sources"]);
     let turn = compact.open_with(4, &support, target, "claude-opus-4-6", false, &summary.to_string())?;
-    for key in ["tools", "tool_choice", "thinking", "output_config", "speed", "logprobs", "cache_control"] {
-        holds!(turn.sent.get(key).is_none(), "{key}: {}", turn.raw);
+    let ordinary = compact.open_with(0, &support, target, "claude-opus-4-6", false, &summary.to_string())?;
+    let mut want = ordinary.sent.clone();
+    for key in ["tools", "tool_choice"] {
+        holds!(want.as_object_mut().expect("object").remove(key).is_some(), "{key}: {}", ordinary.raw);
+    }
+    same!(turn.sent, want);
+    for key in ["thinking", "output_config"] {
+        holds!(turn.sent.get(key).is_some(), "{key}: {}", turn.raw);
     }
     same!(turn.sent["max_tokens"], json!(12288));
     same!(turn.sent["metadata"]["user_id"], json!("pi-summary"));
@@ -1627,18 +1632,23 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     same!(history[1]["content"][0]["text"], json!("Noted."));
     same!(history[2]["content"][0]["text"], json!("Summarize in order."));
     holds!(!turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
-    same!(turn.losses, ["tools[] (compaction)", "input[].role", "tools[].web_search (compaction)"]);
-    // 普通生成不套用摘要规则，工具、思考和输出格式仍照常转换。logprobs 转 Messages 一律拒绝，所以不带。
-    let mut plain = summary.clone();
-    plain["include"] = json!(["reasoning.encrypted_content","web_search_call.action.sources"]);
-    plain.as_object_mut().expect("object").remove("top_logprobs");
-    let ordinary = compact.open_with(0, &support, target, "claude-opus-4-6", false, &plain.to_string())?;
-    same!(ordinary.sent["tools"].as_array().map(Vec::len), Some(2));
-    holds!(ordinary.sent.get("thinking").is_some(), "{}", ordinary.raw);
-    holds!(ordinary.sent.get("output_config").is_some(), "{}", ordinary.raw);
-    same!(ordinary.sent["system"], turn.sent["system"]);
-    same!(ordinary.sent["messages"], turn.sent["messages"]);
-    same!(ordinary.sent["max_tokens"], turn.sent["max_tokens"]);
+    let added: Vec<_> = turn.losses.iter().filter(|loss| !ordinary.losses.contains(loss)).collect();
+    same!(added, ["tools[] (compaction)", "tool_choice", "parallel_tool_calls", "tools[].web_search (compaction)"]);
+    // 别的客户端压缩时只少搜索。logprobs 转 Messages 一律拒绝，压缩也不例外。
+    let mut codex = summary.clone();
+    codex["input"][0]["content"][0]["text"] = json!("You are performing a CONTEXT CHECKPOINT COMPACTION.");
+    let turn = compact.open_with(4, &support, target, "claude-opus-4-6", false, &codex.to_string())?;
+    let mut ordinary = compact.open_with(0, &support, target, "claude-opus-4-6", false, &codex.to_string())?;
+    ordinary.sent["tools"].as_array_mut().expect("tools").retain(|tool| tool["name"] != "web_search");
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    same!(turn.sent, ordinary.sent);
+    let added: Vec<_> = turn.losses.iter().filter(|loss| !ordinary.losses.contains(loss)).collect();
+    same!(added, ["tools[].web_search (compaction)"]);
+    for body in [&summary, &codex] {
+        let mut body = body.clone();
+        body["top_logprobs"] = json!(2);
+        holds!(compact.open_with(4, &support, target, "claude-opus-4-6", false, &body.to_string()).is_err(), "{body}");
+    }
     let direct = compact.open_with(4, &support, (RESPONSES, RESPONSES), "claude-opus-4-6", false,
         &summary.to_string())?;
     same!(direct.sent["tools"], summary["tools"]);
@@ -1646,9 +1656,9 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     same!(direct.sent["text"], summary["text"]);
     mixed["tool_choice"] = json!({"type": "web_search"});
     let turn = compact.open_with(4, &support, target, "m", false, &mixed.to_string())?;
-    same!(turn.sent.get("tools"), None);
-    same!(turn.sent.get("tool_choice"), None);
-    same!(turn.losses, ["tools[] (compaction)", "tools[].web_search (compaction)"]);
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    same!(turn.sent["tool_choice"]["type"], json!("auto"));
+    same!(turn.losses, ["tools[].web_search (compaction)"]);
     mixed.as_object_mut().expect("object").remove("tool_choice");
     // 能力未知、没有许可、明确不支持，都只去掉搜索。
     for (one, loss) in [

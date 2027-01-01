@@ -95,7 +95,7 @@ const COMPACTING: [&[u8]; 16] = [
     // OpenCode
     b"You are a context summarization agent.",
     // Pi
-    b"You are a context summarization assistant.",
+    class::PI_SUMMARY.as_bytes(),
     // Gemini CLI
     b"You are a specialized system component responsible for distilling chat history",
     // Qwen Code
