@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use elaina_plugin::{class, mark, operation};
 use hyper::HeaderMap;
-use memchr::{memchr2, memmem};
+use memchr::{memchr, memchr2, memmem};
 use serde_json::Value;
 
 use crate::forward::references::{Kind, MAX_ID_BYTES, MAX_IDS, Reference};
@@ -641,8 +641,7 @@ impl Scan {
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
             Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
             Slot::Seal => {
-                self.tagged_seal |= self.text.starts_with(mark::SEAL.as_bytes())
-                    || self.text.first() == Some(&b'\\') && self.decoded().is_some_and(|v| v.starts_with(mark::SEAL));
+                self.tagged_seal |= starts_marked(&self.text, &[mark::SEAL]);
             }
             Slot::System => {
                 self.billing_candidate |= self.text.len() == CAP || super::privacy::might_have_billing(&self.text);
@@ -879,20 +878,71 @@ pub fn rewrite_member(
     Ok(Some(body))
 }
 
-/// 正文里有没有转换插件写的标记。标记都在字符串开头，正文只是提到的不算；前缀写成 `\u` 的认不准，照样算有。
-/// 时间 O(正文)，空间 O(1)。
+const LONGEST_MARK: usize = mark::MESSAGES_SEARCH.len();
+
+/// JSON 字符串原文解开转义后是不是以某个标记开头。只解开头最多 `LONGEST_MARK` 个字：
+/// 标记只有 ASCII 字母、下划线和冒号，遇到别的字、闭引号或不完整的转义就停。时间和空间 O(1)。
+fn starts_marked(raw: &[u8], marks: &[&str]) -> bool {
+    let mut lead = [0; LONGEST_MARK];
+    let (mut len, mut i) = (0, 0);
+    while len < LONGEST_MARK {
+        let c = match raw.get(i) {
+            Some(b'\\') => {
+                let Some(code) = raw.get(i + 2..i + 6).filter(|_| raw.get(i + 1) == Some(&b'u'))
+                    .and_then(|hex| hex.iter().try_fold(0, |n, c| Some(n * 16 + char::from(*c).to_digit(16)?)))
+                else { break };
+                i += 6;
+                code
+            }
+            Some(c) => {
+                i += 1;
+                u32::from(*c)
+            }
+            None => break,
+        };
+        if c == u32::from(b'"') || c >= 0x80 {
+            break;
+        }
+        lead[len] = c as u8;
+        len += 1;
+    }
+    marks.iter().any(|m| lead[..len].starts_with(m.as_bytes()))
+}
+
+/// 正文里有没有转换插件写的标记。标记都在字符串开头，正文只是提到的不算；前缀里的 `\uNNNN` 先解开再比。
+/// 原样的标记含 elaina:，转义的在开头必有 \u。时间 O(正文)，空间 O(1)。
 pub fn marked(body: &[u8]) -> bool {
-    // 前缀可能把每个字母都写成 \uNNNN。
-    const LEAD: usize = 6 * mark::MESSAGES_SEARCH.len();
-    memmem::find_iter(body, mark::SEAL).any(|at| {
-        let from = at.saturating_sub(LEAD);
-        let Some(quote) = body[from..at].iter().rposition(|b| *b == b'"').map(|n| from + n) else { return false };
-        let slashes = body[..quote].iter().rev().take_while(|b| **b == b'\\').count();
-        let text = &body[quote + 1..];
-        slashes % 2 == 0
-            && (mark::ALL.iter().any(|m| text.starts_with(m.as_bytes()))
-                || memmem::find(&body[quote..at], b"\\u").is_some())
-    })
+    let seal = memmem::Finder::new(mark::SEAL);
+    let escape = |mut from: usize| -> Option<usize> {
+        loop {
+            let at = from + memchr(b'\\', body.get(from..)?)?;
+            if body.get(at + 1) == Some(&b'u') {
+                return Some(at);
+            }
+            from = at + 2;
+        }
+    };
+    first_marked(body, |from| seal.find(&body[from..]).map(|n| from + n)) || first_marked(body, escape)
+}
+
+/// `next(from)` 给出 `from` 起下一个可能落在标记前缀里的位置。同一个字符串只看第一次出现，看完跳到下一个引号再找，
+/// 每个字节最多往回看一次。时间 O(正文)，空间 O(1)。
+fn first_marked(body: &[u8], mut next: impl FnMut(usize) -> Option<usize>) -> bool {
+    // 前缀可能把每个字都写成 \uNNNN。
+    const LEAD: usize = 6 * LONGEST_MARK;
+    let (mut from, mut seen) = (0, 0);
+    while let Some(at) = next(from) {
+        let start = at.saturating_sub(LEAD).max(seen);
+        if let Some(quote) = body[start..at].iter().rposition(|b| *b == b'"').map(|n| start + n)
+            && body[..quote].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 0
+            && starts_marked(&body[quote + 1..], &mark::ALL)
+        {
+            return true;
+        }
+        let Some(quote) = memchr(b'"', &body[at..]) else { return false };
+        (from, seen) = (at + quote, at);
+    }
+    false
 }
 
 /// 去掉 Responses 请求里未被引用的加密推理，保留压缩历史及其余输入。
