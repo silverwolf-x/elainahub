@@ -23,6 +23,7 @@ const TAG: usize = 16;
 const MAX_SUMMARY: usize = 1024 * 1024;
 const MAX_CAPSULE: usize = CAPSULE_PREFIX.len() + (MAX_SUMMARY + NONCE + TAG) * 4 / 3 + 3;
 const SUMMARY_INSTRUCTION: &str = "You are performing a context checkpoint compaction. Summarize the conversation history in input so work can continue without losing context. Preserve user requirements and constraints, decisions, important facts, completed work, current state, pending tasks, errors, commands, file paths, and relevant tool results in chronological order. Do not call tools. Return only the summary text.";
+const MAX_SUMMARY_REPLY: usize = 16 * MAX_SUMMARY;
 
 fn invalid_capsule() -> Said {
     Said::new("attempt.compact_input")
@@ -351,6 +352,14 @@ fn invalid_summary() -> Said {
     Said::new("attempt.invalid_terminal")
 }
 
+fn append_summary(summary: &mut String, text: &str) -> Result<(), Said> {
+    if summary.len().saturating_add(text.len()) > MAX_SUMMARY {
+        return Err(failed_summary());
+    }
+    summary.push_str(text);
+    Ok(())
+}
+
 fn completed(response: &Value) -> Result<Completed, Said> {
     if response.get("status").and_then(Value::as_str) != Some("completed")
         || response.get("error").is_some_and(|error| !error.is_null())
@@ -386,13 +395,14 @@ fn completed(response: &Value) -> Result<Completed, Said> {
             Some("message") if item.get("role").and_then(Value::as_str) == Some("assistant") => {
                 let content = item.get("content").ok_or_else(failed_summary)?;
                 match content {
-                    Value::String(text) => summary.push_str(text),
+                    Value::String(text) => append_summary(&mut summary, text)?,
                     Value::Array(parts) => {
                         for part in parts {
                             if part.get("type").and_then(Value::as_str) != Some("output_text") {
                                 return Err(failed_summary());
                             }
-                            summary.push_str(part.get("text").and_then(Value::as_str).ok_or_else(failed_summary)?);
+                            let text = part.get("text").and_then(Value::as_str).ok_or_else(failed_summary)?;
+                            append_summary(&mut summary, text)?;
                         }
                     }
                     _ => return Err(failed_summary()),
@@ -408,6 +418,9 @@ fn completed(response: &Value) -> Result<Completed, Said> {
 }
 
 fn summary(reply: &[u8]) -> Result<Completed, Said> {
+    if reply.len() > MAX_SUMMARY_REPLY {
+        return Err(invalid_summary());
+    }
     let body = reply.strip_prefix(b"\xef\xbb\xbf").unwrap_or(reply).trim_ascii_start();
     if body.first() == Some(&b'{') {
         let value: Value = serde_json::from_slice(body).map_err(|_| invalid_summary())?;
@@ -431,6 +444,9 @@ fn summary(reply: &[u8]) -> Result<Completed, Said> {
             if !event.name.is_empty() && event.name != kind.as_bytes() {
                 return Err(invalid_summary());
             }
+            if terminal_seen {
+                return Err(invalid_summary());
+            }
             if !matches!(
                 kind,
                 "response.completed"
@@ -441,9 +457,6 @@ fn summary(reply: &[u8]) -> Result<Completed, Said> {
                     | "error"
             ) {
                 return Ok(());
-            }
-            if terminal_seen {
-                return Err(invalid_summary());
             }
             terminal_seen = true;
             if kind != "response.completed" {
@@ -493,6 +506,10 @@ fn response(done: &Completed, status: &str, output: Vec<Value>, with_usage: bool
     Value::Object(response)
 }
 
+fn sealed_item(done: &Completed, identity: &[u8], secrets: &Secrets) -> Result<Value, Said> {
+    Ok(json!({"type": "compaction", "encrypted_content": seal(&done.summary, identity, secrets)?}))
+}
+
 fn event(out: &mut Vec<u8>, name: &str, sequence: u64, value: Value) -> Result<(), Said> {
     let object = value.as_object().ok_or_else(invalid_summary)?;
     if object.get("type").and_then(Value::as_str) != Some(name) {
@@ -512,7 +529,7 @@ fn event(out: &mut Vec<u8>, name: &str, sequence: u64, value: Value) -> Result<(
 /// 把常规摘要回复封成旧 /responses/compact 的整包结构，成功时输出只有一个 compaction 条目。
 pub fn summary_body(reply: &[u8], identity: &[u8], secrets: &Secrets) -> Result<Vec<u8>, Said> {
     let done = summary(reply)?;
-    let item = json!({"type": "compaction", "encrypted_content": seal(&done.summary, identity, secrets)?});
+    let item = sealed_item(&done, identity, secrets)?;
     let mut body = serde_json::Map::new();
     body.insert("object".into(), "response.compaction".into());
     body.insert("id".into(), done.id.clone().into());
@@ -526,11 +543,18 @@ pub fn summary_body(reply: &[u8], identity: &[u8], secrets: &Secrets) -> Result<
     serde_json::to_vec(&Value::Object(body)).map_err(|_| invalid_summary())
 }
 
+/// 把常规摘要回复封成普通 /responses 的 completed 整包，供 V2 非流式入口原样返回。
+pub fn summary_response(reply: &[u8], identity: &[u8], secrets: &Secrets) -> Result<Vec<u8>, Said> {
+    let done = summary(reply)?;
+    let item = sealed_item(&done, identity, secrets)?;
+    serde_json::to_vec(&response(&done, "completed", vec![item], true)).map_err(|_| invalid_summary())
+}
+
 /// 把常规摘要回复封成新远程压缩的 SSE：created、in_progress、added、done、completed，且只有一个输出项。
 pub fn summary_stream(reply: &[u8], identity: &[u8], secrets: &Secrets) -> Result<Vec<u8>, Said> {
     let done = summary(reply)?;
     let added = json!({"type": "compaction"});
-    let finalized = json!({"type": "compaction", "encrypted_content": seal(&done.summary, identity, secrets)?});
+    let finalized = sealed_item(&done, identity, secrets)?;
     let mut out = Vec::new();
     event(
         &mut out,
