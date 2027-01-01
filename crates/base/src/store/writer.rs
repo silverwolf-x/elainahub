@@ -509,7 +509,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     };
     let hour = Hour {
         n: 1,
-        errors: u64::from(failed(p.status, p.outcome)),
+        errors: u64::from(failed(p.status, p.outcome, p.ttft_ms, p.tries.iter().map(|t| t.rule))),
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
