@@ -302,6 +302,11 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         };
                         *response.body_mut() = Full::new(Bytes::from(ANSWER.replace("resp_answer", id)));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path.ends_with("/responses")
+                        && body.windows(29).any(|w| w == br#"context checkpoint compaction"#)
+                    {
+                        *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.ends_with("/responses") {
                         // 不会压缩的上游当成普通对话回答。
                         let plain = body.windows(7).any(|w| w == br#""plain""#);
@@ -1096,6 +1101,54 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(items[5]["content"][0]["text"], "Context summary from earlier in this conversation:\nsecond summary");
         let failed = format!(r#"{{"model":"gpt-5","input":[{}]}}"#, compaction(&damaged)).into_bytes();
         assert!(restore(&failed, identity, &secrets).is_err());
+    }
+    // 预设明确只有生成接口时，旧压缩入口直接走一次显式摘要，不先盲打 /compact 或 trigger。
+    let mut known = channel(format!("{mock}/known/v1"));
+    known["channel"] = json!("deepseek");
+    known["discovery"]["models"] = json!(["known-summary"]);
+    known["discovery"]["endpoints"] = json!([{
+        "protocol": "responses", "status": "yes", "prefix": format!("{mock}/known/v1"),
+        "reason": {"key": "detect.manual", "args": {}}
+    }]);
+    api.admin(&gateway, "POST", "/api/upstreams", known);
+    let before = seen.lock().expect("lock").len();
+    let known_compact = json!({"model": "known-summary", "input": [{"role": "user", "content": "plain"}]});
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, known_compact.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(body["object"], "response.compaction");
+    let known_trigger = json!({"model": "known-summary", "stream": true,
+        "input": [{"role": "user", "content": "plain"}, {"type": "compaction_trigger"}]});
+    let (status, body) = api.send("POST", &responses, &talk, known_trigger.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(body.windows(19).any(|w| w == br#"\"type\":\"compaction\""#));
+    {
+        let seen = seen.lock().expect("lock");
+        let requests = &seen[before..];
+        assert_eq!(requests.iter().map(|one| one.path.as_str()).collect::<Vec<_>>(),
+            ["/known/v1/responses", "/known/v1/responses"]);
+        for one in requests {
+            assert!(one.body.contains("context checkpoint compaction"), "{}", one.body);
+            assert!(!one.body.contains("compaction_trigger"), "{}", one.body);
+        }
+    }
+    // 旧 /compact 往只有 Messages 的渠道转换时，只能发送明确的摘要请求。
+    let mut translated = channel(format!("{mock}/translated/v1"));
+    translated["discovery"]["models"] = json!(["translated-summary"]);
+    api.admin(&gateway, "POST", "/api/upstreams", translated);
+    let before = seen.lock().expect("lock").len();
+    let translated_compact = json!({"model": "translated-summary", "input": "summarize this"});
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, translated_compact.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(body["object"], "response.compaction");
+    {
+        let seen = seen.lock().expect("lock");
+        let requests = &seen[before..];
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/translated/v1/messages");
+        assert!(requests[0].body.contains("context checkpoint compaction"), "{}", requests[0].body);
+        assert!(!requests[0].body.contains("compaction_trigger"), "{}", requests[0].body);
     }
     // 客户端自己用新写法：压成了原样给，没压成要报错。普通回答给出去，客户端会拿它替下整段对话。
     for (said, want) in [("sealed", 200), ("plain", 400)] {

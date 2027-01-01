@@ -26,11 +26,12 @@ impl Protocol {
 }
 
 /// 一个协议端点的发现结果。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Availability {
     Yes,
     No,
+    #[default]
     Unknown,
 }
 

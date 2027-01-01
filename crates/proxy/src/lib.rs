@@ -52,7 +52,8 @@ use base::routing::rules::{self, Lost, Seen, classify};
 use base::said::Said;
 use base::reply::{Body, Unrecorded, coded_reply, json_reply, numbered, plugin_reply, reply};
 use base::types::{
-    AccountKind, AttemptState, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope, Transport, Try,
+    AccountKind, AttemptState, Availability, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope,
+    Transport, Try,
 };
 use base::{App, Snapshot, apart, now_ms, usable_key};
 
@@ -1073,7 +1074,12 @@ impl Flow {
             return Step::MissingReference(bound.kind);
         }
         let target = pick.protocol;
-        self.summary = (target != self.protocol && self.log.compacts() == Some(CompactKind::Remote)).then_some(
+        let known_generation_only = account.kind == AccountKind::ApiKey
+            && discover::preset(&channel.preset).is_some_and(|preset| preset.compact == Availability::No);
+        let summarize = self.protocol == Protocol::Responses
+            && self.log.compacts() == Some(CompactKind::Remote)
+            && (target != Protocol::Responses || known_generation_only);
+        self.summary = summarize.then_some(
             if self.log.record().req.operation == operation::COMPACT {
                 Summary::Legacy
             } else {
@@ -1189,7 +1195,7 @@ impl Flow {
             return self.refuse(message.into());
         }
 
-        self.rewritten = target == Protocol::Responses
+        self.rewritten = self.summary.is_none() && target == Protocol::Responses
             && self.log.record().req.operation == operation::COMPACT
             && (account.kind != AccountKind::ApiKey
                 || self.missing.as_ref() == Some(&prefix)
@@ -2404,7 +2410,11 @@ impl Flow {
             // 报 400：Codex 见到 404 和 5xx 会自己重试。
             let status = StatusCode::BAD_REQUEST;
             let message = Said::new("attempt.cannot_compact").with("channel", pick.channel.name.as_str());
-            if self.missing.is_some() || self.rewritten || self.log.record().req.operation != operation::COMPACT {
+            if self.summary.is_some()
+                || self.missing.is_some()
+                || self.rewritten
+                || self.log.record().req.operation != operation::COMPACT
+            {
                 return Step::Reject(status, message);
             }
             self.missing = Some(pick.prefix.clone());
@@ -2617,6 +2627,17 @@ impl Flow {
             path.replace_range(range.clone(), model);
         }
         let compact = self.log.compacts() == Some(CompactKind::Remote);
+        if let Some(summary) = self.summary {
+            let whole = adapted.clone().unwrap_or_else(|| self.latest());
+            let stream = matches!(summary, Summary::V2 { stream: true });
+            adapted = Some(Bytes::from(
+                compact::summary_request(&whole, stream)
+                    .ok_or_else(|| Unsendable::Convert(Said::new("attempt.compact_input")))?,
+            ));
+            if op == operation::COMPACT {
+                path.truncate(path.trim_end_matches("/compact").len());
+            }
+        }
         if target != self.protocol
             && (converter.is_none()
                 || !matches!(op, operation::GENERATE | operation::COMPACT)
@@ -2642,15 +2663,6 @@ impl Flow {
             && (!same || chat_request || carry_request || tagged || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            let prepared;
-            let whole = if let Some(summary) = self.summary {
-                prepared = compact::summary_request(&whole, matches!(summary, Summary::V2 { stream: true }))
-                    .map(Bytes::from)
-                    .ok_or_else(|| Unsendable::Convert(Said::new("attempt.compact_input")))?;
-                prepared
-            } else {
-                whole
-            };
             if !same || chat_request || carry_request || tagged || scan::marked(&whole) {
                 let projected = self.project_client_metadata(&whole)?;
                 let body = projected.as_ref().unwrap_or(&whole);
