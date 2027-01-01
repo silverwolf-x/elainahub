@@ -1233,6 +1233,9 @@ pub struct UsageRow {
     /// 算成功率的条数：`ignore_canceled` 开着时不含取消又不算失败的，关着时同 `requests`。0 是没有样本。
     /// 成功率 = 1 − `errors` ÷ `rated`，按请求的最终结果算。
     pub rated: u64,
+    /// 分不出取消的条数：升级时明细已过保留期、删了或丢了的小时，见 `writer::fill_cancels`。
+    /// 大于 0 时这些请求的 `errors` 和 `rated` 是旧口径，成功率只是估计。
+    pub unknown: u64,
     pub usage: Usage,
     /// 首字毫秒数的和、有首字的次数，只算成功的。按渠道和账号分时是上游首字，从发送算；其余是请求首字。
     /// 给和、次数，几行才能合成一个平均。
