@@ -743,6 +743,7 @@ fn usage_rows(
     by: UsageBy,
     (from_ms, to_ms): (i64, i64),
     own: bool,
+    ignore_canceled: bool,
     rename: &dyn Fn(String) -> String,
 ) -> Result<Vec<UsageRow>, DbError> {
     let ((key, name), group) = (by.columns(), by.group());
@@ -752,7 +753,7 @@ fn usage_rows(
     let (source, charges, which) = if by == UsageBy::Minute {
         // 主键的高位就是开始时间，只碰这段里开始的行。列名照小时汇总。
         let rows = format!(
-            "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
+            "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err, r.outcome = 3 AND NOT {FAILED} AS n_cancel,
               cost_nano IS NULL AS n_unpriced, {TOKENS},
               CASE WHEN {SUCCEEDED} THEN ttft_ms END AS ttft_sum_ms, ttft_ms IS NOT NULL AND {SUCCEEDED} AS ttft_n,
               g.gen_ms AS window_ms, g.gen_tokens AS generated_tokens, cost_nano
@@ -766,14 +767,14 @@ fn usage_rows(
     } else {
         const CELL: &str = "USING (hour, channel_id, account_id, model, key, protocol, own)";
         let upstream = if by_upstream { format!("LEFT JOIN usage_upstream_hourly {CELL}") } else { String::new() };
-        let rows = format!("usage_hourly LEFT JOIN usage_rate_hourly {CELL} {upstream}
+        let rows = format!("usage_hourly LEFT JOIN usage_rate_hourly {CELL} LEFT JOIN usage_cancel_hourly {CELL} {upstream}
                     WHERE hour BETWEEN ?1 AND ?2 AND own = ?3");
         let charges = "(SELECT * FROM usage_cost_hourly WHERE hour BETWEEN ?1 AND ?2 AND own = ?3)";
         (rows, charges.to_owned(), [from_ms.div_euclid(HOUR_MS), to_ms.div_euclid(HOUR_MS), own.into()])
     };
     let sql = format!(
         "SELECT CAST({key} AS TEXT), {name}, sum(n), sum(n_err), sum(n_unpriced), {},
-         {first}, sum(window_ms), sum(generated_tokens), total(cost_nano)
+         {first}, sum(window_ms), sum(generated_tokens), total(cost_nano), sum(n_cancel)
          FROM {source} GROUP BY {group} ORDER BY {group}",
         TOKENS.split(", ").map(|column| format!("sum({column})")).collect::<Vec<_>>().join(", ")
     );
@@ -789,6 +790,7 @@ fn usage_rows(
             gen_ms: small(r, 13),
             gen_tokens: small(r, 14),
             cost: cost::real(r, 15) as i64,
+            canceled: small(r, 16),
             // 按渠道和账号分时，上游首字已经放在 ttft 里。
             ..Hour::default()
         };
@@ -826,6 +828,7 @@ fn usage_rows(
             name,
             requests: sums.n,
             errors: sums.errors,
+            rated: sums.n - if ignore_canceled { sums.canceled } else { 0 },
             usage: sums.usage,
             ttft_sum_ms: sums.ttft_sum,
             ttft_n: sums.ttft_n,
@@ -839,8 +842,8 @@ fn usage_rows(
     Ok(all.into_iter().zip(counts).map(row).collect())
 }
 
-/// O(窗口内的尝试数)。
-fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
+/// 没收到回复又没命中失败规则的尝试是取消，不算错误；`ignore_canceled` 开着时也不进 `rated`。O(窗口内的尝试数)。
+fn compare_rows(db: &Db, from_ms: i64, ignore_canceled: bool) -> Result<Vec<CompareRow>, DbError> {
     let sql = format!(
         "SELECT channel_id, account_id, model_sent, status, rule, t.first_content_ms - t.sent_ms, usage_state, {TOKENS}
          FROM attempt a LEFT JOIN attempt_timing t ON t.request_id = a.request_id AND t.seq = a.seq
@@ -853,9 +856,10 @@ fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
         let (row, ttft) = groups.entry((small(&stmt, 0), small(&stmt, 1), stmt.text(2))).or_default();
         let (status, rule) = (stmt.int(3), stmt.int(4));
         let ok = (200..400).contains(&status) && rule == 0;
+        let canceled = (status, rule) == (0, 0);
         row.tries += 1;
-        // 没收到回复又没命中失败规则的是取消。
-        row.errors += u64::from(!ok && (status, rule) != (0, 0));
+        row.errors += u64::from(!ok && !canceled);
+        row.rated += u64::from(!(ignore_canceled && canceled));
         row.usage_missing += u64::from(ok && usage_state(stmt.int(6)) == UsageState::Missing);
         add_usage(&mut row.usage, &usage(&stmt, 7));
         ttft.extend(maybe(&stmt, 5));
@@ -911,16 +915,18 @@ impl Store {
         self.read(|db| db.rows(sql, &[], |r| r.text(0)))
     }
 
-    /// 小时汇总。`own` 是只看网关自己发的（检测和测试），否则只看别人发的。`rename` 之后同名的并成一行。
+    /// 小时汇总。`own` 是只看网关自己发的（检测和测试），否则只看别人发的。`ignore_canceled` 见 `UsageRow::rated`。
+    /// `rename` 之后同名的并成一行。
     /// O(时间段内的汇总行数)；按分钟是 O(log 请求数 + 时间段内的请求数)。
     pub fn usage(
         &self,
         by: UsageBy,
         range: (i64, i64),
         own: bool,
+        ignore_canceled: bool,
         rename: &dyn Fn(String) -> String,
     ) -> Result<Vec<UsageRow>, DbError> {
-        self.read(|db| db.snapshot(|db| usage_rows(db, by, range, own, rename)))
+        self.read(|db| db.snapshot(|db| usage_rows(db, by, range, own, ignore_canceled, rename)))
     }
 
     /// 各类各占多少字节。要扫一遍头和正文、列一遍数据目录，只在打开存储页时调。O(头和正文的行数 + 文件数)。
@@ -1039,8 +1045,8 @@ impl Store {
     }
 
     /// 从 `from_ms` 到现在，各渠道、账号、模型的对比。
-    pub fn compare(&self, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
-        self.read(|db| compare_rows(db, from_ms))
+    pub fn compare(&self, from_ms: i64, ignore_canceled: bool) -> Result<Vec<CompareRow>, DbError> {
+        self.read(|db| compare_rows(db, from_ms, ignore_canceled))
     }
 
     /// 这些账号最后一次请求的时间（没有请求是 0）。走 `request_account` 索引，O(账号数 × log 请求数)。

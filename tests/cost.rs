@@ -565,7 +565,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     run("DROP TRIGGER broken");
     let classified = |counts: &cost::CostCounts, state: &str| serde_json::to_value(counts).expect("counts")[state].as_u64().unwrap_or(0);
     let missing = || {
-        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, &|key| key).expect("usage");
+        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, true, &|key| key).expect("usage");
         let one = store.read(|db| cost::of(db, id)).expect("of").expect("held");
         let count = |state| hours.iter().map(|r| classified(&r.cost_counts, state)).sum::<u64>();
         (count("unpriced"), count("pending"), one.state, one.pending)
@@ -605,7 +605,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let rename = |key: String| if key == "tiny" { "by-hand".to_owned() } else { key };
     for by in [UsageBy::Hour, UsageBy::Model, UsageBy::Upstream, UsageBy::Key] {
         let range = (items[0].time_ms - HOUR, items[0].time_ms);
-        let rows = store.usage(by, range, false, &rename).expect("usage");
+        let rows = store.usage(by, range, false, true, &rename).expect("usage");
         if by == UsageBy::Hour {
             assert_eq!(rows.len(), 1);
         }
@@ -676,7 +676,7 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
             let want = if old.id == half_id { 5_340_000 } else { old.cost_usd.map_or(2_670_000, nano) };
             assert_eq!((old.id, new.cost_usd.map(nano)), (new.id, Some(want)));
         }
-        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, &|key| key).expect("usage");
+        let hours = store.usage(UsageBy::Hour, (0, i64::MAX), false, true, &|key| key).expect("usage");
         assert_eq!(hours.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum::<i64>(),
             after.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum::<i64>());
         assert_eq!(hours.iter().map(|r| classified(&r.cost_counts, "unpriced")).sum::<u64>(), 0);

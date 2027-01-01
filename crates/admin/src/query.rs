@@ -263,7 +263,7 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
         Some(official) => official.to_string(),
         None => key,
     };
-    let items = app.store.usage(by, (from, to), own, &rename)?;
+    let items = app.store.usage(by, (from, to), own, snapshot.config.ignore_canceled, &rename)?;
     // 只有托盘面板按天取。
     if by == UsageBy::Day {
         app.panel_served();
@@ -274,7 +274,7 @@ pub(super) fn usage(app: &App, query: Option<&str>) -> Outcome {
 /// 同一段时间里各渠道、账号、模型的表现，按尝试统计。`window` 是小时数，默认 24。
 pub(super) fn compare(app: &App, query: Option<&str>) -> Outcome {
     let from = Query::parse(query)?.since("window", 24)?;
-    Ok(json!({ "items": app.store.compare(from)? }))
+    Ok(json!({ "items": app.store.compare(from, app.snapshot().config.ignore_canceled)? }))
 }
 
 /// `facts` 返回的字段，次序同查询。

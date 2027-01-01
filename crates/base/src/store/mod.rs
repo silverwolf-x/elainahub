@@ -85,6 +85,8 @@ pub struct HourKey {
 struct Hour {
     n: u64,
     errors: u64,
+    /// 取消又不算失败的条数，和 `errors` 不重叠。
+    canceled: u64,
     /// 没算出价钱的条数。
     without_cost: u64,
     usage: Usage,
@@ -105,6 +107,7 @@ impl Hour {
     fn add(&mut self, o: &Hour) {
         self.n += o.n;
         self.errors += o.errors;
+        self.canceled += o.canceled;
         self.without_cost += o.without_cost;
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;
@@ -340,7 +343,8 @@ impl Queue {
         };
         let ttft = r.ttft_ms.filter(|_| r.req.stream);
         let bad = failed(r.status, r.outcome, ttft, r.tries.iter().map(|t| t.rule));
-        let one = Hour { n: 1, errors: u64::from(bad), usage, ..Hour::default() };
+        let canceled = !bad && r.outcome == outcome::CANCELED;
+        let one = Hour { n: 1, errors: u64::from(bad), canceled: u64::from(canceled), usage, ..Hour::default() };
         let cost = FoldedCost::of(op, r.outcome, billable, &usage);
         fold_hour(&mut self.lost, &r.plugins, key, &one, cost);
     }
