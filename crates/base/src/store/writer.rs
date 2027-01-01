@@ -223,6 +223,9 @@ fn open(path: &Path) -> Result<Db, DbError> {
             PRIMARY KEY (request_id, seq)
          ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS request_search (request_id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS request_connection (
+            connection INTEGER NOT NULL, request_id INTEGER NOT NULL, PRIMARY KEY (connection, request_id)
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS usage_upstream_hourly (
             hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
             model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
@@ -568,6 +571,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         error_body: String::new(),
         unread: 0,
         resends: None,
+        connection: None,
     }
 }
 
@@ -580,6 +584,7 @@ struct Inserts<'a> {
     timing: Stmt<'a>,
     result: Stmt<'a>,
     search: Stmt<'a>,
+    connection: Stmt<'a>,
     delivery: Stmt<'a>,
     headers: Stmt<'a>,
     trace: Stmt<'a>,
@@ -608,6 +613,7 @@ impl<'a> Inserts<'a> {
             timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?,
             result: tx.cached("INSERT INTO attempt_result VALUES (?1,?2,?3,?4)")?,
             search: tx.cached("INSERT INTO request_search VALUES (?1,?2)")?,
+            connection: tx.cached("INSERT INTO request_connection VALUES (?1,?2)")?,
             delivery: tx.cached("INSERT INTO request_timing VALUES (?1,?2,?3)")?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             trace: tx.cached("INSERT INTO header_trace (key, early, ws, send) VALUES (?1,?2,?3,?4)")?,
@@ -683,6 +689,9 @@ impl<'a> Inserts<'a> {
         ])?;
         if let Some(n) = p.tries.last().map(|t| t.searches).filter(|&n| n > 0) {
             self.search.run(&[Value::Int(id), Value::Int(n.into())])?;
+        }
+        if let Some(connection) = p.connection {
+            self.connection.run(&[int(connection), Value::Int(id)])?;
         }
         if p.first_text_ms.is_some() || p.total_ms != p.duration_ms {
             self.delivery.run(&[Value::Int(id), Value::Int(p.total_ms.into()), maybe(p.first_text_ms)])?;

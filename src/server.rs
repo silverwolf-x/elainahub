@@ -328,10 +328,11 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, lo
     }
     let mut response = if let Some(upgrade) = live {
         if responses_ws {
-            // 握手没有请求记录，连接里每一轮各有各的编号。
-            return proxy::responses::upgrade(engine, call, body, upgrade, alive);
+            // 握手的编号归这条连接，每一轮各有记录，按握手的编号都能搜到。
+            proxy::responses::upgrade(engine, call, body, upgrade, alive)
+        } else {
+            session::realtime(engine, &snapshot, call, body, upgrade, alive).await
         }
-        session::realtime(engine, &snapshot, call, body, upgrade, alive).await
     } else if let Some(job) = job {
         session::jobs::forward(engine, &snapshot, call, job, body).await
     } else {

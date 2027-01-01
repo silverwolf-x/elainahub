@@ -580,13 +580,15 @@ fn responses_inbound_websocket() {
     let url = gateway.url();
     let (base, token) = url.split_once("/#t=").expect("url");
     let address = base.trim_start_matches("http://");
-    api.rt.block_on(async {
+    let (connection, first, resent) = api.rt.block_on(async {
         timeout(Duration::from_secs(10), async {
             let (denied, _) = connect(address, "invalid").await;
             assert!(denied.starts_with("HTTP/1.1 401 "), "{denied}");
             let (handshake, mut socket) = connect(address, &key).await;
             assert!(handshake.starts_with("HTTP/1.1 101 "), "{handshake}");
             assert!(handshake.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{handshake}");
+            let connection = handshake.lines().find_map(|line| line.strip_prefix("x-elaina-request-id: "))
+                .expect("connection id").to_owned();
             socket.get_mut().write_all(&masked(9, b"ping")).await.expect("ping");
             assert_eq!(read(&mut socket).await, (0x8a, b"ping".to_vec()));
 
@@ -660,7 +662,22 @@ fn responses_inbound_websocket() {
                 .header("x-elaina-admin", token)
                 .body(Bytes::new().into()).unwrap();
             // 限流过会儿能好，不能被最后一个账号的欠费 400 盖住，否则客户端不会重试。
-            assert_eq!(ok(http("drain")).await, 429);
+            let refused = |request: Request<_>| {
+                let pending = api.client.request(request);
+                async {
+                    let response = pending.await.unwrap();
+                    assert_eq!(response.status(), 429);
+                    let id = response.headers()["x-elaina-request-id"].to_str().unwrap().to_owned();
+                    response.into_body().collect().await.unwrap();
+                    id
+                }
+            };
+            let first = refused(http("drain")).await;
+            for account in &accounts {
+                assert_eq!(ok(reset(account)).await, 200);
+            }
+            // 同一会话 15 秒内原样重发，旧记录并进新的这一行。
+            let resent = refused(http("drain")).await;
             for account in &accounts {
                 assert_eq!(ok(reset(account)).await, 200);
             }
@@ -680,8 +697,24 @@ fn responses_inbound_websocket() {
             }
             socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
             assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
-        }).await.expect("Responses WebSocket timed out");
+            (connection, first, resent)
+        }).await.expect("Responses WebSocket timed out")
     });
+    // 旧编号搜到并进去的那一行；握手的编号搜到这条连接的每一轮，上游原样回的错误也在里面，同会话的 HTTP 请求不在。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let merged = api.admin(&gateway, "GET", &format!("/api/requests?q={first}"), json!(null));
+        let merged: Vec<String> = merged["items"].as_array().expect("merged").iter().map(|row| row["id"].to_string()).collect();
+        let turns = api.admin(&gateway, "GET", &format!("/api/requests?q={connection}"), json!(null));
+        let drained: Vec<Value> = turns["items"].as_array().expect("turns").iter()
+            .filter(|row| row["model"] == "drain-model").map(|row| row["result"].clone()).collect();
+        if merged == [resent.clone()] && drained.len() == 2 {
+            assert_eq!(drained, [json!("ok"), json!("error")]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{merged:?} {drained:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let seen = seen.lock().expect("seen");
     let requests: Vec<Value> = seen.iter().filter(|call| call.path == "/early-answer/v1/responses")
         .map(|call| {
@@ -689,8 +722,8 @@ fn responses_inbound_websocket() {
             serde_json::from_str(&call.body).expect("upstream body")
         }).collect();
     assert_eq!(requests.len(), 5);
-    // 两轮各是三次失败加一次恢复后的成功。
-    assert_eq!(seen.iter().filter(|call| call.path == "/drain/v1/responses").count(), 8);
+    // HTTP 两次、WebSocket 一次各是三次失败，HTTP 和 WebSocket 各有一次恢复后的成功。
+    assert_eq!(seen.iter().filter(|call| call.path == "/drain/v1/responses").count(), 11);
     assert_eq!(requests[..2], [
         json!({"model":"real-model","input":"one","stream":true}),
         json!({"model":"real-model","input":"two","stream":true}),

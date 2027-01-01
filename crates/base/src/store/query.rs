@@ -350,6 +350,7 @@ impl Filter {
 }
 
 /// 搜索的字对得上哪些：模型名、渠道名、账号名、报错，会话编号的开头，或整个请求编号。
+/// 并进重发行的旧编号顺着 `resent_by` 找到列出的那一行，Responses WebSocket 握手的编号找到这条连接的每一轮。
 /// 名字和报错各查一次小表，每条请求只比模型名和编号。
 fn words(filter: &mut Filter, q: &str) {
     let like: String = q.chars().flat_map(|c| [Some('\\').filter(|_| "%_\\".contains(c)), Some(c)]).flatten().collect();
@@ -371,8 +372,14 @@ fn words(filter: &mut Filter, q: &str) {
         values.extend([Bound::Int(low as i64), Bound::Int(high as i64)]);
     }
     if q.len() >= 13 && let Ok(id) = q.parse() {
-        any.push_str(" OR r.id = ?");
-        values.push(Bound::Int(id));
+        // 重发链上的编号只增不减，不会绕圈。O(链长 × log 请求数 + 这条连接的轮数)。
+        any.push_str(
+            " OR r.id IN (WITH RECURSIVE chain(id) AS (SELECT ? UNION ALL
+                SELECT p.resent_by FROM chain JOIN request p ON p.id = chain.id WHERE p.resent_by IS NOT NULL)
+              SELECT id FROM chain)
+            OR r.id IN (SELECT request_id FROM request_connection WHERE connection = ?)",
+        );
+        values.extend([Bound::Int(id), Bound::Int(id)]);
     }
     filter.and(&format!("({any})"), values);
 }
@@ -1008,6 +1015,7 @@ impl Store {
                         tx.run("DELETE FROM attempt_timing", &[])?;
                         tx.run("DELETE FROM attempt_result", &[])?;
                         tx.run("DELETE FROM request_search", &[])?;
+                        tx.run("DELETE FROM request_connection", &[])?;
                         tx.run("DELETE FROM attempt", &[])?;
                         tx.run("DELETE FROM request_timing", &[])?;
                         tx.run("DELETE FROM request_info", &[])?;

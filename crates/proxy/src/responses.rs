@@ -40,6 +40,8 @@ const HEARTBEAT: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Session {
+    /// 握手回给客户端的编号，这条连接里每一轮的记录都挂在它下面。
+    connection: u64,
     key: String,
     query: String,
     agent: u8,
@@ -56,7 +58,7 @@ pub fn upgrade(
     alive: mpsc::Sender<()>,
 ) -> Response<Body> {
     let mut session = Session {
-        key: call.client.key.clone(), query: call.query, agent: call.agent,
+        connection: call.id, key: call.client.key.clone(), query: call.query, agent: call.agent,
         headers: call.headers, credentials: call.credentials, login: call.login,
     };
     let Some(key) = client_key(&session.headers, &session.credentials, &body) else {
@@ -201,7 +203,9 @@ impl Session {
                             query: self.query.clone(), headers: self.headers.clone(),
                             credentials: self.credentials.clone(), login: self.login.clone(),
                         };
-                        let turn = Arc::new(Turn { replaying, allow_interrupt: policy.interrupt, ..Default::default() });
+                        let turn = Arc::new(Turn {
+                            connection: self.connection, replaying, allow_interrupt: policy.interrupt, ..Default::default()
+                        });
                         let response = crate::forward_turn(engine, &snapshot, call, Full::new(request.clone()), Some(turn.clone()), frame_role).await;
                         let mut delivery = Delivery {
                             id,
