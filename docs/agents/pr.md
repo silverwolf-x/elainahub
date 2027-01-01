@@ -29,6 +29,7 @@
   - 命令行建 issue 不经过表单：正文照 `.github/ISSUE_TEMPLATE/` 里对应表单的小标题写，带 `--type Bug`、`Feature` 或 `Task`。
   - 分类只用类型，不用 `bug`、`enhancement`、`documentation` 标签。`question` 标签只表示等用户定。
   - 里程碑表示放进哪一版，没有里程碑就是候选。
+  - 一个 issue 只讲一件事，顺带发现的另开。问题解决了才写 `Closes`；没测到的写进 PR，不拦着关。剩下的小项，还要做就另开 issue，不做就写明理由。
   - 大 issue 拆子 issue（`--parent`），每个 PR 关掉自己的那个，不靠正文勾选框记进度。先后依赖用 `--blocked-by`。
   - 关闭要选理由：做完（`--reason completed`）、不做（`--reason "not planned"`，写原因）、重复（`--duplicate-of`）。
   - PR 正文最后一段写脚注，一行一个，`land.mjs` 抄进 squash 正文。发往 dev 的 PR 至少一个 `Closes: #编号`（`chore(release)` 除外），`Refs: #编号` 只表示相关。不用 `Fixes`、`Resolves` 和“部分解决”。
