@@ -72,7 +72,8 @@ pub fn open(value: &str, identity: &[u8], secrets: &Secrets) -> Result<Option<St
     let cipher = AesGcm::new(&key);
     let mut nonce = [0u8; NONCE];
     nonce.copy_from_slice(&raw[..NONCE]);
-    let (ciphertext, tag) = raw[NONCE..].split_at_mut(raw.len() - NONCE - TAG);
+    let ciphertext_len = raw.len() - NONCE - TAG;
+    let (ciphertext, tag) = raw[NONCE..].split_at_mut(ciphertext_len);
     cipher.decrypt(&nonce, &aad, ciphertext, tag).map_err(|_| invalid_capsule())?;
     let summary = String::from_utf8(ciphertext.to_vec()).map_err(|_| invalid_capsule())?;
     if summary.is_empty() {
