@@ -252,7 +252,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     } else if path == "/early-answer/v1/responses" {
                         *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
-                    } else if path == "/drain/v1/responses" && body.windows(7).any(|w| w == br#""drain""#) {
+                    } else if path == "/drain/v1/messages" && body.windows(7).any(|w| w == br#""drain""#) {
                         // 前两个账号限流，第三个余额不足。
                         if parts.headers["authorization"] == "Bearer sk-drain-3" {
                             *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
@@ -261,8 +261,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                             *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
                             response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
                         }
-                    } else if path == "/drain/v1/responses" {
-                        *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
+                    } else if path == "/drain/v1/messages" {
+                        let reply = SSE.replace(r#""text":"hi""#, r#""text":"synthetic summary""#);
+                        *response.body_mut() = Full::new(Bytes::from(reply));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if matches!(path.as_str(), "/limited/v1/responses" | "/spare/v1/responses") {
                         let id = if path.starts_with("/limited/") {
@@ -570,13 +571,14 @@ fn responses_inbound_websocket() {
         .as_str().expect("key").to_owned();
     let mut drain = channel(format!("http://{upstream_address}/drain/v1"));
     drain["key"] = json!("sk-drain-1\nsk-drain-2\nsk-drain-3");
-    drain["discovery"]["models"] = json!(["drain-model"]);
-    drain["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+    drain["discovery"]["models"] = json!(["claude-summary"]);
+    drain["discovery"]["endpoints"][0]["protocol"] = json!("messages");
     let drain = api.admin(&gateway, "POST", "/api/upstreams", drain);
     let accounts = drain["accounts"]["added"].as_array().expect("accounts").clone();
     for (at, account) in accounts.iter().enumerate() {
         api.set(&gateway, &format!("/upstream/{}/account/{account}/priority", drain["id"]), &json!(at + 1));
     }
+    api.set(&gateway, &format!("/upstream/{}/aliases", drain["id"]), &json!({"pi-summary": "claude-summary"}));
     let url = gateway.url();
     let (base, token) = url.split_once("/#t=").expect("url");
     let address = base.trim_start_matches("http://");
@@ -640,48 +642,84 @@ fn responses_inbound_websocket() {
             socket.get_mut().write_all(&bad).await.expect("send rejected prompt");
             let (_, bytes) = read(&mut socket).await;
             assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["status"], 400);
-            // 一个请求换过三个账号（429、429、余额不足）都失败，账号恢复后同一会话照常选路。
-            let ok = |request: Request<_>| {
+            // Pi 的 Responses 摘要请求经真实网关转到 Claude Messages。前三个账号（429、429、余额不足）
+            // 都失败时仍回 429，账号恢复后同一会话照常拿到摘要。
+            let pi_summary = |input: &str| json!({
+                "model": "pi-summary", "stream": true,
+                "instructions": "You are a context summarization assistant. Summarize the synthetic conversation.",
+                "input": [{"role": "user", "content": input}],
+                "tools": [{"type": "web_search"}]
+            });
+            let ws_summary = |input: &str| {
+                let mut body = pi_summary(input);
+                body["type"] = json!("response.create");
+                body.to_string()
+            };
+            let answer = |request: Request<_>| {
                 let pending = api.client.request(request);
                 async {
                     let response = pending.await.unwrap();
                     let status = response.status().as_u16();
-                    response.into_body().collect().await.unwrap();
-                    status
+                    let body = response.into_body().collect().await.unwrap().to_bytes();
+                    (status, body)
                 }
             };
             let http = |input: &str| Request::post(format!("http://{address}/v1/responses"))
                 .header("authorization", format!("Bearer {key}"))
                 .header("session-id", "flow-session")
                 .header("content-type", "application/json")
-                .body(Bytes::from(json!({"model":"drain-model","input":input}).to_string()).into()).unwrap();
+                .body(Bytes::from(pi_summary(input).to_string()).into()).unwrap();
             let reset = |account: &Value| Request::post(format!("http://{address}/api/accounts/{account}/reset"))
                 .header("host", address)
                 .header("x-elaina-admin", token)
                 .body(Bytes::new().into()).unwrap();
             // 限流过会儿能好，不能被最后一个账号的欠费 400 盖住，否则客户端不会重试。
-            assert_eq!(ok(http("drain")).await, 429);
+            assert_eq!(answer(http("drain")).await.0, 429);
             for account in &accounts {
-                assert_eq!(ok(reset(account)).await, 200);
+                assert_eq!(answer(reset(account)).await.0, 200);
             }
-            assert_eq!(ok(http("fine")).await, 200);
-            let drain = br#"{"type":"response.create","model":"drain-model","input":"drain"}"#;
-            socket.get_mut().write_all(&masked(1, drain)).await.expect("drain");
+            let (status, body) = answer(http("fine")).await;
+            assert_eq!(status, 200);
+            assert!(String::from_utf8_lossy(&body).contains("synthetic summary"), "{}", String::from_utf8_lossy(&body));
+            let drain = ws_summary("drain");
+            socket.get_mut().write_all(&masked(1, drain.as_bytes())).await.expect("drain");
             let (_, bytes) = read(&mut socket).await;
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], "error");
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["type"], "error");
+            assert_eq!(error["status"], 429);
             for account in &accounts {
-                assert_eq!(ok(reset(account)).await, 200);
+                assert_eq!(answer(reset(account)).await.0, 200);
             }
-            let fine = br#"{"type":"response.create","model":"drain-model","input":"fine"}"#;
-            socket.get_mut().write_all(&masked(1, fine)).await.expect("recovered");
-            for kind in ["response.created", "response.output_text.delta", "response.completed"] {
+            let fine = ws_summary("fine");
+            socket.get_mut().write_all(&masked(1, fine.as_bytes())).await.expect("recovered");
+            let mut summary = String::new();
+            loop {
                 let (_, bytes) = read(&mut socket).await;
-                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
+                let event: Value = serde_json::from_slice(&bytes).unwrap();
+                match event["type"].as_str() {
+                    Some("response.output_text.delta") => summary.push_str(event["delta"].as_str().unwrap()),
+                    Some("response.completed") => break,
+                    Some(_) => {}
+                    None => panic!("响应事件没有 type：{event}"),
+                }
             }
+            assert_eq!(summary, "synthetic summary");
             socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
             assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
         }).await.expect("Responses WebSocket timed out");
     });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let items = api.admin(&gateway, "GET", "/api/requests?model=pi-summary", json!(null))["items"]
+            .as_array().expect("Pi summary records").clone();
+        if items.len() == 4 {
+            assert!(items.iter().all(|item| item["class"] == "compaction"), "{items:?}");
+            assert!(items.iter().all(|item| item["upstream_model"] == "claude-summary"), "{items:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "Pi 摘要请求没有入账：{items:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let seen = seen.lock().expect("seen");
     let requests: Vec<Value> = seen.iter().filter(|call| call.path == "/early-answer/v1/responses")
         .map(|call| {
@@ -689,8 +727,16 @@ fn responses_inbound_websocket() {
             serde_json::from_str(&call.body).expect("upstream body")
         }).collect();
     assert_eq!(requests.len(), 5);
-    // 两轮各是三次失败加一次恢复后的成功。
-    assert_eq!(seen.iter().filter(|call| call.path == "/drain/v1/responses").count(), 8);
+    // 两轮各是三次失败加一次恢复后的成功，全部从 Responses 转到 Claude Messages。
+    let summaries: Vec<_> = seen.iter().filter(|call| call.path == "/drain/v1/messages").collect();
+    assert_eq!(summaries.len(), 8);
+    assert_eq!(seen.iter().filter(|call| call.path == "/drain/v1/responses").count(), 0);
+    for call in summaries {
+        let body: Value = serde_json::from_str(&call.body).expect("Claude Messages body");
+        assert_eq!(body["model"], "claude-summary", "{}", call.body);
+        assert!(!call.body.contains("web_search"), "{}", call.body);
+        assert!(!call.body.contains("Web search is unavailable"), "{}", call.body);
+    }
     assert_eq!(requests[..2], [
         json!({"model":"real-model","input":"one","stream":true}),
         json!({"model":"real-model","input":"two","stream":true}),
