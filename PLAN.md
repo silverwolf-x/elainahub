@@ -84,6 +84,8 @@ flowchart LR
 | 首字超时、流中断超时 | 600 秒、180 秒 |
 | 单渠道最大重试次数 `max_same_channel_retries` | 2 次 |
 | 重试延迟 `retry_delay_ms` | 1000 毫秒 |
+| 故障恢复等待 `recovery_timeout` | 300 秒 |
+| 独立搜索单渠道、总时限 `search_timeout`、`search_total_timeout` | 60 秒、120 秒 |
 | 往返头 | 记录，保留 14 天；不认识的头存原值 |
 | 存储 | 明细 90 天，结论 365 天，上限 512 MB |
 | 更新 | 正式版通道，自动检查 |

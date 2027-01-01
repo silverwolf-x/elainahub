@@ -68,8 +68,6 @@ pub const CLOSED: &str = "attempt.converter_off";
 const LOGIN_MODEL: &str = "attempt.login_model";
 /// 只剩等限流到点时，一个请求最多等这么久。
 const COOL_WAIT: Duration = Duration::from_secs(60);
-/// 只剩出故障的地址时，一个请求最多陪着重试这么久。客户端一般 10 分钟才放弃。
-pub const PATIENCE: Duration = Duration::from_secs(300);
 /// Claude Code 只显示名字里有 claude 的模型，列表里给别的模型加上这个前缀。
 const VIA: &str = "claude-via-";
 /// 每选一次加一，记在选中的账号上。数字最小的就是最久没轮到的，0 是还没有用过。
@@ -155,6 +153,8 @@ pub struct Route {
     keep: u32,
     /// 额度用到千分之几就靠后，`u16::MAX` 是不管。
     nearly: u16,
+    /// 只剩出故障的地址时，一个请求最多陪着等这么久，来自 `recovery_timeout`。
+    patience: Duration,
 }
 
 /// 选的过程里要用的缓冲，每个线程一份。
@@ -392,7 +392,8 @@ impl Route {
         }
         let nearly = if config.quota_percent == 0 { u16::MAX } else { config.quota_percent * 10 };
         let keep = config.sticky_minutes * 60;
-        Route { from, lanes, sticky: pool.sticky().clone(), keep, nearly }
+        let patience = Duration::from_secs(config.recovery_timeout.into());
+        Route { from, lanes, sticky: pool.sticky().clone(), keep, nearly, patience }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -495,7 +496,7 @@ impl Route {
             let delay = |end: i64| Duration::from_millis((end - now).max(1) as u64);
             let start = Instant::now();
             let since = if queued { start } else { *since.get_or_insert(start) };
-            let soon = [(cool, COOL_WAIT), (trouble, PATIENCE)].into_iter().filter_map(|(at, most)| {
+            let soon = [(cool, COOL_WAIT), (trouble, self.patience)].into_iter().filter_map(|(at, most)| {
                 let wait = delay(at?);
                 let fits = start + wait <= since + most && end.is_none_or(|end| start + wait <= end);
                 (queued || fits).then_some(wait)

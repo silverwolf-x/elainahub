@@ -47,7 +47,7 @@ use base::forward::upload::{SendBody, Unread, Upload, UploadReadError};
 use base::forward::upstream::{HttpClient, explain, first_proxy, permanent_connect_error, unwritten};
 use base::forward::{compact, ws};
 use base::plugins::{BodyEdit, BodyStates, Opening};
-use base::routing::route::{CLOSED, PATIENCE, Pick, PickError, Queue, Route, Tried, bare};
+use base::routing::route::{CLOSED, Pick, PickError, Queue, Route, Tried, bare};
 use base::routing::rules::{self, Lost, Seen, classify};
 use base::said::Said;
 use base::reply::{Body, Unrecorded, coded_reply, json_reply, numbered, plugin_reply, reply};
@@ -57,12 +57,8 @@ use base::types::{
 use base::{App, Snapshot, apart, now_ms, usable_key};
 
 const MIN_RECOVERY_DELAY: Duration = Duration::from_secs(1);
-/// 后面还有能用的渠道时，一个渠道的搜索最多等这么久。
+/// 后面还有能用的渠道时，一个渠道的搜索最多等这么久。`search_timeout` 更短时照它。
 const SEARCH_SWITCH: Duration = Duration::from_secs(10);
-/// 没有别的渠道可换时，搜索最多等这么久。见过的成功搜索最慢 27.7 秒，留一倍余量。
-const SEARCH_REPLY: Duration = Duration::from_secs(60);
-/// 一次搜索连排队带换渠道最多这么久。Codex 自己不限时，出错后还会重发 4 次。
-const SEARCH_TOTAL: Duration = Duration::from_secs(120);
 const AUTH_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
 const WORKSPACE_HEADERS: [&str; 3] = ["openai-organization", "openai-project", "x-goog-user-project"];
 fn hash_headers(headers: &HeaderMap, names: impl IntoIterator<Item = &'static str>, hasher: &mut impl Hasher) {
@@ -428,7 +424,7 @@ async fn forward_turn(
         }
     }
     let progress_by = if api == Some(Api::AlphaSearch) {
-        Some(start + SEARCH_TOTAL)
+        deadline(start, Duration::from_secs(config.search_total_timeout.into()))
     } else {
         deadline(start, Duration::from_secs(config.stream_progress_timeout.into())).filter(|_| req.stream)
     };
@@ -458,7 +454,7 @@ async fn forward_turn(
         generates,
         api,
         search,
-        search_reply: SEARCH_REPLY,
+        search_reply: Duration::from_secs(config.search_timeout.into()),
         log,
         clock,
         tried: Tried::default(),
@@ -851,6 +847,7 @@ impl Flow {
         let max_retries = if self.api == Some(Api::AlphaSearch) { 0 } else { config.max_same_channel_retries };
         let retry_delay = Duration::from_millis(u64::from(config.retry_delay_ms).max(1));
         let recovery_delay = retry_delay.max(MIN_RECOVERY_DELAY);
+        let recovery = Duration::from_secs(config.recovery_timeout.into());
         let bound = self.bound.is_some();
         let bound_expiry = self.bound.as_ref().and_then(|bound| bound.until.map(|until| (until, bound.kind)));
         let bound_until = bound_expiry.map(|(until, _)| until);
@@ -920,7 +917,8 @@ impl Flow {
             if self.search.is_some() {
                 let more = (max_tries == 0 || self.sent + 1 < max_tries)
                     && route.another(&self.log.record().req, slot, &self.tried, &self.snapshot.plugins);
-                self.search_reply = if more { SEARCH_SWITCH } else { SEARCH_REPLY };
+                let reply = Duration::from_secs(self.snapshot.config.search_timeout.into());
+                self.search_reply = if more && (reply.is_zero() || reply > SEARCH_SWITCH) { SEARCH_SWITCH } else { reply };
             }
             let mut stopped = self.engine.stopped.clone();
             let step = tokio::select! {
@@ -947,7 +945,7 @@ impl Flow {
                     // 别的请求正在试探这个地址就不凑上去，这一次留到下一轮。
                     let replay = left && (pinned || self.log.enter(&pick));
                     let again = again || left && !replay;
-                    retry_by = again.then(|| *recovery_end.get_or_insert(now + PATIENCE));
+                    retry_by = again.then(|| *recovery_end.get_or_insert(now + recovery));
                     retry_at = Some(now + retry_delay);
                     if replay {
                         retries += 1;
@@ -991,7 +989,7 @@ impl Flow {
     }
 
     fn first_deadline(&self) -> Option<Instant> {
-        let search = self.search.as_ref().map(|_| self.sent_at + self.search_reply);
+        let search = self.search.as_ref().and_then(|_| deadline(self.sent_at, self.search_reply));
         deadline(self.sent_at, self.log.first_timeout()).into_iter().chain(self.progress_by).chain(search).min()
     }
 

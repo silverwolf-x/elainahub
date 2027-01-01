@@ -308,6 +308,8 @@ pub struct Config {
     pub max_same_channel_retries: u32,
     /// 暂态失败后再次发送前的等待毫秒数，实际至少 1 毫秒。
     pub retry_delay_ms: u32,
+    /// 只剩出故障的地址时，从首次暂态失败起最多陪着重试几秒。0 是不等。
+    pub recovery_timeout: u32,
     /// 渠道没写时的流中断超时（秒）。
     pub stream_timeout: u32,
     /// 渠道没写时等上游响应头的超时（秒）。
@@ -316,6 +318,10 @@ pub struct Config {
     pub stream_keepalive: u32,
     pub stream_preamble_idle: u32,
     pub stream_progress_timeout: u32,
+    /// 独立搜索没有别的渠道可换时，一个渠道最多等几秒。0 不限。见过的成功搜索最慢 27.7 秒，默认留一倍余量。
+    pub search_timeout: u32,
+    /// 独立搜索连排队带换渠道最多几秒。0 不限。Codex 自己不限时，出错后还会重发 4 次。
+    pub search_total_timeout: u32,
     /// 渠道没写时用的账号挑法和粘性。
     pub strategy: Strategy,
     pub sticky: bool,
@@ -354,12 +360,15 @@ impl Default for Config {
             max_tries: 0,
             max_same_channel_retries: 2,
             retry_delay_ms: 1000,
+            recovery_timeout: 300,
             stream_timeout: 180,
             first_timeout: 600,
             stream_header_after: 60,
             stream_keepalive: 30,
             stream_preamble_idle: 300,
             stream_progress_timeout: 600,
+            search_timeout: 60,
+            search_total_timeout: 120,
             strategy: Strategy::default(),
             sticky: true,
             close_to_tray: false,
