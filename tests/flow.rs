@@ -1195,7 +1195,12 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests.iter().map(|one| one.path.as_str()).collect::<Vec<_>>(),
             ["/unknown-compact/v1/responses", "/unknown-compact/v1/responses"]);
-        assert_eq!(requests[0].headers, requests[1].headers);
+        let without_length = |one: &Seen| {
+            let mut headers: Value = serde_json::from_str(&one.headers).expect("headers");
+            headers.as_object_mut().expect("headers").remove("content-length");
+            headers
+        };
+        assert_eq!(without_length(&requests[0]), without_length(&requests[1]));
         assert!(requests[0].body.contains("compaction_trigger"), "{}", requests[0].body);
         assert!(!requests[0].body.contains("context checkpoint compaction"), "{}", requests[0].body);
         assert!(requests[1].body.contains("context checkpoint compaction"), "{}", requests[1].body);
