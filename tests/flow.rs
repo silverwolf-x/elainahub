@@ -885,10 +885,10 @@ fn failover_stream_usage_and_restart() {
         }
         let first_account = &guard_channels[0]["accounts"]["added"][0];
         let second_account = &guard_channels[1]["accounts"]["added"][0];
-        api.set(&gateway, "/model/guard-routing/targets", &json!([
+        api.set(&gateway, "/model/guard-routing", &json!({"targets": [
             {"upstream": guard_channels[0]["id"], "model": "gpt-6.3-astra"},
             {"upstream": guard_channels[1]["id"], "model": "gpt-6.3-astra"}
-        ]));
+        ]}));
         let responses = format!("{}/v1/responses", gateway.url().split_once("/#t=").expect("url").0);
         let send_guard = |session, expected| {
             let before = seen.lock().expect("lock").len();
