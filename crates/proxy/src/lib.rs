@@ -492,6 +492,7 @@ async fn forward_turn(
         error: None,
         lost: None,
         passing: false,
+        steered: None,
     };
     let snapshot = snapshot.clone();
     let mut task = Box::pin(async move {
@@ -841,6 +842,8 @@ struct Flow {
     lost: Option<(StatusCode, Said)>,
     /// 上面留着的失败过会儿能好（限流、过载、断线），客户端可以重试。
     passing: bool,
+    /// 渠道的重试状态码让原候选重发时，当时的规则编号。重发又败在同一条上不再记冷却和失败，换候选时清掉。
+    steered: Option<u8>,
 }
 
 impl Flow {
@@ -888,6 +891,7 @@ impl Flow {
                 None => match self.choose(route, send_by).await {
                     Ok(pick) => {
                         retries = 0;
+                        self.steered = None;
                         let why = pick.why;
                         (pick, why)
                     }
@@ -2320,7 +2324,10 @@ impl Flow {
                 decision = classify(&Seen { renewed: true, ..seen });
             }
         }
-        self.log.punish(&decision);
+        // 一次请求在同一账号上只记一次，免得原地重发三次 401 就把账号停用。
+        if self.steered.take() != Some(decision.rule) {
+            self.log.punish(&decision);
+        }
         let pick = match self.end(outcome::ERROR, decision.rule) {
             Ok(pick) => pick,
             Err(step) => return step,
@@ -2360,6 +2367,7 @@ impl Flow {
         {
             if next == Next::Retry {
                 then = decision.next;
+                self.steered = Some(decision.rule);
                 if may_have_sent {
                     self.empty = None;
                 }
