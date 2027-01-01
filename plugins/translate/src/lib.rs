@@ -296,28 +296,63 @@ fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
     }
 }
 
-/// Pi 的摘要请求收到工具调用就报错，所以去掉它的普通工具和附带的选择，逐项记丢失；搜索由 `search::settle` 去掉。
-/// 别的客户端压缩时照普通生成转换。时间 O(系统文字块数 + 消息数)，额外空间 O(1)。
-fn drop_pi_tools(request: &mut Request<'_>, context: &mut Context<'_>) {
-    use ir::Role;
-    let opens = |text: &str| text.trim_ascii_start().starts_with(class::PI_SUMMARY);
-    let pi = context.class == class::COMPACTION
-        && (request.system.iter().any(|block| opens(&block.text))
-            || request.messages.iter().filter(|m| matches!(m.role, Role::System | Role::Developer))
-                .flat_map(|m| &m.parts).any(|part| matches!(part, Part::Text(block) if opens(&block.text))));
-    if !pi {
-        return;
+/// 这段系统提示词是不是 Pi 的摘要开头。
+fn opens_pi_summary(node: &Node<'_>) -> bool {
+    match &node.kind {
+        json::Kind::Text(text) => text.trim_ascii_start().starts_with(class::PI_SUMMARY),
+        json::Kind::List(parts) => parts.iter().any(|part| part.get("text").is_some_and(opens_pi_summary)),
+        json::Kind::Object(_) => node.get("parts").is_some_and(opens_pi_summary),
+        _ => false,
     }
-    if !request.tools.is_empty() {
-        context.losses.add("tools[] (compaction)");
-        request.tools.clear();
+}
+
+/// Pi 的摘要请求收到工具调用就报错，所以去掉工具、附带的选择和搜索来源，逐项记丢失，其余字段照抄。
+/// 跨协议和 Responses 直通共用。不是 Pi 摘要时返回 None。时间 O(正文)，只有 Pi 摘要多用 O(正文) 空间。
+fn without_pi_tools(body: &Node<'_>, losses: &mut Losses) -> Option<String> {
+    let json::Kind::Object(fields) = &body.kind else { return None };
+    let top = ["instructions", "system", "systemInstruction", "system_instruction"].iter().filter_map(|key| body.get(key));
+    let inner = ["input", "messages"].iter().flat_map(|key| body.list(key))
+        .filter(|item| matches!(item.str("role"), Some("system" | "developer")))
+        .filter_map(|item| item.get("content"));
+    if !top.chain(inner).any(opens_pi_summary) {
+        return None;
     }
-    if request.tool_choice.take().is_some() {
-        context.lose(Field::Choice);
-    }
-    if request.parallel.take().is_some() {
-        context.lose(Field::Parallel);
-    }
+    const SEARCH: &str = "tools[].web_search (compaction)";
+    let mut out = String::with_capacity(body.raw.len());
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            match key.as_ref() {
+                "tools" => {
+                    for tool in body.list("tools") {
+                        let search = tool.str("type").is_some_and(|kind| kind.starts_with("web_search"))
+                            || tool.get("googleSearch").or_else(|| tool.get("google_search")).is_some();
+                        losses.add(if search { SEARCH } else { "tools[] (compaction)" });
+                    }
+                }
+                "web_search_options" => losses.add(SEARCH),
+                "tool_choice" | "parallel_tool_calls" | "max_tool_calls" | "toolConfig" | "tool_config" => {
+                    if !matches!(value.kind, json::Kind::Null) {
+                        losses.add(key);
+                    }
+                }
+                "include" => {
+                    let all = body.list("include");
+                    let search = |one: &&Node<'_>| one.text().is_some_and(|text| text.starts_with("web_search_call."));
+                    let kept: Vec<_> = all.iter().filter(|one| !search(one)).collect();
+                    if kept.len() == all.len() {
+                        o.raw(key, value.raw);
+                        continue;
+                    }
+                    losses.add("include[] (compaction)");
+                    if !kept.is_empty() {
+                        o.list(key, |l| kept.iter().for_each(|one| l.item().push_str(one.raw)));
+                    }
+                }
+                _ => o.raw(key, value.raw),
+            }
+        }
+    });
+    Some(out)
 }
 
 /// 顶层指令只取连续前缀。中途指令保留时序，Claude 还要检查相邻轮次。
@@ -686,6 +721,14 @@ impl Plugin for Translate {
         }
         let input = view.body.bytes().unwrap_or_default();
         let body = json::parse(input)?;
+        let mut losses = Losses::default();
+        let shared = view.from != view.to || view.from == protocol::RESPONSES;
+        let stripped = (shared && view.request.class == class::COMPACTION)
+            .then(|| without_pi_tools(&body, &mut losses)).flatten();
+        let body = match &stripped {
+            Some(text) => json::parse(text.as_bytes())?,
+            None => body,
+        };
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
             .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;
         let (client, upstream) = (view.from, view.to);
@@ -702,7 +745,7 @@ impl Plugin for Translate {
             quirks: &quirks,
             settings: &settings,
             vendor: quirks.str("vendor").unwrap_or(signature::vendor_of(upstream)).to_owned(),
-            losses: Losses::default(),
+            losses,
             about: view.about,
             exact: false,
             floor: Effort::Low,
@@ -741,7 +784,6 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
-        drop_pi_tools(&mut request, &mut context);
         if request.reasoning.is_some_and(|r| r.off()) {
             context.history = Default::default();
         }

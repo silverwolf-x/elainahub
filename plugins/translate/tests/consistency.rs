@@ -1632,8 +1632,11 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     same!(history[1]["content"][0]["text"], json!("Noted."));
     same!(history[2]["content"][0]["text"], json!("Summarize in order."));
     holds!(!turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
-    let added: Vec<_> = turn.losses.iter().filter(|loss| !ordinary.losses.contains(loss)).collect();
-    same!(added, ["tools[] (compaction)", "tool_choice", "parallel_tool_calls", "tools[].web_search (compaction)"]);
+    let mut added: Vec<_> = turn.losses.iter().filter(|loss| !ordinary.losses.contains(loss)).collect();
+    added.sort();
+    let dropped = ["include[] (compaction)", "parallel_tool_calls", "tool_choice", "tools[] (compaction)",
+        "tools[].web_search (compaction)"];
+    same!(added, dropped);
     // 别的客户端压缩时只少搜索。logprobs 转 Messages 一律拒绝，压缩也不例外。
     let mut codex = summary.clone();
     codex["input"][0]["content"][0]["text"] = json!("You are performing a CONTEXT CHECKPOINT COMPACTION.");
@@ -1649,11 +1652,22 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         body["top_logprobs"] = json!(2);
         holds!(compact.open_with(4, &support, target, "claude-opus-4-6", false, &body.to_string()).is_err(), "{body}");
     }
-    let direct = compact.open_with(4, &support, (RESPONSES, RESPONSES), "claude-opus-4-6", false,
-        &summary.to_string())?;
-    same!(direct.sent["tools"], summary["tools"]);
-    same!(direct.sent["reasoning"], summary["reasoning"]);
-    same!(direct.sent["text"], summary["text"]);
+    // Responses 直通用同一条规则：Pi 摘要只少这几项，别的客户端和普通生成一字不改。
+    let same = (RESPONSES, RESPONSES);
+    let mut want = summary.clone();
+    for key in ["tools", "tool_choice", "parallel_tool_calls"] {
+        want.as_object_mut().expect("object").remove(key);
+    }
+    want["include"] = json!(["reasoning.encrypted_content"]);
+    let direct = compact.open_with(4, &support, same, "claude-opus-4-6", false, &summary.to_string())?;
+    same!(direct.sent, want);
+    let mut lost = direct.losses.clone();
+    lost.sort();
+    same!(lost, dropped);
+    for (class, body) in [(4, &codex), (0, &summary)] {
+        let direct = compact.open_with(class, &support, same, "claude-opus-4-6", false, &body.to_string())?;
+        same!(direct.raw, body.to_string());
+    }
     mixed["tool_choice"] = json!({"type": "web_search"});
     let turn = compact.open_with(4, &support, target, "m", false, &mixed.to_string())?;
     same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));

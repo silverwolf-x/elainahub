@@ -1238,6 +1238,29 @@ fn failover_stream_usage_and_restart() {
         assert!(seen[before].body.contains("context checkpoint compaction"), "{}", seen[before].body);
         assert!(!seen[before].body.contains("compaction_trigger"), "{}", seen[before].body);
     }
+    // Pi 摘要直通 Responses 也不带工具和搜索，其余字段不变；普通请求不改。
+    let mut pi = json!({"model": "unknown-summary", "stream": true, "max_output_tokens": 12288,
+        "instructions": "You are a context summarization assistant. Preserve constraints.",
+        "input": [{"role": "user", "content": "keep"}], "reasoning": {"effort": "low"},
+        "include": ["reasoning.encrypted_content", "web_search_call.action.sources"],
+        "tools": [{"type": "function", "name": "must-not-run", "parameters": {"type": "object"}}, {"type": "web_search"}],
+        "tool_choice": "auto", "parallel_tool_calls": false});
+    let mut ordinary = pi.clone();
+    ordinary["instructions"] = json!("You are a helpful assistant.");
+    let before = seen.lock().expect("lock").len();
+    for ask in [&pi, &ordinary] {
+        let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    }
+    for key in ["tools", "tool_choice", "parallel_tool_calls"] {
+        pi.as_object_mut().expect("object").remove(key);
+    }
+    pi["include"] = json!(["reasoning.encrypted_content"]);
+    {
+        let seen = seen.lock().expect("lock");
+        let sent: Vec<Value> = seen[before..].iter().map(|one| serde_json::from_str(&one.body).expect("body")).collect();
+        assert_eq!(sent, [pi, ordinary]);
+    }
     // 客户端自己用新写法：压成了原样给，没压成要报错。普通回答给出去，客户端会拿它替下整段对话。
     for (said, want) in [("sealed", 200), ("plain", 400)] {
         let input = json!([{"role": "user", "content": said}, {"type": "compaction_trigger"}]);
