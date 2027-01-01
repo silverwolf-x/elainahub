@@ -1002,6 +1002,72 @@ fn failover_stream_usage_and_restart() {
         let want = format!(r#"{{"stream":true,"model":"compact-model","input":[{said}{trigger}}}"#);
         assert_eq!(seen[before + 1].body, want);
     }
+    {
+        use base::forward::compact::{open, restore, seal};
+        use base::secrets::Secrets;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        const LIMIT: usize = 1024 * 1024;
+        const PREFIX: &str = "elaina-compact-v1:";
+        let secrets = Secrets::new().expect("secrets");
+        let identity = b"downstream-a";
+        let summary = "a".repeat(LIMIT);
+        let sealed = seal(&summary, identity, &secrets).expect("seal");
+        assert_eq!(open(&sealed, identity, &secrets).expect("open").as_deref(), Some(summary.as_str()));
+        assert!(seal("", identity, &secrets).is_err());
+        assert!(seal(&"a".repeat(LIMIT + 1), identity, &secrets).is_err());
+
+        let sealed = seal("private summary", identity, &secrets).expect("seal");
+        assert!(open(&sealed, b"downstream-b", &secrets).is_err());
+        assert!(open(&sealed, identity, &Secrets::new().expect("secrets")).is_err());
+        assert!(seal("private summary", b"", &secrets).is_err());
+        assert!(open(&sealed, b"", &secrets).is_err());
+
+        let encoded = sealed.strip_prefix(PREFIX).expect("prefix");
+        let mut raw = URL_SAFE_NO_PAD.decode(encoded).expect("decode");
+        *raw.last_mut().expect("tag") ^= 1;
+        let damaged = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(raw));
+        assert!(open(&damaged, identity, &secrets).is_err());
+        let oversized_payload = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(vec![0; 28 + LIMIT + 1]));
+        assert!(open(&oversized_payload, identity, &secrets).is_err());
+        let oversized_value = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(vec![0; 28 + LIMIT + 2]));
+        assert!(open(&oversized_value, identity, &secrets).is_err());
+        assert_eq!(open("another-gateway:v1:opaque", identity, &secrets).expect("foreign"), None);
+
+        let first = seal("first summary", identity, &secrets).expect("first");
+        let second = seal("second summary", identity, &secrets).expect("second");
+        let compaction = |value: &str| serde_json::to_string(&json!({"type":"compaction","encrypted_content":value})).expect("compaction");
+        let entries = vec![
+            r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"before"}]}"#.to_owned(),
+            compaction(&first),
+            r#"{"type":"function_call","call_id":"call-1","name":"tool","arguments":"{}"}"#.to_owned(),
+            compaction("foreign-capsule"),
+            r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"between"}]}"#.to_owned(),
+            compaction(&second),
+            r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"after"}]}"#.to_owned(),
+        ];
+        let input = format!(r#"{{"model":"gpt-5","input":[{}],"stream":true}}"#, entries.join(",")).into_bytes();
+        let restored = restore(&input, identity, &secrets).expect("restore").expect("changed");
+        let text = String::from_utf8(restored).expect("utf8");
+        assert!(text.starts_with(r#"{"model":"gpt-5","input":["#));
+        assert!(text.ends_with(r#"],"stream":true}"#));
+        let preserved = [&entries[0], &entries[2], &entries[3], &entries[4], &entries[6]];
+        let preserved_at: Vec<_> = preserved.iter().map(|item| text.find(item.as_str()).expect("preserved bytes")).collect();
+        assert!(preserved_at.windows(2).all(|pair| pair[0] < pair[1]));
+        let ordered = ["before", "first summary", "call-1", "foreign-capsule", "between", "second summary", "after"];
+        let positions: Vec<_> = ordered.iter().map(|needle| text.find(needle).expect("ordered marker")).collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!text.contains(&first) && !text.contains(&second));
+        let parsed: Value = serde_json::from_str(&text).expect("json");
+        let items = parsed["input"].as_array().expect("input array");
+        assert_eq!(items.len(), 7);
+        assert_eq!(items[1]["role"], "user");
+        assert_eq!(items[1]["content"][0]["text"], "Context summary from earlier in this conversation:\nfirst summary");
+        assert_eq!(items[3], json!({"type":"compaction","encrypted_content":"foreign-capsule"}));
+        assert_eq!(items[5]["content"][0]["text"], "Context summary from earlier in this conversation:\nsecond summary");
+        let failed = format!(r#"{{"model":"gpt-5","input":[{}]}}"#, compaction(&damaged)).into_bytes();
+        assert!(restore(&failed, identity, &secrets).is_err());
+    }
     // 客户端自己用新写法：压成了原样给，没压成要报错。普通回答给出去，客户端会拿它替下整段对话。
     for (said, want) in [("sealed", 200), ("plain", 400)] {
         let input = json!([{"role": "user", "content": said}, {"type": "compaction_trigger"}]);
