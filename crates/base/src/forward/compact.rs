@@ -476,6 +476,7 @@ fn summary(reply: &[u8]) -> Result<Completed, Said> {
     if error.is_none() {
         let _ = frames.feed(b"\n\n", &mut inspect);
     }
+    drop(inspect);
     if let Some(error) = error {
         return Err(error);
     }
