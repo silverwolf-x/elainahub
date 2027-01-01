@@ -244,7 +244,7 @@ export function card(row: () => Row) {
     <View class="gap-1">
       <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><TaskQuery row={row()} /><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Money row={row()} /></View>
       <CostNotes row={row()} card />
-      <If when={guardSignals().has(row().id) || tierOf(row()) || reported(row()) || row().error}><ModelNotes row={row()} card /></If>
+      <If when={guardSignals().has(row().id) || tierOf(row()) || reported(row()) || row().compact || row().search || row().error}><ModelNotes row={row()} card /></If>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={2} value={row().duration_ms} /></View>
       <If when={converted(row())}><View class="flex-row items-center gap-1"><Pill {...direct(row())} /><ProtocolConversion row={row()} /></View></If>
       <If when={row().class === "subagent"}><View class="flex-row items-center gap-1.5">

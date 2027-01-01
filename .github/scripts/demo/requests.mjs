@@ -85,8 +85,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   }
   record('压缩失败','atlas-ledger-compaction-failed',{kind:'compaction'},r=>r.compact?.failed===true,'http-400');
   record('对话里搜索','atlas-ledger-web-search',{},r=>r.search?.count===1&&!r.search.failed,'web-search');
-  record('独立搜索','atlas-ledger-search',{protocol:'search',target:'responses'},r=>r.search?.failed===false);
-  record('搜索失败','atlas-ledger-search-failed',{protocol:'search',target:'responses'},r=>r.search?.failed===true,'search-failed');
+  record('独立搜索','atlas-ledger-search',{protocol:'search',target:'chat'},r=>r.search?.failed===false);
+  record('搜索失败','atlas-ledger-search-failed',{protocol:'search',target:'chat'},r=>r.search?.failed===true&&JSON.stringify(r.error).includes('Demo search rejected'),'search-failed');
   for(const [scenario,field] of [['model','model'],['top-p','top_p'],['safety','safety'],['combined','combined']]){
     record('防降智 '+field,'atlas-integrity-'+scenario,{stream:true},r=>r.result==='ok','guard-'+scenario);
   }

@@ -63,7 +63,7 @@ function rich(req,res,path,body,token){
   const protocol=match[1] ?? 'responses';
   if(path.endsWith('/videos')||req.method==='GET'){json(res,200,{id:'video_demo_atlas_2026',object:'video',status:'completed',progress:100});return true;}
   const j=JSON.parse(body);
-  const text=JSON.stringify(j.input??j.messages??j.contents??'');
+  const text=JSON.stringify(j.input??j.messages??j.contents??j.commands??'');
   const scenario=/\[demo:([\w-]+)\]/.exec(text)?.[1]??(['northstar-0','northstar-1'].includes(token)?'guard-top-p':'normal');
   const model=j.model??decodeURIComponent(path.match(/models\/([^:]+)/)?.[1]??'gemini-2.5-flash');
   if (scenario==='account-switch' && (rejectedAccount ??= token)===token ||
