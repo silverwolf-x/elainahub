@@ -532,12 +532,9 @@ fn responses_inbound_websocket() {
     }
 
     fn masked(opcode: u8, payload: &[u8]) -> Vec<u8> {
-        let key = [1, 2, 3, 4];
-        assert!(payload.len() < 126);
-        let mut frame = vec![0x80 | opcode, 0x80 | payload.len() as u8];
-        frame.extend(key);
-        frame.extend(payload.iter().enumerate().map(|(at, byte)| byte ^ key[at % 4]));
-        frame
+        let mut frame = bytes::BytesMut::new();
+        base::forward::ws::pack(&mut frame, true, opcode, payload, true).expect("pack WebSocket frame");
+        frame.to_vec()
     }
 
     async fn read(socket: &mut BufReader<TcpStream>) -> (u8, Vec<u8>) {
