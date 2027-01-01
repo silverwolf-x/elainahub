@@ -820,7 +820,7 @@ impl Upstream {
         let chunks = grounding.map(|g| g.list("groundingChunks")).unwrap_or_default();
         let supports = grounding.map(|g| g.list("groundingSupports")).unwrap_or_default();
         let mut supported = std::collections::HashSet::new();
-        for support in &supports {
+        for support in supports {
             for at in support.list("groundingChunkIndices") {
                 if let Some(at) = at.as_u64().and_then(|at| usize::try_from(at).ok()) {
                     supported.insert(at);

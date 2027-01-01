@@ -70,10 +70,10 @@ pub fn open(value: &str, identity: &[u8], secrets: &Secrets) -> Result<Option<St
     let aad = binding(identity)?;
     let key = secrets.derive(&aad);
     let cipher = AesGcm::new(&key);
-    let (nonce, rest) = raw.split_at_mut(NONCE);
-    let (ciphertext, tag) = rest.split_at_mut(rest.len() - TAG);
-    let nonce: &[u8; NONCE] = nonce.try_into().map_err(|_| invalid_capsule())?;
-    cipher.decrypt(nonce, &aad, ciphertext, tag).map_err(|_| invalid_capsule())?;
+    let mut nonce = [0u8; NONCE];
+    nonce.copy_from_slice(&raw[..NONCE]);
+    let (ciphertext, tag) = raw[NONCE..].split_at_mut(raw.len() - NONCE - TAG);
+    cipher.decrypt(&nonce, &aad, ciphertext, tag).map_err(|_| invalid_capsule())?;
     let summary = String::from_utf8(ciphertext.to_vec()).map_err(|_| invalid_capsule())?;
     if summary.is_empty() {
         return Err(invalid_capsule());
