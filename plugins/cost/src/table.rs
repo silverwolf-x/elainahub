@@ -113,7 +113,7 @@ fn part(text: &str, range: Range<usize>) -> Option<i64> {
 }
 
 /// `2027-01-01` → 从 1970-01-01 数的天数。没有的日子（2 月 30 日）不收。
-fn day(text: &str) -> Option<i64> {
+pub(crate) fn day(text: &str) -> Option<i64> {
     if text.len() != 10 || text.get(4..5) != Some("-") || text.get(7..8) != Some("-") {
         return None;
     }

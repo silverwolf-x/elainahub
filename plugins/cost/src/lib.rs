@@ -7,6 +7,7 @@ mod litellm;
 mod merge;
 mod names;
 mod prices;
+mod releases;
 mod table;
 
 use std::borrow::Cow;
@@ -14,16 +15,20 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use elaina_plugin::{
-    Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, hook, op, operation, outcome, plugin, task,
+    About, Host, Live, Out, Plugin, RecordView, Str, TaskView, Tokens, TryView, hook, op, operation, outcome, plugin,
+    task,
 };
 use serde_json::{Value as Json, json};
 
 use merge::merge;
 use prices::{Manual, Price, Terms, date, find, priced, search_listed, today};
+use releases::{Releases, named};
 use table::{Rates, Table, Tier, Why, why};
 
 /// 联不上网时用的那份。
 const EMBEDDED: &str = include_str!("../prices.json");
+/// 联不上 models.dev 时用的发布日期，形状同存盘的那份。
+const RELEASES: &str = include_str!("../releases.json");
 
 const DAY_MS: i64 = 86_400_000;
 /// 价表的日期最多比今天晚几天。时区差一天，电脑的钟再慢一天。
@@ -71,6 +76,10 @@ struct Cost {
     table: Live<Table>,
     /// 内嵌价表的日期。
     built: Arc<str>,
+    /// 下载的发布日期，没下载过是内嵌的。
+    releases: Live<Releases>,
+    /// 内嵌的发布日期，补下载的那份里没有的型号。
+    embedded: Releases,
 }
 
 fn settings(text: &str) -> Result<Manual, String> {
@@ -137,6 +146,16 @@ impl Cost {
         self.table.set(table);
         out.put(op::MODELS, 0, Str::NONE, Str::NONE);
         Ok(Some(text))
+    }
+
+    /// 换上下载的或上次存盘的发布日期。返回要存盘的精简形状，`None` 表示照原样存。
+    fn renew_releases(&self, view: &TaskView<'_>, out: &Out) -> Result<Option<String>, Why> {
+        let text = view.data.text().ok_or_else(|| why("not_text", json!({})))?;
+        // `status` 是 0 表示上次存盘的，已经精简过；刚下载的是 models.dev 的原样。
+        let (releases, save) = Releases::parse(text, view.status != 0)?;
+        self.releases.set(releases);
+        out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+        Ok(save)
     }
 
     /// 用户确认了几个型号的新价。返回要存盘的内容。
@@ -292,7 +311,10 @@ impl Plugin for Cost {
     fn create(host: Host, text: &str) -> Result<Self, String> {
         let table = Table::parse(Cow::Borrowed(EMBEDDED)).map_err(|why| why.0.to_string())?;
         let built = table.updated.clone();
-        Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table), built })
+        let embedded =
+            || Releases::parse(RELEASES, false).map(|(releases, _)| releases).map_err(|why| why.0.to_string());
+        let (releases, embedded) = (Live::new(embedded()?), embedded()?);
+        Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table), built, releases, embedded })
     }
 
     fn configure(&self, text: &str) -> Result<(), String> {
@@ -304,6 +326,11 @@ impl Plugin for Cost {
     fn task(&self, view: &TaskView<'_>, out: &Out) -> Result<(), String> {
         let answer = match (view.kind, view.name.text()) {
             (task::FEED, Some("prices")) => match self.renew(view, out) {
+                Ok(None) => return Ok(()),
+                Ok(Some(text)) => json!({ "save": text }),
+                Err(why) => why.0,
+            },
+            (task::FEED, Some("releases")) => match self.renew_releases(view, out) {
                 Ok(None) => return Ok(()),
                 Ok(Some(text)) => json!({ "save": text }),
                 Err(why) => why.0,
@@ -320,15 +347,19 @@ impl Plugin for Cost {
         Ok(())
     }
 
-    /// 正在用的那份价表里的官方名，内嵌的或下载的。时间 O(型号数)。
+    /// 正在用的那份价表里的官方名，内嵌的或下载的。发布日期先看下载的，再看内嵌的，最后看名字末尾。时间 O(型号数 × log 型号数)。
     fn models(&self) -> Result<String, String> {
-        let table = self.table.get();
+        let (table, releases) = (self.table.get(), self.releases.get());
         let all = table.models.iter().map(|m| {
             let row = m.rows.iter().find(|r| r.tier == table::Tier::Standard && r.over == 0);
             // 皮美元每 token 换成美元每百万 token。
             let price = row.map(|r| (r.rates.input + r.rates.output) as f64 / 1e6);
-            let about = m.about.as_ref().map(|(a, retires)| {
-                json!([a.context, a.output, a.can, a.efforts, a.thinks, a.effort, a.wire, retires])
+            let released = releases.of(&m.vendor, &m.name).or_else(|| self.embedded.of(&m.vendor, &m.name));
+            let released = released.map(str::to_owned).or_else(|| named(&m.name));
+            let about = (m.about.is_some() || released.is_some()).then(|| {
+                let (a, retires) =
+                    m.about.as_ref().map_or((About::default(), None), |(a, retires)| (*a, retires.as_deref()));
+                json!([a.context, a.output, a.can, a.efforts, a.thinks, a.effort, a.wire, retires, released])
             });
             json!({ "name": m.name, "vendor": m.vendor, "same": m.same, "price": price, "about": about })
         });

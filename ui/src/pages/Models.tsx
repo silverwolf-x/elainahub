@@ -29,7 +29,11 @@ function cleaned(model: string) {
 }
 const literal = (model: string) => cleaned(model).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const rule = (name: string) => literal(name).replace(/(?<!\d)-|-(?!\d)/g, "-?");
-const names = () => data()?.names ?? [];
+/** 发布日期从新到旧。排序稳定，没有日期的排在后面，保持网关给的名字顺序。O(模型数 × log 模型数)，只在数据变了时排。 */
+const names = computed(() => [...(data()?.names ?? [])].sort((a, b) => {
+  const [x, y] = [a.about?.released ?? "", b.about?.released ?? ""];
+  return x < y ? 1 : x > y ? -1 : 0;
+}));
 const byName = computed(() => new Map(names().map((one) => [one.official, one])));
 const looseByName = computed(() => new Map((data()?.unnamed ?? []).map((one) => [one.model, one])));
 const heldByName = computed(() => new Map((prices()?.held ?? []).map((one) => [one.name, one])));

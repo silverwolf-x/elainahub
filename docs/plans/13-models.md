@@ -86,7 +86,7 @@ Codex 的后台任务同样按卡 10 的类别走。
 
 ## 模型能力
 
-从 LiteLLM 价表里和价格一起取，一次解析、同一份缓存和更新。存成每个型号的 `about`：`[context, output, can, efforts, thinks, effort, retires]`。`can` 和 `efforts` 是位集，名字和顺序在 `sdk` 的 `about` 模块。每个型号在插件和主程序各多几十字节，价表原文每个型号多约 45 字节。
+从 LiteLLM 价表里和价格一起取，一次解析、同一份缓存和更新。价表里存成每个型号的 `about`：`[context, output, can, efforts, thinks, effort, wire, retires]`；插件报给主程序时末尾再加发布日期 `released`，见下面“发布日期”。`can` 和 `efforts` 是位集，名字和顺序在 `sdk` 的 `about` 模块。每个型号在插件和主程序各多几十字节，价表原文每个型号多约 45 字节。
 
 | 字段 | 来源 |
 | --- | --- |
@@ -95,8 +95,18 @@ Codex 的后台任务同样按卡 10 的类别走。
 | `efforts`、`effort` | 有 `reasoning_effort_levels` 用它。没有而有任一 `supports_{none,minimal,low,xhigh,max}_reasoning_effort` 时，以 low、medium、high 为底，true 的加上，false 的去掉。都没有是空。默认档看 `default_reasoning_effort`。参照 LiteLLM 的 [reasoning_effort_capability.py](https://github.com/BerriAI/litellm/blob/main/litellm/litellm_core_utils/reasoning_effort_capability.py)；它的 none、minimal 没写也算收，这里写 true 才算 |
 | `thinks` | `supports_reasoning` 写 false → no；否则 `thinking_always_on` → always，`thinking_on_by_default` → default，`supports_reasoning` 为 true 或有档位 → yes；都没有是不知道（null） |
 | `retires` | `deprecation_date` |
+| `released` | 不在 LiteLLM 里，见下面“发布日期” |
 
 `GET /api/state` 的每个官方模型带 `about`，价表里没有是 null。`can` 只列写 true 的，没列出的意思是“价表没写支持”。同一型号带日期的写法并到主名字时，用主名字的能力。价格被扣下的型号，能力也沿用旧的。内嵌的 `prices.json` 和升级前存盘的价表没有 `about`，下次下载成功才有。
+
+### 发布日期
+
+模型页每家里按发布日期从新到旧排，日期相同和没有日期的保持名字顺序，没有日期的排在这家最后；抽屉的“能力”里显示发布日期。和 AxonHub 一样排（`internal/server/biz/catalog_filter.go` 的 `sortModelsByReleaseDate`：新的在前，没日期的垫底，同日按名字）；它和 new-api（`web/src/features/pricing` 的 `release_date`）的日期都来自 models.dev。
+
+- 来源：`cost` 的第二个 `[[feed]]`，每天查一次 models.dev 的 `api.json`（gzip 约 0.77 MB，解开约 7.5 MB，带 ETag，没变是 304）。`plugins/cost/src/releases.rs` 边读边跳过，只留价表那 12 家官方厂商的型号和 `release_date`，存盘约 9 KB。内嵌的 `releases.json` 垫底，形状和存盘的一样，更新时拿运行中网关数据目录里的 `feeds/cost.releases.data` 替换。
+- 取哪个日期：先看下载的，再看内嵌的，都没有才看主名字末尾的 `-YYYY-MM-DD` 或 `-YYYYMMDD`（厂商写在名字里的快照日期）。`-0807`、`-2512` 猜不出年份或日子，不用。不从同价别名推：同价的不同版本可能不同日发布。只写到月的不收，当成月初会排错。同一家里只差大小写的两个型号日期不同时，两个都当没有日期。
+- 整份不收、继续用旧的：读不懂、一个认识的日期都没有、有不真实的日期。原因写进插件页，不影响价格和账单。
+- 2027-01-02 的数据：价表 226 个型号里 137 个在 models.dev 有日期，10 个从名字取，79 个没有日期（多是 `grok-4.20` 一族、`gpt-6-cyber` 这类 models.dev 还没收的），排在各家最后。
 
 用法（只在协议转换时，同协议直通不改）：
 

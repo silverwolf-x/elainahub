@@ -1,5 +1,5 @@
 id = "cost"
-version = "0.1.2"
+version = "0.1.3"
 order = 90
 group = "record"
 icon = "cost"
@@ -17,6 +17,8 @@ prices_empty = { zh = "价格数据中没有模型", en = "The price data lists 
 prices_entry = { zh = "模型 %{model} 的条目无效：%{detail}", en = "Model %{model} has a bad entry: %{detail}" }
 prices_conflict = { zh = "%{model} 与 %{other} 为同一模型，但价格不一致", en = "%{model} and %{other} are the same model but have different prices" }
 prices_unknown = { zh = "没有可识别的模型，数据格式可能已变更", en = "No known models found. The data format may have changed" }
+releases_empty = { zh = "发布日期数据中没有可识别的模型，数据格式可能已变更", en = "The release dates list no known models. The data format may have changed" }
+releases_date = { zh = "%{model} 的发布日期“%{date}”无效", en = "%{model} has an invalid release date \"%{date}\"" }
 not_text = { zh = "内容不是文本", en = "The content is not text" }
 prices_ahead = { zh = "数据更新日期 %{date} 比当前日期晚 %{days} 天（本机日期错误也会导致此问题）", en = "The data is dated %{date}, %{days} days ahead of today. A wrong system date also causes this" }
 prices_older = { zh = "数据日期 %{date} 早于当前使用的 %{used}", en = "The data is dated %{date}, older than the one in use (%{used})" }
@@ -44,11 +46,23 @@ path = "model_prices_and_context_window.json"
 license = "MIT"
 how = { zh = "每 6 小时查一次价格更新；prices.json 用于离线回退", en = "Price data, checked every 6 hours; prices.json is the offline fallback" }
 
+[[source]]
+repo = "https://github.com/anomalyco/models.dev"
+path = "api.json"
+license = "MIT"
+how = { zh = "每天查一次模型发布日期，只用来给模型页排序和展示；releases.json 用于离线回退", en = "Model release dates, checked daily, only to sort and show the models page; releases.json is the offline fallback" }
+
 # 直接取 LiteLLM 的公开价表，src/litellm.rs 换算。
 [[feed]]
 name = "prices"
 url = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 hours = 6
+
+# 模型发布日期，src/releases.rs 只留 12 家官方厂商的型号和日期。要排在 prices 后面：价格页只看第一个。
+[[feed]]
+name = "releases"
+url = "https://models.dev/api.json"
+hours = 24
 
 [[setting]]
 key = "prices"

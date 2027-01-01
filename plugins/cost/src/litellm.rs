@@ -12,7 +12,7 @@ use crate::table::{Why, moment, why};
 
 /// LiteLLM 里的供应商、我们叫它什么、它自己的模型名怎么开头。
 /// 别家也会托管这些模型，价格不是官方价，所以名字像别家的不收。
-const VENDORS: [(&str, &str, &[&str]); 12] = [
+pub(crate) const VENDORS: [(&str, &str, &[&str]); 12] = [
     ("anthropic", "anthropic", &["claude"]),
     ("openai", "openai", &["gpt", "chatgpt", "codex"]),
     ("gemini", "google", &["gemini", "gemma"]),
