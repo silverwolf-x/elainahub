@@ -6,7 +6,7 @@ import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
 import { approximate } from "./Cost";
-import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
+import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole, compactLine, compactSize, searchText } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, RECORD_GRACE_MS, reload, rows, sum } from "./state";
 import { showUnpriced } from "../Models";
 import { showPlugin } from "../Plugins";
@@ -527,7 +527,8 @@ export function Detail() {
         <>
           <Comparison full={detail()} attempt={detail().tries.at(-1)!} evidence={pluginRows().evidence} />
           <RequestPluginRows list={pluginRows().views} />
-          <If when={detail().compact}>{(one) => <Mini icon="reasoning" tip={t("requests.compaction")} text={`${t("requests.compaction")} ${T.tokens(one().before)} → ${one().after == null ? "–" : T.tokens(one().after!)}`} />}</If>
+          <If when={detail().compact}>{() => <Mini icon="reasoning" tip={compactLine(detail())} text={`${t("requests.compaction")} ${compactSize(detail())}`} />}</If>
+          <If when={detail().search}>{() => <Mini icon="log" text={searchText(detail())} />}</If>
           <If when={detail().cost_peak || detail().cost_over || !detail().bill.length || detail().bill.some((bill) => bill.usd !== 0)}><View class="gap-1" ref={(view: ViewRef) => (places.cost = view)}><Costs full={detail()} /></View></If>
           <If when={blocks().length}><View class="gap-3" style={{ minHeight: Math.max(0, windowSize().height - 150) }} ref={(view: ViewRef) => (places.head = view)}>
             <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">

@@ -121,12 +121,20 @@ pub struct Compact {
     pub before: u64,
     /// 摘要的输出。
     pub out: u64,
-    /// 同一会话下一次主对话的全部输入。还没有下一次时为空。
-    pub after: Option<u64>,
+    /// 这条请求没成功。读和推给界面时按结果判断。
+    pub failed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Search {
+    /// 独立搜索算 1；对话里是回复中实际发生的次数。
+    pub count: u32,
+    pub failed: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestView {
+    pub search: Option<Search>,
     /// 最后一次尝试走的是上游 WebSocket。
     pub upstream_ws: bool,
     pub id: u64,
@@ -1067,6 +1075,8 @@ pub struct RequestQuery {
     pub session: Option<u64>,
     /// 编号见 `elaina_plugin::class`。
     pub class: Option<u8>,
+    /// 只看搜过网页的和独立搜索。
+    pub search: bool,
     /// 访问密钥的编号。
     pub key: Option<String>,
     /// 模型、渠道、账号的名字或报错里有这一段，会话编号以它开头，或就是这个请求编号。不分英文字母的大小写。

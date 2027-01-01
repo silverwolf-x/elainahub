@@ -151,7 +151,8 @@ export interface Usage { input: number; cache_read: number; cache_write: number;
 export type Result = "ok" | "error" | "empty" | "canceled" | "incomplete";
 export type RequestClass = "main" | "subagent" | "workflow" | "compaction" | "auxiliary" | "unknown";
 /** 上下文压缩，见 docs/plans/94-compaction.md。 */
-export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; after: number | null }
+export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; failed: boolean }
+export interface Search { count: number; failed: boolean }
 export interface Row {
   id: number; time_ms: number;
   key: string; client: string;
@@ -177,7 +178,7 @@ export interface Row {
   cost_usd: number | null; cost_state: CostState; cost_pending: boolean;
   /** 只有该计价因素让这次请求变贵时才提供：高峰时段、长上下文门槛。 */
   cost_peak?: boolean; cost_over?: number | null;
-  class?: RequestClass; compact?: Compact | null;
+  class?: RequestClass; compact?: Compact | null; search?: Search | null;
 }
 /** 输入的总数：没命中的、读缓存的、写缓存的。 */
 export const inputOf = (usage: Usage) => usage.input + usage.cache_read + usage.cache_write;

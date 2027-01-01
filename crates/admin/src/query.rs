@@ -135,7 +135,8 @@ fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
         transport: query.text("transport").map(transport).transpose()?,
         effort: text("effort").map(|given| if given == "unset" { String::new() } else { given }),
         session: query.text("session").map(session).transpose()?,
-        class: query.text("class").map(class).transpose()?,
+        class: query.text("class").filter(|v| *v != "search").map(class).transpose()?,
+        search: query.text("class").is_some_and(|v| v == "search"),
         key: text("key"),
         q,
         cost_states: query.text("cost_state").map(|value| serde_json::from_value::<CostState>(value.into()).ok()
