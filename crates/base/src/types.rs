@@ -679,6 +679,8 @@ pub struct Try {
     pub interaction: Option<Box<crate::store::parse::InteractionUsage>>,
     /// 流里收到的文字、思考和工具参数有多少 UTF-8 字节。上游没给用量时估输出用，不入库。
     pub received: u64,
+    /// 流里发生的网页搜索次数。非流式的由写线程从正文里数。
+    pub searches: u32,
     pub partial: bool,
     pub losses: Vec<Box<str>>,
     /// 这次走的是上游 WebSocket。

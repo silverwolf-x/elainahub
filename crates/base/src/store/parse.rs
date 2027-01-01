@@ -318,18 +318,6 @@ object!(Node {
     "incomplete_details" => incomplete: Box<Node>,
     "reasoning" => reasoning: Box<Node>,
     "output_config" => output_config: Box<Node>,
-    "id" => id: String,
-    "name" => name: String,
-    "item" => item: Box<Node>,
-    "action" => action: Box<Node>,
-    "output" => output: Vec<Node>,
-    "annotations" => annotations: Vec<Node>,
-    "groundingMetadata" => grounding: Box<Node>,
-    "webSearchQueries" => queries: Vec<String>,
-});
-
-object!(ServerTools {
-    "web_search_requests" => searches: u64,
 });
 
 object!(Tokens {
@@ -349,7 +337,6 @@ object!(Tokens {
     "output_tokens_details" => output_details: Details,
     "cache_creation" => cache_creation: CacheCreation,
     "iterations" => iterations: Vec<Tokens>,
-    "server_tool_use" => server_tools: ServerTools,
     "promptTokenCount" => prompt_count: u64,
     "toolUsePromptTokenCount" => tool_count: u64,
     "cachedContentTokenCount" => cached_count: u64,
@@ -591,10 +578,6 @@ struct Found {
     provisional_response_usage: bool,
     gemini_usage: bool,
     unread: u32,
-    /// 回复里见到的搜索编号，同一次只记一遍。
-    search_ids: Vec<String>,
-    /// 用量里报的，或只看得出搜过（算一次）的次数；和编号数取大的。
-    searches: u64,
 }
 
 /// 被截断的 JSON 里仍值得找的键。
@@ -745,53 +728,14 @@ impl Found {
         if let Some(delta) = &o.delta {
             self.ending(delta);
         }
-        if let Some(mut block) = o.content_block {
-            self.searched(&mut block);
+        if let Some(block) = o.content_block {
             self.fallback(*block);
-        }
-        if let Some(item) = &mut o.item {
-            self.searched(item);
         }
         if let Some(meta) = o.metadata
             && meta.kind.as_deref() == Some("safety_buffering")
         {
             let model = meta.retry_model.unwrap_or_default();
             self.safety.push(format!("stream retry_model={model}"));
-        }
-    }
-
-    /// 只认回复里真的发生的搜索，请求里带着搜索工具不算。
-    fn searched(&mut self, o: &mut Node) {
-        let search = match o.kind.as_deref() {
-            // 打开网页和页内查找也是这个类型，只数搜完的搜索。
-            Some("web_search_call") => {
-                o.status.as_deref() == Some("completed")
-                    && o.action.as_ref().and_then(|a| a.kind.as_deref()).is_none_or(|kind| kind == "search")
-            }
-            Some("server_tool_use") => o.name.as_deref() == Some("web_search"),
-            Some("url_citation") => {
-                self.searches = self.searches.max(1);
-                false
-            }
-            _ => false,
-        };
-        if search {
-            match o.id.take() {
-                Some(id) if !self.search_ids.contains(&id) => self.search_ids.push(id),
-                Some(_) => {}
-                None => self.searches = self.searches.max(1),
-            }
-        }
-        if let Some(g) = &o.grounding {
-            let queries = g.queries.as_ref().map_or(0, |q| q.len() as u64);
-            self.searches = self.searches.max(queries);
-        }
-        let nested = [&mut o.output, &mut o.annotations, &mut o.choices, &mut o.candidates];
-        for child in nested.into_iter().flatten().flatten() {
-            self.searched(child);
-        }
-        for child in [&mut o.message, &mut o.delta].into_iter().flatten() {
-            self.searched(child);
         }
     }
 
@@ -840,9 +784,7 @@ impl Found {
         last(&mut self.effort, o.reasoning.take().and_then(|r| r.effort));
         last(&mut self.effort, o.output_config.take().and_then(|r| r.effort));
         self.top_p = o.top_p.or(self.top_p);
-        self.searched(o);
-        for mut block in o.content.take().into_iter().flatten() {
-            self.searched(&mut block);
+        for block in o.content.take().into_iter().flatten() {
             self.fallback(block);
         }
         for (name, value) in o.headers.take().into_iter().flat_map(|h| h.0) {
@@ -853,9 +795,6 @@ impl Found {
             self.headers.push((name, value));
         }
         if let Some(u) = o.usage.take() {
-            if let Some(n) = u.server_tools.as_ref().and_then(|s| s.searches) {
-                self.searches = self.searches.max(n);
-            }
             if self.count(&u) {
                 if matches!(kind, "response.created" | "response.in_progress" | "response.queued") {
                     self.provisional_response_usage = true;
@@ -1031,6 +970,10 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         }
         _ => t.received,
     };
+    let searches = match t.events.as_slice() {
+        [body] if t.transport == Transport::Http => t.searches.max(tap::body_searches(t.protocol, body)),
+        _ => t.searches,
+    };
     let name = |value: Option<String>| value.map(|v| redact::text(v, &ctx.known, MAX_NAME));
     let changed = ctx.efforts.iter().find(|(seq, _)| *seq == t.seq);
     let effort = changed.map_or(&ctx.sent.effort, |(_, effort)| effort);
@@ -1097,7 +1040,7 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         timing,
         usage: found.usage,
         usage_state,
-        searches: u32::try_from(found.searches.max(found.search_ids.len() as u64)).unwrap_or(u32::MAX),
+        searches,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),
         context: found.rounds.map_or(found.usage.context(), |rounds| rounds.context),
         received,

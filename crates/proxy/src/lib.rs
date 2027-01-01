@@ -1104,6 +1104,7 @@ impl Flow {
             events: Vec::new(),
             interaction: None,
             received: 0,
+            searches: 0,
             partial: false,
             losses: Vec::new(),
             upstream_ws: false,
