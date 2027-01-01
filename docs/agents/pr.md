@@ -27,7 +27,7 @@
 - **issue 和 PR。** issue 和 PR 的规则只写在这一节，改规则只改这里。小标题以 `.github/ISSUE_TEMPLATE/` 为准，标签和里程碑以 GitHub 上的为准。
   - 要讨论、要排期、一次做不完的先开 issue。当场能改完的小修和杂活直接开 PR。线上急事先修先合，原因值得记才补 issue。
   - 命令行建 issue 会绕过表单：正文照表单小标题写，带 `--type` 和一个“模块: …”标签，选根源所在的那个。`question` 标签表示等用户定。里程碑是放进哪一版，没挂是候选。
-  - 进度不用 Project：没挂分支是没开始，挂了分支或 PR 是进行中，关了是做完。分支用 `gh issue develop <号> --base dev --name <分支名>` 建。
+  - 进度不用 Project：没挂分支是没开始，挂了分支或 PR 是进行中，关了是做完。分支用 `gh issue develop <号> --base dev --name <分支名>` 建；这样的分支开的 PR 合并时会关掉 issue，只做一部分的 PR 用普通分支。
   - 脚注写在 PR 正文最后，一行一个。做完写 `Closes: #编号`，合进 `dev` 由 GitHub 自动关；只做了一部分写 `Refs: #编号`。一个 issue 分几个 PR，前几个 `Refs`，最后一个 `Closes`。一个 PR 解决几个就写几行 `Closes`。
   - 能各自独立完成的才拆子 issue（`--parent`），先后依赖用 `--blocked-by`。
   - 关闭选理由：做完（`--reason completed`）、不做（`--reason "not planned"`，写原因）、重复（`--duplicate-of`）。没修好就重开原来的；现象一样原因不同的新开，并提到旧的。PR 不要了就关 PR，issue 另行决定留或关。

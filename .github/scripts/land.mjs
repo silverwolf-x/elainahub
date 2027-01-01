@@ -174,6 +174,7 @@ async function land(number, reviewed) {
   const linked = pr.closingIssuesReferences.map((issue) => issue.number);
   const notes = footers(pr.body);
   if (/^(feat|fix)(\(.*?\))?!?:/.test(pr.title) && !notes.length && !linked.length) console.log("  提醒：没有关联 issue");
+  for (const issue of linked) if (notes.includes(`Refs: #${issue}`)) console.log(`  提醒：#${issue} 写的是 Refs，但 GitHub 关联着它，合并时会关掉。还没做完就先在 PR 侧栏取消关联`);
 
   for (;;) {
     git("fetch", "-q", "origin", "dev", head);

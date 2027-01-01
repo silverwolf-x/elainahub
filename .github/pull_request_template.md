@@ -6,5 +6,6 @@
 
 <!--
 最后一段写关联 issue，一行一个，写在注释外面。当场能改完的小修和杂活不用开 issue；规则见 docs/agents/pr.md 的“issue 和 PR”。
-Closes: #123
-Refs: #456-->
+Closes: #编号
+Refs: #编号
+-->
