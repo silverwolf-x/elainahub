@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use elaina_plugin::{class, mark, operation};
 use hyper::HeaderMap;
-use memchr::{memchr2, memmem};
+use memchr::{memchr, memchr2, memmem};
 use serde_json::Value;
 
 use crate::forward::references::{Kind, MAX_ID_BYTES, MAX_IDS, Reference};
@@ -914,19 +914,23 @@ fn starts_marked(raw: &[u8], marks: &[&str]) -> bool {
 pub fn marked(body: &[u8]) -> bool {
     // 前缀可能把每个字都写成 \uNNNN。
     const LEAD: usize = 6 * LONGEST_MARK;
-    let quote_before = |from: usize, at: usize| body[from..at].iter().rposition(|b| *b == b'"').map(|n| from + n);
     let opens_mark = |quote: usize| body[..quote].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 0
         && starts_marked(&body[quote + 1..], &mark::ALL);
-    if memmem::find_iter(body, mark::SEAL).any(|at| quote_before(at.saturating_sub(LEAD), at).is_some_and(opens_mark)) {
-        return true;
-    }
-    // 转义写的标记在字符串开头 LEAD 字节内必有 \u。只往回找到上一个 \u 为止，每个字节最多看一次。
-    let mut seen = 0;
-    memmem::find_iter(body, b"\\u").any(|at| {
-        let from = at.saturating_sub(LEAD).max(seen);
-        seen = at;
-        quote_before(from, at).is_some_and(opens_mark)
-    })
+    // 原样的标记含 elaina:，转义的在开头 LEAD 字节内必有 \u。同一个字符串只看第一次出现，看完跳到下一个引号再找。
+    let found = |needle: &[u8]| {
+        let finder = memmem::Finder::new(needle);
+        let (mut from, mut seen) = (0, 0);
+        while let Some(at) = finder.find(&body[from..]).map(|n| from + n) {
+            let start = at.saturating_sub(LEAD).max(seen);
+            if body[start..at].iter().rposition(|b| *b == b'"').is_some_and(|n| opens_mark(start + n)) {
+                return true;
+            }
+            let Some(next) = memchr(b'"', &body[at..]) else { return false };
+            (from, seen) = (at + next, at);
+        }
+        false
+    };
+    found(mark::SEAL.as_bytes()) || found(b"\\u".as_slice())
 }
 
 /// 去掉 Responses 请求里未被引用的加密推理，保留压缩历史及其余输入。
