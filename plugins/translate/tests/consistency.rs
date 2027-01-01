@@ -1628,8 +1628,11 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     same!(history[2]["content"][0]["text"], json!("Summarize in order."));
     holds!(!turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
     same!(turn.losses, ["tools[] (compaction)", "input[].role", "tools[].web_search (compaction)"]);
-    // 普通生成不套用摘要规则，工具、思考和输出格式仍照常转换。
-    let ordinary = compact.open_with(0, &support, target, "claude-opus-4-6", false, &summary.to_string())?;
+    // 普通生成不套用摘要规则，工具、思考和输出格式仍照常转换。logprobs 转 Messages 一律拒绝，所以不带。
+    let mut plain = summary.clone();
+    plain["include"] = json!(["reasoning.encrypted_content","web_search_call.action.sources"]);
+    plain.as_object_mut().expect("object").remove("top_logprobs");
+    let ordinary = compact.open_with(0, &support, target, "claude-opus-4-6", false, &plain.to_string())?;
     same!(ordinary.sent["tools"].as_array().map(Vec::len), Some(2));
     holds!(ordinary.sent.get("thinking").is_some(), "{}", ordinary.raw);
     holds!(ordinary.sent.get("output_config").is_some(), "{}", ordinary.raw);
