@@ -11,7 +11,7 @@ use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
-use crate::routing::rules::describe;
+use crate::routing::rules::{describe, not_upstream};
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::{self, CostCounts, CostState, NANO};
@@ -382,10 +382,10 @@ fn words(filter: &mut Filter, q: &str) {
 
 /// 和小时汇总用的 `super::succeeded`、`super::failed` 是同一个口径。两列都不会是 NULL。
 const SUCCEEDED: &str = succeeded!();
-/// 含空响应和不完整。取消的（3）只有没给过内容、又有尝试败在上游的才算，规则编号的取舍见 `super::failed`。
+/// 含空响应和不完整。取消的（3）只有没给过内容、又有尝试败在上游的才算，哪些规则不算见 `not_upstream`。
 /// 只有取消的行才查 `attempt`，走它的主键，每行 O(log 尝试总数 + 这条的尝试数)。
 const FAILED: &str = concat!("(CASE r.outcome WHEN 3 THEN r.ttft_ms IS NULL AND r.status <> 101 AND EXISTS (
-    SELECT 1 FROM attempt f WHERE f.request_id = r.id AND f.rule NOT IN (0, 1, 14, 35, 41, 45, 47, 48)) ELSE NOT ", succeeded!(), " END)");
+    SELECT 1 FROM attempt f WHERE f.request_id = r.id AND f.rule NOT IN (", not_upstream!(sql), ")) ELSE NOT ", succeeded!(), " END)");
 /// 最后一次尝试走上游 WebSocket 的。条件要和 `writer::open` 里的部分索引一字不差，才用得上它。
 const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
 

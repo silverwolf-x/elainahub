@@ -31,6 +31,7 @@ use tokio::task::block_in_place;
 use crate::forward::events::ROLLBACK_WHY;
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
+use crate::routing::rules::not_upstream;
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::Cost;
@@ -176,8 +177,7 @@ fn failed(status: u16, outcome: u8, ttft_ms: Option<u32>, mut rules: impl Iterat
     if outcome != outcome::CANCELED {
         return !succeeded(status, outcome);
     }
-    // 0 是取消自己，1 和 14 是网关这边的，其余是刷新登录或改写后原样再试的。
-    ttft_ms.is_none() && status != 101 && rules.any(|rule| !matches!(rule, 0 | 1 | 14 | 35 | 41 | 45 | 47 | 48))
+    ttft_ms.is_none() && status != 101 && rules.any(|rule| !not_upstream!(has rule))
 }
 
 /// 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的时间。不算的两个都是 0。
