@@ -527,8 +527,8 @@ export function Detail() {
         <>
           <Comparison full={detail()} attempt={detail().tries.at(-1)!} evidence={pluginRows().evidence} />
           <RequestPluginRows list={pluginRows().views} />
-          <If when={detail().compact}>{() => <Mini icon="reasoning" tip={compactLine(detail())} text={`${t("requests.compaction")} ${compactSize(detail())}`} />}</If>
-          <If when={detail().search}>{() => <Mini icon="log" text={searchText(detail())} />}</If>
+          <If when={detail().compact}>{() => <Mini icon="reasoning" tip={compactLine(detail())} text={detail().compact!.failed ? compactSize(detail()) : `${t("requests.compaction")} ${compactSize(detail())}`} />}</If>
+          <If when={detail().search}>{() => <Mini icon="log" tip={searchText(detail())} text={searchText(detail())} />}</If>
           <If when={detail().cost_peak || detail().cost_over || !detail().bill.length || detail().bill.some((bill) => bill.usd !== 0)}><View class="gap-1" ref={(view: ViewRef) => (places.cost = view)}><Costs full={detail()} /></View></If>
           <If when={blocks().length}><View class="gap-3" style={{ minHeight: Math.max(0, windowSize().height - 150) }} ref={(view: ViewRef) => (places.head = view)}>
             <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">

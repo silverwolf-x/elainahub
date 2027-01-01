@@ -422,7 +422,9 @@ fn messages(kind: &[u8], data: &[u8]) -> Look {
         b"content_block_delta" | b"content_block_start" => {
             let key = if kind == b"content_block_delta" { "delta" } else { "content_block" };
             let output = message_block(member(data, key).unwrap_or_default());
-            let keep = if has(data, "\"fallback\"") { Keep::Yes } else { Keep::No };
+            let block = member(data, "content_block").unwrap_or_default();
+            let searched = text_of(block, "type") == b"server_tool_use" && text_of(block, "name") == b"web_search";
+            let keep = if searched || has(data, "\"fallback\"") { Keep::Yes } else { Keep::No };
             Look { output, keep, ..QUIET }
         }
         b"message_start" => Look { keep: Keep::Yes, ..QUIET },
@@ -500,8 +502,15 @@ fn responses(kind: &[u8], data: &[u8], hold: bool) -> Look {
             Output { media: any_filled(data, &[b"\"delta\"", b"\"partial_image_b64\""]), ..Output::default() }
         }
         b"response.output_item.added" | b"response.output_item.done" => {
-            if !hold { return QUIET; }
-            response_item(member(data, "item").unwrap_or_default())
+            let item = member(data, "item").unwrap_or_default();
+            // 结束事件里的 `output` 可能是空的，搜索条目要单独留下；只留 done，一次搜索不记两回。
+            let keep = if kind == b"response.output_item.done" && text_of(item, "type") == b"web_search_call" {
+                Keep::Yes
+            } else {
+                Keep::No
+            };
+            let output = if hold { response_item(item) } else { Output::default() };
+            return Look { output, keep, ..QUIET };
         }
         b"response.content_part.added" | b"response.content_part.done"
         | b"response.reasoning_summary_part.added" | b"response.reasoning_summary_part.done" => {
@@ -553,6 +562,7 @@ fn chat(data: &[u8], first: bool, completion: bool) -> Look {
     };
     let mut output = Output::default();
     let mut finished = false;
+    let mut cited = false;
     for choice in array_items(choices) {
         finished |= filled(choice, b"\"finish_reason\"") == Some(true);
         if completion {
@@ -561,6 +571,7 @@ fn chat(data: &[u8], first: bool, completion: bool) -> Look {
             continue;
         }
         let delta = member(choice, "delta").or_else(|| member(choice, "message")).unwrap_or_default();
+        cited |= member(delta, "annotations").is_some_and(|all| has(all, "\"url_citation\""));
         let tool_of = |call| member(call, "function").or_else(|| member(call, "custom")).unwrap_or_default();
         let calls = member(delta, "tool_calls").unwrap_or_default();
         // 有的上游把同一段思考写进几个字段，只取一个。
@@ -586,7 +597,7 @@ fn chat(data: &[u8], first: bool, completion: bool) -> Look {
                     .sum::<u64>(),
         });
     }
-    let keep = if first || finished { Keep::Yes } else { Keep::Usage };
+    let keep = if first || finished || cited { Keep::Yes } else { Keep::Usage };
     Look { output, finished, blocked: finished && moderated(Protocol::Chat, data), keep, ..QUIET }
 }
 
@@ -648,7 +659,7 @@ fn gemini(data: &[u8], first: bool) -> Look {
         }
     }
     let finished = any_filled(data, &[b"\"finishReason\"", b"\"blockReason\""]);
-    let keep = if first || finished { Keep::Yes } else { Keep::Usage };
+    let keep = if first || finished || has(candidates, "\"webSearchQueries\"") { Keep::Yes } else { Keep::Usage };
     Look { output, finished, blocked: finished && moderated(Protocol::Gemini, data), keep, ..QUIET }
 }
 

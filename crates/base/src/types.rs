@@ -129,7 +129,18 @@ pub struct Compact {
 pub struct Search {
     /// 独立搜索算 1；对话里是回复中实际发生的次数。
     pub count: u32,
+    /// 只有独立搜索会失败；对话里记下的搜索已经发生过。
     pub failed: bool,
+}
+
+impl Search {
+    pub fn of(op: u8, count: u32, ok: bool) -> Option<Search> {
+        if op == elaina_plugin::operation::ALPHA_SEARCH {
+            Some(Search { count: 1, failed: !ok })
+        } else {
+            (count > 0).then_some(Search { count, failed: false })
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

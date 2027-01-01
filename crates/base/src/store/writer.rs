@@ -474,10 +474,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         client: p.app.clone(),
         class: class_name(p.class),
         compact: p.compact.map(|c| Compact { failed: !succeeded(p.status, p.outcome), ..c }),
-        search: {
-            let count = if p.operation == operation::ALPHA_SEARCH { 1 } else { last.map_or(0, |t| t.searches) };
-            (count > 0).then_some(Search { count, failed: !succeeded(p.status, p.outcome) })
-        },
+        search: Search::of(p.operation, last.map_or(0, |t| t.searches), succeeded(p.status, p.outcome)),
         result: result_name(p.outcome),
         channel_id: p.channel_id,
         account_id: p.account_id,
@@ -582,6 +579,7 @@ struct Inserts<'a> {
     attempt: Stmt<'a>,
     timing: Stmt<'a>,
     result: Stmt<'a>,
+    search: Stmt<'a>,
     delivery: Stmt<'a>,
     headers: Stmt<'a>,
     trace: Stmt<'a>,

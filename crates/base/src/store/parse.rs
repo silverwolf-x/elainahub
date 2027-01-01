@@ -321,11 +321,11 @@ object!(Node {
     "id" => id: String,
     "name" => name: String,
     "item" => item: Box<Node>,
+    "action" => action: Box<Node>,
     "output" => output: Vec<Node>,
     "annotations" => annotations: Vec<Node>,
     "groundingMetadata" => grounding: Box<Node>,
     "webSearchQueries" => queries: Vec<String>,
-    "groundingChunks" => chunks: Vec<Node>,
 });
 
 object!(ServerTools {
@@ -763,7 +763,11 @@ impl Found {
     /// 只认回复里真的发生的搜索，请求里带着搜索工具不算。
     fn searched(&mut self, o: &mut Node) {
         let search = match o.kind.as_deref() {
-            Some("web_search_call") => true,
+            // 打开网页和页内查找也是这个类型，只数搜完的搜索。
+            Some("web_search_call") => {
+                o.status.as_deref() == Some("completed")
+                    && o.action.as_ref().and_then(|a| a.kind.as_deref()).is_none_or(|kind| kind == "search")
+            }
             Some("server_tool_use") => o.name.as_deref() == Some("web_search"),
             Some("url_citation") => {
                 self.searches = self.searches.max(1);
@@ -780,8 +784,7 @@ impl Found {
         }
         if let Some(g) = &o.grounding {
             let queries = g.queries.as_ref().map_or(0, |q| q.len() as u64);
-            let cited = u64::from(g.chunks.as_ref().is_some_and(|c| !c.is_empty()));
-            self.searches = self.searches.max(queries).max(cited);
+            self.searches = self.searches.max(queries);
         }
         let nested = [&mut o.output, &mut o.annotations, &mut o.choices, &mut o.candidates];
         for child in nested.into_iter().flatten().flatten() {

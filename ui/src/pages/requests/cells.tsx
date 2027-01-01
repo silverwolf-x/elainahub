@@ -149,8 +149,11 @@ function ModelNotes(props: { row: Row; card?: boolean }) {
       <If when={props.row.compact}>
         <View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(props.row)}`} onPress={() => toggle("class", "compaction")}><Pill text={props.row.compact!.failed ? t("requests.compaction_failed") : t("requests.compaction")} /></Tap></View>
       </If>
+      <If when={props.row.compact && !props.row.compact.failed}>
+        <View class="shrink-0"><Label size="xs" tone="muted" text={`→ ${t("requests.summary", { n: T.tokens(props.row.compact!.out) })}`} tip={compactLine(props.row)} /></View>
+      </If>
       <If when={props.row.search}>
-        <View class="shrink-0"><Tap label={searchText(props.row)} onPress={() => toggle("class", "search")}><Pill text={searchText(props.row)} /></Tap></View>
+        <View class="shrink-0"><Tap label={`${query().class === "search" ? t("requests.undo_search") : t("requests.only_search")}\n${searchText(props.row)}`} onPress={() => toggle("class", "search")}><Pill text={searchText(props.row)} /></Tap></View>
       </If>
     </View>
     <If when={props.row.error} else={

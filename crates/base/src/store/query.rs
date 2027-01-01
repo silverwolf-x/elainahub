@@ -217,9 +217,8 @@ fn view(row: &Stmt<'_>) -> RequestView {
     let sent = maybe_text(row, 27).unwrap_or_else(|| if own > 0 { model.clone() } else { String::new() });
     let cost = cost::cost(row, 41);
     let failed = !super::succeeded(small(row, 6), small(row, 9));
-    let count = if row.int(46) == i64::from(operation::ALPHA_SEARCH) { 1 } else { small(row, 39) };
     RequestView {
-        search: (count > 0).then_some(Search { count, failed }),
+        search: Search::of(small(row, 46), small(row, 39), !failed),
         id: small(row, 0),
         time_ms: row.int(0) >> 10,
         protocol: protocol(row, 1).unwrap_or(Protocol::Chat),
