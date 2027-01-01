@@ -51,7 +51,7 @@ use base::plugins::{BodyEdit, BodyStates, Opening};
 use base::routing::route::{CLOSED, PATIENCE, Pick, PickError, Queue, Route, Tried, bare};
 use base::routing::rules::{self, Lost, Seen, classify};
 use base::said::Said;
-use base::reply::{Body, coded_reply, json_reply, plugin_reply, reply};
+use base::reply::{Body, Unrecorded, coded_reply, json_reply, numbered, plugin_reply, reply};
 use base::types::{
     AccountKind, AttemptState, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope, Transport, Try,
 };
@@ -593,7 +593,11 @@ pub(crate) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot,
     let skip_record = detail.is_none() && !model.is_empty();
     let reason = detail.filter(|_| detailed).unwrap_or_else(|| Said::new("error.model_unserved").with("model", model));
     log.skip_record = skip_record;
-    reject(log, StatusCode::NOT_FOUND, reason)
+    let mut response = reject(log, StatusCode::NOT_FOUND, reason);
+    if skip_record {
+        response.extensions_mut().insert(Unrecorded);
+    }
+    response
 }
 
 fn shutting_down(log: Log) -> Response<Body> {
@@ -624,9 +628,13 @@ fn refused(
         log::info!(target: "elainahub::forward::unserved", "{}", message.replace(['\r', '\n'], " "));
     }
     let early = log.early();
+    let recorded = !log.skip_record;
     let record = log.record();
     if let Some(marker) = marker.filter(|_| record.req.protocol == Protocol::Messages) {
         message = format!("capability_rejected: {marker} {message}");
+    }
+    if recorded {
+        message = numbered(&message, record.req.id);
     }
     record.outcome = outcome::ERROR;
     record.error = Some(say);
@@ -649,13 +657,13 @@ fn unavailable_reference(log: Log, kind: Kind, reason: &'static str) -> Response
 }
 
 /// OpenAI 客户端看到这个 code 后会重发完整历史。
-fn missing_reference(log: Log, kind: Kind) -> Response<Body> {
+fn missing_reference(mut log: Log, kind: Kind) -> Response<Body> {
     if kind != Kind::Response {
         return unavailable_reference(log, kind, "attempt.reference_unavailable");
     }
     let say = Said::new("attempt.no_continuation");
     if log.early() { return reject(log, StatusCode::BAD_REQUEST, say) }
-    let message = say.text(&log.language());
+    let message = numbered(&say.text(&log.language()), log.record().req.id);
     let mut response = reject(log, StatusCode::BAD_REQUEST, say);
     let error = serde_json::json!({"message": message, "type": "invalid_request_error",
         "param": "previous_response_id", "code": "previous_response_not_found"});
@@ -1878,7 +1886,8 @@ impl Flow {
                 let message = told(&mut self.log, &error, Said::new("attempt.stream_error"));
                 if self.rewritten || self.collect {
                     // 客户端等的是一段 JSON，不能给它事件流。
-                    let body = serde_json::json!({"error": {"message": message.text(&self.log.language())}}).to_string();
+                    let message = numbered(&message.text(&self.log.language()), self.log.record().req.id);
+                    let body = serde_json::json!({"error": {"message": message}}).to_string();
                     answer.head.status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
                     plain(&mut answer, body.into());
                 }

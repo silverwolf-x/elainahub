@@ -33,6 +33,7 @@ use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Output, Tap, type_of};
 use crate::forward::upload::Upload;
+use crate::reply::numbered;
 use crate::resends;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -1418,6 +1419,7 @@ impl Relay {
         let text = reason.text(&self.log.language());
         if self.answer.sse {
             let message = self.log.masked(text.clone());
+            let message = numbered(&message, self.log.record().req.id);
             let told = match &mut self.answer.pipe {
                 // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {
