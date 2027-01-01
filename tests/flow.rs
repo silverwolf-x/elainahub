@@ -307,6 +307,10 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     {
                         *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path.starts_with("/unknown-compact/")
+                        && body.windows(b"compaction_trigger".len()).any(|w| w == b"compaction_trigger")
+                    {
+                        *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                     } else if path.ends_with("/responses") {
                         // 不会压缩的上游当成普通对话回答。
                         let plain = body.windows(7).any(|w| w == br#""plain""#);
@@ -1150,6 +1154,60 @@ fn failover_stream_usage_and_restart() {
         assert!(requests[0].body.contains("context checkpoint compaction"), "{}", requests[0].body);
         assert!(!requests[0].body.contains("compaction_trigger"), "{}", requests[0].body);
     }
+    // 渠道明确写 yes 时盖过 deepseek 预设的 no，保留旧接口失败后的原厂新式 fallback。
+    let mut native = channel(format!("{mock}/native/v1"));
+    native["channel"] = json!("deepseek");
+    native["compact"] = json!("yes");
+    native["discovery"]["models"] = json!(["native-summary"]);
+    native["discovery"]["endpoints"] = json!([{
+        "protocol": "responses", "status": "yes", "prefix": format!("{mock}/native/v1"),
+        "reason": {"key": "detect.manual", "args": {}}
+    }]);
+    api.admin(&gateway, "POST", "/api/upstreams", native);
+    let before = seen.lock().expect("lock").len();
+    let native_compact = json!({"model": "native-summary", "input": [{"role": "user", "content": "keep"}]});
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, native_compact.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    {
+        let seen = seen.lock().expect("lock");
+        let requests = &seen[before..];
+        assert_eq!(requests.iter().map(|one| one.path.as_str()).collect::<Vec<_>>(),
+            ["/native/v1/responses/compact", "/native/v1/responses"]);
+        assert!(requests[1].body.contains("compaction_trigger"), "{}", requests[1].body);
+        assert!(!requests[1].body.contains("context checkpoint compaction"), "{}", requests[1].body);
+    }
+    // 未知 Responses 明确报不支持后，同账号只改一次显式摘要；后续直接走摘要。
+    let mut unknown = channel(format!("{mock}/unknown-compact/v1"));
+    unknown["discovery"]["models"] = json!(["unknown-summary"]);
+    unknown["discovery"]["endpoints"] = json!([{
+        "protocol": "responses", "status": "yes", "prefix": format!("{mock}/unknown-compact/v1"),
+        "reason": {"key": "detect.manual", "args": {}}
+    }]);
+    api.admin(&gateway, "POST", "/api/upstreams", unknown);
+    let before = seen.lock().expect("lock").len();
+    let unknown_trigger = json!({"model": "unknown-summary", "stream": true,
+        "input": [{"role": "user", "content": "keep"}, {"type": "compaction_trigger"}]});
+    let (status, body) = api.send("POST", &responses, &talk, unknown_trigger.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    {
+        let seen = seen.lock().expect("lock");
+        let requests = &seen[before..];
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.iter().map(|one| one.path.as_str()).collect::<Vec<_>>(),
+            ["/unknown-compact/v1/responses", "/unknown-compact/v1/responses"]);
+        assert_eq!(requests[0].headers, requests[1].headers);
+        assert!(requests[0].body.contains("compaction_trigger"), "{}", requests[0].body);
+        assert!(!requests[0].body.contains("context checkpoint compaction"), "{}", requests[0].body);
+        assert!(requests[1].body.contains("context checkpoint compaction"), "{}", requests[1].body);
+        assert!(!requests[1].body.contains("compaction_trigger"), "{}", requests[1].body);
+    }
+    let before = seen.lock().expect("lock").len();
+    let (status, body) = api.send("POST", &responses, &talk, unknown_trigger.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let seen = seen.lock().expect("lock");
+    assert_eq!(seen.len() - before, 1);
+    assert!(seen[before].body.contains("context checkpoint compaction"), "{}", seen[before].body);
+    assert!(!seen[before].body.contains("compaction_trigger"), "{}", seen[before].body);
     // 客户端自己用新写法：压成了原样给，没压成要报错。普通回答给出去，客户端会拿它替下整段对话。
     for (said, want) in [("sealed", 200), ("plain", 400)] {
         let input = json!([{"role": "user", "content": said}, {"type": "compaction_trigger"}]);

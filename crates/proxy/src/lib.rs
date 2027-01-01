@@ -100,11 +100,19 @@ pub struct Engine {
     pub stopped: tokio::sync::watch::Receiver<bool>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
+    /// 收到明确不支持远程压缩的证据后，只走网关摘要的账号和地址。只放内存，429 和普通回答不会写进来。
+    summary_only: Mutex<HashSet<(u32, Arc<str>)>>,
 }
 
 impl Engine {
     pub fn new(app: Arc<App>, stopped: tokio::sync::watch::Receiver<bool>) -> Engine {
-        Engine { app, stopped, references: Arc::default(), no_compact: Mutex::default() }
+        Engine {
+            app,
+            stopped,
+            references: Arc::default(),
+            no_compact: Mutex::default(),
+            summary_only: Mutex::default(),
+        }
     }
 
     /// 清掉过期的上游对象引用，由监听循环定时调用。
@@ -1074,11 +1082,18 @@ impl Flow {
             return Step::MissingReference(bound.kind);
         }
         let target = pick.protocol;
-        let known_generation_only = account.kind == AccountKind::ApiKey
-            && discover::preset(&channel.preset).is_some_and(|preset| preset.compact == Availability::No);
+        let declared_generation_only = account.kind == AccountKind::ApiKey && channel.compact == Availability::No;
+        let learned_summary_only = account.kind == AccountKind::ApiKey
+            && channel.compact == Availability::Unknown
+            && self
+                .engine
+                .summary_only
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&(account.id, pick.prefix.clone()));
         let summarize = self.protocol == Protocol::Responses
             && self.log.compacts() == Some(CompactKind::Remote)
-            && (target != Protocol::Responses || known_generation_only);
+            && (target != Protocol::Responses || declared_generation_only || learned_summary_only);
         self.summary = summarize.then_some(
             if self.log.record().req.operation == operation::COMPACT {
                 Summary::Legacy
@@ -2386,7 +2401,7 @@ impl Flow {
         {
             self.empty = None;
         }
-        if self.bound.is_some() && decision.next != Next::Retry {
+        if self.bound.is_some() && !matches!(decision.next, Next::Retry | Next::CompactOnce) {
             decision.next = Next::Stop;
         }
         if decision.next == Next::RefreshOnce
@@ -2410,11 +2425,26 @@ impl Flow {
             // 报 400：Codex 见到 404 和 5xx 会自己重试。
             let status = StatusCode::BAD_REQUEST;
             let message = Said::new("attempt.cannot_compact").with("channel", pick.channel.name.as_str());
-            if self.summary.is_some()
-                || self.missing.is_some()
-                || self.rewritten
-                || self.log.record().req.operation != operation::COMPACT
-            {
+            if self.summary.is_some() {
+                return Step::Reject(status, message);
+            }
+            let summary_evidence = self.protocol == Protocol::Responses
+                && pick.protocol == Protocol::Responses
+                && pick.account.kind == AccountKind::ApiKey
+                && pick.channel.compact == Availability::Unknown
+                && (self.log.record().req.operation == operation::GENERATE || self.rewritten);
+            if summary_evidence {
+                self.engine
+                    .summary_only
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((pick.account.id, pick.prefix.clone()));
+                self.passing = false;
+                self.error = None;
+                self.lost = Some((status, message));
+                return Step::Same(pick, "attempt.compact_summary");
+            }
+            if self.missing.is_some() || self.rewritten || self.log.record().req.operation != operation::COMPACT {
                 return Step::Reject(status, message);
             }
             self.missing = Some(pick.prefix.clone());

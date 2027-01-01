@@ -154,6 +154,8 @@ pub struct Channel {
     pub own_enabled: bool,
     /// 预设名，见 `channels/`。空串表示没有用预设。
     pub preset: String,
+    /// 原生 Responses 压缩能力。渠道写明的值盖过预设，没写就继承预设。
+    pub compact: Availability,
     pub strategy: Strategy,
     /// 同一会话尽量回到同一账号。
     pub sticky: bool,

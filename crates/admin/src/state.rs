@@ -32,6 +32,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         aliases: channel.aliases.clone(),
         base_url: channel.base_url.clone(),
         preset: channel.preset.clone(),
+        compact: channel.compact,
         allow_private: channel.allow_private,
         hidden: channel.hidden.iter().map(hidden::view).collect(),
         check: app.checks().get(&channel.id).cloned(),
