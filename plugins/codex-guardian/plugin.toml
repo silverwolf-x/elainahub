@@ -1,0 +1,54 @@
+id = "codex-guardian"
+version = "0.1.0"
+order = 102
+group = "client"
+icon = "client"
+name = { zh = "Guardian 审核", en = "Guardian review" }
+about = { zh = "基于 codex-proxy-rs v3.71.0，识别 Codex Guardian 请求，设置审核模型与预留名额。", en = "Based on codex-proxy-rs v3.71.0. Identify Codex Guardian requests and configure the review model and reserved slots." }
+off = { zh = "审核请求使用常规模型与并发队列。", en = "Review requests use the regular model and concurrency queue." }
+default = true
+edits = true
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/gateway-protocol/src/openai/guardian.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。按三种角色独立校验请求头和正文，保留冲突检测；识别后只携带角色枚举。", en = "Based on codex-proxy-rs v3.71.0. Reimplemented role detection and cross-source conflict checks. Only the resulting role is retained." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/providers/openai/src/provider/guardian.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。仅为同步审核选择专用模型，接入插件设置及既有账号队列；使用已绑定的父响应核对负载均衡 Cookie。", en = "Based on codex-proxy-rs v3.71.0. Integrated reviewer model selection with plugin settings and the existing account queue. Parent affinity cookies are scoped to the bound response." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/gateway-api/src/data_plane/codex/request.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。在 HTTP 入站和每条 WebSocket 原始帧上识别请求类别，结果跨本轮重试复用。", en = "Based on codex-proxy-rs v3.71.0. Classify requests on HTTP ingress and each original WebSocket frame, and reuse the result on retries." }
+
+[[source]]
+repo = "https://github.com/zyycn/codex-proxy-rs"
+commit = "8f13e01dc723aa819475e921c8bc2655e00089af"
+path = "backend/crates/providers/openai/src/transport/headers.rs"
+license = "Apache-2.0"
+how = { zh = "基于 codex-proxy-rs v3.71.0。过滤角色声明，按最终模型生成普通路由提示，并按握手字段隔离连接复用。", en = "Based on codex-proxy-rs v3.71.0. Strip role claims and generate routing hints from the final model and partition pooled connections by handshake headers." }
+
+[[setting]]
+key = "reserved_concurrency"
+type = "int"
+min = 0
+max = 4294967295
+default = 5
+label = { zh = "预留审核名额", en = "Reserved review slots" }
+note = { zh = "每个 Codex 渠道账号供同步审核同时使用的专用名额。设为 0 时使用常规队列。", en = "Concurrent slots per Codex channel account reserved for synchronous reviews. Set to 0 to use the regular queue." }
+
+[[setting]]
+key = "replace_review_model"
+type = "bool"
+default = true
+label = { zh = "替换审核模型", en = "Replace review model" }
+note = { zh = "同步审核使用 codex-auto-review。关闭时沿用渠道选定的模型。", en = "Use codex-auto-review for synchronous reviews. Turn off to keep the routed model." }

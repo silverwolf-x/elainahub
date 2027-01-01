@@ -128,10 +128,10 @@ impl Payload {
         }
     }
 
-    fn send(self, renamed: Option<(&str, &str)>, log: &mut Log) -> Result<SendBody, Said> {
+    fn send(self, renamed: Option<(&str, &str)>, log: &mut Log, mut wire: impl FnMut(&[u8]) -> Result<Option<Bytes>, Said>) -> Result<SendBody, Said> {
         match (self, renamed) {
             (Self::Multipart(_), Some(_)) => Err(Said::new("error.video_model_alias")),
-            (Self::Multipart(body), None) => Ok(body),
+            (Self::Multipart(body), None) => { wire(&[])?; Ok(body) }
             (Self::Json(mut bytes), rename) => {
                 if privacy::may_have_client_metadata(&bytes)
                     && let Some((edited, loss)) = privacy::project_body(&bytes)?
@@ -139,6 +139,7 @@ impl Payload {
                     bytes = edited;
                     log.this().losses.push(loss.into());
                 }
+                if let Some(edited) = wire(&bytes)? { bytes = edited; }
                 match rename {
                     Some((field, model)) => sent_body(bytes, field, model),
                     None => Ok(bytes.into()),
@@ -226,6 +227,7 @@ pub async fn forward(
         None
     };
     let form = multipart.is_some();
+    let (mut text_bytes, mut background) = (0, false);
     let (create, payload, upload) = if let Some(multipart) = multipart {
         let mut left = (snapshot.config.wait_timeout != 0).then(|| Duration::from_secs(snapshot.config.wait_timeout.into()));
         let reading = Upload::read(body, Scan::new(false), Some(multipart), &snapshot.config, &mut left);
@@ -253,6 +255,11 @@ pub async fn forward(
             Ok(create) => create,
             Err(error) => return unread(StatusCode::BAD_REQUEST, json_error(error)),
         };
+        let mut scan = Scan::new(true);
+        if scan.feed(&bytes).is_ok() {
+            text_bytes = scan.text_bytes();
+        }
+        background = member(&bytes, "background") == Some(b"true");
         (create, Payload::Json(bytes), None)
     } else if matches!(action, Action::Cancel(_)) {
         let bytes = match json_bytes(body, 64 * 1024).await {
@@ -316,16 +323,18 @@ pub async fn forward(
         version: if video { None } else { target.version },
         query_model: None,
     };
-    let Ready { mut log, client, mut request, mut owner } = match prepare(engine, snapshot, call, start).await {
+    let Ready { mut log, client, mut request, mut owner, wire_key } = match prepare(engine, snapshot, call, start).await {
         Ok(ready) => ready,
         Err(response) => return response,
     };
     // 登记的引用记下是哪条请求建的，客户端后来查到后台任务结束时把账补回给它。
     owner.request_id = request_id;
+    log.record().req.facts.text_bytes = text_bytes;
     let sent = log.this().model_sent.clone();
     let renamed = (creating && (model != Some(sent.as_str())
         || video && !form && create.model.is_none())).then_some((field, sent.as_str()));
-    let body = match payload.send(renamed, &mut log) {
+    let mut restore = None;
+    let body = match payload.send(renamed, &mut log, |raw| snapshot.plugins.wire_attempt(request.headers_mut(), raw, wire_key, &mut restore)) {
         Ok(send) => send,
         Err(error) => return reject(log, StatusCode::BAD_REQUEST, error),
     };
@@ -378,7 +387,9 @@ pub async fn forward(
         return bad_reply(log, StatusCode::BAD_GATEWAY, Said::new("error.session_response_encoding"));
     }
     if creating && !video {
-        log.this().interaction = Some(Box::default());
+        let mut report = Box::<InteractionUsage>::default();
+        report.background = background;
+        log.this().interaction = Some(report);
     }
     let query = match (&reference, &bound) {
         (Some((_, id)), Some(bound)) if querying && bound.owner.request_id != 0 => Some(Query {
@@ -415,6 +426,7 @@ pub async fn forward(
                 return bind_failed(log, &id, error, &client, cancel_uri, &mut stop).await;
             }
             head.headers.remove(CONTENT_LENGTH);
+            let bytes = restore.as_ref().and_then(|r| r.json(&bytes)).map(Bytes::from).unwrap_or(bytes);
             return complete(log, head, bytes);
         }
         if querying && !empty {
@@ -436,6 +448,7 @@ pub async fn forward(
                 backfill(query);
             }
             head.headers.remove(CONTENT_LENGTH);
+            let bytes = restore.as_ref().and_then(|r| r.json(&bytes)).map(Bytes::from).unwrap_or(bytes);
             return complete(log, head, bytes);
         }
         if empty {
@@ -447,7 +460,9 @@ pub async fn forward(
         log.record().req.stream = true;
         log.this().transport = Transport::Sse;
     }
+    if restore.is_some() { head.headers.remove(CONTENT_LENGTH); }
     let mut answer = Answer::new(head, body, Pipe::Direct);
+    answer.restore = restore;
     answer.sse = sse;
     answer.interactions = sse.then(|| Box::new(Events::new(query)));
     answer.interaction_body = (creating && !video && !sse).then(Default::default);
@@ -588,6 +603,8 @@ async fn cancel(
         head_send: HeaderSend::NotSent,
         res_headers: Default::default(),
         interaction: None,
+        received: 0,
+        searches: 0,
         why: ROLLBACK_WHY,
         ..previous
     });

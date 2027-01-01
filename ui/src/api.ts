@@ -151,7 +151,8 @@ export interface Usage { input: number; cache_read: number; cache_write: number;
 export type Result = "ok" | "error" | "empty" | "canceled" | "incomplete";
 export type RequestClass = "main" | "subagent" | "workflow" | "compaction" | "auxiliary" | "unknown";
 /** 上下文压缩，见 docs/plans/94-compaction.md。 */
-export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; after: number | null }
+export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; failed: boolean }
+export interface Search { count: number; failed: boolean }
 export interface Row {
   id: number; time_ms: number;
   key: string; client: string;
@@ -168,8 +169,8 @@ export interface Row {
   session: string | null;
   result: Result; status: number; attempts: number; aborted: boolean; error: Said | "";
   gw_us: number; ttft_ms: number | null; duration_ms: number;
+  /** 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的毫秒数。不算速率的两个都是 0。合计里是这些请求的和。 */
   gen_ms: number; gen_tokens: number;
-  gen_reason: "non_stream" | "failed" | "canceled" | "incomplete" | "reasoning" | "unknown_window" | "single_chunk" | "short_window" | "usage_unknown" | null;
   usage: Usage;
   /** 实时快照才有：已收字节和等待数据库行的状态。 */
   flying?: boolean; bytes?: number; awaiting_record?: boolean; model_names?: string[]; handed_ms?: number | null;
@@ -177,7 +178,7 @@ export interface Row {
   cost_usd: number | null; cost_state: CostState; cost_pending: boolean;
   /** 只有该计价因素让这次请求变贵时才提供：高峰时段、长上下文门槛。 */
   cost_peak?: boolean; cost_over?: number | null;
-  class?: RequestClass; compact?: Compact | null;
+  class?: RequestClass; compact?: Compact | null; search?: Search | null;
 }
 /** 输入的总数：没命中的、读缓存的、写缓存的。 */
 export const inputOf = (usage: Usage) => usage.input + usage.cache_read + usage.cache_write;
@@ -190,7 +191,7 @@ export const paceOf = (sum: { gen_ms: number; gen_tokens: number }) => (sum.gen_
 export type CostState = "ok" | "partial" | "unpriced" | "unknown" | "off" | "pending" | "unclassified";
 export type CostCounts = Partial<Record<CostState, number>>;
 export interface Totals {
-  count: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
+  count: number; rows: number; failed: number; usage: Usage; cost_usd: number | null; cost_counts: CostCounts;
   /** 首字和总耗时各自只加成功且有数据的，次数分开给。 */
   ttft_sum_ms: number; ttft_n: number; duration_sum_ms: number; duration_n: number; first_ms: number | null; last_ms: number | null;
   gen_ms: number; gen_tokens: number;
@@ -206,7 +207,7 @@ export interface Try {
   seq: number; channel: string; account: string; channel_id: number; account_id: number; model_sent: string;
   status: number; started_ms: number | null; duration_ms: number; ttft_ms: number | null; why: Said | ""; protocol: Protocol | null;
   rule: Said | 0; error: Said | null; usage: Usage; usage_state: "complete" | "partial" | "missing";
-  timing: AttemptTiming | null; gen_reason: string | null;
+  timing: AttemptTiming | null;
   req_headers: Pairs; res_headers: Pairs; stream_headers: Pairs;
   effort_sent: string | null;
   effort_reported: string | null;
@@ -228,10 +229,12 @@ export interface Bill {
   seq: number; state: Row["cost_state"]; usd: number | null; source: string; note: Said[];
   /** 没算出来，等着补算。 */
   pending?: boolean;
+  /** 按次计费的搜索。 */
+  search?: boolean;
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
 /** first_text_ms 是首段正文交给客户端的时间，没有正文和旧记录是 null。 */
-export interface Detail extends Row { first_text_ms: number | null; req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean }
+export interface Detail extends Row { first_text_ms: number | null; req_headers: Pairs; sent_headers: Pairs; early_headers?: boolean | null; tries: Try[]; bill: Bill[]; can_reprice: boolean; earlier: Try[]; earlier_omitted: number }
 
 /** 能排序的列。 */
 export type RequestSort = "time" | "input" | "output" | "cache_rate" | "cost" | "duration" | "ttft";
@@ -291,7 +294,7 @@ export function nameRow<T extends { account: string; account_id: number }>(row: 
 export const getRequest = (id: number) => readRequestLog(async (signal) => {
   const got = await readAdmin<Detail>(`requests/${id}`, signal);
   const [row] = await named([got], signal);
-  return { ...row, tries: await named(got.tries, signal) };
+  return { ...row, earlier: await named(got.earlier, signal), tries: await named(got.tries, signal) };
 });
 
 // ---- 实时推送
@@ -605,7 +608,7 @@ export interface PluginEvent { time_ms: number; plugin: string; kind: string; ti
 export interface PluginList { items: Plugin[]; paused: Said | null; events: PluginEvent[] }
 
 // ---- 设置页
-export interface ClientKey { id: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
+export interface ClientKey { id: string; codex_profile?: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
   sticky_minutes: number; quota_percent: number; retry_empty: boolean; retry_search: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;

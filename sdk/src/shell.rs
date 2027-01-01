@@ -8,7 +8,7 @@ use std::sync::Once;
 
 use crate::{
     ABI, AttemptView, BodyState, BodyView, ConvertView, HeadView, Host, MANIFEST_MAGIC, Out, PickView, Plugin, RecordView,
-    RequestView, Str, TaskView, This, VTable, hook, op, status,
+    RequestView, Str, TaskView, This, VTable, WireView, hook, op, status,
 };
 
 pub use crate::help::{raw, values};
@@ -114,6 +114,7 @@ macro_rules! hooks {
 hooks! {
     request: RequestView => |plugin, view, out| plugin.request(view, out).map(|()| status::OK);
     pick: PickView => |plugin, view, out| plugin.pick(view, out).map(|()| status::OK);
+    wire: WireView => |plugin, view, out| plugin.wire(view, out).map(|()| status::OK);
     outbound: AttemptView => |plugin, view, out| plugin.outbound(view, out).map(|()| status::OK);
     head: HeadView => |plugin, view, out| {
         plugin.head(view);
@@ -211,6 +212,7 @@ pub const fn vtable<P: Plugin>() -> VTable {
         convert_event: if convert { Some(convert_event::<P>) } else { None },
         convert_close: if convert { Some(convert_close::<P>) } else { None },
         models: Some(models::<P>),
+        wire: if on::<P>(hook::WIRE) { Some(wire::<P>) } else { None },
     }
 }
 
@@ -225,11 +227,10 @@ pub const fn embed<const N: usize>(manifest: &str) -> [u8; N] {
     let mut all = [0; N];
     let mut at = 0;
     while at < N {
-        all[at] = match at {
-            0..16 => MANIFEST_MAGIC[at],
-            16..20 => len[at - 16],
-            _ => text[at - 20],
-        };
+        let prefix = MANIFEST_MAGIC.len();
+        all[at] = if at < prefix { MANIFEST_MAGIC[at] }
+            else if at < prefix + 4 { len[at - prefix] }
+            else { text[at - prefix - 4] };
         at += 1;
     }
     all

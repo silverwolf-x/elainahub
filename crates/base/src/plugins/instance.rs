@@ -104,6 +104,7 @@ pub enum Op {
     RemoveHeader(HeaderName),
     SetHeader(HeaderName, HeaderValue),
     Bytes(Bytes, u64),
+    RestorePath(String, String),
     Loss(Box<str>),
     RuleHit(Box<str>),
     DenyBody(Box<str>),
@@ -126,6 +127,7 @@ pub mod allow {
     pub const PICK: u32 = 1 << op::AVOID;
     pub const BODY: u32 = 1 << op::BYTES | 1 << op::RULE_HIT | 1 << op::DENY_BODY;
     pub const OUTBOUND: u32 = 1 << op::REMOVE_HEADER | 1 << op::SET_HEADER;
+    pub const WIRE: u32 = 1 << op::RESTORE_PATH | OUTBOUND | 1 << op::BYTES | 1 << op::DENY_BODY;
     pub const CONVERT: u32 = 1 << op::BYTES | 1 << op::LOSS | 1 << op::EFFORT;
     pub const RECORD: u32 = 1 << op::ROW | 1 << op::FINDING | 1 << op::NOTIFY;
     pub const MODELS: u32 = 1 << op::RESULT;
@@ -191,6 +193,7 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
             Op::SetHeader(name, value)
         }
         op::BYTES => Op::Bytes(Bytes::copy_from_slice(a.bytes().unwrap_or_default()), n),
+        op::RESTORE_PATH => Op::RestorePath(text(a, "alias")?.into(), text(b, "path")?.into()),
         op::LOSS => Op::Loss(text(a, "path")?.into()),
         op::RULE_HIT => Op::RuleHit(text(a, "rule")?.into()),
         op::DENY_BODY => Op::DenyBody(text(a, "rule")?.into()),
@@ -506,10 +509,11 @@ impl Instance {
                 self.strike(&super::coded(Said::new("error.plugins.slow").with("n", ms)));
             }
         }
-        let rejected = (sink.allowed == allow::BODY).then(|| sink.refused.first().cloned()).flatten();
+        let strict = matches!(sink.allowed, allow::BODY | allow::WIRE);
+        let rejected = strict.then(|| sink.refused.first().cloned()).flatten();
         sink.refused.drain(..).for_each(|why| self.refuse(why));
         let error = sink.error.take().or(rejected);
-        if code == status::OK && (sink.allowed != allow::BODY || error.is_none()) {
+        if code == status::OK && (!strict || error.is_none()) {
             if let Some(why) = error {
                 self.complain(&why);
             }

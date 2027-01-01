@@ -12,6 +12,7 @@ use crate::ir::{
 };
 use crate::json::{self, Kind, List, Node, Object, sse};
 use crate::names::Name;
+use crate::hosted;
 use crate::search::{self, Search};
 use crate::{Context, cache_marks, carry, chat, custom_tools, models, signature};
 
@@ -218,9 +219,7 @@ fn parts_of<'a>(blocks: Vec<Node<'a>>, prefix: &'static str, context: &mut Conte
 fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) -> Result<Option<Part<'a>>, String> {
     use crate::ir::unsupported;
     let inner = prefix.len() > "messages[].content[]".len();
-    if let Some(text) = search::history(&block) {
-        return Ok(Some(Part::Text(Block::new(text))));
-    }
+    let history = hosted::history(&block);
     let Some(mut fields) = block.into_fields() else {
         context.losses.add(prefix);
         return Ok(None);
@@ -229,6 +228,9 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
     let path =
         if inner { "messages[].content[].content[].cache_control" } else { "messages[].content[].cache_control" };
     let cache = cache_marks::read(&mut fields, path);
+    if let Some(text) = history {
+        return Ok(Some(Part::Hosted(Block { seal: None, text: text.into(), cache }, None)));
+    }
     let part = match &*kind {
         "text" => {
             let text = fields.text("text").unwrap_or_default();
@@ -370,7 +372,7 @@ pub(crate) fn decoded_bytes(data: &str) -> Option<Vec<u8>> {
 
 fn write_part(list: &mut List<'_>, part: &Part<'_>, context: &mut Context<'_>) {
     match part {
-        Part::Missing(_) | Part::Refusal(_) => unreachable!("fit_media"),
+        Part::Missing(_) | Part::Refusal(_) | Part::Hosted(..) => unreachable!("fit_media"),
         Part::Text(block) => write_text(list, block),
         Part::Media(media) => list.object(|o| {
             o.str("type", if media.image { "image" } else { "document" });
@@ -467,9 +469,11 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
         _ => context.max_tokens(),
     };
     let mut max_tokens = request.max_tokens.unwrap_or(most);
-    // 反过来也换。只给不用 beta 头就支持快速模式的型号写：别的型号会报错，网关也不补头。
+    // Chat 转换给 Opus 4.6 写 fast 时，转发层在最终正文上检查并补快速模式协议头。
+    let beta_fast = context.client == elaina_plugin::protocol::CHAT
+        && context.model.rsplit('/').next() == Some("claude-opus-4-6");
     let fast = matches!(request.tier.as_deref(), Some("priority" | "fast"))
-        && FAST_MODELS.iter().any(|name| context.model.contains(name));
+        && (beta_fast || FAST_MODELS.iter().any(|name| context.model.contains(name)));
     let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_) | Choice::Search))
         && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());

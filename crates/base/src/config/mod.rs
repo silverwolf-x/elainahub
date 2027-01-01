@@ -5,6 +5,8 @@ pub(crate) mod disk;
 mod edit;
 mod file;
 mod read;
+#[path = "../../../../plugins/codex-fidelity/src/profile.rs"]
+pub(crate) mod profile;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,6 +67,8 @@ pub struct ClientConfig {
     pub enabled: bool,
     #[serde(default)]
     pub role: Role,
+    #[serde(default)]
+    pub codex_profile: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

@@ -4,10 +4,11 @@ import { inputOf, paceOf, rateOf, type Row, type Said, say } from "../../api";
 import * as T from "../../text";
 import { Amount, Brand, Client, type Column, createLayout, effortPill, Icon, type IconName, Label, Mini, modelBrand, Pill, type PillSpec, protocolPill, protocolTone, Tap, tip, type Tone, type Transport, transportPill } from "../../ui";
 import { guardSignals, type Kind, open, opened, query, toggle } from "./state";
-import { CostValue, costName, COST_FILTERS } from "./Cost";
+import { CostValue, costName, filterOf } from "./Cost";
 
 export const speedOf = (row: Row) => paceOf(row);
-export const speedNote = (reason: Row["gen_reason"]) => t(`requests.speed_${reason ?? "not_recorded"}`);
+/** 单条请求的颜色。输出不到 100 Token 时等首字占了大头，不分快慢。 */
+export const speedTone = (row: Row, speed: number) => (row.gen_tokens < 100 ? "default" : T.level.speed(speed));
 export const used = (row: Row) => inputOf(row.usage) + row.usage.output > 0;
 export const short = (id: string) => id.slice(-4);
 export const converted = (row: Row) => !!row.upstream_protocol && row.upstream_protocol !== row.protocol;
@@ -22,9 +23,10 @@ export const RESULT: Record<Row["result"], { text: string; icon: IconName; tone:
 export const when = (at: number) => (at >= new Date().setHours(0, 0, 0, 0) ? T.clock(at) : `${T.date(at)} ${T.clock(at).slice(0, 5)}`);
 export const only = (kind: Kind, value: string, name: string) => t(query()[kind] === value ? "requests.unfilter" : "requests.filter", { name });
 
-export const compactSize = (row: Row) => (row.compact ? `${T.tokens(row.compact.before)} → ${row.compact.after == null ? t("requests.summary", { n: T.tokens(row.compact.out) }) : T.tokens(row.compact.after)}` : "");
+export const compactSize = (row: Row) => (!row.compact ? "" : row.compact.failed ? t("requests.compaction_failed") : `${T.tokens(row.compact.before)} → ${t("requests.summary", { n: T.tokens(row.compact.out) })}`);
+export const searchText = (row: Row) => (!row.search ? "" : row.search.failed ? t("requests.search_failed") : row.search.count > 1 ? `${t("requests.web_search")} ×${row.search.count}` : t("requests.web_search"));
 
-export const compactLine = (row: Row) => t("requests.compacted_here", { size: compactSize(row).replace(" → ", "→") });
+export const compactLine = (row: Row) => (row.compact?.failed ? compactSize(row) : t("requests.compacted_here", { size: compactSize(row).replace(" → ", "→") }));
 
 /** 说得清结果的状态码。回到一半才断的是 200，写结果。 */
 const codeOf = (row: Row) => (row.result === "ok" || (row.result === "error" && row.status >= 400) ? row.status : 0);
@@ -62,26 +64,23 @@ export function Cached(props: { kind: "read" | "write"; text: string; note?: str
 const Money = (props: { row: Row }) => {
   const state = () => props.row.cost_state;
   const value = () => <CostValue amount={props.row.cost_usd} state={state()} pending={props.row.cost_pending} />;
+  const filter = () => filterOf(state());
   return <If when={!props.row.flying} else={<Amount kind="money" value={null} />}>
-    <If when={props.row.cost_usd === null && COST_FILTERS.some((one) => one === state())} else={value()}>
-      <Tap label={only("cost_state", state(), costName(state()))} onPress={() => toggle("cost_state", state())}>{value()}</Tap>
+    <If when={props.row.cost_usd === null && filter()} else={value()}>
+      <Tap label={only("cost_state", filter()!, costName(filter()!))} onPress={() => toggle("cost_state", filter()!)}>{value()}</Tap>
     </If>
   </If>;
 };
 export function CostNotes(props: { row: Row; card?: boolean; detail?: boolean }) {
-  const partial = () => !props.detail && props.row.cost_state === "partial";
-  const unclassified = () => !props.detail && !props.row.flying && props.row.cost_usd !== null && props.row.cost_state === "unclassified";
   const detail = () => open(props.row.id, "cost");
-  return <If when={props.row.cost_peak || props.row.cost_over || partial() || unclassified()}>
+  return <If when={props.row.cost_peak || props.row.cost_over}>
     <View class={`max-w-full min-w-0 flex-row items-center gap-1 ${props.detail ? "" : "justify-end"} ${props.card ? "flex-wrap" : "overflow-hidden"}`}>
-      <If when={unclassified()}><Label size="xs" tone="muted" text={costName("unclassified")} /></If>
       <If when={props.row.cost_peak}>
         <If when={props.detail} else={<Tap label={t("requests.cost_peak")} onPress={detail}><Pill text={t("models.peak")} tone="yellow" /></Tap>}><Pill text={t("models.peak")} tone="yellow" tip={t("requests.cost_peak")} /></If>
       </If>
       <If when={props.row.cost_over}>{(over) =>
         <If when={props.detail} else={<Tap label={t("requests.cost_over", { n: T.contextK(over()) })} onPress={detail}><Pill text={`>${T.contextK(over())}`} tone="yellow" /></Tap>}><Pill text={`>${T.contextK(over())}`} tone="yellow" tip={t("requests.cost_over", { n: T.contextK(over()) })} /></If>
       }</If>
-      <If when={partial()}><Tap label={t("requests.see_partial")} onPress={detail}><Icon name="warn" size="sm" tone="yellow" /></Tap></If>
     </View>
   </If>;
 }
@@ -138,7 +137,7 @@ export const guardTip = (row: Row) => {
     found?.includes("safety") && t("channels.guard_safety"),
   ].filter(Boolean).join("\n");
 };
-const marks = (row: Row) => [guardTip(row), tierOf(row)?.tip, row.compact && compactLine(row), renamed(row) && t("common.pair", { name: t("requests.upstream_name"), value: renamed(row) })].filter(Boolean);
+const marks = (row: Row) => [guardTip(row), tierOf(row)?.tip, row.compact && compactLine(row), searchText(row), renamed(row) && t("common.pair", { name: t("requests.upstream_name"), value: renamed(row) })].filter(Boolean);
 function ModelNotes(props: { row: Row; card?: boolean }) {
   const guard = () => guardTip(props.row);
   const tier = () => tierOf(props.row);
@@ -147,9 +146,14 @@ function ModelNotes(props: { row: Row; card?: boolean }) {
     <View class={`max-w-full shrink-0 flex-row flex-wrap gap-1 ${props.card ? "" : "h-4.5 overflow-hidden"}`}>
       <If when={guard()}>{(hint) => <View class="shrink-0"><Tap label={`${t("channels.guard_badge")}\n${hint()}`} onPress={() => open(props.row.id)}><Pill text={t("channels.guard_badge")} tone="yellow" /></Tap></View>}</If>
       <If when={tier()}>{(one) => <Pill {...one()} />}</If>
-      <If when={!props.card && props.row.compact}>
-        <View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(props.row)}`} onPress={() => toggle("class", "compaction")}><Pill text={t("requests.compaction")} /></Tap></View>
-        <If when={props.row.compact?.after}>{(after) => <View class="shrink-0"><Label size="xs" tone="muted" text={`→ ${T.tokens(after())}`} tip={compactLine(props.row)} /></View>}</If>
+      <If when={props.row.compact}>
+        <View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(props.row)}`} onPress={() => toggle("class", "compaction")}><Pill text={props.row.compact!.failed ? t("requests.compaction_failed") : t("requests.compaction")} /></Tap></View>
+      </If>
+      <If when={props.row.compact && !props.row.compact.failed}>
+        <View class="shrink-0"><Label size="xs" tone="muted" text={`→ ${t("requests.summary", { n: T.tokens(props.row.compact!.out) })}`} tip={compactLine(props.row)} /></View>
+      </If>
+      <If when={props.row.search}>
+        <View class="shrink-0"><Tap label={`${query().class === "search" ? t("requests.undo_search") : t("requests.only_search")}\n${searchText(props.row)}`} onPress={() => toggle("class", "search")}><Pill text={searchText(props.row)} /></Tap></View>
       </If>
     </View>
     <If when={props.row.error} else={
@@ -190,7 +194,7 @@ const session: Column<Row> = {
 
 /** 一列只放一件事，列名就是它的名字；相关的小字在第二行。常显列宽合计最多 938（会话另算），窗口 1180 宽时不用横着滚，中英文都是。改宽度前先加一遍。 */
 export const columns: Column<Row>[] = [
-  { key: "time", get title() { return t("requests.time"); }, get width() { return T.wide(100, 104); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
+  { key: "time", get title() { return t("requests.time"); }, get note() { return t("requests.time_note"); }, get width() { return T.wide(100, 104); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
       <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
@@ -224,14 +228,14 @@ export const columns: Column<Row>[] = [
     // 进行中的还没有用量，写收到了多少。
     cell: (row) => <If when={row().flying && row().bytes ? `${Math.ceil(row().bytes! / 1024)} KB` : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(size) => <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />}</If>,
     second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
-  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, get width() { return T.wide(92, 80); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: (row) => t(row.cost_state === "partial" ? "requests.see_partial" : "requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <CostNotes row={row()} /> },
+  { key: "cost", get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, get width() { return T.wide(92, 80); }, align: "end", sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <CostNotes row={row()} /> },
   { key: "ttft", get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, width: 76, align: "end", sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
     // 流式的没等到首字就失败了、还在进行的，仍写“–”。
     cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={2} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label size="xs" tone="muted" text={t("ui.sync")} /></If>,
     second: (row) => <If when={row().class === "subagent" && !layout.isShown(session)}><Subagent /></If> },
-  { key: "duration", get title() { return t("requests.total"); }, get note() { return `${t("requests.total_note")}\n${t("common.pair", { name: t("requests.speed"), value: T.bands("speed") })}`; }, get width() { return T.wide(80, 86); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => row.flying || speedOf(row) != null ? t("requests.see_tries") : speedNote(row.gen_reason),
+  { key: "duration", get title() { return t("requests.total"); }, get note() { return `${t("requests.total_note")}\n${t("common.pair", { name: t("requests.speed"), value: T.bands("speed") })}`; }, get width() { return T.wide(80, 86); }, sort: true, press: (row) => open(row.id, "tries"), hint: () => t("requests.see_tries"),
     amount: { kind: "time", digits: 2, value: (row) => row.duration_ms },
-    second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
+    second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={speedTone(row(), speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];
 
 /** 窄屏一条一张卡。 */
@@ -240,7 +244,7 @@ export function card(row: () => Row) {
     <View class="gap-1">
       <View class="h-5 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label text={row().model} strong grow /><TaskQuery row={row()} /><If when={row().effort}>{(effort) => <Pill {...effortPill(effort())} />}</If><Money row={row()} /></View>
       <CostNotes row={row()} card />
-      <If when={guardSignals().has(row().id) || tierOf(row()) || reported(row()) || row().error}><ModelNotes row={row()} card /></If>
+      <If when={guardSignals().has(row().id) || tierOf(row()) || reported(row()) || row().compact || row().search || row().error}><ModelNotes row={row()} card /></If>
       <View class="h-5 flex-row items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Label text={channelOf(row())} size="xs" tone="muted" grow /><Status row={row()} /><Tries row={row()} /><Amount kind="time" digits={2} value={row().duration_ms} /></View>
       <If when={converted(row())}><View class="flex-row items-center gap-1"><Pill {...direct(row())} /><ProtocolConversion row={row()} /></View></If>
       <If when={row().class === "subagent"}><View class="flex-row items-center gap-1.5">
@@ -249,7 +253,7 @@ export function card(row: () => Row) {
       </View></If>
       <If when={!row().error}>
         <If when={used(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-x-2.5"><Mini icon="input" text={T.tokens(inputOf(row().usage))} tip={t("common.input")} /><Mini icon="output" text={T.tokens(row().usage.output)} tip={t("common.output")} /><If when={rateOf(row().usage)}>{(rate) => <Mini icon="cache" tone={T.level.cache(rate())} text={T.percent(rate(), 1)} tip={t("common.cache_rate")} />}</If>
-          <If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={whole(row())}><Pill {...transportPill("sync")} tip={t("requests.no_ttft")} /></If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={T.level.speed(speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If>
+          <If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={whole(row())}><Pill {...transportPill("sync")} tip={t("requests.no_ttft")} /></If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={speedTone(row(), speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If>
           <If when={row().usage.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={row().usage.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If><If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If></View></If>
       </If>
     </View>

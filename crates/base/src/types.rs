@@ -121,12 +121,31 @@ pub struct Compact {
     pub before: u64,
     /// 摘要的输出。
     pub out: u64,
-    /// 同一会话下一次主对话的全部输入。还没有下一次时为空。
-    pub after: Option<u64>,
+    /// 这条请求没成功。读和推给界面时按结果判断。
+    pub failed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Search {
+    /// 独立搜索算 1；对话里是回复中实际发生的次数。
+    pub count: u32,
+    /// 只有独立搜索会失败；对话里记下的搜索已经发生过。
+    pub failed: bool,
+}
+
+impl Search {
+    pub fn of(op: u8, count: u32, ok: bool) -> Option<Search> {
+        if op == elaina_plugin::operation::ALPHA_SEARCH {
+            Some(Search { count: 1, failed: !ok })
+        } else {
+            (count > 0).then_some(Search { count, failed: false })
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestView {
+    pub search: Option<Search>,
     /// 最后一次尝试走的是上游 WebSocket。
     pub upstream_ws: bool,
     pub id: u64,
@@ -571,6 +590,8 @@ pub struct ReqFacts {
     pub prefix: u64,
     /// 这是一次压缩请求。边答边压的要看响应，不在这里。
     pub compact: Option<CompactKind>,
+    /// 正文里字符串值的字节数，不含图片、文件和密文。上游没给用量时估输入用，不入库。
+    pub text_bytes: u64,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
@@ -581,11 +602,12 @@ pub enum Transport {
     Sse,
 }
 
+/// 输出速率的分子和分母：`gen_ms` 是最后一次尝试从发给上游到上游说完的时间，`gen_tokens` 是它的输出（含推理）。
+/// 不算速率的两个都是 0，见 `store` 的 `rate`。
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Generation {
     pub gen_ms: u32,
     pub gen_tokens: u64,
-    pub gen_reason: Option<String>,
 }
 
 /// 相对请求到达的原始毫秒。
@@ -598,18 +620,6 @@ pub struct AttemptTiming {
     pub last_output_ms: Option<u32>,
     pub upstream_end_ms: Option<u32>,
     pub cleanup_ms: Option<u32>,
-    /// 首个推理之外的输出：文字、工具参数或媒体。只用来算速率，不落盘。
-    #[serde(skip)]
-    pub first_answer_ms: Option<u32>,
-    #[serde(skip)]
-    pub blocks: u8,
-    /// 推理之外的输出到了几次，最多记到 2。
-    #[serde(skip)]
-    pub answers: u8,
-    #[serde(skip)]
-    pub uncertain: bool,
-    #[serde(skip)]
-    pub hidden: bool,
     /// 上游压缩过，网关已经解开。
     #[serde(skip)]
     pub decoded: bool,
@@ -667,6 +677,10 @@ pub struct Try {
     /// 元数据与结束事件的切片，至多 8 条、256 KiB。
     pub events: Vec<Bytes>,
     pub interaction: Option<Box<crate::store::parse::InteractionUsage>>,
+    /// 流里收到的文字、思考和工具参数有多少 UTF-8 字节。上游没给用量时估输出用，不入库。
+    pub received: u64,
+    /// 流里发生的网页搜索次数。非流式的由写线程从正文里数。
+    pub searches: u32,
     pub partial: bool,
     pub losses: Vec<Box<str>>,
     /// 这次走的是上游 WebSocket。
@@ -919,6 +933,8 @@ pub struct RequestRecord {
     /// 正文经过转换的尝试：第几次，转换后写的强度。不在里面的和客户端要的一样。
     pub efforts: Vec<(u32, Option<Box<str>>)>,
     pub body_rules: Vec<(u32, Box<str>)>,
+    /// 这个请求在重发哪一条失败的，见 `resends`。
+    pub resends: Option<u64>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -947,6 +963,7 @@ impl RequestRecord {
             error_identifiers: None,
             efforts: Vec::new(),
             body_rules: Vec::new(),
+            resends: None,
             plugins,
         }
     }
@@ -971,7 +988,6 @@ pub struct TryView {
     pub duration_ms: u32,
     pub ttft_ms: Option<u32>,
     pub timing: Option<AttemptTiming>,
-    pub gen_reason: Option<String>,
     /// 一句 `Said`，没有命中规则时是 0。
     pub rule: Value,
     pub why: Value,
@@ -1014,12 +1030,14 @@ pub enum RequestSort {
     Ttft,
 }
 
-/// 请求页按结果筛。`Ok` 和 `Error` 合起来是全部。
+/// 请求页按结果筛。`Ok`、`Error`、`Canceled` 合起来是全部，互不重叠。
 #[derive(Clone, Copy, Debug)]
 pub enum ResultFilter {
     Ok,
-    /// 一切没有成功的，口径同 `RequestTotals::failed`。
+    /// 失败的，含空响应、不完整，和上游先失败、没等到内容就取消的。口径同 `RequestTotals::failed`。
     Error,
+    /// 取消的，不含已经算进 `Error` 的。
+    Canceled,
     /// 只要这一种，编号见 `elaina_plugin::outcome`。
     Only(u8),
 }
@@ -1070,17 +1088,22 @@ pub struct RequestQuery {
     pub session: Option<u64>,
     /// 编号见 `elaina_plugin::class`。
     pub class: Option<u8>,
+    /// 只看搜过网页的和独立搜索。
+    pub search: bool,
     /// 访问密钥的编号。
     pub key: Option<String>,
     /// 模型、渠道、账号的名字或报错里有这一段，会话编号以它开头，或就是这个请求编号。不分英文字母的大小写。
     pub q: Option<String>,
-    pub cost_state: Option<CostState>,
+    /// 空的是不按费用筛。
+    pub cost_states: Vec<CostState>,
 }
 
 /// 符合条件的全部请求的合计，不受翻页影响。
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct RequestTotals {
     pub count: u64,
+    /// 列表里有几行：重发并进一行的只算一行，翻页用它。别的数都按原始条数。
+    pub rows: u64,
     /// 口径和小时汇总的 `errors` 相同。
     pub failed: u64,
     pub usage: Usage,
@@ -1096,6 +1119,7 @@ pub struct RequestTotals {
     pub ttft_n: u64,
     pub duration_sum_ms: u64,
     pub duration_n: u64,
+    /// 算速率的那些请求的尝试用时和输出之和，口径同 `Generation`。
     pub gen_ms: u64,
     pub gen_tokens: u64,
     /// 最早和最晚一条的开始时间。
@@ -1124,6 +1148,10 @@ pub struct RequestDetail {
     pub body_bytes: u64,
     /// 跳过的账号和原因。
     pub skipped: Vec<(u32, Said)>,
+    /// 并进这一行的更早几次请求里的尝试，按时间排，不带请求头。不和 `tries` 混：账单和插件按 `seq` 对。
+    pub earlier: Vec<TryView>,
+    /// 更早的请求里没带出来的条数。
+    pub earlier_omitted: u64,
     pub tries: Vec<TryView>,
 }
 
@@ -1200,14 +1228,14 @@ pub struct UsageRow {
     /// 渠道和账号的名字，其余为空。
     pub name: String,
     pub requests: u64,
-    /// 没成功的次数。
+    /// 失败的次数，口径同 `RequestTotals::failed`。
     pub errors: u64,
     pub usage: Usage,
     /// 首字毫秒数的和、有首字的次数，只算成功的。按渠道和账号分时是上游首字，从发送算；其余是请求首字。
     /// 给和、次数，几行才能合成一个平均。
     pub ttft_sum_ms: u64,
     pub ttft_n: u64,
-    /// 首字之后的毫秒数，和这段时间里输出的 token。
+    /// 算速率的那些请求的尝试用时和输出之和，口径同 `Generation`。
     pub gen_ms: u64,
     pub gen_tokens: u64,
     /// 已知金额的合计。

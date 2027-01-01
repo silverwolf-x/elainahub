@@ -3,7 +3,7 @@
 //! 补了 MCP 工具分组、工具返回的图片、结构化输出和丢失报告。
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use elaina_plugin::protocol;
+use elaina_plugin::{mark, protocol};
 
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, SearchStatus, Writer as Write, data_url, now};
@@ -13,6 +13,7 @@ use crate::ir::{
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::names::{Name, qualified};
+use crate::hosted;
 use crate::search::{self, Search};
 use crate::{Context, carry, chat, custom_tools, logprobs, messages, models, signature};
 
@@ -284,8 +285,14 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
         }
         "web_search_call" => {
             let action = item.take("action");
-            let text = search::call_history(action.as_ref(), status.as_deref());
-            (Role::Assistant, vec![Part::Text(Block::new(text))])
+            let status = status.as_deref();
+            let text = Block::new(search::call_history(action.as_ref(), status));
+            let lost = search::unanswered(status).then_some("input[].web_search_call");
+            (Role::Assistant, vec![Part::Hosted(text, lost)])
+        }
+        "code_interpreter_call" | "file_search_call" | "mcp_call" => {
+            let (text, lost) = hosted::item(&kind, &mut item, status.as_deref());
+            (Role::Assistant, vec![Part::Hosted(Block::new(text), lost)])
         }
         "compaction" | "compaction_summary" | "context_compaction" => {
             return Err(elaina_plugin::said!("encrypted_history").to_string());
@@ -384,7 +391,7 @@ fn write_message(list: &mut List<'_>, message: &Message<'_>, context: &mut Conte
     // 相邻的文字和图片合成一条消息，其余各自成项。
     for group in message.parts.chunk_by(|a, b| is_content(a) && is_content(b)) {
         match &group[0] {
-            Part::Missing(_) => unreachable!("fit_media"),
+            Part::Missing(_) | Part::Hosted(..) => unreachable!("fit_media"),
             Part::Text(_) | Part::Refusal(_) | Part::Media(_) => list.object(|o| {
                 o.str("type", "message");
                 o.str("role", role);
@@ -1099,7 +1106,7 @@ struct Item {
 impl Item {
     fn new(shape: Shape, ids: &mut Ids) -> Item {
         let prefix = match shape {
-            Shape::WebSearch(_) => "ws_elaina:",
+            Shape::WebSearch(_) => mark::RESPONSES_SEARCH,
             Shape::Message | Shape::Refusal => "msg_",
             Shape::Reasoning => "rs_",
             Shape::Image => "ig_",

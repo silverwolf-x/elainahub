@@ -32,13 +32,13 @@ const BODIES: &str = "\"ft_bodies\"";
 #[derive(Clone, Copy)]
 enum Step {
     Start,
-    CostHistory,
     Headers,
     Details,
     Findings,
     Plugins,
     Trim,
     Unbilled,
+    Unpriced,
     Pairs,
     /// 扫到了这个键，一次读一块头。
     Sweep(i64),
@@ -54,12 +54,21 @@ pub struct Cleaner {
     trimming: bool,
     trimmed: bool,
     removed_details: bool,
+    /// 缺价请求重算到哪了。`None` 是价格没变过，不用扫。启动时从头扫一遍。
+    recost: Option<owed::Cursor>,
+    /// 这一轮有没算成的，下次清理从头再试。
+    recost_failed: bool,
+    /// 这一轮只为补算和重算而跑，没清过期的，不能推迟下次清理。
+    partial: bool,
 }
 
 impl Cleaner {
     pub fn new() -> Cleaner {
         let next = Instant::now() + FIRST;
-        Cleaner { next, last: None, step: None, forced: false, trimming: false, trimmed: false, removed_details: false }
+        Cleaner {
+            next, last: None, step: None, forced: false, trimming: false, trimmed: false, removed_details: false,
+            recost: Some(owed::START), recost_failed: false, partial: false,
+        }
     }
 
     pub(super) fn is_due(&self, now: Instant) -> bool {
@@ -73,6 +82,7 @@ impl Cleaner {
     pub(super) fn force(&mut self) {
         self.step = Some(Step::Start);
         self.forced = true;
+        self.partial = false;
     }
 
     /// 超出总上限，不等到整点。
@@ -86,12 +96,21 @@ impl Cleaner {
     /// 花费插件重新运行了，等价表交给它就去补算，不等到整点。
     pub fn soon(&mut self) {
         // 马上补一轮欠账：直接从补算那一步开始。正清到一半的从头再走一遍，免得已经过了那一步。
-        self.step = Some(if self.step.is_none() { Step::Unbilled } else { Step::Start });
+        self.partial = self.step.is_none();
+        self.step = Some(if self.partial { Step::Unbilled } else { Step::Start });
+    }
+
+    /// 价格可能变了：“未定价”的从头重算一遍。
+    pub fn recost(&mut self) {
+        self.recost = Some(owed::START);
+        self.recost_failed = false;
+        self.soon();
     }
 
     fn done(&mut self) {
         let now = Instant::now();
-        *self = Cleaner { next: now + EVERY, last: Some(now), ..Cleaner::new() };
+        let (next, last) = if self.partial { (self.next, self.last) } else { (now + EVERY, Some(now)) };
+        *self = Cleaner { next, last, recost: self.recost, recost_failed: self.recost_failed, ..Cleaner::new() };
     }
 }
 
@@ -151,6 +170,7 @@ fn delete_details(db: &Db, before: i64) -> Result<Option<(i64, i64)>, DbError> {
         tx.run("DELETE FROM headers WHERE key < ?1", &[Value::Int(header_key(last + 1, 0))])?;
         tx.run("DELETE FROM attempt_timing WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM attempt_result WHERE request_id <= ?1", &[Value::Int(last)])?;
+        tx.run("DELETE FROM request_search WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM attempt WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM request_timing WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM request_info WHERE id <= ?1", &[Value::Int(last)])?;
@@ -220,19 +240,11 @@ impl Writer {
                     }
                     // 过期的冷却只在同一个账号再出事时才会被盖掉，删掉的账号就永远留着。
                     db.run("DELETE FROM health_state WHERE disabled = 0 AND until_ms <= ?1", &[Value::Int(now)])?;
-                    Step::CostHistory
+                    Step::Headers
                 } else {
                     Step::Trim
                 }
             }
-            Step::CostHistory => match super::cost::recover_history(db)? {
-                Some(true) => Step::CostHistory,
-                Some(false) => {
-                    let _ = self.shared.live.send(None);
-                    Step::Headers
-                }
-                None => Step::Headers,
-            },
             Step::Headers => {
                 let gone = delete_headers(db, header_key(id_at(before(self.headers.keep_days)), 0))?;
                 if gone == CHUNK { Step::Headers } else { Step::Details }
@@ -272,7 +284,7 @@ impl Writer {
             }
             // 第一次清理在启动一分钟后，那时上次下载的价表已经交给插件。
             Step::Unbilled => match self.plugins.as_ref().filter(|p| p.prices_running()).map(|p| owed::settle(db, p)) {
-                None => Step::Pairs,
+                None => Step::Unpriced,
                 Some(Ok(all)) => {
                     self.shared.report_plugins(all.errors);
                     if all.done > 0 {
@@ -282,14 +294,54 @@ impl Writer {
                         // 发送失败只会是没有人订阅。
                         let _ = self.shared.live.send(None);
                     }
-                    if all.more { Step::Unbilled } else { Step::Pairs }
+                    if all.more { Step::Unbilled } else { Step::Unpriced }
                 }
                 Some(Err(e)) => {
                     self.shared.write_errors.fetch_add(1, Relaxed);
                     self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
-                    Step::Pairs
+                    Step::Unpriced
                 }
             },
+            Step::Unpriced => {
+                let plugins = self.plugins.as_ref().filter(|p| p.prices_running());
+                match self.cleaner.recost.zip(plugins) {
+                    None => Step::Pairs,
+                    Some((from, p)) => {
+                        let mut all = owed::Settled::default();
+                        let next = owed::recost(db, p, from, &mut all);
+                        // 中途出错时已经提交的那部分照样要刷新。
+                        self.shared.report_plugins(all.errors);
+                        if let Some(e) = all.failed {
+                            self.cleaner.recost_failed = true;
+                            self.shared.write_errors.fetch_add(1, Relaxed);
+                            self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
+                        }
+                        if all.done > 0 {
+                            for account in all.accounts {
+                                self.shared.refresh_quota(db, account);
+                            }
+                            // 发送失败只会是没有人订阅。
+                            let _ = self.shared.live.send(None);
+                        }
+                        match next {
+                            Ok(Some(next)) => {
+                                self.cleaner.recost = Some(next);
+                                Step::Unpriced
+                            }
+                            Ok(None) => {
+                                self.cleaner.recost = std::mem::take(&mut self.cleaner.recost_failed).then_some(owed::START);
+                                Step::Pairs
+                            }
+                            // 游标不动，下次清理接着这一块算。
+                            Err(e) => {
+                                self.shared.write_errors.fetch_add(1, Relaxed);
+                                self.shared.note(Said::new("error.db.owed").with("detail", e.to_string()));
+                                Step::Pairs
+                            }
+                        }
+                    }
+                }
+            }
             Step::Pairs => {
                 let last = meta(db, "pairs_ms")?.unwrap_or(0);
                 let many = db.int("SELECT count(*) FROM header_pair", &[])? > MIN_PAIRS;
@@ -320,8 +372,11 @@ impl Writer {
                 if shrunk { Step::Vacuum } else { Step::Finish }
             }
             Step::Finish => {
-                set_meta(db, "last_clean_ms", Some(now))?;
-                lock(&self.shared.status).last_clean_ms = now;
+                // 只为补算和重算跑的那一轮没清过期的，不算清理过。
+                if !self.cleaner.partial {
+                    set_meta(db, "last_clean_ms", Some(now))?;
+                    lock(&self.shared.status).last_clean_ms = now;
+                }
                 // 有读者占着时收不完，下次再收。
                 db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
                 self.measure();

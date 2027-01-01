@@ -65,9 +65,10 @@ fn record(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, final_usage: Usage,
     let tier = tier.map_or(Value::Null, Value::Text);
     let totals = tokens(&final_usage);
     let [a, b, c, d, e, f] = totals;
+    // finish 清空：这条的用时只到创建返回，输出速率靠它认出补账的请求（见 `super::rate`）。
     tx.cached("UPDATE attempt SET in_uncached = ?1, in_cache_read = ?2, in_cache_write = ?3, in_cache_write_1h = ?4,
         out_tokens = ?5, out_reasoning = ?6, usage_state = ?7, tier_reported = coalesce(?10, tier_reported),
-        reasoning_tokens = ?6, cache_read = ?2 WHERE request_id = ?8 AND seq = ?9")?
+        reasoning_tokens = ?6, cache_read = ?2, finish = NULL WHERE request_id = ?8 AND seq = ?9")?
         .run(&[a, b, c, d, e, f, state, Value::Int(request), Value::Int(seq), tier])?;
     tx.run("UPDATE request_info SET tier_used = coalesce(?1, tier_used) WHERE id = ?2", &[tier, Value::Int(request)])?;
     let context = i64::try_from(final_usage.context()).unwrap_or(i64::MAX);
@@ -95,7 +96,7 @@ fn record(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, final_usage: Usage,
     if tx.changes() != 1 {
         return Err(DbError::new(1, Said::new("error.db.cost_bucket").with("hour", request_hour(request))));
     }
-    let errors = owed::reprice(tx, plugins, request, true)?
+    let errors = owed::reprice(tx, plugins, request, true, false)?
         .ok_or_else(|| DbError::new(1, Said::new("error.feed.nothing")))?;
     Ok((Backfill::Done, cell.account, errors))
 }

@@ -6,7 +6,7 @@ use elaina_plugin::operation;
 use serde::{Deserialize, Serialize};
 
 use super::writer::lost_record;
-use super::cost::{Cell, MULTIPLE_TRIES, rollback_why};
+use super::cost::{Cell, CostState, MULTIPLE_TRIES, rollback_why};
 use super::query::{usage, usage_state};
 use super::{HOUR_MS, Hour, HourKey, Store, cost, request_hour};
 use crate::plugins::{PRICES, PluginError, Plugins};
@@ -151,11 +151,12 @@ fn attempt(owed: &Owed) -> ParsedTry {
             ..AttemptFacts::default()
         },
         timing: Default::default(),
-        final_output: None,
         usage: owed.usage,
         usage_state: owed.state,
         compacted: None,
+        searches: 0,
         context: owed.context,
+        received: 0,
         req_headers: HeaderList::new(),
         res_headers: HeaderList::new(),
         stream_headers: HeaderList::new(),
@@ -164,14 +165,23 @@ fn attempt(owed: &Owed) -> ParsedTry {
     }
 }
 
-pub fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, backfill: bool) -> Result<Option<Vec<PluginError>>, DbError> {
+/// `unpriced_only` 只把缺价的尝试交给插件，别的尝试的金额不动。
+pub fn reprice(
+    tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, backfill: bool, unpriced_only: bool,
+) -> Result<Option<Vec<PluginError>>, DbError> {
     let Some(before) = cost::of(tx, request as u64)? else { return Ok(None) };
+    // 只在插件的表建好以后才能引用它。
+    let only = if unpriced_only {
+        "AND a.seq IN (SELECT seq FROM ft_cost WHERE time_ms = ?2 >> 10 AND request_id = ?2 AND state = 2)"
+    } else {
+        ""
+    };
     let sql = format!("SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
         i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms,
         {MULTIPLE_TRIES}, r.operation, r.outcome
         FROM attempt_cost_input i JOIN attempt a USING (request_id, seq) JOIN request r ON r.id = i.request_id
-        WHERE i.request_id = ?2 AND a.why <> ?1 ORDER BY i.seq");
+        WHERE i.request_id = ?2 AND a.why <> ?1 {only} ORDER BY i.seq");
     let rollback = rollback_why();
     let rows = tx.rows(&sql, &[Value::Text(&rollback), Value::Int(request)], |r| {
         let text = |column| (!r.is_null(column)).then(|| r.text(column));
@@ -228,7 +238,7 @@ pub fn reprice(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, backfill: bool
 
 impl Store {
     pub fn reprice(&self, plugins: Arc<Plugins>, id: u64) -> Result<bool, DbError> {
-        let Some(errors) = self.write(move |tx| reprice(tx, &plugins, id as i64, false))? else { return Ok(false) };
+        let Some(errors) = self.write(move |tx| reprice(tx, &plugins, id as i64, false, false))? else { return Ok(false) };
         self.shared.report_plugins(errors);
         let shared = self.shared.clone();
         self.write(move |tx| {
@@ -250,6 +260,74 @@ pub struct Settled {
     /// 要不要接着算下一批。
     pub more: bool,
     pub errors: Vec<PluginError>,
+    /// 重算时第一个没算成的原因。
+    pub failed: Option<DbError>,
+}
+
+/// 重算扫到哪了：先“部分”里有缺价尝试的，再“未定价”的，各按请求编号往后。
+pub type Cursor = (CostState, i64);
+pub const START: Cursor = (CostState::Partial, 0);
+
+/// 价格变了以后，把明细还在、缺价的请求按现价重算。已经算好的尝试不交给插件，金额不变；仍没价的原样留着。
+/// “未定价”里没有计价输入、填了价也算不了的，归到“部分”。返回下一块从哪取，`None` 是扫完了。
+/// 一个请求一个事务：金额、尝试、小时汇总和分类一起改，中途退出后再扫不会重复算。
+/// 走分类索引和插件表主键，整轮 O(未定价请求数 + 部分请求数 × 尝试数)。
+/// 结果记进 `all`：中途遇到磁盘类错误返回 `Err` 时，已经提交的请求仍在里面。
+pub fn recost(db: &Db, plugins: &Arc<Plugins>, (state, after): Cursor, all: &mut Settled) -> Result<Option<Cursor>, DbError> {
+    if !cost::made(db)? {
+        return Ok(None);
+    }
+    let found = db.rows(
+        "SELECT c.request_id, c.pending = 0 AND (c.state = ?3 OR EXISTS
+           (SELECT 1 FROM ft_cost f WHERE f.time_ms = c.request_id >> 10 AND f.request_id = c.request_id AND f.state = ?3)),
+           r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test')
+         FROM request_cost c JOIN request r ON r.id = c.request_id
+         WHERE c.state = ?1 AND c.request_id > ?2 ORDER BY c.request_id LIMIT ?4",
+        &[
+            Value::Int(state as i64), Value::Int(after), Value::Int(CostState::Unpriced as i64), Value::Int(CHUNK as i64),
+        ],
+        |r| (r.int(0), r.int(1) != 0, Cell {
+            channel: r.int(2) as u32, account: r.int(3) as u32, model: r.text(4), key: r.text(5),
+            protocol: r.int(6) as u8, own: r.int(7) != 0,
+        }),
+    )?;
+    let next = match found.last() {
+        Some((last, ..)) if found.len() == CHUNK => Some((state, *last)),
+        _ => (state == CostState::Partial).then_some((CostState::Unpriced, 0)),
+    };
+    for (request, _, cell) in found.into_iter().filter(|(_, wanted, _)| *wanted) {
+        let priced = db.transaction(|tx| {
+            let Some(before) = cost::of(tx, request as u64)? else { return Ok((Vec::new(), false)) };
+            let errors = match reprice(tx, plugins, request, false, state == CostState::Partial)? {
+                Some(errors) => errors,
+                None => {
+                    if state == CostState::Unpriced {
+                        let now = cost::Cost { state: CostState::Partial, ..before };
+                        cost::replace(tx, request, &cell, request_hour(request), 1, 1, before, now)?;
+                    }
+                    Vec::new()
+                }
+            };
+            Ok((errors, cost::of(tx, request as u64)? != Some(before)))
+        });
+        match priced {
+            Ok((errors, changed)) => {
+                all.errors.extend(errors);
+                if changed {
+                    all.done += 1;
+                    all.accounts.insert(cell.account);
+                }
+            }
+            Err(e) if e.is_environment() => return Err(e),
+            // 一个算不成不挡住后面的。一块只报一次，免得插件坏了时刷屏。
+            Err(e) => {
+                if all.failed.is_none() {
+                    all.failed = Some(e);
+                }
+            }
+        }
+    }
+    Ok(next)
 }
 
 fn restore_request(request: i64, first: &Owed, rest: &[Owed], plugins: &Arc<Plugins>) -> Parsed {

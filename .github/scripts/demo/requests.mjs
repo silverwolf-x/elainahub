@@ -19,9 +19,10 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     const prompt = '[demo:'+scenario+']'+(demoLive?' [demo-live]':'')+' Summarize December invoice reconciliation for finance.';
     const message = [{role:'user',content:prompt}];
     const paths = {responses:'/v1/responses',chat:'/v1/chat/completions',messages:'/v1/messages',
-      gemini:'/v1beta/models/'+encodeURIComponent(model)+':generateContent'};
+      gemini:'/v1beta/models/'+encodeURIComponent(model)+':generateContent',search:'/v1/alpha/search'};
     const bodies = {responses:{model,input:prompt,stream},chat:{model,messages:message,stream},
-      messages:{model,messages:message,max_tokens:1024,stream},gemini:{contents:[{role:'user',parts:[{text:prompt}]}]}};
+      messages:{model,messages:message,max_tokens:1024,stream},gemini:{contents:[{role:'user',parts:[{text:prompt}]}]},
+      search:{id:'demo-search-0001',model,commands:{search_query:[{q:prompt}]}}};
     const res = await request(G+paths[protocol],{method:'POST',signal:signal??AbortSignal.timeout(8500),
       headers:{authorization:'Bearer '+clientKey,'content-type':'application/json','session-id':'demo-session-0001',
         'x-client-request-id':'demo-client-request-0001','x-session-affinity':'demo-affinity-01',
@@ -32,7 +33,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   }
   record('成功','atlas-settlement',{stream:true},r=>r.result==='ok'&&r.stream);
   record('非流式','atlas-invoice-review',{},r=>r.result==='ok'&&!r.stream);
-  record('取消','atlas-client-cancel',{stream:true},r=>r.result==='canceled','cancel');
+  record('取消','atlas-client-cancel',{stream:true},r=>r.result==='canceled'&&r.cost_state==='partial','cancel');
   record('空回复','atlas-empty-ledger',{stream:true},r=>r.result==='empty','empty');
   record('没写完','atlas-interrupted-export',{stream:true},r=>r.result==='incomplete','incomplete');
   record('长模型名',longModel,{},r=>r.model===longModel&&r.result==='ok');
@@ -48,7 +49,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     const peak = weekday>=1&&weekday<=5&&(hour>=9&&hour<12||hour>=14&&hour<18);
     return r.result==='ok'&&r.upstream_model==='deepseek-flash'&&r.cost_usd>0&&(!r.cost_peak||peak);
   });
-  record('慢首字与生成速率','atlas-quarterly-reconciliation',{stream:true},r=>r.ttft_ms>=2000&&r.gen_ms>=2500,'slow');
+  record('慢首字与生成速率','atlas-quarterly-reconciliation',{stream:true},r=>r.ttft_ms>=2000&&r.gen_ms-r.ttft_ms>=2500,'slow');
   record('快首字与生成速率','atlas-live-settlement',{stream:true},r=>r.ttft_ms<200&&r.gen_ms>0,'fast-rate');
   record('思考先于正文','atlas-variance-analysis',{stream:true},r=>r.result==='ok'&&r.ttft_ms<800&&r.duration_ms>=900,'thinking-first');
   record('只有工具调用','atlas-ledger-lookup',{stream:true},r=>r.result==='ok'&&r.ttft_ms!==null,'tool-only');
@@ -82,10 +83,14 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   for(const kind of ['main','subagent','auxiliary','workflow','compaction']){
     record(kind,'atlas-ledger-'+kind,{kind},r=>r.class===kind&&(kind!=='compaction'||!!r.compact));
   }
+  record('压缩失败','atlas-ledger-compaction-failed',{kind:'compaction'},r=>r.compact?.failed===true,'http-400');
+  record('对话里搜索','atlas-ledger-web-search',{},r=>r.search?.count===1&&!r.search.failed,'web-search');
+  record('独立搜索','atlas-ledger-search',{protocol:'search',target:'chat'},r=>r.search?.failed===false);
+  record('搜索失败','atlas-ledger-search-failed',{protocol:'search',target:'chat'},r=>r.search?.failed===true&&JSON.stringify(r.error).includes('Demo search rejected'),'search-failed');
   for(const [scenario,field] of [['model','model'],['top-p','top_p'],['safety','safety'],['combined','combined']]){
     record('防降智 '+field,'atlas-integrity-'+scenario,{stream:true},r=>r.result==='ok','guard-'+scenario);
   }
-  for(const [scenario,expected] of [['normal','ok'],['unlisted','unpriced'],['missing-usage','unknown']]){
+  for(const [scenario,expected] of [['normal','ok'],['unlisted','unpriced'],['missing-usage','partial']]){
     record('费用 '+expected,'atlas-billing-'+scenario,{},r=>r.cost_state===expected,scenario);
   }
   for(const protocol of protocols)for(const [i,target] of protocols.entries())if(protocol!==target){
@@ -112,6 +117,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   }
   // 实测模型后缀和跨协议转换都未将 low 改写为 high，暂不登记该情况。
   record('费用关闭','atlas-billing-disabled',{},r=>r.cost_state==='off');
+  checks.at(-1).special = true;
+  record('费用 unknown','atlas-video-storyboard',{},r=>!r.task_query&&r.result==='ok'&&r.cost_state==='unknown');
   checks.at(-1).special = true;
   record('任务查询','atlas-video-storyboard',{},r=>r.task_query&&r.result==='ok');
   checks.at(-1).special = true;

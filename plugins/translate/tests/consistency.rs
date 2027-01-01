@@ -401,6 +401,64 @@ fn seal_returns(kit: &Kit) -> Check {
     let body = json!({"model": "a", "input": input}).to_string();
     let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &body)?;
     same!(next.sent["messages"][1]["content"], json!([thinking, tool]));
+
+    // 历史搜索和正文排在调用后面：没结果的去掉，其余次序不变。
+    let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "run", "arguments": "{}"});
+    let done = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "ok"});
+    let search = |status: &str, query: &str| json!({"type": "web_search_call", "status": status,
+        "action": {"type": "search", "query": query}});
+    let body = json!({"model": "a", "input": [input[0], input[1], call("c1"), input[1], call("c2"),
+        {"role": "assistant", "content": "后说"}, search("incomplete", "没查"), search("completed", "查过"),
+        {"type": "web_search_call", "status": "completed", "action": {"type": "open_page", "url": "https://a.test/"}},
+        {"type": "web_search_call", "status": "completed",
+            "action": {"type": "find_in_page", "url": "https://a.test/", "pattern": "价格"}},
+        done("c1"), done("c2")]}).to_string();
+    let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5-6", true, &body)?;
+    let used = |id: &str| json!({"type": "tool_use", "id": id, "name": "run", "input": {}});
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": [text("ok")]});
+    same!(next.sent["messages"].as_array().map(Vec::len), Some(3));
+    same!(next.sent["messages"][1]["content"],
+        json!([thinking, used("c1"), thinking, used("c2"), text("后说"), text("[Web search: 查过]"),
+            text("[Web search: open page https://a.test/]"), text("[Web search: find \"价格\" in https://a.test/]")]));
+    same!(next.sent["messages"][2]["content"], json!([result("c1"), result("c2")]));
+    // 收预填的旧型号：去掉没结果的搜索后不能以思考块结尾。
+    let body = json!({"model": "a", "input": [input[0], input[1], search("incomplete", "没查")]}).to_string();
+    let next = kit.open((RESPONSES, MESSAGES), "claude-opus-4-5", true, &body)?;
+    same!(next.sent["messages"].as_array().map(Vec::len), Some(1));
+    // 其他内置工具的历史同样留下；没结果的转 Claude 时去掉，按项目类型记损失。
+    let body = json!({"model": "a", "input": [input[0],
+        {"type": "code_interpreter_call", "status": "completed", "code": "print(1)",
+            "outputs": [{"type": "logs", "logs": "1"}, {"type": "image", "url": "data:image/png;base64,QUJD"}]},
+        {"type": "file_search_call", "status": "completed", "queries": ["价"],
+            "results": [{"filename": "a.md", "text": "九元"}]},
+        {"type": "mcp_call", "server_label": "s", "name": "f", "arguments": "{}", "error": "坏了"},
+        {"type": "mcp_call", "server_label": "s", "name": "g", "arguments": "{}", "output": null, "error": null},
+        {"type": "mcp_call", "server_label": "s", "name": "h", "arguments": "{}", "output": "", "error": null},
+        input[0]]}).to_string();
+    let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &body)?;
+    same!(next.sent["messages"][1]["content"], json!([text("[Code interpreter]\nprint(1)\n1"),
+        text("[File search: 价]\na.md\n九元"), text("[MCP tool s/f: {}]\nError:\n坏了"),
+        text("[MCP tool s/h: {}]")]));
+    same!(next.losses.iter().any(|path| path == "input[].mcp_call"), kit.settings["loss_report"] != false);
+    let blocks = json!([
+        {"type": "server_tool_use", "id": "a", "name": "web_fetch", "input": {"url": "https://a.test/"}},
+        {"type": "web_fetch_tool_result", "tool_use_id": "a", "content": {"type": "web_fetch_result",
+            "url": "https://a.test/", "content": {"type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": "QUJD"}}}},
+        {"type": "code_execution_tool_result", "tool_use_id": "b", "content": {"type": "encrypted_code_execution_result",
+            "encrypted_stdout": "QUJD", "stderr": "坏了", "return_code": 1, "content": []}},
+        {"type": "mcp_tool_result", "tool_use_id": "c", "is_error": false,
+            "content": [{"type": "text", "text": "好"}, {"type": "image", "data": "QUJD"}]},
+    ]);
+    let body = messages(&[json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": blocks}),
+        json!({"role": "user", "content": "go"})]).to_string();
+    let next = kit.open((MESSAGES, CHAT), "m", false, &body)?;
+    let sent = next.sent.to_string();
+    for kept in ["[web_fetch: ", "[web_fetch result]", "https://a.test/", "[code_execution result]", "exit code 1", "[MCP tool result]"] {
+        holds!(sent.contains(kept), "{kept}: {sent}");
+    }
+    holds!(!sent.contains("QUJD"), "{sent}");
     Ok(())
 }
 
@@ -735,7 +793,22 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     ]}).to_string();
     let turn = kit.open((RESPONSES, MESSAGES), "m", false, &history)?;
     holds!(turn.sent.get("tools").is_none(), "{}", turn.raw);
-    holds!(turn.raw.contains("[Web search failed]") && turn.raw.contains("[Web search incomplete: 稍后查询]"), "{}", turn.raw);
+    holds!(turn.raw.contains("[Web search failed]") && !turn.raw.contains("稍后查询"), "{}", turn.raw);
+    same!(turn.losses.iter().any(|path| path == "input[].web_search_call"), kit.settings["loss_report"] != false);
+    let turn = kit.open((RESPONSES, CHAT), "m", false, &history)?;
+    holds!(turn.raw.contains("[Web search incomplete: 稍后查询]"), "{}", turn.raw);
+    // 拒绝预填的型号去掉末尾的助手消息；4.5 照发，去掉后没有消息的也照发。
+    let hi = json!({"role": "user", "content": "hi"});
+    let half = json!({"role": "assistant", "content": "半句"});
+    let tail = json!({"input": [hi, half, snapshot[1]]}).to_string();
+    let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-4-6", false, &tail)?;
+    same!(turn.sent["messages"], json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]));
+    same!(turn.losses.iter().any(|path| path == "input[].prefill"), kit.settings["loss_report"] != false);
+    let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-4-5", false, &tail)?;
+    same!(turn.sent["messages"][1]["role"], "assistant");
+    let alone = json!({"input": [half]}).to_string();
+    let turn = kit.open((RESPONSES, MESSAGES), "claude-opus-5-6", false, &alone)?;
+    same!(turn.sent["messages"][0]["role"], "assistant");
     let turn = kit.open((RESPONSES, RESPONSES), "m", false, &history)?;
     same!(turn.sent["input"][1]["role"], "assistant");
 
@@ -1491,6 +1564,32 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     undeclared["tool_choice"] = json!({"type": "web_search"});
     same!(enabled.open(target, "m", false, &undeclared.to_string()).err(),
         Some(elaina_plugin::said!("search_not_declared").to_string()));
+    let priority = json!({"messages":[{"role":"user","content":"hi"}],"service_tier":"priority"});
+    let fast = kit.open((CHAT, MESSAGES), "claude-opus-4-6", false, &priority.to_string())?;
+    same!(fast.sent["speed"], json!("fast"));
+    let long_id = "c".repeat(65);
+    let replay = json!({
+        "tools": [{"type":"function","function":{"name":"inventory.lookup","parameters":{"type":"object"}}}],
+        "tool_choice":{"type":"function","function":{"name":"inventory.lookup"}},
+        "messages":[{"role":"assistant","tool_calls":[{"id":long_id,"type":"function",
+            "function":{"name":"inventory.lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":long_id,"content":"ok"}]
+    });
+    let mut turn = kit.open((CHAT, RESPONSES), "m", false, &replay.to_string())?;
+    let alias = turn.sent["tools"][0]["name"].clone();
+    holds!(alias != "inventory.lookup", "{}", turn.raw);
+    same!(turn.sent["tool_choice"]["name"], alias);
+    let history = turn.sent["input"].as_array().unwrap();
+    let call = history.iter().find(|item| item["type"] == "function_call").unwrap();
+    let result = history.iter().find(|item| item["type"] == "function_call_output").unwrap();
+    same!(call["name"], alias);
+    same!(call["call_id"], result["call_id"]);
+    holds!(call["call_id"].as_str().is_some_and(|id| id.len() <= 64), "{}", turn.raw);
+    let answer = turn.whole(&json!({"id":"resp_1","model":"m","status":"completed","output":[
+        {"type":"function_call","id":"fc_1","call_id":"call_new","name":alias,"arguments":"{}"}
+    ]}))?;
+    same!(answer["choices"][0]["message"]["tool_calls"][0]["function"]["name"], json!("inventory.lookup"));
+
     // 分了组的工具，点名时没写组。
     let body = json!({"model": "a", "input": "hi", "tool_choice": {"type": "function", "name": "add"},
         "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});

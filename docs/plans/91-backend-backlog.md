@@ -38,7 +38,7 @@
 | `protocol` | 客户端用的接口：`chat`、`responses`、`messages`、`gemini` |
 | `stream` | `1` 或 `0` |
 | `effort` | 客户端要的强度；`unset` 是没有写的 |
-| `result` | `ok`、`error`、`empty`、`canceled`、`incomplete`。`error` 是一切没有成功的 |
+| `result` | `ok`、`error`、`empty`、`canceled`、`incomplete`。`error` 含空响应、不完整，和上游先失败、没等到内容就取消的；`canceled` 是其余的取消。`ok`、`error`、`canceled` 加起来是全部 |
 | `session` | 一行里的 `session` |
 | `class` | 请求类别：`main`、`subagent`、`workflow`、`compaction`、`auxiliary`、`unknown`。`compaction` 是一切 `compact` 不为空的，含边答边压的主对话 |
 | `origin` | `client`、`plugin`、`probe`、`hidden`、`test` |
@@ -95,7 +95,7 @@ type Stats = {                         // 全部符合条件的，不看 before 
 - 强度只认明写的词。用思考预算（`budget_tokens`、`thinkingBudget`）的，`effort` 是 `''`。
 - 会话按这个顺序认，先有先用：`AH-Trace-Id`、`X-Claude-Code-Session-Id`、`Session-Id`、`Session_id`、`x-codex-turn-metadata` 的 `session_id`、OpenCode 的 `x-opencode-session` 和 `x-session-affinity`、正文 `metadata.user_id`、`prompt_cache_key`。都没有才用开头几句算一个，只用来选账号，不存也不显示。OpenCode 的两个头名凭记忆写，没有核对它的源码。
 - 复杂度：渠道、账号、密钥、模型、会话、失败的结果各有索引，单独用是 O(log n + limit)。其余条件在时间范围里往回扫。合计是一条汇总查询，O(k log n)，k 是扫到的行数。
-- 库只有一份建表语句，版本记在 `PRAGMA user_version`。版本不同的库和坏掉的库都改名成 `.bad` 留着，另建新的，不迁移。
+- 库只有一份建表语句，版本记在 `PRAGMA user_version`。版本 7 原地搬到 8（#279，见 docs/architecture.md）；其他版本的库和坏掉的库都改名成 `.bad` 留着，另建新的。
 
 ## 用量、存储和插件接口
 
@@ -130,7 +130,7 @@ SQLite 不按表给页数（系统的 `winsqlite3.dll` 有没有 `dbstat` 没有
 
 请求页加一列“会话”。点一下，表里只剩这个会话的全部请求，上面的统计只算它，并实时更新。不另做会话页。
 
-**不加自己的头。** 发给上游的请求和回给客户端的响应里都没有我们自己的头。会话只读下游带来的头，同协议时原样透传，不改名、不补造；没带就不往上游加。`x-elaina-key` 只用来收网关密钥，入口处取走，不发给上游。
+**不给上游加自己的头。** 回给客户端的只多一个 `x-elaina-request-id`，值是请求编号（#297）。会话只读下游带来的头，同协议时原样透传，不改名、不补造；没带就不往上游加。`x-elaina-key` 只用来收网关密钥，入口处取走，不发给上游。
 
 依据是本机 AxonHub 的真实记录，只读，只看编号和数量：21,341 条请求里 20,939 条带会话编号，共 410 场对话。中位数 8 轮，九成在 97 轮以内，最长 2,258 轮；34 场换过渠道。最常用的客户端是 pi（9,524 条），其中 9,499 条有编号。AxonHub 的设置只从头里取，加上 Claude Code 的 `metadata.user_id`，所以 pi 的编号来自请求头。它没有保存头的内容，具体是哪个头名没有直接看到，最可能是 `Session_id`。
 

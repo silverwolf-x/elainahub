@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, watch};
 use base::config::Role;
 use base::forward::native::Api;
 use base::plugins::CodexFidelity;
-use base::reply::{Body, coded_reply, error_reply, json_reply, plugin_reply, reply};
+use base::reply::{Body, Unrecorded, coded_reply, error_reply, json_reply, plugin_reply, reply};
 use base::said::Said;
 use base::store::{next_id, redact};
 use base::types::{Protocol, ReqFacts, RequestState};
@@ -41,6 +41,8 @@ use crate::webui::Site;
 
 const ANTHROPIC_BETA: &str = "anthropic-beta";
 const HOST_REFUSED: &str = "error.host_refused";
+/// 值是请求页里那条记录的编号。
+const REQUEST_ID: HeaderName = HeaderName::from_static("x-elaina-request-id");
 
 /// 有没有 `.` 或 `..` 这样的一段，写成 `%2e` 也算。上游会顺着它走出渠道的前缀。
 fn climbs(path: &str) -> bool {
@@ -228,9 +230,15 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
         login: if login.fits(Protocol::Responses) { login.fingerprint(&app.secrets) } else { 0 },
         models: Vec::new(),
     };
-    let official = client_login::catalogue(app, snapshot, &login, &req, &query).await;
-    // 官方已经说了这个登录能用哪些，就不再列抄来的名字。
-    req.models = if official.is_some() { snapshot.routes.names.clone() } else { snapshot.routes.listed(&req) };
+    let mut official = client_login::catalogue(app, snapshot, &login, &req, &query).await;
+    if official.is_some() {
+        req.models = snapshot.routes.names.clone();
+    } else {
+        let use_catalog = snapshot.plugins.codex_fidelity().is_some_and(|p| p.catalog_refresh_seconds > 0);
+        let (names, native) = snapshot.routes.listed(&req, use_catalog);
+        req.models = names;
+        official = client_login::Catalogue::cached(native);
+    }
     req.models.retain(|name| client.allows(name));
     match (official, snapshot.plugins.request(&mut req, &|_| true)) {
         (Some(official), plugin) if plugin.as_ref().is_none_or(|reply| reply.status == 200) => official
@@ -318,16 +326,21 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, lo
     if lists_models {
         return list_models(&engine.app, &snapshot, call).await;
     }
-    if let Some(upgrade) = live {
+    let mut response = if let Some(upgrade) = live {
         if responses_ws {
+            // 握手没有请求记录，连接里每一轮各有各的编号。
             return proxy::responses::upgrade(engine, call, body, upgrade, alive);
         }
-        return session::realtime(engine, &snapshot, call, body, upgrade, alive).await;
+        session::realtime(engine, &snapshot, call, body, upgrade, alive).await
+    } else if let Some(job) = job {
+        session::jobs::forward(engine, &snapshot, call, job, body).await
+    } else {
+        proxy::forward(engine, &snapshot, call, body).await
+    };
+    if response.extensions().get::<Unrecorded>().is_none() {
+        response.headers_mut().insert(REQUEST_ID, id.into());
     }
-    if let Some(job) = job {
-        return session::jobs::forward(engine, &snapshot, call, job, body).await;
-    }
-    proxy::forward(engine, &snapshot, call, body).await
+    response
 }
 
 /// 本机链接只对真实回环连接开放；网络链接使用带有效期的随机授权名。

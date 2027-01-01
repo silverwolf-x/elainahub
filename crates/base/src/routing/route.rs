@@ -128,12 +128,17 @@ pub enum PickError {
 
 #[derive(Default)]
 pub struct Queue {
+    reserved: u32,
     ticket: Option<Ticket>,
     /// 从什么时候开始只剩等恢复。
     since: Option<Instant>,
 }
 
 impl Queue {
+    pub fn with_reserved(reserved: u32) -> Self {
+        Self { reserved, ..Self::default() }
+    }
+
     pub fn finish(&mut self) {
         self.ticket = None;
         self.since = None;
@@ -217,10 +222,17 @@ fn official_model(from: Protocol, model: &str) -> bool {
     official_preset(from).is_some_and(|p| p.login_models.iter().any(|start| model.starts_with(start.as_str())))
 }
 
+/// 官方 Codex 账号自己有搜索接口，原样发，不用转换。别的单次接口没有。
+fn codex_search(req: &RequestState, seat: &Seat) -> bool {
+    req.operation == operation::ALPHA_SEARCH && seat.account.kind == AccountKind::Codex
+}
+
 fn request_block(
     req: &RequestState, lane: &Lane, seat: &Seat, model: &str, native_from: Option<Protocol>, has_unbound_reference: bool,
 ) -> Option<&'static str> {
-    if native_from.is_some_and(|from| seat.protocol != from || seat.account.kind != AccountKind::ApiKey) {
+    if native_from.is_some_and(|from| seat.protocol != from || seat.account.kind != AccountKind::ApiKey)
+        && !codex_search(req, seat)
+    {
         return Some("attempt.not_convertible");
     }
     let session = native_from.is_some() && crate::forward::native::is_native(&req.path);
@@ -255,6 +267,12 @@ fn request_block(
 }
 
 impl Lane {
+    fn reserved(&self, seat: &Seat, slots: u32) -> u32 {
+        if slots != 0 && seat.protocol == Protocol::Responses
+            && (seat.account.kind == AccountKind::Codex || crate::forward::outgoing::provider_id(&self.channel) == "codex")
+        { slots } else { 0 }
+    }
+
     /// 发给上游的名字：客户端要的强度有带后缀的写法就用它，否则是 `rename`。
     fn upstream(&self, req: &RequestState) -> Option<&Arc<str>> {
         let wanted = req.facts.effort.as_deref();
@@ -282,7 +300,7 @@ impl Lane {
     /// 占一个位子。刚好被占满时没有。
     fn take<C>(&self, at: usize, ask: &Ask<'_, C>, why: &'static str) -> Option<Pick> {
         let (seat, req) = (&self.seats[at], ask.req);
-        let guard = InFlight::take(&seat.account, ask.ticket)?;
+        let guard = InFlight::take(&seat.account, ask.ticket, self.reserved(seat, ask.reserved))?;
         let model = self.upstream(req).map_or(req.model.as_str(), |name| name);
         let job = Job { model, op: op_of(req, seat.protocol), login: req.login };
         if !seat.gate.enter(&job, ask.now_ms) {
@@ -295,7 +313,7 @@ impl Lane {
             gate: seat.gate.clone(),
             slot: self.slot(at),
             rename: self.upstream(req).cloned(),
-            protocol: seat.protocol,
+            protocol: if codex_search(req, seat) { req.protocol } else { seat.protocol },
             why,
             guard,
         })
@@ -343,7 +361,10 @@ struct Ask<'a, C> {
     native_api: bool,
     tried: &'a Tried,
     owner: Option<&'a Owner>,
+    /// 给出搜索结果编号的账号，能用就先用它。
+    cited: Option<u32>,
     ticket: u64,
+    reserved: u32,
     now_ms: i64,
     /// 能不能把请求转成这个协议。
     converts: C,
@@ -408,20 +429,21 @@ impl Route {
         req: &RequestState,
         tried: &Tried,
         owner: Option<&Owner>,
+        cited: Option<u32>,
         plugins: &Plugins,
         skipped: &mut Vec<(u32, Said)>,
         left: Option<Duration>,
         queue: &mut Queue,
         named: impl FnOnce(&RequestState),
     ) -> Result<Pick, PickError> {
-        let Queue { ticket, since } = queue;
+        let Queue { ticket, since, reserved } = queue;
         let end = left.map(|d| Instant::now() + d);
         let native_api = native_api(req);
         let mut named = Some(named);
         loop {
             let now = now_ms();
             let ask = Ask {
-                req, native_api, tried, owner, now_ms: now, ticket: ticket.as_ref().map_or(0, |t| t.id),
+                req, native_api, tried, owner, cited, now_ms: now, reserved: *reserved, ticket: ticket.as_ref().map_or(0, |t| t.id),
                 converts: |to| plugins.converter(self.from, to).is_some(),
             };
             let mut scratch = SCRATCH.take();
@@ -452,7 +474,8 @@ impl Route {
                             if let Unfit::Minute(end) = reason {
                                 minute = Some(end.min(minute.unwrap_or(end)));
                             }
-                            wanted.insert(Arc::as_ptr(&seat.account) as usize, (seat.account.clone(), seat.gate.clone()));
+                            let dedicated = lane.reserved(seat, ask.reserved) != 0;
+                            wanted.insert(seat.account.queue_key(dedicated), (seat.account.clone(), seat.gate.clone(), dedicated));
                         }
                         Some(skip) => if let Some(end) = skip.until_ms() {
                             let first = if skip.passing() { &mut trouble } else { &mut cool };
@@ -514,9 +537,7 @@ impl Route {
             Next::Route => false,
             _ => return,
         };
-        let find = |lane: &Lane| (0..lane.seats.len()).find(|at| lane.slot(*at) == slot);
-        let Some((lane, at)) = self.lanes.iter().find_map(|lane| Some((lane, find(lane)?))) else { return };
-        let gate = &lane.seats[at].gate;
+        let Some((lane, gate)) = self.at(slot) else { return };
         for other in self.lanes.iter().filter(|other| whole || other.rename == lane.rename) {
             for (at, seat) in other.seats.iter().enumerate() {
                 if Arc::ptr_eq(&seat.gate, gate) {
@@ -524,6 +545,24 @@ impl Route {
                 }
             }
         }
+    }
+
+    fn at(&self, slot: u32) -> Option<(&Lane, &Arc<Gate>)> {
+        self.lanes.iter().find_map(|lane| Some((lane, &lane.seats.get(slot.checked_sub(lane.first)? as usize)?.gate)))
+    }
+
+    /// `slot` 超时后，还有没有现在能用、没试过的候选。同一地址的同一模型会一起排除，不算。O(候选数)。
+    pub fn another(&self, req: &RequestState, slot: u32, tried: &Tried, plugins: &Plugins) -> bool {
+        let Some((current, gate)) = self.at(slot) else { return false };
+        let ask = Ask {
+            req, native_api: native_api(req), tried, owner: None, cited: None, ticket: 0, reserved: 0, now_ms: now_ms(),
+            converts: |to| plugins.converter(self.from, to).is_some(),
+        };
+        self.lanes.iter().any(|lane| lane.seats.iter().enumerate().any(|(at, seat)| {
+            !tried.contains(lane.slot(at))
+                && !(Arc::ptr_eq(&seat.gate, gate) && lane.rename == current.rename)
+                && self.skip(&ask, lane, seat, false).is_none()
+        }))
     }
 
     /// 现在能不能用它。`guess` 时越过 R31 以外的推算冷却，出故障的地址还要轮到试探。
@@ -537,7 +576,7 @@ impl Route {
         if let Some(reason) = request_block(req, lane, seat, model, ask.native_api.then_some(self.from), false) {
             return Some(Skip::Never(reason));
         }
-        if seat.protocol != self.from {
+        if seat.protocol != self.from && !codex_search(req, seat) {
             if req.operation != operation::GENERATE {
                 return Some(Skip::Never("attempt.not_convertible"));
             }
@@ -553,13 +592,13 @@ impl Route {
             Some(unfit) => return Some(Skip::Account(unfit)),
             None => {}
         }
-        seat.account.full(ask.ticket, now_ms).map(Skip::Account)
+        seat.account.full(ask.ticket, now_ms, lane.reserved(seat, ask.reserved)).map(Skip::Account)
     }
 
     /// 按选路轮次找可用渠道，只有整轮没有正常账号时才会使用暂停账号。
     fn still_used(&self, req: &RequestState, plugins: &Plugins, avoid: &HashSet<u32>, now_ms: i64, used: &mut BTreeSet<u32>) {
         let ask = Ask {
-            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, now_ms,
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, cited: None, ticket: 0, reserved: 0, now_ms,
             converts: |to| plugins.converter(self.from, to).is_some(),
         };
         let mut first = Vec::new();
@@ -597,7 +636,7 @@ impl Route {
     /// 再试也没用的是 400（客户端见到 503 会一直重试），其余 503。O(候选数)。
     pub fn refusal(&self, req: &RequestState, plugins: &Plugins, now_ms: i64) -> StatusCode {
         let ask = Ask {
-            req, native_api: native_api(req), tried: &Tried::default(), owner: None, ticket: 0, now_ms,
+            req, native_api: native_api(req), tried: &Tried::default(), owner: None, cited: None, ticket: 0, reserved: 0, now_ms,
             converts: |to| plugins.converter(self.from, to).is_some(),
         };
         let (mut limited, mut login, mut other) = (false, false, false);
@@ -645,13 +684,16 @@ impl Route {
         advise: impl Fn(&[Candidate]) -> Advice,
     ) -> Result<Pick, PickError> {
         let first = ask.tried.is_empty() && skipped.is_empty();
-        let bound = ask.tried.is_empty().then(|| self.sticky.find(ask.req, self.keep)).flatten();
+        // 搜索按渠道顺序选，不跟对话的粘性，只认给出结果编号的账号。
+        let search = ask.req.operation == operation::ALPHA_SEARCH;
+        let bound = ask.tried.is_empty()
+            .then(|| if search { ask.cited } else { self.sticky.find(ask.req, self.keep) }).flatten();
         // 记下原因和找会话上次的账号共用这一遍。
         let mut kept: Option<(&Lane, usize)> = None;
         if first || bound.is_some() {
             for lane in &self.lanes {
                 for (at, seat) in lane.seats.iter().enumerate() {
-                    let held = kept.is_none() && lane.channel.sticky && bound == Some(seat.account.id);
+                    let held = kept.is_none() && (search || lane.channel.sticky) && bound == Some(seat.account.id);
                     if !first && !held {
                         continue;
                     }
@@ -670,11 +712,15 @@ impl Route {
         if let Some((lane, at)) = kept {
             scratch.seen.clear();
             scratch.seen.push(lane.candidate(at, ask.now_ms));
-            let advice = advise(&scratch.seen);
-            if !self.nearly(&scratch.seen[0], ask.now_ms) {
-                if advice.avoid.contains(&scratch.seen[0].account) {
+            let why = if search { "attempt.search_source" } else { "attempt.sticky" };
+            if search {
+                if let Some(pick) = lane.take(at, ask, why) {
+                    return Ok(pick);
+                }
+            } else if !self.nearly(&scratch.seen[0], ask.now_ms) {
+                if advise(&scratch.seen).avoid.contains(&scratch.seen[0].account) {
                     paused_sticky = Some((lane, at));
-                } else if let Some(pick) = lane.take(at, ask, "attempt.sticky") {
+                } else if let Some(pick) = lane.take(at, ask, why) {
                     return Ok(pick);
                 }
             }
@@ -719,7 +765,7 @@ impl Route {
                             // 最后一轮也可能输掉竞争。登记满位或分钟截止时间，已经空了就尽快重试。
                             Some(Err(spot)) => {
                                 let seat = &lane.seats[spot];
-                                let until = seat.account.full(ask.ticket, ask.now_ms)
+                                let until = seat.account.full(ask.ticket, ask.now_ms, lane.reserved(seat, ask.reserved))
                                     .and_then(|why| Skip::Account(why).until_ms())
                                     .unwrap_or(ask.now_ms);
                                 soonest = Some(soonest.map_or(until, |old| old.min(until)));
@@ -759,7 +805,7 @@ impl Route {
         } else if fallback {
             return None;
         }
-        let native = |at: &usize| lane.seats[*at].protocol == self.from;
+        let native = |at: &usize| lane.seats[*at].protocol == self.from || codex_search(ask.req, &lane.seats[*at]);
         if spots.iter().any(native) {
             spots.retain(native);
         }
@@ -1129,21 +1175,40 @@ impl Routes {
     }
 
     /// 列给这个客户端看的模型：自己定义的、渠道列出的，再加上它能用的登录账号的。
-    /// 登录账号的渠道没有模型列表，名字来自预设的 `login_names`。
-    pub fn listed(&self, req: &RequestState) -> Vec<String> {
-        let mut all: BTreeSet<&str> = self.names.iter().map(String::as_str).collect();
+    /// 已保存的 Codex 账号优先列出最近一次成功刷新的名单，首次成功之前使用预设。
+    pub fn listed(&self, req: &RequestState, use_catalog: bool) -> (Vec<String>, Vec<serde_json::Value>) {
+        let mut native = Vec::new();
+        let mut native_names = BTreeSet::new();
+        let mut all: BTreeSet<String> = self.names.iter().cloned().collect();
         for (from, kind) in [(Protocol::Responses, AccountKind::Codex), (Protocol::Messages, AccountKind::Claude)] {
             let table = &self.tables[from as usize];
             // 网关里存着的登录账号，不带这种登录的客户端也要看得到它的模型。
-            let mut own = table.any.lanes.iter().flat_map(|lane| lane.seats.iter());
+            let own = table.any.lanes.iter().flat_map(|lane| lane.seats.iter());
             // 只按渠道登录的是哪一家算：Codex 账号经转换也在 Messages 表里，不能因此列出 Claude 的名字。模型页用的是同一条。
             let theirs = |(channel, _): (&Channel, &Account)| discover::login_protocol(channel) == Some(from);
-            if own.any(|seat| seat.account.kind == kind) || table.rest.logins(req).any(theirs) {
+            let mut fallback = table.rest.logins(req).any(theirs);
+            for seat in own.filter(|seat| seat.account.kind == kind) {
+                if kind == AccountKind::Codex && use_catalog && let Some(rows) = seat.account.catalog_models() {
+                    for row in rows.iter() {
+                        let name = row["slug"].as_str().expect("validated catalogue slug");
+                        if self.is_off(name) { continue; }
+                        if req.agent == agent::CODEX {
+                            if native_names.insert(name.to_owned()) { native.push(row.clone()); }
+                        } else {
+                            all.insert(name.to_owned());
+                        }
+                    }
+                } else {
+                    fallback = true;
+                }
+            }
+            if fallback {
                 let names = official_preset(from).into_iter().flat_map(|p| &p.login_names);
-                all.extend(names.map(String::as_str).filter(|name| !self.is_off(name)));
+                all.extend(names.filter(|name| !self.is_off(name)).cloned());
             }
         }
-        all.into_iter().map(str::to_owned).collect()
+        all.retain(|name| !native_names.contains(name));
+        (all.into_iter().collect(), native)
     }
 
     /// 这个请求来自 Codex、带着自己的登录，又有渠道接受它时，是哪个渠道和账号。

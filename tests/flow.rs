@@ -162,6 +162,7 @@ async fn interrupt_upstream(upgraded: hyper::upgrade::OnUpgrade) {
             assert_eq!(opcode, TEXT);
             let event: Value = serde_json::from_slice(data).unwrap();
             if event["type"] == "response.create" {
+                assert!(data.starts_with(br#"{"type":"response.create","#));
                 for line in ANSWER.lines().filter_map(|line| line.strip_prefix("data: ")).take(2) {
                     pack(&mut frames, true, TEXT, line.as_bytes(), false)?;
                 }
@@ -249,6 +250,18 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
                         *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"code":"invalid_input","message":"Bad input"}}"#));
                     } else if path == "/early-answer/v1/responses" {
+                        *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path == "/drain/v1/responses" && body.windows(7).any(|w| w == br#""drain""#) {
+                        // 前两个账号限流，第三个余额不足。
+                        if parts.headers["authorization"] == "Bearer sk-drain-3" {
+                            *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                            *response.body_mut() = Full::new(Bytes::from_static(br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#));
+                        } else {
+                            *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
+                            response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
+                        }
+                    } else if path == "/drain/v1/responses" {
                         *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if matches!(path.as_str(), "/limited/v1/responses" | "/spare/v1/responses") {
@@ -476,6 +489,34 @@ fn start(dir: &Path) -> Gateway {
 
 #[test]
 fn responses_inbound_websocket() {
+    let url = "https://relay.example/v1/responses";
+    let mut cookies = hyper::HeaderMap::new();
+    cookies.append("set-cookie", "__oailb=test-route; Secure; Path=/v1".parse().unwrap());
+    cookies.append("set-cookie", "other=test-ignore".parse().unwrap());
+    let mut request = hyper::HeaderMap::new();
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    request.insert("authorization", "Bearer fixture-a".parse().unwrap());
+    let pin = base::forward::references::Affinity::capture(url, &request, &cookies).unwrap();
+    assert_eq!(pin.cookie(&url.parse().unwrap(), &request).unwrap(), "__oailb=test-route");
+    for foreign in ["https://other.example/v1/responses", "https://relay.example/other", "http://relay.example/v1/responses", "https://relay.example/v1/responses?tenant=other"] {
+        assert!(pin.cookie(&foreign.parse().unwrap(), &request).is_none());
+    }
+    request.insert("authorization", "Bearer fixture-b".parse().unwrap());
+    assert!(pin.cookie(&url.parse().unwrap(), &request).is_none());
+    request.append("authorization", "Bearer fixture-a".parse().unwrap());
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    request.insert("authorization", "Bearer fixture-a".parse().unwrap());
+    cookies.append("set-cookie", "__oailb=test-conflict".parse().unwrap());
+    assert!(base::forward::references::Affinity::capture(url, &request, &cookies).is_none());
+    for (url, official) in [
+        ("https://api.openai.com/v1/responses", true),
+        ("https://API.OPENAI.COM.:443/v1/responses/?x=1", true),
+        ("https://api.openai.com.example/v1/responses", false),
+        ("https://api.openai.com:8443/v1/responses", false),
+        ("https://api.openai.com/custom/responses", false),
+    ] {
+        assert_eq!(base::forward::ws::official_responses_endpoint(&url.parse().unwrap()), official, "{url}");
+    }
     use tokio::net::TcpStream;
     use tokio::time::timeout;
 
@@ -531,8 +572,18 @@ fn responses_inbound_websocket() {
     api.admin(&gateway, "POST", "/api/upstreams", native);
     let key = api.admin(&gateway, "GET", "/api/clients/default/key", json!(null))["key"]
         .as_str().expect("key").to_owned();
+    let mut drain = channel(format!("http://{upstream_address}/drain/v1"));
+    drain["key"] = json!("sk-drain-1\nsk-drain-2\nsk-drain-3");
+    drain["discovery"]["models"] = json!(["drain-model"]);
+    drain["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+    let drain = api.admin(&gateway, "POST", "/api/upstreams", drain);
+    let accounts = drain["accounts"]["added"].as_array().expect("accounts").clone();
+    for (at, account) in accounts.iter().enumerate() {
+        api.set(&gateway, &format!("/upstream/{}/account/{account}/priority", drain["id"]), &json!(at + 1));
+    }
     let url = gateway.url();
-    let address = url.split_once("/#t=").expect("url").0.trim_start_matches("http://");
+    let (base, token) = url.split_once("/#t=").expect("url");
+    let address = base.trim_start_matches("http://");
     api.rt.block_on(async {
         timeout(Duration::from_secs(10), async {
             let (denied, _) = connect(address, "invalid").await;
@@ -590,17 +641,47 @@ fn responses_inbound_websocket() {
                 assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
             }
             let bad = masked(1, br#"{"type":"response.create","model":"real-model","input":"bad-prompt"}"#);
-            for _ in 0..3 {
-                socket.get_mut().write_all(&bad).await.expect("send rejected prompt");
-                let (_, bytes) = read(&mut socket).await;
-                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["status"], 400);
+            socket.get_mut().write_all(&bad).await.expect("send rejected prompt");
+            let (_, bytes) = read(&mut socket).await;
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["status"], 400);
+            // 一个请求换过三个账号（429、429、余额不足）都失败，账号恢复后同一会话照常选路。
+            let ok = |request: Request<_>| {
+                let pending = api.client.request(request);
+                async {
+                    let response = pending.await.unwrap();
+                    let status = response.status().as_u16();
+                    response.into_body().collect().await.unwrap();
+                    status
+                }
+            };
+            let http = |input: &str| Request::post(format!("http://{address}/v1/responses"))
+                .header("authorization", format!("Bearer {key}"))
+                .header("session-id", "flow-session")
+                .header("content-type", "application/json")
+                .body(Bytes::from(json!({"model":"drain-model","input":input}).to_string()).into()).unwrap();
+            let reset = |account: &Value| Request::post(format!("http://{address}/api/accounts/{account}/reset"))
+                .header("host", address)
+                .header("x-elaina-admin", token)
+                .body(Bytes::new().into()).unwrap();
+            // 限流过会儿能好，不能被最后一个账号的欠费 400 盖住，否则客户端不会重试。
+            assert_eq!(ok(http("drain")).await, 429);
+            for account in &accounts {
+                assert_eq!(ok(reset(account)).await, 200);
             }
-            let (_, mut reconnect) = connect(address, &key).await;
-            reconnect.get_mut().write_all(&bad).await.expect("frozen session");
-            let (_, bytes) = read(&mut reconnect).await;
-            let frozen: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(frozen["error"]["code"], "session_frozen");
-            assert!(frozen["error"]["remaining_seconds"].as_u64().unwrap() > 0);
+            assert_eq!(ok(http("fine")).await, 200);
+            let drain = br#"{"type":"response.create","model":"drain-model","input":"drain"}"#;
+            socket.get_mut().write_all(&masked(1, drain)).await.expect("drain");
+            let (_, bytes) = read(&mut socket).await;
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], "error");
+            for account in &accounts {
+                assert_eq!(ok(reset(account)).await, 200);
+            }
+            let fine = br#"{"type":"response.create","model":"drain-model","input":"fine"}"#;
+            socket.get_mut().write_all(&masked(1, fine)).await.expect("recovered");
+            for kind in ["response.created", "response.output_text.delta", "response.completed"] {
+                let (_, bytes) = read(&mut socket).await;
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
+            }
             socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
             assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
         }).await.expect("Responses WebSocket timed out");
@@ -611,7 +692,9 @@ fn responses_inbound_websocket() {
             assert!(!call.headers.contains("sec-websocket-"));
             serde_json::from_str(&call.body).expect("upstream body")
         }).collect();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 5);
+    // 两轮各是三次失败加一次恢复后的成功。
+    assert_eq!(seen.iter().filter(|call| call.path == "/drain/v1/responses").count(), 8);
     assert_eq!(requests[..2], [
         json!({"model":"real-model","input":"one","stream":true}),
         json!({"model":"real-model","input":"two","stream":true}),
@@ -1553,7 +1636,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     let created_sent = Arc::new(AtomicBool::new(false));
     let sent_created = created_sent.clone();
     let waiting = api.rt.spawn(async move {
-        let mut cases = ["early-cut", "early-stall"].into_iter().peekable();
+        let mut cases = ["early-cut", "early-stall", "early-gemini"].into_iter().peekable();
         while cases.peek().is_some() {
             let (socket, _) = waiting.accept().await.expect("waiting request");
             let mut socket = BufReader::new(socket);
@@ -1590,7 +1673,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             socket.get_mut().write_all(head.as_bytes()).await.expect("write created");
             sent_created.store(true, Ordering::Release);
             close.notified().await;
-            if name == "early-cut" {
+            if name != "early-stall" {
                 // 省略终止块，模拟上游回 200 后意外断开。
                 socket.get_mut().shutdown().await.expect("disconnect");
             }
@@ -1600,6 +1683,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         ("early-cut", format!("http://{waiting_addr}/early-cut/v1"), "early-retry-model"),
         ("early-answer", format!("{mock}/early-answer/v1"), "early-retry-model"),
         ("early-stall", format!("http://{waiting_addr}/early-stall/v1"), "early-stall-model"),
+        ("early-gemini", format!("http://{waiting_addr}/early-gemini/v1"), "early-gemini-model"),
     ].map(|(name, prefix, model)| {
         let mut one = channel(prefix);
         one["name"] = json!(name);
@@ -1608,43 +1692,56 @@ data: {\"type\":\"message_stop\"}\n\n";
         one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
         api.admin(&gateway, "POST", "/api/upstreams", one)
     });
-    for model in ["early-retry-model", "early-stall-model"] {
-        let request = Request::builder().method(Method::POST).uri(responses.as_str())
+    let mut ids = Vec::new();
+    let gemini = responses.replace("/v1/responses", "/v1beta/models/early-gemini-model:streamGenerateContent?alt=sse");
+    for (model, url, keepalive, ask) in [
+        ("early-retry-model", &responses, KEEPALIVE, json!({"model": "early-retry-model", "stream": true, "input": "hi"})),
+        ("early-stall-model", &responses, KEEPALIVE, json!({"model": "early-stall-model", "stream": true, "input": "hi"})),
+        ("early-gemini-model", &gemini, "\n\n", json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})),
+    ] {
+        let request = Request::builder().method(Method::POST).uri(url.as_str())
             .header("authorization", bearer.as_str())
             .header("content-type", "application/json")
             .header("user-agent", "codex_cli_rs/0.180.0")
-            .body(Bytes::from(json!({"model": model, "stream": true, "input": "hi"}).to_string()).into())
-            .expect("responses request");
+            .body(Bytes::from(ask.to_string()).into())
+            .expect("early request");
         api.rt.block_on(async {
             let response = tokio::time::timeout(Duration::from_secs(2), api.client.request(request))
                 .await.expect("early response headers").expect("responses");
             assert_eq!(response.status(), 200);
             assert_eq!(response.headers()["content-type"], "text/event-stream");
+            let id = response.headers()["x-elaina-request-id"].to_str().expect("request id").to_owned();
             assert!(created_sent.swap(false, Ordering::AcqRel), "upstream did not send response.created first");
             let mut body = response.into_body();
             let ping = tokio::time::timeout(Duration::from_secs(1), body.frame())
                 .await.expect("early keepalive").expect("keepalive frame").expect("read keepalive");
-            assert_eq!(ping.into_data().expect("keepalive data"), KEEPALIVE.as_bytes());
-            if model == "early-retry-model" {
+            assert_eq!(ping.into_data().expect("keepalive data"), keepalive.as_bytes());
+            if model != "early-stall-model" {
                 release.notify_one();
             }
             let bytes = tokio::time::timeout(Duration::from_secs(4), body.collect())
                 .await.expect("stream terminates").expect("read stream").to_bytes();
             if model == "early-retry-model" {
                 assert_eq!(bytes, ANSWER.as_bytes());
+            } else if model == "early-gemini-model" {
+                let stream = std::str::from_utf8(&bytes).expect("SSE");
+                assert!(stream.trim_start().starts_with("data: {\"error\":"), "{stream}");
+                assert!(stream.contains(&format!(" (request id: {id})\"")), "{stream}");
             } else {
                 let stream = std::str::from_utf8(&bytes).expect("SSE");
                 assert!(stream.starts_with(KEEPALIVE), "{stream}");
                 assert!(stream.contains("event: response.failed\n"), "{stream}");
+                assert!(stream.contains(&format!(" (request id: {id})\"")), "{stream}");
                 release.notify_one();
             }
+            ids.push(id);
         });
     }
     api.rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), waiting).await })
         .expect("upstream connections closed").expect("waiting upstream task");
     let deadline = Instant::now() + Duration::from_secs(5);
     let detail = loop {
-        let items = api.admin(&gateway, "GET", "/api/requests?model=early-retry-model", json!(null));
+        let items = api.admin(&gateway, "GET", &format!("/api/requests?q={}", ids[0]), json!(null));
         let records = items["items"].as_array().expect("requests");
         if let [row] = records.as_slice() {
             assert_eq!(row["attempts"], 2);

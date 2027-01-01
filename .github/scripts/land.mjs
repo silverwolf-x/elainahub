@@ -3,7 +3,9 @@
 //   node .github/scripts/land.mjs <PR 号>@<审过的提交>… [--dry-run]     把审过的一个接一个 squash 进 dev
 // 提交已经编成功就直接用，正在编就等，没编过才触发一次。
 // 没编成或合不了的打印原因，接着合下一个，最后退出 1。不强推，不碰工作树。
-// --dry-run 不编译、不推送、不合并，列出每个 PR 的全部问题和将要写的标题正文，后面的按前面能合的已经合了来算。
+// issue 的事只提醒不拦。关联的 issue 由 GitHub 在合并时关掉，这里只核对，没关只警告。
+// 合并命令处理完后列出缺类型或缺“模块: ”标签的开着的 issue，查不到只打印原因。
+// --dry-run 不编译、不推送、不合并，列出每个 PR 的全部问题、将要写的标题正文和要关的 issue，后面的按前面能合的已经合了来算。
 import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,18 +33,59 @@ const clean = (title) => title.replace(skip, "");
 // 约定式提交的脚注：整行的 Closes: #N 和 Refs: #N。
 const footer = /^(Closes|Refs): #(\d+)\r?$/gm;
 
-// 返回要写进 squash 正文的脚注，写法不对的交给 stop。反引号里的是举例，不算。
-function footers(body, titles, stop) {
-  const text = body.replace(/(`+)[\s\S]*?\1/g, "`");
-  const found = [...text.matchAll(footer)];
-  const issues = (key) => new Set(found.filter(([, word]) => word === key).map(([, , issue]) => issue));
-  const closes = issues("Closes");
-  const refs = issues("Refs");
-  for (const issue of closes) if (refs.has(issue)) stop(`#${issue} 既写了 Closes 又写了 Refs。全做完只留 Closes，否则只留 Refs`);
-  const rest = [text.replace(footer, ""), ...titles].join("\n");
-  for (const [word] of rest.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#\d+/gi)) stop(`标题或正文里的“${word}”不是规定格式。在正文单独一行写 Closes: #编号（做完）或 Refs: #编号（部分或相关），原处删掉`);
-  for (const [, issue] of text.matchAll(/部分解决\s*#(\d+)/g)) if (!refs.has(issue)) stop(`写了“部分解决 #${issue}”但没有脚注。在正文最后单独一行加 Refs: #${issue}`);
-  return [...[...closes].map((issue) => `Closes: #${issue}`), ...[...refs].map((issue) => `Refs: #${issue}`)];
+// 合并后核对关联的 issue 已由 GitHub 关掉。关闭有延迟，最多等 30 秒，之后只警告，PR 已经合了。
+async function closed(issues) {
+  let open = issues;
+  for (const start = Date.now(); open.length; await sleep(3_000)) {
+    try {
+      const still = JSON.parse(gh("issue", "list", "--state", "open", "--limit", "1000", "--json", "number"));
+      open = open.filter((issue) => still.some(({ number }) => number === issue));
+    } catch (error) {
+      console.log(`  读不到开着的 issue：${error.message}`);
+    }
+    if (Date.now() - start >= 30_000) break;
+  }
+  for (const issue of issues) console.log(open.includes(issue) ? `  警告：没确认 #${issue} 已关。查看 gh issue view ${issue}，要手动关就跑 gh issue close ${issue} --reason completed` : `  #${issue} 已关`);
+}
+
+// 查漏：开着的 issue 要有类型和“模块: ”标签。
+function unsorted() {
+  try {
+    for (const { number, title, labels, issueType } of JSON.parse(gh("issue", "list", "--state", "open", "--limit", "1000", "--json", "number,title,labels,issueType"))) {
+      const missing = [!issueType && "类型", !labels.some(({ name }) => name.startsWith("模块: ")) && "模块标签"].filter(Boolean);
+      if (missing.length) console.log(`提醒：#${number} ${title}，缺${missing.join("和")}`);
+    }
+  } catch (error) {
+    console.log(`提醒：没查成开着的 issue 缺不缺类型和模块：${error.message}`);
+  }
+}
+
+// 返回要写进 squash 正文的脚注，同一编号两种都写时只留 Closes。反引号和 HTML 注释里的是举例，不算。
+function footers(body) {
+  const notes = new Map();
+  for (const [, word, issue] of body.replace(/<!--[\s\S]*?(?:-->|$)|(`+)[\s\S]*?\1/g, "`").matchAll(footer)) if (word === "Closes" || !notes.has(issue)) notes.set(issue, word);
+  return [...notes].map(([issue, word]) => `${word}: #${issue}`);
+}
+
+// 合并后删掉只有这个 PR 用得到的缓存：它的合并引用和它自己分支上的。长期分支和别的仓库的同名分支不碰。
+// 删不掉只警告，不算合并失败。--dry-run 只列出。
+function dropCaches(number, pr) {
+  const own = !pr.isCrossRepository && !/^(dev|main|release\/.*)$/.test(pr.headRefName);
+  for (const ref of [`refs/pull/${number}/merge`, ...(own ? [`refs/heads/${pr.headRefName}`] : [])]) {
+    try {
+      for (const { id, key, sizeInBytes } of JSON.parse(gh("cache", "list", "--ref", ref, "--limit", "1000", "--json", "id,key,sizeInBytes"))) {
+        const name = `${ref} ${key}（${(sizeInBytes / 1e6).toFixed(1)} MB）`;
+        try {
+          if (!dry) gh("cache", "delete", String(id));
+          console.log(`  ${dry ? "会删" : "已删"}缓存 ${name}`);
+        } catch (error) {
+          console.log(`  警告：缓存没删掉 ${name}：${error.message}`);
+        }
+      }
+    } catch (error) {
+      console.log(`  警告：列不出 ${ref} 的缓存，没删：${error.message}`);
+    }
+  }
 }
 
 let dev;
@@ -120,7 +163,7 @@ async function land(number, reviewed) {
     ok = false;
     console.log(`  不能合：${reason}`);
   };
-  const pr = view(number, "title,body,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid");
+  const pr = view(number, "title,body,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,closingIssuesReferences");
   console.log(`#${number} ${pr.title}`);
   let head = pr.headRefOid;
   if (pr.state !== "OPEN") stop(`状态是 ${pr.state}`);
@@ -128,12 +171,15 @@ async function land(number, reviewed) {
   if (pr.isCrossRepository) stop("分支不在本仓库");
   if (!head.startsWith(reviewed)) stop(`现在的提交是 ${head}，审过的是 ${reviewed}`);
 
+  const linked = pr.closingIssuesReferences.map((issue) => issue.number);
+  const notes = footers(pr.body);
+  if (/^(feat|fix)(\(.*?\))?!?:/.test(pr.title) && !notes.length && !linked.length) console.log("  提醒：没有关联 issue");
+  for (const issue of linked) if (notes.includes(`Refs: #${issue}`)) console.log(`  提醒：#${issue} 写的是 Refs，但 GitHub 关联着它，合并时会关掉。还没做完就先在 PR 侧栏取消关联`);
+
   for (;;) {
     git("fetch", "-q", "origin", "dev", head);
     if (!dry || !dev) dev = git("rev-parse", "origin/dev");
-    // 编之前先查，写错的不白编。
     const titles = git("log", "--reverse", "--no-merges", "--format=* %s", `${dev}..${head}`).split("\n").map(clean);
-    const notes = footers(pr.body, [clean(pr.title), ...titles], stop);
     const tree = mergeTree(head);
     const job = await built(number, head, stop);
     // PR 编的是它和当时 dev 的合并提交，检出日志里有那个 dev。手动编的只有分支自己，从分叉点算。
@@ -160,6 +206,8 @@ async function land(number, reviewed) {
       if (ok) dev = git("commit-tree", tree, "-p", dev, "-m", subject);
       // 没编过的会和现在的 dev 一起编，不用先合。
       console.log(`  ${ok ? "" : "上面的问题解决后，"}${job && overlap.length ? "先合一次 dev 再编，成功才合" : "直接合"}\n\n${subject}\n\n${body}\n`);
+      if (linked.length) console.log(`  合并后核对 GitHub 关掉了 ${linked.map((issue) => `#${issue}`).join(" ")}`);
+      dropCaches(number, pr);
       return ok;
     }
     // 草稿合不了。编过以后又被转回草稿的，在这里转正式，会多编一次。
@@ -167,6 +215,8 @@ async function land(number, reviewed) {
     run("gh", ["pr", "merge", number, "--squash", "--match-head-commit", head, "--subject", subject, "--body-file", "-"], body);
     const { state, mergeCommit } = view(number, "state,mergeCommit");
     if (state !== "MERGED") throw new Error(`gh 没有报错，但 PR 状态是 ${state}`);
+    await closed(linked);
+    dropCaches(number, pr);
     git("fetch", "-q", "origin", "dev");
     dev = git("rev-parse", "origin/dev");
     git("merge-base", "--is-ancestor", mergeCommit.oid, dev);
@@ -186,5 +236,8 @@ for (const [number, job] of jobs) {
     console.log(`  #${number} ${only ? "没编成" : "没合好"}：${error.message}`);
   }
 }
-if (!only) console.log(`${jobs.length} 个 PR，${dry ? "能合" : "合了"} ${done} 个`);
+if (!only) {
+  console.log(`${jobs.length} 个 PR，${dry ? "能合" : "合了"} ${done} 个`);
+  unsorted();
+}
 if (done < jobs.length) process.exitCode = 1;

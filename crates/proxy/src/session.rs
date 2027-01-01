@@ -40,6 +40,7 @@ struct Ready {
     client: HttpClient,
     request: Request<SendBody>,
     owner: Owner,
+    wire_key: [u8; 32],
 }
 
 struct Start<'a> {
@@ -127,7 +128,7 @@ async fn prepare(
     let pick = tokio::select! {
         biased;
         _ = stopped.changed() => return Err(reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("attempt.shutting_down"))),
-        picked = wait(&mut left, route.pick(req, &tries, owner, plugins, skipped, budget, &mut queue, |_| {})) => picked,
+        picked = wait(&mut left, route.pick(req, &tries, owner, None, plugins, skipped, budget, &mut queue, |_| {})) => picked,
     };
     queue.finish();
     if bound.and_then(|bound| bound.until).is_some_and(|until| until <= Instant::now()) {
@@ -159,6 +160,9 @@ async fn prepare(
     let mut headers = outgoing_headers(&log.record().req.headers, true);
     auth.apply(call.protocol, &mut headers);
     let losses = privacy::upstream_headers(&mut headers, &prefix, plugins.codex_fidelity().is_some());
+    let wire_key = if plugins.wire_enabled() {
+        plugins.wire_key(&log.record().req, pick.account.id, &app.secrets)
+    } else { [0; 32] };
     let authorization = authorization_scope(&headers);
     if previous.is_some_and(|old| {
         old.version != auth.version || old.prefix != prefix || old.authorization != authorization
@@ -218,6 +222,8 @@ async fn prepare(
         res_headers: HeaderMap::new(),
         events: Vec::new(),
         interaction: None,
+        received: 0,
+        searches: 0,
         partial: false,
         losses,
         upstream_ws: false,
@@ -230,7 +236,7 @@ async fn prepare(
     *request.method_mut() = call.method;
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
-    Ok(Ready { log, client: upstream, request, owner })
+    Ok(Ready { log, client: upstream, request, owner, wire_key })
 }
 
 fn authorization_scope(headers: &HeaderMap) -> [u8; 32] {
@@ -386,11 +392,15 @@ pub async fn realtime(
         operation: operation::GENERATE,
         model: Some(&model), stream: true, body_bytes: 0, bound: None, reference: None, version: None, query_model: Some(range),
     };
-    let Ready { mut log, client, mut request, owner } = match prepare(engine, snapshot, call, start).await {
+    let Ready { mut log, client, mut request, owner, wire_key } = match prepare(engine, snapshot, call, start).await {
         Ok(ready) => ready,
         Err(response) => return response,
     };
     let headers = request.headers_mut();
+    let plugins = snapshot.plugins.clone();
+    if let Err(error) = plugins.wire(headers, &[], wire_key) {
+        return reject(log, StatusCode::FORBIDDEN, error);
+    }
     headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert("sec-websocket-version", HeaderValue::from_static("13"));
@@ -449,14 +459,14 @@ pub async fn realtime(
             let (from_client, to_client) = split(TokioIo::new(downstream));
             let (from_server, to_server) = split(TokioIo::new(upstream));
             let outgoing = ws::relay_messages(from_client, to_server, true, |opcode, raw| {
-                if opcode != ws::TEXT || !privacy::may_have_client_metadata(raw) {
-                    return Ok(None);
-                }
-                let edit = privacy::project_body(raw).map_err(|why| io::Error::other(why.text(base::said::DEFAULT)))?;
-                Ok(edit.map(|(body, loss)| {
-                    metadata_loss = Some(loss);
-                    body
-                }))
+                if opcode != ws::TEXT { return Ok(None); }
+                let edit = if privacy::may_have_client_metadata(raw) {
+                    privacy::project_body(raw).map_err(|why| io::Error::other(why.text(base::said::DEFAULT)))?
+                        .map(|(body, loss)| { metadata_loss = Some(loss); body })
+                } else { None };
+                let next = plugins.wire(&mut HeaderMap::new(), edit.as_deref().unwrap_or(raw), wire_key)
+                    .map_err(|why| io::Error::other(why.text(base::said::DEFAULT)))?;
+                Ok(next.or(edit))
             });
             let incoming = ws::relay_messages(from_server, to_client, false, |opcode, raw| {
                 if opcode == ws::CLOSE && raw.len() > 2 {

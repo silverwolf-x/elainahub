@@ -82,7 +82,7 @@ impl Query {
     }
 }
 
-/// 筛选条件，列表和合计共用。`result` 的 error 包括一切没有成功的。
+/// 筛选条件，列表和合计共用。`result` 的 ok、error、canceled 互不重叠，加起来是全部。
 /// 参数和返回的形状见 docs/plans/101-requests-board.md 和 105-request-filters-and-paging.md。
 /// `limit` 超过一页的上限就按上限取；`offset`、`upto` 不是数或装不下的报 400。
 fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
@@ -90,7 +90,7 @@ fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
         "ok" => Ok(ResultFilter::Ok),
         "error" => Ok(ResultFilter::Error),
         "empty" => Ok(ResultFilter::Only(outcome::EMPTY)),
-        "canceled" => Ok(ResultFilter::Only(outcome::CANCELED)),
+        "canceled" => Ok(ResultFilter::Canceled),
         "incomplete" => Ok(ResultFilter::Only(outcome::INCOMPLETE)),
         _ => Err(choice("result", &["ok", "error", "empty", "canceled", "incomplete"])),
     };
@@ -135,14 +135,15 @@ fn filter(app: &App, query: &Query) -> Result<RequestQuery, Failure> {
         transport: query.text("transport").map(transport).transpose()?,
         effort: text("effort").map(|given| if given == "unset" { String::new() } else { given }),
         session: query.text("session").map(session).transpose()?,
-        class: query.text("class").map(class).transpose()?,
+        class: query.text("class").filter(|v| *v != "search").map(class).transpose()?,
+        search: query.text("class").is_some_and(|v| v == "search"),
         key: text("key"),
         q,
-        cost_state: query.text("cost_state").map(|value| {
-            serde_json::from_value::<CostState>(value.into()).ok()
-                .filter(|state| *state != CostState::Unclassified)
-                .ok_or_else(|| choice("cost_state", &["ok", "partial", "unpriced", "unknown", "off", "pending"]))
-        }).transpose()?,
+        cost_states: query.text("cost_state").map(|value| serde_json::from_value::<CostState>(value.into()).ok()
+            .filter(|state| *state != CostState::Unclassified)
+            .map(|state| vec![state])
+            .ok_or_else(|| choice("cost_state", &["ok", "partial", "unpriced", "unknown", "off", "pending"])))
+            .transpose()?.unwrap_or_default(),
     };
     let known = ["client", "plugin", "probe", "hidden", "test", "external"];
     if filter.origin.as_deref().is_some_and(|given| !known.contains(&given)) {

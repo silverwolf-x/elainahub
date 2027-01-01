@@ -1,6 +1,6 @@
 //! 把 Responses WebSocket 的每轮请求交给普通流式转发。
-mod state;
-pub(crate) use state::{Protection, Turn};
+pub(super) mod state;
+pub(crate) use state::Turn;
 use state::History;
 
 use std::collections::BTreeMap;
@@ -19,14 +19,14 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, split};
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 use base::config::Role;
 use base::forward::outgoing::HOP_BY_HOP;
 use base::forward::tap::{Event, Frames, MAX_WIRE_EVENT};
 use base::forward::ws::{CLOSE, Decoder, HANDSHAKE, MAX_MESSAGE, PING, PONG, READ, TEXT, accept_key, client_key, pack};
-use base::reply::{Body, error_reply};
+use base::reply::{Body, error_reply, numbered};
 use base::store::next_id;
 use base::types::Protocol;
 
@@ -131,10 +131,11 @@ impl Session {
         let (pongs, controls) = mpsc::channel(16);
         let (events, output) = mpsc::channel(1);
         let mut wire = BytesMut::new();
+        let (activity, heard) = watch::channel(Instant::now());
         let close = tokio::select! {
             biased;
-            close = read(reader, requests, pongs) => close,
-            _ = sleep(LIFETIME) => Some(close_code(1001)),
+            close = read(reader, requests, pongs, activity) => close,
+            _ = disconnected(heard) => Some(close_code(1001)),
             _ = write(&mut writer, &mut wire, controls, output) => None,
             code = self.run(engine, pending, events) => code.map(close_code),
         };
@@ -147,68 +148,74 @@ impl Session {
     async fn run(
         &self,
         engine: &Arc<Engine>,
-        mut pending: mpsc::Receiver<Bytes>,
+        mut pending: mpsc::Receiver<(Bytes, OwnedSemaphorePermit)>,
         output: mpsc::Sender<Output>,
     ) -> Option<u16> {
+        let (idle, lifetime) = engine.app.snapshot().plugins.active_settings("responses-websocket", |settings| {
+            let seconds = |key: &str, fallback: Duration| settings[key].as_u64()
+                .map(Duration::from_secs).unwrap_or(fallback);
+            (seconds("inbound_idle_seconds", IDLE), seconds("inbound_lifetime_seconds", LIFETIME))
+        }).unwrap_or((IDLE, LIFETIME));
+        let expires = Instant::now() + lifetime;
         let mut history: Option<History> = None;
-        let secrets = &engine.app.secrets;
-        let scope = base::forward::scan::session_header(&self.headers)
-            .map(|id| (secrets.fingerprint(self.key.as_bytes()), secrets.fingerprint(id)));
         loop {
-            let message = match timeout(IDLE, pending.recv()).await {
-                Ok(Some(message)) => message,
-                Ok(None) => return None,
-                Err(_) => return Some(1000),
+            let message = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(expires) => {
+                    send(&output, error_event(400, json!({"type":"invalid_request_error",
+                        "code":"websocket_connection_limit_reached","message":"Open a new Responses WebSocket connection"}))).await?;
+                    let (tx, rx) = oneshot::channel();
+                    output.send(Output::Flushed(tx)).await.ok()?;
+                    rx.await.ok()?;
+                    return Some(1000);
+                }
+                result = timeout(idle, pending.recv()) => match result {
+                    Ok(Some((message, _permit))) => message,
+                    Ok(None) => return None,
+                    Err(_) => return Some(1000),
+                }
             };
             let snapshot = engine.app.snapshot();
             let Some(client) = snapshot.client(&self.key).filter(|client| client.config.role == Role::Inference) else {
                 return Some(1008);
             };
             match create(&message) {
-                Ok(body) => {
+                Ok((body, standalone)) => {
+                    let frame_role = snapshot.plugins.active_settings("codex-guardian", |_| ())
+                        .and_then(|_| crate::guardian::classify(None, &message));
                     drop(message);
                     let policy = snapshot.plugins.active_settings("responses-websocket", |value|
                         state::Settings::deserialize(value).ok()).flatten().unwrap_or_default();
                     if !policy.replay {
                         history = None;
                     }
-                    let guard = match scope.filter(|_| policy.session_protection)
-                        .map(|key| engine.sessions.admit(key, policy.limits)).transpose() {
-                        Ok(guard) => guard,
-                        Err(seconds) => {
-                            send(&output, error_event(429, json!({
-                                "type":"rate_limit_error", "code":"session_frozen", "remaining_seconds":seconds,
-                                "message":format!("This session is frozen. Try again in {seconds} seconds"),
-                            }))).await?;
-                            continue;
-                        }
-                    };
                     let full = history.as_ref().and_then(|previous| previous.full(&body));
+                    let initial = policy.replay && standalone;
                     let mut request = body;
                     let mut replaying = false;
                     loop {
+                        let id = next_id();
                         let call = Call {
-                            id: next_id(), start: Instant::now(), client, protocol: Protocol::Responses,
+                            id, start: Instant::now(), client, protocol: Protocol::Responses,
                             agent: self.agent, method: Method::POST, path: "/responses".to_owned(),
                             query: self.query.clone(), headers: self.headers.clone(),
                             credentials: self.credentials.clone(), login: self.login.clone(),
                         };
-                        let turn = Arc::new(Turn { guard: guard.clone(), replaying, allow_interrupt: policy.interrupt, ..Default::default() });
-                        let response = crate::forward_turn(engine, &snapshot, call, Full::new(request.clone()), Some(turn.clone())).await;
+                        let turn = Arc::new(Turn { replaying, allow_interrupt: policy.interrupt, ..Default::default() });
+                        let response = crate::forward_turn(engine, &snapshot, call, Full::new(request.clone()), Some(turn.clone()), frame_role).await;
                         let mut delivery = Delivery {
-                            output: &output, turn, can_replay: !replaying && full.is_some(),
+                            id,
+                            output: &output, turn, can_replay: !replaying && (initial || full.is_some()),
+                            continuation: full.is_some(),
                             missing: false, completed: None,
                         };
                         deliver(response, &mut delivery).await?;
-                        if delivery.missing && let Some(full) = &full {
-                            request = full.clone();
+                        if delivery.missing {
+                            if let Some(full) = &full { request = full.clone(); }
                             replaying = true;
                             continue;
                         }
                         if let Some(response) = delivery.completed {
-                            if let Some(guard) = &guard {
-                                guard.success();
-                            }
                             if policy.replay {
                                 history = History::completed(full.as_deref().unwrap_or(&request), &response);
                             }
@@ -233,7 +240,19 @@ fn close_code(code: u16) -> Bytes {
     Bytes::copy_from_slice(&code.to_be_bytes())
 }
 
-async fn read(mut reader: impl AsyncRead + Unpin, requests: mpsc::Sender<Bytes>, pongs: mpsc::Sender<Control>) -> Option<Bytes> {
+async fn disconnected(mut heard: watch::Receiver<Instant>) {
+    loop {
+        let deadline = *heard.borrow_and_update() + HEARTBEAT + Duration::from_secs(30);
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return,
+            changed = heard.changed() => if changed.is_err() { return; }
+        }
+    }
+}
+
+async fn read(mut reader: impl AsyncRead + Unpin, requests: mpsc::Sender<(Bytes, OwnedSemaphorePermit)>,
+    pongs: mpsc::Sender<Control>, activity: watch::Sender<Instant>) -> Option<Bytes> {
+    let budget = Arc::new(Semaphore::new(MAX_MESSAGE));
     let mut decoder = Decoder::default();
     decoder.masked = true;
     let mut buffer = [0; READ];
@@ -245,6 +264,7 @@ async fn read(mut reader: impl AsyncRead + Unpin, requests: mpsc::Sender<Bytes>,
         let mut close = None;
         let mut overflow = false;
         let decoded = decoder.decode(&buffer[..size], &mut |opcode, data| {
+            activity.send_replace(Instant::now());
             let queued = match opcode {
                 TEXT => {
                     if serde_json::from_slice::<Kind>(data).ok().and_then(|kind| kind.name).as_deref() == Some("response.interrupt") {
@@ -252,7 +272,8 @@ async fn read(mut reader: impl AsyncRead + Unpin, requests: mpsc::Sender<Bytes>,
                         let id = event["response_id"].as_str().filter(|id| id.len() <= 1024).unwrap_or_default();
                         pongs.try_send(Control::Interrupt { id: id.to_owned(), valid: !id.is_empty() && event["mode"] == "discard_partial_items" }).is_ok()
                     } else {
-                        requests.try_send(Bytes::copy_from_slice(data)).is_ok()
+                        budget.clone().try_acquire_many_owned(data.len() as u32).is_ok_and(|permit|
+                            requests.try_send((Bytes::copy_from_slice(data), permit)).is_ok())
                     }
                 }
                 PING => pongs.try_send(Control::Pong(Bytes::copy_from_slice(data))).is_ok(),
@@ -269,7 +290,7 @@ async fn read(mut reader: impl AsyncRead + Unpin, requests: mpsc::Sender<Bytes>,
             Ok(())
         });
         if decoded.is_err() {
-            return Some(close_code(if overflow { 1008 } else { 1002 }));
+            return Some(close_code(if overflow { 1013 } else { 1002 }));
         }
         if close.is_some() {
             return close;
@@ -353,7 +374,7 @@ async fn send_frame(writer: &mut (impl AsyncWrite + Unpin), wire: &mut BytesMut,
 
 type Fields<'a> = BTreeMap<String, &'a RawValue>;
 
-fn create(message: &[u8]) -> Result<Bytes, (&'static str, &'static str)> {
+fn create(message: &[u8]) -> Result<(Bytes, bool), (&'static str, &'static str)> {
     let mut body: Fields<'_> = serde_json::from_slice(message)
         .map_err(|_| ("invalid_json", "response.create must be a valid JSON object"))?;
     let kind = body.remove("type").and_then(|value| serde_json::from_str::<String>(value.get()).ok());
@@ -364,7 +385,9 @@ fn create(message: &[u8]) -> Result<Bytes, (&'static str, &'static str)> {
         return Err(("invalid_stream", "Responses WebSocket requires stream=true"));
     }
     body.insert("stream".to_owned(), serde_json::from_str("true").expect("valid JSON"));
-    serde_json::to_vec(&body).map(Bytes::from).map_err(|_| ("invalid_json", "Invalid response.create body"))
+    let standalone = ["previous_response_id", "conversation", "prompt", "context_management"].iter()
+        .all(|key| !body.contains_key(*key));
+    serde_json::to_vec(&body).map(|bytes| (Bytes::from(bytes), standalone)).map_err(|_| ("invalid_json", "Invalid response.create body"))
 }
 
 fn error_event(status: u16, error: Value) -> Bytes {
@@ -376,16 +399,21 @@ async fn send(output: &mpsc::Sender<Output>, bytes: Bytes) -> Option<()> {
 }
 
 struct Delivery<'a> {
+    /// 这一轮的请求编号。
+    id: u64,
     output: &'a mpsc::Sender<Output>,
     turn: Arc<Turn>,
     can_replay: bool,
+    continuation: bool,
     missing: bool,
     completed: Option<Value>,
 }
 
 impl Delivery<'_> {
     fn retry(&mut self, value: &Value) -> bool {
-        self.missing = self.can_replay && base::forward::ws::previous_missing(value);
+        let code = "websocket_connection_limit_reached";
+        let expired = value["code"] == code || value["error"]["code"] == code || value["response"]["error"]["code"] == code;
+        self.missing = self.can_replay && (expired || self.continuation && base::forward::ws::previous_missing(value));
         self.missing
     }
 
@@ -416,7 +444,7 @@ async fn deliver(response: Response<Body>, delivery: &mut Delivery<'_>) -> Optio
         .and_then(|body| serde_json::from_slice::<Value>(&body.to_bytes()).ok());
     if !status.is_success() {
         let error = body.and_then(|mut value| value.get_mut("error").filter(|error| error.is_object()).map(std::mem::take))
-            .unwrap_or_else(|| json!({"type": "api_error", "message": status.canonical_reason().unwrap_or("Request failed")}));
+            .unwrap_or_else(|| json!({"type": "api_error", "message": numbered(status.canonical_reason().unwrap_or("Request failed"), delivery.id)}));
         if delivery.retry(&error) { return Some(()) }
         return delivery.terminal(error_event(status.as_u16(), error)).await;
     }
@@ -437,7 +465,7 @@ async fn deliver(response: Response<Body>, delivery: &mut Delivery<'_>) -> Optio
             return delivery.terminal(terminal.into()).await;
         }
     }
-    delivery.terminal(failed(None)).await
+    delivery.terminal(failed(None, delivery.id)).await
 }
 
 fn created(response: &Value) -> Option<Bytes> {
@@ -449,10 +477,10 @@ fn created(response: &Value) -> Option<Bytes> {
     }}).to_string().into())
 }
 
-fn failed(id: Option<&str>) -> Bytes {
+fn failed(id: Option<&str>, request: u64) -> Bytes {
     json!({"type":"response.failed", "response": {
         "id":id, "object":"response", "status":"failed", "output":[],
-        "error":{"code":"server_error", "message":"Responses stream ended without a valid terminal event"},
+        "error":{"code":"server_error", "message":numbered("Responses stream ended without a valid terminal event", request)},
     }}).to_string().into()
 }
 
@@ -547,13 +575,13 @@ async fn stream(mut body: Body, delivery: &mut Delivery<'_>) -> Option<()> {
                     }
                 }
                 Ok(None) => break,
-                Err(()) => return delivery.terminal(failed(id.as_deref())).await,
+                Err(()) => return delivery.terminal(failed(id.as_deref(), delivery.id)).await,
             }
             rest = &rest[used..];
         }
         // 终止事件之后仍按普通转发流程收尾和记账。
         if eof {
-            return if ended { Some(()) } else { delivery.terminal(failed(id.as_deref())).await };
+            return if ended { Some(()) } else { delivery.terminal(failed(id.as_deref(), delivery.id)).await };
         }
     }
 }

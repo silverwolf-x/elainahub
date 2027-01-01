@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
-use elaina_plugin::{BodyView, Entry, RuleHit, Str, hook, status};
+use elaina_plugin::{BodyView, Entry, RuleHit, Str, hook, operation, status};
 use hyper::Uri;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,7 @@ use tokio::sync::Notify;
 
 use crate::channels::{discover, names::Model};
 use crate::config::FeatureConfig;
+use crate::reply::numbered;
 use crate::said::{self as locale, Said};
 use crate::secrets::Secrets;
 use crate::store::parse::Parsed;
@@ -401,11 +402,38 @@ pub fn safe_start() {
 
 /// 开启的 Codex 客户端能力。版本下限在配置快照建立时解析。
 pub struct CodexFidelity {
+    pub default_profile: String,
+    pub cli_history: Vec<String>,
+    pub desktop_history: Vec<String>,
     pub claude_adaptation: bool,
     pub codex_adaptation: bool,
+    pub account_request_fields: bool,
+    pub catalog_refresh_seconds: u64,
+    pub cli_version: Option<semver::Version>,
+    pub quota_warmup_seconds: u64,
     pub require_codex_client: bool,
     pub min_desktop: Option<semver::Version>,
     pub min_cli: Option<semver::Version>,
+}
+
+impl CodexFidelity {
+    pub fn negotiated_version(&self, key_profile: &str) -> Option<hyper::header::HeaderValue> {
+        let selection = if key_profile.is_empty() { &self.default_profile } else { key_profile };
+        let (preset, mode) = selection.split_once('/')?;
+        let history = match preset {
+            "cli" => &self.cli_history,
+            "desktop" => &self.desktop_history,
+            _ => return None,
+        };
+        let version = if mode == "latest" {
+            history.first()?.as_str()
+        } else if let Some(lag) = mode.strip_prefix("lag-") {
+            history.get(lag.parse::<usize>().ok()?)?.as_str()
+        } else {
+            mode
+        };
+        hyper::header::HeaderValue::from_str(version).ok()
+    }
 }
 
 /// 一份配置快照里启用的插件。旧请求拿着旧的一份跑完。
@@ -424,6 +452,7 @@ pub struct Plugins {
     pick: Vec<Arc<Instance>>,
     outbound: Vec<Arc<Instance>>,
     body: Vec<Arc<Instance>>,
+    wire: Vec<Arc<Instance>>,
     head: Vec<Arc<Instance>>,
     record: Vec<Arc<Instance>>,
     converters: Vec<(Protocol, Protocol, Arc<Instance>)>,
@@ -613,6 +642,12 @@ impl Plugins {
         self.running(PRICES).is_ok()
     }
 
+    /// 两份快照的价格设置不一样。
+    pub fn price_settings_differ(&self, other: &Plugins) -> bool {
+        let of = |all: &Plugins| all.features.get(PRICES).map(|f| f.settings.clone());
+        of(self) != of(other)
+    }
+
     /// 用户开着算花费的插件。插件出错停用时，符合条件的请求还会等着补算。
     pub fn prices_wanted(&self) -> bool {
         self.all.iter().any(|p| p.id() == PRICES)
@@ -687,8 +722,12 @@ impl Plugins {
             if let Err(why) = result
                 && plugin.must_not_skip()
             {
-                let error =
-                    json!({"type": "error", "error": {"type": "gateway_error", "message": failure(plugin, &why).text(&self.core.language())}});
+                let mut message = failure(plugin, &why).text(&self.core.language());
+                // 取模型列表没有请求记录。
+                if req.operation != operation::MODELS {
+                    message = numbered(&message, req.id);
+                }
+                let error = json!({"type": "error", "error": {"type": "gateway_error", "message": message}});
                 return Some(Reply {
                     status: 500,
                     content_type: "application/json".into(),
@@ -830,6 +869,52 @@ impl Plugins {
     pub fn active_settings<T>(&self, id: &str, read: impl FnOnce(&serde_json::Value) -> T) -> Option<T> {
         let plugin = self.all.iter().find(|p| p.id() == id && !p.stopped())?;
         Some(read(&plugin.settings.lock().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    pub fn wire_enabled(&self) -> bool {
+        !self.wire.is_empty()
+    }
+
+    pub fn wire_key(&self, req: &RequestState, account: u32, secrets: &Secrets) -> [u8; 32] {
+        let session = crate::forward::scan::cache_session(req).map(|id| secrets.fingerprint(id.as_ref()));
+        let seed = serde_json::to_vec(&("wire", account, req.client.as_ref(), session)).expect("scope tuple");
+        secrets.derive(&seed)
+    }
+
+    pub fn wire(&self, headers: &mut HeaderMap, raw: &[u8], scope_key: [u8; 32]) -> Result<Option<Bytes>, Said> {
+        self.wire_attempt(headers, raw, scope_key, &mut None)
+    }
+
+    pub fn wire_attempt(&self, headers: &mut HeaderMap, raw: &[u8], scope_key: [u8; 32],
+        restore: &mut Option<crate::forward::adapt::Restore>) -> Result<Option<Bytes>, Said> {
+        let mut edited: Option<Bytes> = None;
+        for plugin in &self.wire {
+            if plugin.stopped() {
+                return Err(failure(plugin, &not_ready()));
+            }
+            let Some(hook) = plugin.vtable.wire else { continue };
+            let shown = view::Shown::new(headers, self.core.known());
+            let view = elaina_plugin::WireView {
+                headers: shown.headers(), body: Str::new(edited.as_deref().unwrap_or(raw)), scope_key,
+            };
+            let mut sink = Sink::new(allow::WIRE);
+            plugin.call(&mut sink, false, true, |this, out| hook(this, &view, out)).map_err(|why| failure(plugin, &why))?;
+            for op in sink.ops {
+                match op {
+                    Op::RemoveHeader(ref name) | Op::SetHeader(ref name, _)
+                        if crate::store::redact::is_secret(name.as_str()) || name.as_str().starts_with("proxy-")
+                            || matches!(name.as_str(), "chatgpt-account-id" | "host" | "content-length" | "connection" | "upgrade") =>
+                        return Err(failure(plugin, &coded(Said::new("error.plugin.header_forbidden").with("name", name.as_str())))),
+                    Op::DenyBody(name) => return Err(failure(plugin, &name)),
+                    Op::RestorePath(alias, original) => { restore.get_or_insert_with(Default::default).path(alias, original); }
+                    Op::Bytes(bytes, _) => edited = Some(bytes),
+                    Op::RemoveHeader(name) => { headers.remove(name); }
+                    Op::SetHeader(name, value) => { headers.insert(name, value); }
+                    _ => unreachable!("wire operations"),
+                }
+            }
+        }
+        Ok(edited)
     }
 
     pub fn body_enabled(&self) -> bool {
@@ -1054,11 +1139,18 @@ impl Plugins {
                 let flag = |key: &str| values[key].as_bool().unwrap_or(false);
                 let version = |key: &str| values[key].as_str().and_then(|text| text.parse().ok());
                 CodexFidelity {
+                    default_profile: values["default_profile"].as_str().unwrap_or_default().to_owned(),
+                    cli_history: crate::config::profile::history(values["cli_history"].as_str().unwrap_or_default()).unwrap_or_default(),
+                    desktop_history: crate::config::profile::history(values["desktop_history"].as_str().unwrap_or_default()).unwrap_or_default(),
                     claude_adaptation: flag("claude_adaptation"),
                     codex_adaptation: flag("codex_adaptation"),
+                    account_request_fields: flag("account_request_fields"),
+                    catalog_refresh_seconds: values["catalog_refresh_seconds"].as_u64().unwrap_or(0),
+                    quota_warmup_seconds: values["quota_warmup_seconds"].as_u64().unwrap_or(0),
                     require_codex_client: flag("require_codex_client"),
                     min_desktop: version("min_codex_desktop_version"),
                     min_cli: version("min_codex_cli_version"),
+                    cli_version: version("cli_version"),
                 }
             };
             (plugin, settings)
@@ -1072,6 +1164,7 @@ impl Plugins {
         self.pick = using(hook::PICK);
         self.outbound = using(hook::OUTBOUND);
         self.body = using(hook::BODY);
+        self.wire = using(hook::WIRE);
         self.head = using(hook::HEAD);
         let converters = using(hook::CONVERT);
         self.converters = converters

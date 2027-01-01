@@ -31,15 +31,16 @@ use tokio::task::block_in_place;
 use crate::forward::events::ROLLBACK_WHY;
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
+use crate::routing::rules::not_upstream;
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::Cost;
-use crate::store::parse::usage_of;
+use crate::store::parse::{Parsed, usage_of};
 use crate::store::redact::{HeaderRules, keep_credentials};
 use crate::store::sqlite::{Db, DbError, Tx};
 use crate::types::{
-    Counters, Finding, HeaderSend, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig, Usage,
-    UsageState,
+    Counters, Finding, Generation, HeaderSend, HealthRow, Origin, Protocol, RequestRecord, RequestView, StorageConfig,
+    Usage, UsageState,
 };
 
 const FILE: &str = "telemetry.db";
@@ -93,7 +94,7 @@ struct Hour {
     /// 最后一次尝试的上游首字，从发送算，只算成功的。
     upstream_sum: u64,
     upstream_n: u64,
-    /// 首字之后的毫秒数，和这段时间里的输出。
+    /// 算进输出速率的请求的尝试用时和输出，见 `rate`。
     gen_ms: u64,
     gen_tokens: u64,
     /// 十亿分之一美元。
@@ -165,8 +166,34 @@ pub(crate) fn add_usage(all: &mut Usage, u: &Usage) {
     all.reasoning = all.reasoning.saturating_add(u.reasoning);
 }
 
-fn failed(status: u16, outcome: u8) -> bool {
-    outcome != elaina_plugin::outcome::OK || status == 0 || status >= 400
+/// 首字、耗时和速率只算成功的。口径和 `query` 的 `succeeded!` 相同。
+pub(crate) fn succeeded(status: u16, outcome: u8) -> bool {
+    outcome == outcome::OK && (1..400).contains(&status)
+}
+
+/// 取消的一般不算失败。没给过内容、之前又有尝试败在上游的算：上游一直不通，客户端等不及才断的。
+/// 实时会话（101）没有首字，接通了就不算。`rules` 是各次尝试命中的规则。口径和 `query` 的 `FAILED` 相同。O(尝试数)。
+fn failed(status: u16, outcome: u8, ttft_ms: Option<u32>, mut rules: impl Iterator<Item = u8>) -> bool {
+    if outcome != outcome::CANCELED {
+        return !succeeded(status, outcome);
+    }
+    ttft_ms.is_none() && status != 101 && rules.any(|rule| !not_upstream!(has rule))
+}
+
+/// 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的时间。不算的两个都是 0。
+/// 用量不全的不算：输出可能是估的。
+/// 口径和 `query` 的 `rated_join!` 是同一个，改一处要改另一处。Gemini 尝试没有结束原因的是后台 Interactions 任务，
+/// 创建请求很快返回、用量后来才补（见 `interaction.rs`），除出来是假高速。O(1)。
+fn rate(p: &Parsed) -> Generation {
+    let rated = p.tries.last().filter(|t| {
+        succeeded(p.status, p.outcome)
+            && operation::token_priced(p.operation)
+            && t.usage_state == UsageState::Complete
+            && t.usage.output > 0
+            && t.duration_ms > 0
+            && !(t.protocol == Protocol::Gemini && t.facts.finish.is_none())
+    });
+    rated.map_or_else(Generation::default, |t| Generation { gen_ms: t.duration_ms, gen_tokens: t.usage.output })
 }
 
 /// 一条排队的记录，以及它各部分大约占多少内存。
@@ -241,6 +268,8 @@ struct Queue {
     jobs: VecDeque<Job>,
     settings: Option<Settings>,
     clean: bool,
+    /// 价表换过了。
+    recost: bool,
     /// 写线程正在等新记录。
     waiting: bool,
     closing: Option<Instant>,
@@ -279,7 +308,7 @@ impl Queue {
         }
     }
 
-    /// 丢掉明细，用量并进内存里的小时汇总。
+    /// 丢掉明细，用量并进内存里的小时汇总。这里没有数据库，也不在写线程上，缺的用量不估。
     fn fold(&mut self, r: &RequestRecord, shared: &Shared) {
         shared.details_lost.fetch_add(1, Relaxed);
         let last = r.tries.last();
@@ -309,7 +338,9 @@ impl Queue {
             origin: r.origin.clone(),
             protocol: r.req.protocol,
         };
-        let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), usage, ..Hour::default() };
+        let ttft = r.ttft_ms.filter(|_| r.req.stream);
+        let bad = failed(r.status, r.outcome, ttft, r.tries.iter().map(|t| t.rule));
+        let one = Hour { n: 1, errors: u64::from(bad), usage, ..Hour::default() };
         let cost = FoldedCost::of(op, r.outcome, billable, &usage);
         fold_hour(&mut self.lost, &r.plugins, key, &one, cost);
     }
@@ -602,6 +633,12 @@ impl Store {
     pub fn clean(&self) {
         self.shared.cleaning.store(true, Relaxed);
         lock(&self.shared.queue).clean = true;
+        self.shared.wake.notify_one();
+    }
+
+    /// 价表换了：写线程空闲时把“未定价”的请求按新价重算。
+    pub fn recost(&self) {
+        lock(&self.shared.queue).recost = true;
         self.shared.wake.notify_one();
     }
 

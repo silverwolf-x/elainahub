@@ -2,18 +2,15 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Limited};
 use hyper::header::{AUTHORIZATION, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH};
-use hyper::{Request, Response, StatusCode, Uri};
+use hyper::{Response, StatusCode, Uri};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use base::accounts::Account;
 use base::config::Channel;
-use base::forward::encoding::decode;
 use base::forward::outgoing::{official_http_order, order_headers, outgoing_headers};
 use base::forward::privacy;
-use base::forward::upstream::explain;
 use base::said::Said;
 use base::secrets::Secrets;
 use base::reply::{Body, json_reply};
@@ -22,7 +19,6 @@ use base::{App, Snapshot, accounts::oauth};
 
 /// Codex 自己等模型列表最多 5 秒，要在那之前放弃，它才收得到网关自己的名单。
 const CATALOGUE_WAIT: Duration = Duration::from_secs(4);
-const MAX_CATALOGUE: usize = 8 * 1024 * 1024;
 const CATALOGUE_NOTICE: &str = "codex.catalogue";
 
 /// 客户端自带的登录。只有 `ClientLogin` 账号能用，别的地方拿不到。
@@ -87,7 +83,7 @@ pub async fn catalogue(
 ) -> Option<Catalogue> {
     snapshot.plugins.codex_fidelity()?;
     let (channel, account) = snapshot.routes.codex_login(req)?;
-    let fetching = fetch(app, channel, account, login, &req.headers, query);
+    let fetching = fetch(app, snapshot, channel, account, login, req, query);
     let found = tokio::time::timeout(CATALOGUE_WAIT, fetching).await;
     match found.unwrap_or_else(|_| Err(oauth::no_reply(CATALOGUE_WAIT))) {
         Ok(found) => {
@@ -108,42 +104,40 @@ pub async fn catalogue(
 /// `headers` 里已经没有任何凭据，这里只补上客户端自己的登录。
 async fn fetch(
     app: &App,
+    snapshot: &Snapshot,
     channel: &Channel,
     account: &Account,
     login: &Login,
-    headers: &HeaderMap,
+    req: &RequestState,
     query: &str,
 ) -> Result<Catalogue, Said> {
     let prefix = oauth::official(AccountKind::ClientLogin, Protocol::Responses).ok_or_else(|| Said::new("login.address"))?;
     let uri = format!("{prefix}/models?{query}").parse::<Uri>().map_err(|_| Said::new("login.address"))?;
-    let mut headers = outgoing_headers(headers, true);
+    let mut headers = outgoing_headers(&req.headers, true);
     // 目录要接上网关的模型再给客户端，不能只拿到一个 304。
     headers.remove(IF_NONE_MATCH);
-    login.apply(&mut headers);
     let losses = privacy::upstream_headers(&mut headers, &prefix, true);
     if !losses.is_empty() {
         log::debug!("登录目录移除的客户端元数据字段：{losses:?}");
     }
+    if snapshot.plugins.wire_enabled() {
+        let key = snapshot.plugins.wire_key(req, account.id, &app.secrets);
+        snapshot.plugins.wire(&mut headers, &[], key)?;
+    }
+    login.apply(&mut headers);
     if let Some(order) = official_http_order(Protocol::Responses, &prefix) {
         order_headers(&mut headers, order);
     }
-    let mut request = Request::new(Bytes::new().into());
-    *request.uri_mut() = uri;
-    *request.headers_mut() = headers;
-    let response = app.upstreams.for_account(channel, account, &app.config().proxy)?.request(request).await.map_err(|e| explain(&e))?;
-    let (mut head, body) = response.into_parts();
-    if head.status != StatusCode::OK {
-        return Err(Said::new("login.official_status").with("status", head.status.as_u16()));
-    }
-    let body = decode(&mut head, body);
-    let body = Limited::new(body, MAX_CATALOGUE).collect().await.map_err(|e| explain(&*e))?.to_bytes();
-    let mut value: Value = serde_json::from_slice(&body).map_err(|_| Said::new("detect.not_json"))?;
-    let models = value.get_mut("models").and_then(Value::as_array_mut).map(std::mem::take);
-    let models = models.ok_or_else(|| Said::new("detect.not_models"))?;
-    Ok(Catalogue { models, etag: head.headers.get(ETAG).cloned() })
+    let client = app.upstreams.for_account(channel, account, &app.config().proxy)?;
+    let (models, etag) = base::accounts::catalog::fetch(&client, uri, headers).await?;
+    Ok(Catalogue { models, etag })
 }
 
 impl Catalogue {
+    pub fn cached(models: Vec<Value>) -> Option<Self> {
+        (!models.is_empty()).then_some(Self { models, etag: None })
+    }
+
     /// 接上网关自己的模型：同名的以官方为准，排在官方的后面，免得 Codex 换了默认模型。
     /// `own` 是认客户端的插件做的同一形状的目录，插件关着就没有。`allows` 是客户端密钥的模型权限。
     pub fn join(mut self, own: Option<&[u8]>, allows: impl Fn(&str) -> bool) -> Result<Response<Body>, Said> {

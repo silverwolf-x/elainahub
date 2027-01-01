@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use elaina_plugin::{class, operation};
+use elaina_plugin::{class, mark, operation};
 use hyper::HeaderMap;
 use memchr::{memchr2, memmem};
 use serde_json::Value;
@@ -19,7 +19,7 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
 }
 
 /// `open` 指向开引号，返回闭引号下标。
-fn string_end(b: &[u8], open: usize) -> Option<usize> {
+pub(super) fn string_end(b: &[u8], open: usize) -> Option<usize> {
     let mut i = open + 1;
     loop {
         i += memchr2(b'"', b'\\', b.get(i..)?)?;
@@ -78,6 +78,10 @@ const CAP: usize = 4096;
 /// 引用和隐私字段的键可能把每个字母都写成 \uNNNN。
 const LONGEST_KEY: usize = 6 * b"previous_response_id".len();
 const MAX_DEPTH: usize = 8;
+/// 看一个字符串是不是图片、文件或密文，只看开头这么多字节。
+const SNIFF: usize = 256;
+/// 比它长、开头又全是 base64 字符的字符串不当文字。
+const MAX_PLAIN: usize = 1024;
 
 /// 压缩请求里，最后一条用户消息或系统提示词的一段用它开头。只比开头：用户贴的日志里也可能有这句话。
 /// 出处见 `docs/design/notes/compaction-others.md` 和 magpie `internal/gateway/compacting.go`。
@@ -213,7 +217,7 @@ impl Slot {
             (Slot::Root, b"top_p") => Slot::TopP,
             (Slot::Root, b"prompt_cache_key") => Slot::CacheKey,
             (Slot::Root, b"metadata") => Slot::Metadata,
-            (Slot::Root, b"client_metadata") => Slot::ClientMetadata,
+            (Slot::Root, b"client_metadata" | b"turnMetadata" | b"turn_metadata" | b"x-codex-turn-metadata" | b"request_country" | b"access_programs") => Slot::ClientMetadata,
             (Slot::Root, b"reasoning" | b"output_config") => Slot::Reasoning,
             (Slot::Root, b"generationConfig" | b"generation_config") => Slot::Generation,
             (Slot::Root, b"system" | b"instructions" | b"systemInstruction" | b"system_instruction") => Slot::System,
@@ -316,6 +320,13 @@ pub struct Scan {
     /// 最后一项是 `compaction_trigger`。
     trigger: bool,
     head: Vec<u8>,
+    /// 字符串值的字节数，见 `measure`。
+    text_bytes: u64,
+    /// 正在看的字符串值已经有多长。
+    run: usize,
+    /// 它的开头出现过 base64 以外的字符、开头不是 `data:`。
+    not_base64: bool,
+    not_data: bool,
 }
 
 fn push_capped(into: &mut Vec<u8>, bytes: &[u8]) {
@@ -369,6 +380,10 @@ impl Scan {
         self.messages_user
     }
 
+    pub fn text_bytes(&self) -> u64 {
+        self.text_bytes
+    }
+
     /// 出错表示这个请求不能转发，返回给人看的原因。JSON 有别的毛病时静静停下，交给上游去说。
     pub fn feed(&mut self, b: &[u8]) -> Result<(), &'static str> {
         push_capped(&mut self.head, b);
@@ -394,6 +409,9 @@ impl Scan {
                 At::KeyText | At::Text => {
                     let close = self.close_quote(b, i);
                     let end = close.unwrap_or(b.len());
+                    if self.at == At::Text {
+                        self.measure(&b[i..end], close.is_some());
+                    }
                     if self.at == At::Text && self.slot == Slot::Model {
                         self.text.extend_from_slice(&b[i..end]);
                     } else if self.at == At::KeyText || self.slot != Slot::Skip {
@@ -460,6 +478,27 @@ impl Scan {
         }
         self.offset += b.len();
         Ok(())
+    }
+
+    /// 累计一段字符串值的长度，照原文算，转义不解开。不关心的对象里分不清键和值，键也算进来。
+    /// 每个字符串至多看开头 `SNIFF` 字节，普通文字遇到第一个空格或标点就停。
+    fn measure(&mut self, part: &[u8], closed: bool) {
+        for (at, c) in (self.run..SNIFF).zip(part) {
+            // 有的客户端把 base64 里的 `/` 写成 `\/`，或者用 `\n` 折行。
+            self.not_base64 |= !c.is_ascii_alphanumeric() && !b"+/=-_\\".contains(c);
+            self.not_data |= b"data:".get(at).is_some_and(|want| want != c);
+            if self.not_base64 && self.not_data {
+                break;
+            }
+        }
+        self.run += part.len();
+        if closed {
+            let data = !self.not_data && self.run >= b"data:".len();
+            if !data && (self.not_base64 || self.run <= MAX_PLAIN) {
+                self.text_bytes += self.run as u64;
+            }
+            (self.run, self.not_base64, self.not_data) = (0, false, false);
+        }
     }
 
     fn close_quote(&mut self, b: &[u8], mut i: usize) -> Option<usize> {
@@ -602,8 +641,8 @@ impl Scan {
             Slot::UserId => self.user_id = self.decoded().unwrap_or_default().into_bytes(),
             Slot::ItemType => self.trigger = self.text == b"compaction_trigger",
             Slot::Seal => {
-                self.tagged_seal |= self.text.starts_with(b"elaina:")
-                    || self.text.first() == Some(&b'\\') && self.decoded().is_some_and(|v| v.starts_with("elaina:"));
+                self.tagged_seal |= self.text.starts_with(mark::SEAL.as_bytes())
+                    || self.text.first() == Some(&b'\\') && self.decoded().is_some_and(|v| v.starts_with(mark::SEAL));
             }
             Slot::System => {
                 self.billing_candidate |= self.text.len() == CAP || super::privacy::might_have_billing(&self.text);
@@ -661,6 +700,7 @@ impl Scan {
             session_known,
             prefix: if self.head.len() < CAP { 0 } else { secrets.fingerprint(&self.head) },
             compact: None,
+            text_bytes: self.text_bytes,
         }
     }
 
@@ -776,7 +816,7 @@ pub(super) fn json_string_eq(raw: &[u8], text: &str) -> bool {
 }
 
 /// 在已验证的 JSON 对象里改写或删除指定成员。出现重复键时删除所有匹配项。
-pub(super) fn rewrite_member(
+pub fn rewrite_member(
     raw: &[u8], key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>, ()> {
     let open = skip_ws(raw, 0);
@@ -837,6 +877,22 @@ pub(super) fn rewrite_member(
     }
     body.extend_from_slice(&raw[at..]);
     Ok(Some(body))
+}
+
+/// 正文里有没有转换插件写的标记。标记都在字符串开头，正文只是提到的不算；前缀写成 `\u` 的认不准，照样算有。
+/// 时间 O(正文)，空间 O(1)。
+pub fn marked(body: &[u8]) -> bool {
+    // 前缀可能把每个字母都写成 \uNNNN。
+    const LEAD: usize = 6 * mark::MESSAGES_SEARCH.len();
+    memmem::find_iter(body, mark::SEAL).any(|at| {
+        let from = at.saturating_sub(LEAD);
+        let Some(quote) = body[from..at].iter().rposition(|b| *b == b'"').map(|n| from + n) else { return false };
+        let slashes = body[..quote].iter().rev().take_while(|b| **b == b'\\').count();
+        let text = &body[quote + 1..];
+        slashes % 2 == 0
+            && (mark::ALL.iter().any(|m| text.starts_with(m.as_bytes()))
+                || memmem::find(&body[quote..at], b"\\u").is_some())
+    })
 }
 
 /// 去掉 Responses 请求里未被引用的加密推理，保留压缩历史及其余输入。

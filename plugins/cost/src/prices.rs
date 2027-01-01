@@ -7,7 +7,7 @@ use elaina_plugin::{Tokens, clock};
 use serde_json::Value as Json;
 
 use crate::names::key;
-use crate::table::{Rates, Row, Table, Tier};
+use crate::table::{Model, Rates, Row, Table, Tier};
 
 const WEEK: i64 = 7 * 1440;
 /// 1970-01-01 是星期四。周一零点算 0。
@@ -66,11 +66,11 @@ fn undated(name: &str) -> Option<&str> {
     cut.or_else(|| name.strip_suffix("-latest")).filter(|rest| !rest.is_empty())
 }
 
-fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a [Row]> {
+fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a Model> {
     let mut name = model;
     loop {
-        if let Some(rows) = table.rows(name) {
-            return Some(rows);
+        if let Some(found) = table.model(name) {
+            return Some(found);
         }
         name = undated(name)?;
     }
@@ -90,7 +90,9 @@ impl Manual {
         let mut all = HashMap::new();
         for (name, text) in map.as_object().into_iter().flatten() {
             let bad = || elaina_plugin::said!("price_bad", model = name).to_string();
-            let parts = text.as_str().ok_or_else(bad)?.split('/');
+            // 只填一个 0 是确认免费。插件设置页把它存成数字。
+            let free = text.as_f64() == Some(0.0) || text.as_str().is_some_and(|t| t.trim() == "0");
+            let parts = if free { "0/0" } else { text.as_str().ok_or_else(bad)? }.split('/');
             let prices: Option<Vec<u64>> = parts
                 .map(|p| p.trim().parse::<f64>().ok().filter(|v| (0.0..=1e6).contains(v)))
                 .map(|p| p.map(|dollars| (dollars * 1e6).round() as u64))
@@ -141,6 +143,11 @@ pub fn priced(manual: &Manual, table: &Table, channel: u32, model: &str) -> bool
     manual.find(channel, &model).is_some() || listed(table, &model).is_some()
 }
 
+/// 价表里这个型号每次搜索的价，单位纳美元。
+pub fn search_listed(table: &Table, model: &str) -> Option<u64> {
+    listed(table, &key(model))?.search
+}
+
 /// 查到的价，和给人看的来源说明。
 pub struct Price {
     pub rates: Rates,
@@ -168,7 +175,7 @@ pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Te
         let note = if terms.late { format!("late own {}", today()) } else { String::new() };
         return Some(Price { rates, source: "manual".into(), note, over: None });
     }
-    let rows = listed(table, &model)?;
+    let rows = listed(table, &model)?.rows.as_slice();
     // 高峰时段内，北京日期和 UTC 日期相同。
     let holiday = model.starts_with("deepseek-") && DEEPSEEK_HOLIDAYS.binary_search(&clock::date(terms.time_ms)).is_ok();
     let row = pick(rows, terms, holiday)?;

@@ -2,7 +2,7 @@
 //! 客户端回传的合成搜索结果转成历史文字。时间和空间 O(来源总长)。
 use std::collections::HashMap;
 
-use elaina_plugin::protocol;
+use elaina_plugin::{mark, protocol};
 
 use crate::flow::{Flow, SearchStatus, Searched};
 use crate::ir::{Block, Choice, Losses, Request, Text};
@@ -11,8 +11,6 @@ use crate::Context;
 
 /// 只认这两版 Claude 的搜索工具，别的版本按原厂专属工具处理。
 pub const CLAUDE: [&str; 2] = ["web_search_20250305", "web_search_20260209"];
-/// 我们造的搜索块的编号开头。带 `elaina:`：主程序看到它，同协议直通时才交给本插件清洗。
-pub const OURS: &str = "srvtoolu_elaina:";
 /// 去掉可选的搜索时加在系统提示词最后。
 const NOTE: &str = "Web search is unavailable for this request. Do not claim or imply that you searched the web; \
                     if the answer needs a search, say that you could not search.";
@@ -314,19 +312,34 @@ pub fn history(block: &Node<'_>) -> Option<String> {
     }
 }
 
-/// Codex 历史里的 `web_search_call`。
+/// 服务端工具调用项的这些状态表示还没有结果。
+pub fn unanswered(status: Option<&str>) -> bool {
+    matches!(status, Some("incomplete" | "in_progress" | "searching" | "interpreting" | "calling"))
+}
+
+/// Codex 历史里的 `web_search_call`。三种动作的字段见官方类型：
+/// https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_web_search.py
 pub fn call_history(action: Option<&Node<'_>>, status: Option<&str>) -> String {
     let label = match status {
         Some("failed") => "Web search failed",
-        Some("incomplete" | "in_progress" | "searching") => "Web search incomplete",
+        _ if unanswered(status) => "Web search incomplete",
         _ => "Web search",
     };
+    let field = |key| action.and_then(|a| a.str(key));
     let queries = action.map(|a| a.list("queries")).unwrap_or_default();
-    let mut text = if !queries.is_empty() {
-        format!("[{label}: {}]", queries.iter().filter_map(Node::text).collect::<Vec<_>>().join(", "))
-    } else {
-        action.and_then(|a| a.str("query")).map_or_else(|| format!("[{label}]"), |q| format!("[{label}: {q}]"))
+    let what = match field("type") {
+        Some("open_page") => field("url").map(|url| format!("open page {url}")),
+        Some("find_in_page") => {
+            let found = field("pattern").map(|pattern| format!("find \"{pattern}\""));
+            match (found, field("url")) {
+                (Some(found), Some(url)) => Some(format!("{found} in {url}")),
+                (found, url) => found.or_else(|| url.map(|url| format!("find in {url}"))),
+            }
+        }
+        _ if !queries.is_empty() => Some(queries.iter().filter_map(Node::text).collect::<Vec<_>>().join(", ")),
+        _ => field("query").map(str::to_owned),
     };
+    let mut text = what.map_or_else(|| format!("[{label}]"), |what| format!("[{label}: {what}]"));
     for source in action.map(|a| a.list("sources")).unwrap_or_default() {
         if let Some(url) = source.str("url") {
             text.push_str(&format!("\n- {url}"));
@@ -433,7 +446,7 @@ impl Found {
                     *title = titles.get(&bare_url(url)).map_or_else(|| url.clone(), |t| (*t).to_owned());
                 }
             }
-            let id = format!("{OURS}{}", crate::signature::plain_id(&call.id));
+            let id = format!("{}{}", mark::MESSAGES_SEARCH, crate::signature::plain_id(&call.id));
             flow.searched(Searched { id, queries: call.queries, sources, status });
         }
     }

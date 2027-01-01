@@ -8,6 +8,7 @@ pub mod images;
 pub mod notice;
 pub mod plugins;
 pub mod reply;
+pub mod resends;
 pub mod routing;
 pub mod said;
 pub mod secrets;
@@ -68,6 +69,14 @@ pub fn embed(all: Embedded) {
 
 pub fn embedded() -> &'static Embedded {
     EMBEDDED.get().expect("要先调用 elainahub::init")
+}
+
+/// 大正文同步解析和转换会占用异步工作线程。沿用 256 KiB 调度门槛，实际开销还取决于节点数和转义密度。
+const BLOCKING_BODY: usize = 256 * 1024;
+
+/// 同步哈希、拼接、转换或改写大正文时，让 Tokio 把其他任务交给别的线程。逐事件转换不经过这里。
+pub fn apart<T>(size: usize, work: impl FnOnce() -> T) -> T {
+    if size > BLOCKING_BODY { block_in_place(work) } else { work() }
 }
 
 /// Unix 毫秒。
@@ -174,6 +183,7 @@ pub struct App {
     pub notices: Arc<Notices>,
     pub live: Live,
     pub flights: flights::Flights,
+    pub resends: resends::Resends,
     /// 配置变了，看看有没有渠道还没探测过。
     pub changed: Notify,
     /// 还没检测完的渠道。

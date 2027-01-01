@@ -25,6 +25,7 @@ use crate::types::{
 use crate::{App, now_ms, routing::rules};
 
 pub mod balance;
+pub mod catalog;
 mod cooling;
 mod health;
 pub mod queue;
@@ -313,6 +314,7 @@ struct Live {
 
 #[derive(Default)]
 struct State {
+    catalog: catalog::Catalog,
     recent: VecDeque<bool>,
     windows: Vec<QuotaWindow>,
     bad_quota: u32,
@@ -375,9 +377,8 @@ pub struct Account {
     /// 官方 Anthropic 渠道上的 API 密钥：它查的是限额，不是余额。
     official: AtomicBool,
     /// 低 32 位为在途数，高位标记排队和已转交的名额。
-    inflight: AtomicU64,
+    lanes: [queue::Lane; 2],
     limits: AtomicU64,
-    head: AtomicU64,
     /// 分钟号和这一分钟的请求数，各占 32 位。
     minute: AtomicU64,
     /// 最满窗口的千分比（低 16 位）和重置时间（Unix 秒，其余位）。
@@ -429,8 +430,7 @@ impl Account {
             channel: channel.id,
             kind: config.kind,
             official: AtomicBool::new(official_key(channel, config)),
-            inflight: AtomicU64::new(0),
-            head: AtomicU64::new(0),
+            lanes: Default::default(),
             limits: AtomicU64::new(queue::limits(config)),
             minute: AtomicU64::new(0),
             used: AtomicU64::new(u64::from(u16::MAX)),
@@ -547,7 +547,7 @@ impl Account {
     }
 
     pub fn inflight(&self) -> u32 {
-        self.inflight.load(Relaxed) as u32
+        (self.lanes[0].count.load(Relaxed) as u32).saturating_add(self.lanes[1].count.load(Relaxed) as u32)
     }
 
 
@@ -643,7 +643,7 @@ impl Account {
             }
         }
         let retry_ms = self.retry_ms.load(Relaxed);
-        let full = self.full(0, now_ms).is_some();
+        let full = self.full(0, now_ms, 0).is_some();
         let expires_ms = self.expires_ms.load(Relaxed);
         let expired = expires_ms != 0 && expires_ms <= now_ms;
         let live = read(&self.live);
@@ -676,6 +676,7 @@ impl Account {
         if s.bad_quota > 0 {
             notice.push(Said::new("login.bad_quota").with("n", s.bad_quota));
         }
+        notice.extend(s.catalog.error.iter().cloned());
         notice.extend_from_slice(&s.extras_error);
         let (key_tail, email, plan, token_expires_at_ms) = match &live.secret {
             Some(Secret::ApiKey(key)) => (key_tail(key), String::new(), String::new(), None),
@@ -758,7 +759,7 @@ fn rpm_window(packed: u64) -> (u64, i64) {
 }
 
 /// 占着一个并发位的守卫。请求取消时也会归还。
-pub struct InFlight(Arc<Account>);
+pub struct InFlight(Arc<Account>, bool);
 
 
 type Gates = HashMap<u32, Vec<Arc<Gate>>>;
@@ -1035,7 +1036,7 @@ impl Pool {
     /// 到时间该查限额的账号：没查过的、窗口刚重置的马上查；用过的 10 分钟一次，空闲的 30 分钟一次；
     /// 停用的不查；连续失败逐次加倍，最长 6 小时。长期令牌和 API 密钥查一次要发一句话，长期令牌还会开始一个新的 5 小时窗口，
     /// 所以只在什么都不知道时查一次，之后靠真实请求的响应头和手动刷新。O(账号数)，不在请求路径上。
-    pub fn usage_due(&self, now_ms: i64) -> Vec<Arc<Account>> {
+    pub fn usage_due(&self, now_ms: i64, warmup_seconds: u64) -> Vec<Arc<Account>> {
         let accounts = read(&self.0.accounts);
         let due = accounts.values().filter(|a| {
             if !a.plan_quota()
@@ -1048,6 +1049,11 @@ impl Pool {
             let once = a.limits_in_headers();
             let s = a.state();
             let checked = s.usage_checked_ms;
+            let cooling = || a.cooling.check(Key { login: 0, model: "", op: ANY_OP }, now_ms, false).is_some();
+            let codex_idle = a.kind == AccountKind::Codex && (s.last_used_ms <= checked || cooling());
+            if codex_idle && (warmup_seconds == 0 || a.inflight() != 0) {
+                return false;
+            }
             if checked == 0 {
                 return !once || s.windows.is_empty();
             }
@@ -1055,9 +1061,13 @@ impl Pool {
             let wait = match s.usage_failed {
                 0 if once => return false,
                 0 if reset() => 0,
+                0 if codex_idle => (warmup_seconds * 1000) as i64,
                 0 if s.last_used_ms > checked => USAGE_USED_MS,
                 0 => USAGE_IDLE_MS,
-                n => (USAGE_USED_MS << (n - 1).min(6)).min(USAGE_BACKOFF_MS),
+                n => {
+                    let base = if codex_idle { (warmup_seconds * 1000) as i64 } else { USAGE_USED_MS };
+                    base.saturating_mul(1 << (n - 1).min(15)).min(USAGE_BACKOFF_MS.max(base))
+                },
             };
             now_ms - checked >= wait
         });
@@ -1067,6 +1077,15 @@ impl Pool {
     /// 查账号的限额，不管它有没有用量接口。点击、刚登录和定时任务调用，合起来同时最多查 4 个，其余排队。
     /// 成功但要告诉用户什么时返回那句话。
     pub async fn limits(&self, app: &Arc<App>, a: Arc<Account>, notify: bool) -> Result<Option<Said>, Said> {
+        self.query_limits(app, a, notify, false).await
+    }
+
+    /// 后台预热只查询额度；订阅到期、重置券仍由导入、活跃检查和手动刷新读取。
+    pub async fn scheduled_limits(&self, app: &Arc<App>, a: Arc<Account>) -> Result<Option<Said>, Said> {
+        self.query_limits(app, a, false, true).await
+    }
+
+    async fn query_limits(&self, app: &Arc<App>, a: Arc<Account>, notify: bool, scheduled: bool) -> Result<Option<Said>, Said> {
         static SLOTS: Semaphore = Semaphore::const_new(4);
         // 同一账号排队期间已有查询完成时直接复用，避免重复发送计费请求。
         let before = a.state().usage_checked_ms;
@@ -1084,10 +1103,19 @@ impl Pool {
         if !self.0.current(&a) {
             return Err(Said::new("login.changed_meanwhile"));
         }
+        let warmup = scheduled && a.kind == AccountKind::Codex && {
+            let s = a.state();
+            s.last_used_ms <= s.usage_checked_ms
+                || a.cooling.check(Key { login: 0, model: "", op: ANY_OP }, now_ms(), false).is_some()
+        };
+        if scheduled && (!a.active.load(Relaxed) || a.stopped.load(Relaxed)) { return Ok(None); }
+        if warmup && (a.inflight() != 0 || !app.snapshot().plugins.codex_fidelity().is_some_and(|p| p.quota_warmup_seconds > 0)) {
+            return Ok(None);
+        }
         let done = if a.limits_in_headers() {
             self.ask_hi(app, &a).await
         } else {
-            self.ask_usage(&a).await.map(|()| None)
+            self.ask_usage(&a, !warmup).await.map(|()| None)
         };
         let done = self.checked(&a, done);
         let accounts = read(&self.0.accounts);
@@ -1111,7 +1139,7 @@ impl Pool {
     /// 查官方用量接口，更新额度窗口，并记下时间和失败原因。
     pub async fn usage(&self, id: u32) -> Result<(), Said> {
         let a = self.find(id)?;
-        let done = self.ask_usage(&a).await.map(|()| None);
+        let done = self.ask_usage(&a, true).await.map(|()| None);
         self.checked(&a, done).map(drop)
     }
 
@@ -1130,7 +1158,7 @@ impl Pool {
         done
     }
 
-    async fn ask_usage(&self, a: &Arc<Account>) -> Result<(), Said> {
+    async fn ask_usage(&self, a: &Arc<Account>, extras: bool) -> Result<(), Said> {
         if !matches!(a.kind, AccountKind::Codex | AccountKind::Claude) {
             return Err(Said::new("login.usage_only"));
         }
@@ -1150,7 +1178,7 @@ impl Pool {
             match result {
                 Ok(windows) => {
                     a.windows(self.0.quota_store.get(), windows, 0, now_ms());
-                    if a.kind == AccountKind::Codex {
+                    if extras && a.kind == AccountKind::Codex {
                         self.codex_extras(a, &client).await;
                     }
                     return Ok(());

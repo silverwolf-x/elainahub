@@ -19,6 +19,7 @@ const FIXED: Partial<Record<Kind, Option[]>> = {
   protocol: PROTOCOLS.map((value) => ({ value, text: protocolPill(value).text })),
   class: [
     { value: "compaction", get text() { return t("requests.compaction"); } },
+    { value: "search", get text() { return t("requests.web_search"); } },
     { value: "subagent", get text() { return t("requests.subagent"); } },
   ],
   cost_state: COST_FILTERS.map((value) => ({ value, get text() { return costName(value); } })),
@@ -80,6 +81,8 @@ function Tally() {
   const rate = () => { const one = usage(); return one ? rateOf(one) : null; };
   const first = () => { const now = totals(); return now && firstOf(now); };
   const speed = () => { const now = totals(); return now && paceOf(now); };
+  // 合计按原始条数，点开的列表里重发并成一行，会少一些。
+  const folded = () => { const now = totals(); return now && now.rows < now.count ? t("requests.folded_note") : ""; };
   const tokens = (n: number | undefined) => (n === undefined ? null : T.tokens(n));
   const compactions = () => [t("requests.compactions", { n: totals()?.compactions ?? 0 }), totals()?.compaction_cost_usd == null ? "" : T.money(totals()!.compaction_cost_usd!)].join(" ").trim();
   return (
@@ -87,12 +90,12 @@ function Tally() {
       <Label size="xs" strong text={t("requests.filtered_sum")} />
       <If when={totalsProblem()}>{(error) => <StateMark icon="warn" tone="yellow" text={t(totals() ? "requests.totals_stale" : "requests.totals_failed")} tip={error()} />}</If>
       <Figure name={t("nav.requests")} value={totals() && T.count(totals()!.count)}>
-        <If when={totals()?.failed}>{(n) => <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(n())} tip={t("common.failed_n", { n: n() })} /></Tap>}</If>
+        <If when={totals()?.failed}>{(n) => <Tap label={t("requests.only_failed")} onPress={() => toggle("result", "error")}><Mini icon="bad" tone="red" text={T.count(n())} tip={[t("common.failed_n", { n: n() }), folded()].filter(Boolean).join("\n")} /></Tap>}</If>
       </Figure>
       <Figure name={t("common.cost")} value={totals()?.cost_usd == null ? null : T.money(totals()!.cost_usd!)} tip={t("common.cost_note")}>
         <If when={totals()?.compactions}>{(n) => <Tap label={`${compactions()}\n${t("requests.only_compaction")}`} onPress={() => toggle("class", "compaction")}><Mini icon="log" text={T.count(n())} tip={compactions()} /></Tap>}</If>
       </Figure>
-      <CostBreakdown counts={totals()?.cost_counts ?? {}} onPick={(state) => toggle("cost_state", state)} />
+      <CostBreakdown counts={totals()?.cost_counts ?? {}} active={query().cost_state} note={folded()} onPick={(state) => toggle("cost_state", state)} />
       <Figure name={t("common.input")} value={tokens(usage() && inputOf(usage()!))}>
         <If when={usage()?.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If><If when={usage()?.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} />}</If>
       </Figure>
@@ -161,7 +164,7 @@ function Blank() {
 }
 /** 表格底下：翻页，第 1 页还有要不要自动刷新。 */
 const Foot = () => (
-  <Pager page={at()} size={size()} sizes={SIZES} total={totals()?.count ?? null} busy={busy()} onPage={turnTo} onSize={resize}>
+  <Pager page={at()} size={size()} sizes={SIZES} total={totals()?.rows ?? null} busy={busy()} onPage={turnTo} onSize={resize}>
     <If when={newest() && at() === 1}><IconButton icon={auto() ? "pause" : "play"} label={auto() ? t("requests.auto_off") : t("requests.auto_on")} onPress={() => auto.update((on) => !on)} /></If>
   </Pager>
 );
