@@ -402,7 +402,7 @@ fn seal_returns(kit: &Kit) -> Check {
     let next = kit.open((RESPONSES, MESSAGES), "claude-opus-5", true, &body)?;
     same!(next.sent["messages"][1]["content"], json!([thinking, tool]));
 
-    // 历史搜索和正文排在调用后面：没结果的去掉，其余挪到第一个调用前面，思考和调用的次序不变。
+    // 历史搜索和正文排在调用后面：没结果的去掉，其余次序不变。
     let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "run", "arguments": "{}"});
     let done = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "ok"});
     let search = |status: &str, query: &str| json!({"type": "web_search_call", "status": status,
@@ -419,8 +419,8 @@ fn seal_returns(kit: &Kit) -> Check {
     let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": [text("ok")]});
     same!(next.sent["messages"].as_array().map(Vec::len), Some(3));
     same!(next.sent["messages"][1]["content"],
-        json!([thinking, text("后说"), text("[Web search: 查过]"), text("[Web search: open page https://a.test/]"),
-            text("[Web search: find \"价格\" in https://a.test/]"), used("c1"), thinking, used("c2")]));
+        json!([thinking, used("c1"), thinking, used("c2"), text("后说"), text("[Web search: 查过]"),
+            text("[Web search: open page https://a.test/]"), text("[Web search: find \"价格\" in https://a.test/]")]));
     same!(next.sent["messages"][2]["content"], json!([result("c1"), result("c2")]));
     // 收预填的旧型号：去掉没结果的搜索后不能以思考块结尾。
     let body = json!({"model": "a", "input": [input[0], input[1], search("incomplete", "没查")]}).to_string();

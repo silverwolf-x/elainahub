@@ -364,8 +364,8 @@ fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -
     Ok(safe_tail)
 }
 
-/// Claude 的历史整理：去掉没有结果的服务端工具历史，助手的其余内容排到第一个调用前面（思考和调用的次序不变），
-/// 拒绝预填的型号去掉末尾的助手消息，收预填的型号去掉它末尾的思考块。要在判断缓存断点之前做。时间和空间 O(消息块数)。
+/// Claude 的历史整理：去掉没有结果的服务端工具历史，拒绝预填的型号去掉末尾的助手消息，收预填的型号去掉它末尾的思考块。
+/// 要在判断缓存断点之前做。时间 O(消息块数)。
 fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
     use ir::Role;
     messages.retain_mut(|message| {
@@ -376,16 +376,7 @@ fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
             context.losses.add(path);
             false
         });
-        let dropped = parts.len() != before;
-        if message.role == Role::Assistant
-            && let Some(first) = parts.iter().position(|part| matches!(part, Part::Call(_)))
-        {
-            let (kept, said): (Vec<_>, Vec<_>) =
-                parts.split_off(first).into_iter().partition(|part| matches!(part, Part::Call(_) | Part::Thinking(_)));
-            parts.extend(said);
-            parts.extend(kept);
-        }
-        !(dropped && parts.is_empty())
+        parts.len() == before || !parts.is_empty()
     });
     // Anthropic 只有 4.5 及更早的型号收预填，认不出版本的按最新算：
     // https://platform.claude.com/docs/en/build-with-claude/working-with-messages#putting-words-in-claudes-mouth
