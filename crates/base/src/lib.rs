@@ -362,7 +362,7 @@ impl App {
         // 插件不收的设置不写盘：旧设置继续用，原因回给改的人（手改的写进横幅）。
         plugins.try_settings(&next.config.features).map_err(EditError::invalid)?;
         file.keep_secrets(&next)?;
-        self.pool.sync(&next.config.channels, &next.config.proxy);
+        self.pool.sync(&next.config.channels, &next.config.proxy, next.config.auto_disable_times);
         let models = plugins.models();
         let build = |config: &Config, models: &[names::Model]| {
             let index = names::Names::new(models, &config.names, config.auto_enable_models)?;
@@ -370,7 +370,7 @@ impl App {
         };
         let routes = build(&next.config, &models).map_err(EditError::invalid);
         let routes = routes.and_then(|routes| file.commit(&next).map(|()| routes)).inspect_err(|_| {
-            self.pool.sync(&file.now.channels, &file.now.proxy);
+            self.pool.sync(&file.now.channels, &file.now.proxy, file.now.auto_disable_times);
         })?;
         let plugins = plugins.rebuild(&file.now.features);
         // 开关了给出官方名的插件，归类就变了。

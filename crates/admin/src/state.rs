@@ -165,6 +165,7 @@ pub(super) fn state(app: &App) -> Value {
         "max_tries": config.max_tries,
         "max_same_channel_retries": config.max_same_channel_retries,
         "retry_delay_ms": config.retry_delay_ms,
+        "auto_disable_times": config.auto_disable_times,
         "stream_timeout": config.stream_timeout,
         "first_timeout": config.first_timeout,
         "stream_header_after": config.stream_header_after,

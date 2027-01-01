@@ -68,6 +68,7 @@ const Forward = () => (
       <Amounts path="/server/max_tries" value={state()!.max_tries} title={t("settings.max_tries")} note={t("settings.max_tries_note")} options={[0, 1, 2, 4, 10]} unit={unlimited((n) => t("settings.attempts_n", { n }))} />
       <Amounts path="/server/max_same_channel_retries" value={state()!.max_same_channel_retries} title={t("settings.max_same_channel_retries")} note={t("settings.max_same_channel_retries_note")} options={[0, 1, 2, 3, 5, 10]} unit={orOff((n) => t("settings.attempts_n", { n }))} />
       <Amounts path="/server/retry_delay_ms" value={state()!.retry_delay_ms} title={t("settings.retry_delay")} note={t("settings.retry_delay_note")} options={[0, 500, 1000, 5000, 15000, 30000]} unit={T.duration} />
+      <Amounts path="/server/auto_disable_times" value={state()!.auto_disable_times} title={t("settings.auto_disable_times")} note={t("settings.auto_disable_times_note")} options={[0, 1, 3, 5, 10]} unit={orOff((n) => t("settings.attempts_n", { n }))} />
       <Amounts path="/server/first_timeout" value={state()!.first_timeout} title={t("settings.first_timeout")} note={t("settings.first_timeout_note")} options={timeouts.first_timeout} unit={timeoutLabel} />
       <Amounts path="/server/stream_timeout" value={state()!.stream_timeout} title={t("settings.stream_timeout")} note={t("settings.stream_timeout_note")} options={timeouts.stream_timeout} unit={timeoutLabel} />
       <Flag path="/server/retry_empty" value={state()!.retry_empty} title={t("settings.retry_empty")} note={t("settings.retry_empty_note")} />

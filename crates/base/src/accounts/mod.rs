@@ -1,7 +1,7 @@
 //! 账号的运行状态：凭据、冷却、在途、额度。改配置不清空，换凭据才重来。
 //! 请求路径 O(1)：能不能用只读几个原子量，有冷却时才加锁。规则见 docs/plans/03-accounts.md。
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
@@ -44,8 +44,6 @@ const RECENT: usize = 13;
 const WINDOWS: usize = 8;
 /// 令牌剩不到这么久，请求就等它刷新。
 const MARGIN_MS: i64 = 60_000;
-/// 连续几次被判为密钥失效就停用。
-const MAX_REFUSED: u32 = 3;
 
 pub enum KeyCheck {
     Accepted,
@@ -769,6 +767,8 @@ pub struct Core {
     upstreams: Arc<Upstreams>,
     /// 全局代理，`sync` 时记下。
     proxy: RwLock<String>,
+    /// 凭据连续被拒几次就停用，0 是不停用，`sync` 时记下。
+    auto_disable_times: AtomicU32,
     accounts: RwLock<HashMap<u32, Arc<Account>>>,
     channels: RwLock<HashMap<u32, Arc<Channel>>>,
     gates: Mutex<Gates>,
@@ -810,6 +810,7 @@ impl Pool {
             secrets,
             upstreams,
             proxy: RwLock::default(),
+            auto_disable_times: AtomicU32::default(),
             accounts: RwLock::default(),
             channels: RwLock::default(),
             gates: Mutex::default(),
@@ -823,10 +824,11 @@ impl Pool {
     }
 
     /// 让账号集合和配置一致。凭据没变的账号保留运行状态。
-    pub fn sync(&self, channels: &[Channel], proxy: &str) {
+    pub fn sync(&self, channels: &[Channel], proxy: &str, auto_disable_times: u32) {
         let core = &self.0;
         let _swap = lock(&core.swap);
         proxy.clone_into(&mut write(&core.proxy));
+        core.auto_disable_times.store(auto_disable_times, Relaxed);
         let mut next = HashMap::new();
         {
             let accounts = read(&core.accounts);
@@ -1423,7 +1425,8 @@ impl Pool {
         s.last_error = Some(why.clone());
         s.refused = s.refused.saturating_add(1);
         s.refused_ms = now_ms;
-        let stop = s.refused >= MAX_REFUSED && s.stopped.is_none();
+        let limit = self.0.auto_disable_times.load(Relaxed);
+        let stop = limit != 0 && s.refused >= limit && s.stopped.is_none();
         a.cooling.punish(Key { login: 0, model: "", op: ANY_OP }, 31, None, started_ms, now_ms);
         if stop {
             a.stop_locked(&mut s, AuthError::NeedsLogin(why), Cause::Refused, now_ms);
