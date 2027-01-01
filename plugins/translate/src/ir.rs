@@ -131,6 +131,8 @@ pub enum Part<'a> {
     Media(Media<'a>),
     /// 原厂的文件编号等无法跨协议读取的附件，留到知道所在轮次时再处理。
     Missing(&'static str),
+    /// 历史里服务端工具的调用或结果；还没有结果的带上去掉它时记的损失路径。按目标适配时落成文字或去掉。
+    Hosted(Block<'a>, Option<&'static str>),
     Thinking(Thinking<'a>),
     Call(Call<'a>),
     Result(ToolResult<'a>),
