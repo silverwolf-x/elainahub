@@ -5,8 +5,8 @@
 ## 没做和没验证的
 
 <!--
-最后一段写关联 issue，一行一个，写在注释外面。发往 dev 的 PR 至少要有一个 Closes（chore(release) 除外）。
+最后一段写关联 issue，一行一个，写在注释外面。功能和修复要关联 issue，漏了只提醒；杂活（chore）不用开。
 Closes: #123
 Refs: #456
-Closes 表示合并后关掉，Refs 只表示相关。
+Closes 表示合并后关掉；分几个 PR 做时，前几个写 Refs，最后一个写 Closes。
 -->

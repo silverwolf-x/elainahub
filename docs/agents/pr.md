@@ -25,12 +25,15 @@
   - `ci.yml` 的 `build` 会让只改文档的 PR 失败，main 的分支规则会拒绝没通过它的合并和直接推送。不要绕过，也不要为了通过而顺手改一行代码。
 - **PR 正文。** 只写给人看的内容，不许混进命令输出和工具提示。`gh` 会往错误输出写一段 `hint: …`，读正文只取标准输出：`gh pr view <号> --json body --jq .body 2>/dev/null`，不然改完写回去就进了正文。写完再读一遍确认。
 - **issue 和 PR。**
-  - 先有 issue 再开分支和 PR。分支用 `gh issue develop <号> --base dev --name <分支名>` 建，自动挂到 issue 上。
+  - 功能和修复要关联 issue，`Closes` 或 `Refs` 都行。杂活（`chore`）不用开 issue，PR 就是记录。
+  - 漏了关联，`land.mjs` 只提醒，不拦。
+  - 开了 issue 的，分支用 `gh issue develop <号> --base dev --name <分支名>` 建，自动挂到 issue 上。
   - 命令行建 issue 不经过表单：正文照 `.github/ISSUE_TEMPLATE/` 里对应表单的小标题写，带 `--type Bug`、`Feature` 或 `Task`。
-  - 分类只用类型，不用 `bug`、`enhancement`、`documentation` 标签。`question` 标签只表示等用户定。
+  - 分类只用类型。模块用标签，一个 issue 选一个主要的：`模块: 转发`、`模块: 协议转换`、`模块: 渠道账号`、`模块: 费用记录`、`模块: 界面`、`模块: 构建发布`。`question` 标签表示等用户定。
+  - 进度不用 Project：没挂分支是没开始，挂了分支或 PR 是进行中，关了是做完。整版看里程碑。
   - 里程碑表示放进哪一版，没有里程碑就是候选。
-  - 一个 issue 只讲一件事，顺带发现的另开。问题解决了才写 `Closes`；没测到的写进 PR，不拦着关。剩下的小项，还要做就另开 issue，不做就写明理由。
-  - 大 issue 拆子 issue（`--parent`），每个 PR 关掉自己的那个，不靠正文勾选框记进度。先后依赖用 `--blocked-by`。
+  - 一个 issue 只讲一件事。顺手发现的小问题能在当前 PR 里修就直接修，写进说明；要另外花工夫的才开 issue。
+  - 一个 issue 分几个 PR 做：前几个写 `Refs`，最后一个写 `Closes`。只有几块能各自独立完成时才拆子 issue（`--parent`）。先后依赖用 `--blocked-by`。
   - 关闭要选理由：做完（`--reason completed`）、不做（`--reason "not planned"`，写原因）、重复（`--duplicate-of`）。
-  - PR 正文最后一段写脚注，一行一个，`land.mjs` 抄进 squash 正文。发往 dev 的 PR 至少一个 `Closes: #编号`（`chore(release)` 除外），`Refs: #编号` 只表示相关。不用 `Fixes`、`Resolves` 和“部分解决”。
-  - 合进 `dev` 时 GitHub 自动关 `Closes` 的 issue，不等发版。又出问题再重开。
+  - PR 正文最后一段写脚注，一行一个，`land.mjs` 抄进 squash 正文。推荐写 `Closes: #编号`，写 `Fixes` 也能用。
+  - 合进 `dev` 时 GitHub 自动关关联的 issue，不等发版。又出问题再重开。
