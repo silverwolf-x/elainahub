@@ -816,12 +816,17 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(terminal["response"]["output"][0]["status"], json!("in_progress"));
     same!(seen.iter().filter(|event| event["type"] == "response.web_search_call.completed").count(), 0);
     holds!(!stream.losses.iter().any(|loss| loss.contains("server_tool_use.result")), "{:?}", stream.losses);
+    holds!(!stream.losses.iter().any(|loss| loss == "response.stop_reason.pause_turn"), "{:?}", stream.losses);
     let mut complete = search_kit.open((RESPONSES, MESSAGES), "m", false, &ask(RESPONSES))?;
-    let reply = complete.whole(&json!({"id": "msg_pause", "model": "m", "content": paused,
-        "stop_reason": "pause_turn"}))?;
+    let paused_body = json!({"id": "msg_pause", "model": "m", "content": paused, "stop_reason": "pause_turn"});
+    let reply = complete.whole(&paused_body)?;
     same!(reply["status"], json!("completed"));
     same!(reply["end_turn"], json!(false));
     same!(reply["output"][0]["status"], json!("in_progress"));
+    let mut chat = search_kit.open((CHAT, MESSAGES), "m", false, &ask(CHAT))?;
+    let reply = chat.whole(&paused_body)?;
+    same!(reply["choices"][0]["finish_reason"], json!("stop"));
+    holds!(chat.losses.iter().any(|loss| loss == "response.stop_reason.pause_turn"), "{:?}", chat.losses);
 
     // Gemini 自报的每一轮搜索都保留各自的查询和成败；来源归到第一轮，不重复伪造搜索。
     let gemini_search = json!({
@@ -839,7 +844,7 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
                     {"web": {"uri": "https://grounded.test/a", "title": "甲"}},
                     {"web": {"uri": "https://grounded.test/b", "title": "乙"}}
                 ],
-                "groundingSupports": [{"groundingChunkIndices": [0]}]
+                "groundingSupports": [{"segment": {"startIndex": 0, "endIndex": 2}, "groundingChunkIndices": [0]}]
             },
             "finishReason": "STOP"
         }],
@@ -860,7 +865,7 @@ fn snapshot_is_complete(kit: &Kit) -> Check {
     same!(output[0]["content"][0]["annotations"], json!([
         {"type": "url_citation", "url": "https://grounded.test/a", "title": "甲"}
     ]));
-    holds!(!gemini.losses.iter().any(|loss| loss.contains("groundingSupports")), "{:?}", gemini.losses);
+    same!(gemini.losses.iter().filter(|loss| loss == "response.groundingMetadata.groundingSupports[].segment").count(), 1);
 
     // Gemini 历史里的服务端搜索保留为可读文字，建议结果 HTML 和内部 ID 不发送给下一家。
     let gemini_history = json!({"contents": [

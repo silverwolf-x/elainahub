@@ -705,6 +705,9 @@ impl Flow {
             Stop::End if self.called => Stop::ToolUse,
             stop => stop,
         };
+        if stop == Stop::Pause && !matches!(self.client, protocol::MESSAGES | protocol::RESPONSES) {
+            self.losses.add("response.stop_reason.pause_turn");
+        }
         if self.refused && stop != Stop::Refusal && matches!(self.client, protocol::MESSAGES | protocol::GEMINI) {
             self.losses.add("response.refusal.finish_reason");
         }

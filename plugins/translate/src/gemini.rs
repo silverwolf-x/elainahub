@@ -819,6 +819,12 @@ impl Upstream {
         let grounding = candidate.get("groundingMetadata");
         let chunks = grounding.map(|g| g.list("groundingChunks")).unwrap_or_default();
         let supports = grounding.map(|g| g.list("groundingSupports")).unwrap_or_default();
+        if supports
+            .iter()
+            .any(|support| support.get("segment").is_some_and(|segment| !matches!(segment.kind, Kind::Null)))
+        {
+            flow.losses.add("response.groundingMetadata.groundingSupports[].segment");
+        }
         let mut supported = std::collections::HashSet::new();
         for support in supports {
             for at in support.list("groundingChunkIndices") {
