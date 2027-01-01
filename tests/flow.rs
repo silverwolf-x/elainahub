@@ -873,57 +873,6 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(sums["count"], count, "{sums}");
         assert_eq!(sums["usage"]["output"], 7 * count, "{sums}");
     }
-    #[cfg(feature = "codex-guard")]
-    {
-        let mut guard_channels = Vec::new();
-        for name in ["guard-first", "guard-second"] {
-            let mut one = channel(format!("{mock}/{name}/v1"));
-            one["key"] = json!(format!("sk-{name}-fixture"));
-            one["discovery"]["models"] = json!(["gpt-6.3-astra"]);
-            one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
-            guard_channels.push(api.admin(&gateway, "POST", "/api/upstreams", one));
-        }
-        let first_account = &guard_channels[0]["accounts"]["added"][0];
-        let second_account = &guard_channels[1]["accounts"]["added"][0];
-        api.set(&gateway, "/model/guard-routing", &json!({"targets": [
-            {"upstream": guard_channels[0]["id"], "model": "gpt-6.3-astra"},
-            {"upstream": guard_channels[1]["id"], "model": "gpt-6.3-astra"}
-        ]}));
-        let responses = format!("{}/v1/responses", gateway.url().split_once("/#t=").expect("url").0);
-        let send_guard = |session, expected| {
-            let before = seen.lock().expect("lock").len();
-            let headers = [("authorization", bearer.as_str()), ("session_id", session)];
-            let ask = json!({"model": "guard-routing", "input": "hello", "stream": true});
-            let (status, body) = api.send("POST", &responses, &headers, ask.to_string());
-            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-            let seen = seen.lock().expect("lock");
-            assert_eq!(seen.len() - before, 1);
-            assert_eq!(seen[before].path, format!("/{expected}/v1/responses"));
-        };
-        let pause = |account: &Value| {
-            api.admin(&gateway, "POST", "/api/plugins/codex-guard/action/check",
-                json!({"account": account, "methods": ["top_p"]}));
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let guard = api.admin(&gateway, "GET", "/api/guard", json!(null));
-                let item = guard["items"].as_array().expect("guard items").iter()
-                    .find(|one| &one["account_id"] == account).expect("guard account");
-                if item["avoided"] == true {
-                    assert_eq!(item["state"], "suspect");
-                    break;
-                }
-                assert!(Instant::now() < deadline, "{item}");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
-        send_guard("guard-sticky", "guard-first");
-        pause(first_account);
-        send_guard("guard-sticky", "guard-second");
-        send_guard("guard-new", "guard-second");
-        pause(second_account);
-        send_guard("guard-fallback", "guard-first");
-    }
-
     gateway.shutdown();
 
     let gateway = start(&dir);
@@ -1801,6 +1750,57 @@ data: {\"type\":\"message_stop\"}\n\n";
         }
         assert!(Instant::now() < deadline, "请求没有入账：{found}");
         std::thread::sleep(Duration::from_millis(20));
+    }
+
+    #[cfg(feature = "codex-guard")]
+    {
+        let mut guard_channels = Vec::new();
+        for name in ["guard-first", "guard-second"] {
+            let mut one = channel(format!("{mock}/{name}/v1"));
+            one["key"] = json!(format!("sk-{name}-fixture"));
+            one["discovery"]["models"] = json!(["gpt-6.3-astra"]);
+            one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+            guard_channels.push(api.admin(&gateway, "POST", "/api/upstreams", one));
+        }
+        let first_account = &guard_channels[0]["accounts"]["added"][0];
+        let second_account = &guard_channels[1]["accounts"]["added"][0];
+        api.set(&gateway, "/model/guard-routing", &json!({"targets": [
+            {"upstream": guard_channels[0]["id"], "model": "gpt-6.3-astra"},
+            {"upstream": guard_channels[1]["id"], "model": "gpt-6.3-astra"}
+        ]}));
+        let responses = format!("{}/v1/responses", gateway.url().split_once("/#t=").expect("url").0);
+        let send_guard = |session, expected| {
+            let before = seen.lock().expect("lock").len();
+            let headers = [("authorization", bearer.as_str()), ("session_id", session)];
+            let ask = json!({"model": "guard-routing", "input": "hello", "stream": true});
+            let (status, body) = api.send("POST", &responses, &headers, ask.to_string());
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len() - before, 1);
+            assert_eq!(seen[before].path, format!("/{expected}/v1/responses"));
+        };
+        let pause = |account: &Value| {
+            api.admin(&gateway, "POST", "/api/plugins/codex-guard/action/check",
+                json!({"account": account, "methods": ["top_p"]}));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let guard = api.admin(&gateway, "GET", "/api/guard", json!(null));
+                let item = guard["items"].as_array().expect("guard items").iter()
+                    .find(|one| &one["account_id"] == account).expect("guard account");
+                if item["avoided"] == true {
+                    assert_eq!(item["state"], "suspect");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{item}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        send_guard("guard-sticky", "guard-first");
+        pause(first_account);
+        send_guard("guard-sticky", "guard-second");
+        send_guard("guard-new", "guard-second");
+        pause(second_account);
+        send_guard("guard-fallback", "guard-first");
     }
 
     gateway.shutdown();
