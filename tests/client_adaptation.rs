@@ -509,7 +509,7 @@ fn claude_adaptation() {
     loop {
         let id = api.admin(&gateway, "GET", "/api/requests", json!(null))["items"][0]["id"].clone();
         let lost = api.admin(&gateway, "GET", &format!("/api/plugins/translate/view/0?subject={id}"), json!(null));
-        if lost["rows"].as_array().is_some_and(|rows| rows.iter().any(|row| row["path"] == "claude_adaptation.metadata.invalid")) {
+        if lost["rows"].as_array().is_some_and(|rows| rows.iter().any(|row| row[1] == "claude_adaptation.metadata.invalid")) {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "详情没有写明原因：{lost}");
