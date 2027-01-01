@@ -213,6 +213,33 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         };
                         *response.body_mut() = Full::new(Bytes::from_static(payload.as_bytes()));
                         response.headers_mut().insert("content-type", mime.parse().unwrap());
+                    } else if path == "/chat-compact/v1/chat/completions" {
+                        let compact = body.windows(b"compact-chat-source".len()).any(|part| part == b"compact-chat-source");
+                        let content = if compact { "synthetic chat summary" } else { "ordinary chat answer" };
+                        let ask: Value = serde_json::from_slice(&body).expect("chat request");
+                        let streamed = ask["stream"].as_bool() == Some(true);
+                        let (mime, payload) = if streamed {
+                            let chunks = [
+                                json!({"id":"chat-compact-1", "object":"chat.completion.chunk",
+                                    "choices":[{"index":0,"delta":{"role":"assistant","content":content},"finish_reason":null}]}),
+                                json!({"id":"chat-compact-1", "object":"chat.completion.chunk",
+                                    "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                                json!({"id":"chat-compact-1", "object":"chat.completion.chunk",
+                                    "choices":[],
+                                    "usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}),
+                            ];
+                            let mut reply = chunks.iter().map(|chunk| format!("data: {chunk}\n\n")).collect::<String>();
+                            reply.push_str("data: [DONE]\n\n");
+                            ("text/event-stream", reply)
+                        } else {
+                            ("application/json", json!({
+                                "id":"chat-compact-1", "object":"chat.completion", "model":"chat-compact",
+                                "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+                                "usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10},
+                            }).to_string())
+                        };
+                        *response.body_mut() = Full::new(Bytes::from(payload));
+                        response.headers_mut().insert("content-type", mime.parse().unwrap());
                     } else if path.starts_with("/slow/") {
                         // 等测试把密钥换掉，再回显旧密钥（原样和转义过的）和客户端凭据。
                         gate[0].notify_one();
@@ -1075,6 +1102,97 @@ fn failover_stream_usage_and_restart() {
         let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
         assert_eq!(status, want, "{}", String::from_utf8_lossy(&body));
         assert_eq!(body == COMPACTED.as_bytes(), want == 200);
+    }
+    // 只有 Chat 时，V2 和旧接口都做一次无工具摘要。网关自己的信封只能在签发它的下游还原。
+    let mut chat = channel(format!("{mock}/chat-compact/v1"));
+    chat["discovery"]["models"] = json!(["chat-compact"]);
+    chat["discovery"]["endpoints"][0]["protocol"] = json!("chat");
+    api.admin(&gateway, "POST", "/api/upstreams", chat);
+    api.admin(&gateway, "POST", "/api/clients", json!({"id":"compact-outsider", "models":["chat-compact"]}));
+    let outsider = api.admin(&gateway, "GET", "/api/clients/compact-outsider/key", json!(null));
+    let outsider = format!("Bearer {}", outsider["key"].as_str().expect("outsider key"));
+    let compact_talk = [headers[0], ("session_id", "chat-compact")];
+    let outsider_talk = [("authorization", outsider.as_str()), ("session_id", "chat-compact")];
+    let before = seen.lock().expect("lock").len();
+    let mut ask = json!({
+        "model": "chat-compact", "stream": true,
+        "input": [{"type":"message","role":"user","content":[{"type":"input_text","text":"compact-chat-source"}]}],
+        "tools": [{"type":"function","name":"must-not-run","parameters":{"type":"object"}}, {"type":"web_search"}],
+        "tool_choice": {"type":"function","name":"must-not-run"}, "parallel_tool_calls": false,
+    });
+    ask["input"].as_array_mut().expect("input").push(json!({"type":"compaction_trigger"}));
+    let (status, body) = api.send("POST", &responses, &compact_talk, ask.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let text = std::str::from_utf8(&body).expect("summary stream");
+    assert!(!text.contains("synthetic chat summary"), "{text}");
+    let frames: Vec<Value> = text.lines().filter_map(|line| line.strip_prefix("data: "))
+        .filter(|frame| *frame != "[DONE]").map(|frame| serde_json::from_str(frame).expect("event")).collect();
+    for frame in &frames {
+        if matches!(frame["type"].as_str(), Some("response.output_item.added" | "response.output_item.done")) {
+            assert_eq!(frame["item"]["type"], "compaction", "{frame}");
+        }
+        if let Some(output) = frame.pointer("/response/output").and_then(Value::as_array) {
+            assert!(output.iter().all(|item| item["type"] == "compaction"), "{frame}");
+        }
+    }
+    assert!(!frames.iter().any(|frame| frame["type"] == "response.output_text.delta"), "{frames:?}");
+    let terminal = frames.iter().find(|frame| frame["type"] == "response.completed").expect("completed");
+    let output = terminal["response"]["output"].as_array().expect("output");
+    assert_eq!(output.len(), 1, "{terminal}");
+    assert_eq!(output[0]["type"], "compaction", "{terminal}");
+    let opaque = output[0]["encrypted_content"].as_str().expect("opaque item");
+    assert!(opaque.starts_with("elaina-compact-v1:"), "{terminal}");
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 1);
+        let sent = &seen[before];
+        assert_eq!(sent.path, "/chat-compact/v1/chat/completions");
+        let body: Value = serde_json::from_str(&sent.body).expect("chat body");
+        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none(), "{body}");
+        assert!(!sent.body.contains("must-not-run") && !sent.body.contains("web_search"), "{}", sent.body);
+        assert!(!sent.body.contains("compaction_trigger"), "{}", sent.body);
+    }
+    let retained = json!({"type":"message","role":"user","content":[{"type":"input_text","text":"retained-after-compaction"}]});
+    let follow = json!({"model":"chat-compact", "stream":false, "input":[output[0].clone(), retained]});
+    let (status, body) = api.send("POST", &responses, &compact_talk, follow.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("ordinary chat answer"));
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 2);
+        let sent = &seen[before + 1];
+        assert_eq!(sent.path, "/chat-compact/v1/chat/completions");
+        let summary = sent.body.find("synthetic chat summary").expect("restored summary");
+        assert!(sent.body.contains("Context summary from earlier in this conversation:"), "{}", sent.body);
+        assert!(sent.body.find("retained-after-compaction").is_some_and(|at| summary < at), "{}", sent.body);
+        assert!(!sent.body.contains(opaque) && !sent.body.contains("elaina-compact-v1:"), "{}", sent.body);
+        assert!(!sent.body.contains("\"type\":\"compaction\"") && !sent.body.contains("encrypted_content"), "{}", sent.body);
+    }
+    let (status, body) = api.send("POST", &responses, &outsider_talk, follow.to_string());
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(seen.lock().expect("lock").len() - before, 2, "跨下游在发送前拒绝");
+    assert!(!String::from_utf8_lossy(&body).contains(opaque) && !String::from_utf8_lossy(&body).contains("synthetic chat summary"));
+    let old = json!({
+        "model":"chat-compact", "input":[{"role":"user","content":"compact-chat-source"}],
+        "tools":[{"type":"function","name":"must-not-run","parameters":{"type":"object"}}],
+    });
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &compact_talk, old.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(!String::from_utf8_lossy(&body).contains("synthetic chat summary"));
+    let envelope: Value = serde_json::from_slice(&body).expect("compact envelope");
+    assert_eq!(envelope["object"], "response.compaction", "{envelope}");
+    let output = envelope["output"].as_array().expect("compact output");
+    assert_eq!(output.len(), 1, "{envelope}");
+    assert_eq!(output[0]["type"], "compaction", "{envelope}");
+    assert!(output[0]["encrypted_content"].as_str().is_some_and(|value| value.starts_with("elaina-compact-v1:")), "{envelope}");
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 3);
+        let sent = &seen[before + 2];
+        assert_eq!(sent.path, "/chat-compact/v1/chat/completions");
+        let body: Value = serde_json::from_str(&sent.body).expect("chat body");
+        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none(), "{body}");
+        assert!(!sent.body.contains("must-not-run"), "{}", sent.body);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
