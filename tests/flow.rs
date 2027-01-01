@@ -1085,7 +1085,7 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(spent.len(), 2, "{spent:?}");
         assert!(spent.iter().all(|r| r["ttft_ms"].is_number()), "{spent:?}");
     }
-    // 开了空回复重试：压缩那一轮已经计费的不换渠道重发，普通空回复照旧换。
+    // 开了空回复重试：压缩那一轮已经计费的不换渠道重发，普通空回复照旧换。三种都记成空回复，没有首字时间。
     {
         for name in ["blank-one", "blank-two"] {
             let mut one = channel(format!("{mock}/{name}/v1"));
@@ -1101,6 +1101,18 @@ fn failover_stream_usage_and_restart() {
             assert_eq!(seen.lock().expect("lock").len() - before, sends, "{kind}");
         }
         api.set(&gateway, "/server/retry_empty", &json!(false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let blank = loop {
+            let all = api.admin(&gateway, "GET", "/api/requests?result=empty", json!(null));
+            let blank: Vec<_> = all["items"].as_array().expect("items").iter()
+                .filter(|r| r["model"] == "blank-model").cloned().collect();
+            if blank.len() == 3 || Instant::now() > deadline {
+                break blank;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(blank.len(), 3, "{blank:?}");
+        assert!(blank.iter().all(|r| r["ttft_ms"].is_null()), "{blank:?}");
     }
     let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
     let sent_before = seen.lock().expect("lock").len();

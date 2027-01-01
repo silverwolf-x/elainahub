@@ -397,8 +397,8 @@ fn moderated(protocol: Protocol, data: &[u8]) -> bool {
     marks.iter().any(|mark| has(data, mark))
 }
 
-/// Claude 在这次请求里跑过压缩。那一轮已经计费，没写出摘要也是最终答复，换账号重发会再扣一次。O(数据)。
-fn compaction_billed(data: &[u8]) -> bool {
+/// Claude 在这次请求里跑过压缩，那一轮已经计费。只说明尝试过，不说明写出了摘要：空回复仍记成空回复，只是不再重发。O(数据)。
+pub fn compaction_billed(data: &[u8]) -> bool {
     member(data, "usage")
         .and_then(|usage| member(usage, "iterations"))
         .is_some_and(|rounds| array_items(rounds).any(|round| text_of(round, "type") == b"compaction"))
@@ -441,7 +441,7 @@ fn messages(kind: &[u8], data: &[u8]) -> Look {
         b"message_start" => Look { keep: Keep::Yes, ..QUIET },
         b"ping" | b"keepalive" | b"content_block_stop" => QUIET,
         b"message_delta" => Look {
-            blocked: moderated(Protocol::Messages, data) || compaction_billed(data),
+            blocked: moderated(Protocol::Messages, data),
             finished: filled(data, b"\"stop_reason\"") == Some(true),
             keep: Keep::Yes,
             ..QUIET
@@ -1350,8 +1350,7 @@ pub fn judge_body(protocol: Protocol, body: &[u8]) -> Reply {
         }
         Protocol::Gemini => any_filled(body, &GEMINI_TEXT),
     };
-    let settled = good || moderated(protocol, body) || protocol == Protocol::Messages && compaction_billed(body);
-    if settled && matches!(body.trim_ascii_start().first(), Some(b'{' | b'[')) {
+    if (good || moderated(protocol, body)) && matches!(body.trim_ascii_start().first(), Some(b'{' | b'[')) {
         return Reply::Good;
     }
     let Ok(value) = serde_json::from_slice::<Value>(body) else { return Reply::Unreadable };

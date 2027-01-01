@@ -208,7 +208,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 登录刷新身份 | 刷新结果明确指向另一个已知工作区，或 Codex 的已知上游用户标识变化时，拒绝安装新凭据并记录刷新错误 | 源码核对 | #193，`accounts/oauth.rs`、`accounts/refresh.rs` |
 | 上游回 429 | 换成客户端格式原样带回。换号后别的账号欠费或凭据失效（R21、R23、R31、R34），仍带回这个 429 | 已实测（假上游） | 压测 911717f（直通和转换各 20 次） |
 | 处理中的请求体合计额度不足 | 默认不限，设限时等额度，单个正文超过总额度回 413，等额度时还不知道是否流式，不能保活 | 只读过代码 | #163，forward/upload.rs |
-| 上游没回内容 | 开了空回复重试时换号；被审核拦下的不重发。Claude 流式回复里的压缩摘要块算有效内容，不记成空回复。`usage.iterations` 里有 `compaction` 的也不重发：没写出摘要同样计费，当作最终答复交给客户端 | 已实测（假上游）；压缩这两条用例已写未跑 | #145、#312、[按需压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand)、[阈值压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold)、forward/tap.rs message_block、compaction_billed |
+| 上游没回内容 | 开了空回复重试时换号；被审核拦下的不重发。Claude 流式回复里的压缩摘要块算有效内容，不记成空回复。`usage.iterations` 里有 `compaction` 只说明压缩跑过并已计费：没写出摘要的仍记成空回复，不算压缩成功，也没有首字时间，只是不换号重发，原样交给客户端 | 已实测（假上游）；压缩这两条用例已写未跑 | #145、#312、[按需压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand)、[阈值压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold)、forward/tap.rs message_block、compaction_billed |
 | 请求发出后断开 | 可重试的流在交付有效内容前沿用同一条请求记录，提前发出的保活不影响换号。交付内容后断流记为不完整。每次尝试各存一行，状态、开始时间、耗时、原因、用量和费用在请求详情查看 | 部分实测（假上游） | #190、#208，forward/proxy.rs run、hold、forward/relay.rs end、store/writer.rs、store/query.rs、tests/flow.rs failover_stream_usage_and_restart。#216，aa75974，failover_stream_usage_and_restart 两遍通过，覆盖提前回应后断流换号、前导后停滞、断开那次费用未知 |
 | 上游非 2xx 的报错 | 换成客户端格式，认几种嵌套写法 | 已实测（假上游） | #144，crates/base/src/routing/rules.rs message |
 
