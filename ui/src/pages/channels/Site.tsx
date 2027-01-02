@@ -7,7 +7,7 @@ import { Amount, Brand, BrandLead, BrandRest, brandTitle, Button, Card, Checkbox
 import { host, siteKind } from "./cells";
 import { importing, Progress, reload, watch } from "./Importing";
 import { withScheme } from "./paste";
-import { changed, filled, needsLogin, pick, SiteStep, takePaste, tell, TokenFields } from "./SiteLogin";
+import { changed, few, filled, needsLogin, pick, SiteStep, takePaste, tell, TokenFields } from "./SiteLogin";
 import { busy, load, place, run, sites } from "./state";
 
 const narrow = () => windowSize().width < 760;
@@ -31,7 +31,7 @@ const added = (groups: number, keys: number) => (groups ? t("channels.site_group
 /** 导入勾中的几把。还在发起它的那一页上才跳去站点页。 */
 const bring = ({ from, keys, base_url: url }: Listed, chosen: ReadonlySet<number>) => run("siteImport", async () => {
   const old = new Map(sites().map((one) => [one.id, groupCount(one.id)]));
-  const where = () => { const now = place(); return `${now.at} ${"id" in now ? now.id : ""}`; };
+  const where = () => { const now = place(); return `${now.at} ${"id" in now ? now.id : ""} ${"preset" in now ? now.preset : ""}`; };
   const started = where();
   importing.set({ done: 0, total: chosen.size, failed: 0 });
   void watch();
@@ -116,7 +116,11 @@ export function SiteImport(props: { pane: (home: () => JSX.Element) => JSX.Eleme
   void reload().then(watch, complain);
   return (
     <If when={listed()} else={props.pane(() => <SiteHome listed={listed} />)}>
-      {(now) => <SiteKeys listed={now()} cancel={() => listed.set(null)} />}
+      {(now) => (
+        <If when={now().reveal === false && now().keys.some(free)} else={<SiteKeys listed={now()} cancel={() => listed.set(null)} />}>
+          <NoReveal listed={now()} cancel={() => listed.set(null)} />
+        </If>
+      )}
     </If>
   );
 }
@@ -274,6 +278,12 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
   const waiting = computed(() => props.listed.keys.filter(free).map(rowOf));
   const rows = computed(() => matched()?.keys.map(rowOf) ?? waiting());
   const ready = computed(() => new Set((matched()?.keys ?? []).filter(free).map((one) => one.id)));
+  /** 不能导的行，原因一样的合成一条，整句写全：对不上时这句话是唯一的线索。O(行数)。 */
+  const problems = computed(() => {
+    const out = new Map<string, string[]>();
+    for (const one of matched()?.keys ?? []) if (!one.usable) { const text = say(one.why), tail = `…${one.key_tail}`; const had = out.get(text); if (had) had.push(tail); else out.set(text, [tail]); }
+    return [...out].map(([text, tails]) => ({ text, tails: few(tails) }));
+  });
   const status = () => fault() || (matching() ? t("channels.site_matching") : matched() ? t("channels.site_matched", { n: ready().size, total: matched()!.keys.length }) : t("channels.site_waiting", { n: waiting().length }));
   return (
     <If when={!importing()} else={<Running />}>
@@ -287,19 +297,56 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
           <Label size="xs" tone="muted" wrap text={t(view() === "paste" ? "channels.site_no_reveal" : "channels.site_keyless_note")} />
         </View>
         <If when={view() === "paste"} else={<KeylessList rows={keyless()} />}>
-        <View class={`min-h-0 flex-1 ${narrow() ? "" : "flex-row"}`}>
-          <View class={`shrink-0 gap-2 p-4 ${narrow() ? "border-b border-line" : "w-80 border-r border-line"}`}>
-            <Field label={t("common.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("common.key")} placeholder="sk-…" value={text()} onChange={type} /></Field>
+          <View class={`min-h-0 flex-1 ${narrow() ? "" : "flex-row"}`}>
+            <View class={`shrink-0 gap-2 p-4 ${narrow() ? "border-b border-line" : "w-80 border-r border-line"}`}>
+              <Field label={t("common.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("common.key")} placeholder="sk-…" value={text()} onChange={type} /></Field>
+              <Each of={problems()} key={(one) => one.text}>{(one) => <View role="alert" class="gap-0.5"><Label size="xs" tone="red" wrap text={one().text} /><Label size="xs" tone="muted" wrap text={one().tails} /></View>}</Each>
+            </View>
+            <View class="min-h-0 min-w-0 flex-1">
+              <DataTable twoLines label={t("channels.site_waiting_list")} rows={rows()} columns={columnsOf(props.listed.kind)} sort={{ key: "", asc: true }} card={(row) => card(row)} empty={<Empty title={t("channels.site_none_waiting")} />} />
+            </View>
           </View>
-          <View class="min-h-0 min-w-0 flex-1">
-            <DataTable twoLines label={t("channels.site_waiting_list")} rows={rows()} columns={columnsOf(props.listed.kind)} sort={{ key: "", asc: true }} card={(row) => card(row)} empty={<Empty title={t("channels.site_none_waiting")} />} />
-          </View>
-        </View>
         </If>
         <View class="shrink-0 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-line px-4 py-3">
           <View class="min-w-0 flex-1"><If when={view() === "paste"}><Label size="xs" tone={fault() ? "red" : "muted"} wrap text={status()} /></If></View>
           <Button text={t("common.cancel")} onPress={props.cancel} />
           <If when={view() === "paste"}><Button text={t("channels.site_import")} icon="import" variant="primary" busy={busy().siteImport} disabled={!ready().size} onPress={() => void bring(matched()!, ready())} /></If>
+        </View>
+      </Frame>
+    </If>
+  );
+}
+
+/** 第一次登录就知道读不到完整密钥：不给导入预告。点一次存下登录，直接到它的粘贴页。 */
+function NoReveal(props: { listed: Listed; cancel: () => void }) {
+  const waiting = computed(() => props.listed.keys.filter(free).map(rowOf));
+  /** 带上能导的编号，网关读不到明文时照样存下登录；一个编号都不带就不会存。 */
+  const save = () => run("siteImport", async () => {
+    const { from } = props.listed;
+    if ("keys" in from) return;
+    importing.set({ done: 0, total: waiting().length, failed: 0 });
+    void watch();
+    try {
+      const got = await importSite({ ...from, tokens: waiting().map((one) => one.id) });
+      await load();
+      const site = sites().find((one) => one.id === got.id);
+      if (!site) throw new Error(got.skipped.map((one) => say(one.why))[0] ?? t("channels.site_read_failed"));
+      pick(site, true);
+    } finally {
+      await reload();
+    }
+  });
+  return (
+    <If when={!importing()} else={<Running />}>
+      <Frame>
+        <View class="shrink-0 gap-2 border-b border-line px-4 py-3">
+          <Head listed={props.listed} />
+          <Label wrap text={t("channels.site_no_reveal_first")} />
+        </View>
+        <DataTable twoLines label={t("channels.site_waiting_list")} rows={waiting()} columns={columnsOf(props.listed.kind)} sort={{ key: "", asc: true }} card={(row) => card(row)} />
+        <View class="shrink-0 flex-row flex-wrap items-center justify-end gap-2 border-t border-line px-4 py-3">
+          <Button text={t("common.cancel")} onPress={props.cancel} />
+          <Button text={t("channels.site_save_paste")} icon="next" variant="primary" busy={busy().siteImport} onPress={() => void save()} />
         </View>
       </Frame>
     </If>
@@ -318,15 +365,22 @@ export function SiteAdd(props: { site: Site }) {
     const mine = ++round, from = { id: props.site.id };
     listed.set(null); fault.set("");
     try { const got = await lookSite(from); if (mine === round) listed.set({ ...got, from }); }
-    catch (error) { if (mine === round) fault.set(why(error)); }
+    catch (error) {
+      // 登录过期是网关读的时候才发现的：先重读站点，页上才知道该给重试还是重新登录。
+      await load().catch(complain);
+      if (mine === round) fault.set(why(error));
+    }
   };
+  // 在失败页重新登录成功了，接着读。
+  let expired = false;
+  effect(() => { const now = needsLogin(props.site); if (expired && !now) untracked(() => void read()); expired = now; });
   void reload().then(watch, complain);
   if (untracked(() => props.site.can_sync)) void read();
   return (
     <If when={props.site.can_sync} else={<Empty icon="channels" title={t("channels.not_signed")}><Button text={t("channels.add_group")} icon="plus" variant="primary" onPress={() => pick(props.site)} /></Empty>}>
       <If when={listed()} else={
         <If when={fault()} else={<Empty icon="spin" title={t("channels.site_reading", { name: props.site.name })} text={t("channels.site_reading_note")}><Button text={t("common.cancel")} onPress={back} /></Empty>}>
-          <Empty icon="warn" title={t("channels.site_read_failed")} text={fault()}><View class="flex-row gap-2"><Button text={t("common.cancel")} onPress={back} /><Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => void read()} /></View></Empty>
+          <Empty icon="warn" title={t("channels.site_read_failed")} text={fault()}><View class="flex-row gap-2"><Button text={t("common.cancel")} onPress={back} /><If when={needsLogin(props.site)} else={<Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => void read()} />}><SiteStep site={props.site} /></If></View></Empty>
         </If>
       }>
         {(now) => (

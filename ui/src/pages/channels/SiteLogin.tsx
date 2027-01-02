@@ -39,7 +39,7 @@ export function tell(site: Told["site"], lines: string[], got: { need_paste?: To
 }
 /** 对话框和提示条里的名单只写前几个和总数：站点上的分组和密钥能有几百个。 */
 const FEW = 5;
-const few = (names: string[]) => (names.length > FEW ? t("channels.site_few", { names: T.list(names.slice(0, FEW)), n: names.length }) : T.list(names));
+export const few = (names: string[]) => (names.length > FEW ? t("channels.site_few", { names: T.list(names.slice(0, FEW)), n: names.length }) : T.list(names));
 /** 过一会儿再同步就能好的。 */
 const LATER = ["site.key_limited", "site.key_refused", "site.key_unread"];
 /** 原因一样的合成一条。O(条数)。 */

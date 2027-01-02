@@ -37,8 +37,9 @@ export function ChannelsTitle() {
       <If when={!narrow() && one().name !== host(one().base_url)}>{address(() => one().base_url)}</If>
     </>
   );
+  /** 窄屏一行放不下“给谁添加分组”：动作写第一行，站点名写第二行。 */
   return (
-    <If when={place().at === "add" ? undefined : one()} else={<If when={site()} else={heading(addingTo(place()) ? t("channels.add_group_to", { name: addingTo(place())!.name }) : t(place().at === "add" ? "channels.add_account" : place().at === "new" ? "channels.add" : place().at === "list" || phase() !== "ready" ? "nav.channels" : "channels.missing"))}>{(site) => own(site)}</If>}>
+    <If when={narrow() ? addingTo(place()) : undefined} else={<If when={place().at === "add" ? undefined : one()} else={<If when={site()} else={heading(addingTo(place()) ? t("channels.add_group_to", { name: addingTo(place())!.name }) : t(place().at === "add" ? "channels.add_account" : place().at === "new" ? "channels.add" : place().at === "list" || phase() !== "ready" ? "nav.channels" : "channels.missing"))}>{(site) => own(site)}</If>}>
       {(channel) => {
         const site = () => groupOf().get(channel().id)?.site.name;
         return (
@@ -52,6 +53,8 @@ export function ChannelsTitle() {
           </>
         );
       }}
+    </If>}>
+      {(site) => <View class="min-w-0 flex-1">{heading(t("channels.add_group"))}<Label size="xs" tone="muted" text={site().name} /></View>}
     </If>
   );
 }
