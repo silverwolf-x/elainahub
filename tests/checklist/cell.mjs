@@ -45,15 +45,15 @@ function proven(run, records) {
   if (!records.at(-1).status) throw new Broken("核对证据", "最后一条请求没有结果");
 }
 
-const brief = (r) => ({ id: String(r.id), path: r.protocol + " -> " + r.upstream_protocol, model: r.model, status: r.status, result: r.result, usage: r.usage, cost_usd: r.cost_usd, ...(r.error && { error: r.error }), ...(r.search && { search: r.search }) });
+// 渠道只写匿名序号，按这一格里出现的先后编。
+const brief = (r, channels) => ({ id: String(r.id), channel: "渠道" + (channels.indexOf(r.channel_id) + 1), path: r.protocol + " -> " + r.upstream_protocol, model: r.model, status: r.status, result: r.result, usage: r.usage, cost_usd: r.cost_usd, ...(r.error && { error: r.error }), ...(r.search && { search: r.search }) });
 
 async function runItem(base, cell, spec, item) {
   const run = { ...base, chat: undefined }, from = run.records.length;
   let result = "通过", basis;
   try {
     if (run.hub.broken) throw new Broken("运行中", run.hub.broken);
-    run.hub.rearm();
-    if (run.hub.tripped) throw new NotTested(run.hub.tripped);
+    run.hub.rearm(cell.id + "-" + item);
     Object.assign(run, pickChannels(run.hub, cell, spec));
     if (cell.column === "子代理" && item === 2 && !run.to) throw new NotTested("没有 " + cell.to + " 的渠道，派不出另一类模型的子代理");
     run.noSearch = run.client.noSearch?.(run.from.family);
@@ -72,7 +72,7 @@ async function runItem(base, cell, spec, item) {
     result = cause instanceof Failed ? "没过" : cause instanceof NotTested ? "没测到" : "框架出错";
     basis = cause instanceof Failed || cause instanceof NotTested || cause instanceof Broken ? cause.message : "脚本异常：" + (cause.stack ?? cause).split("\n").slice(0, 2).join(" ");
   } finally { await run.chat?.close(); }
-  return { result, basis, requests: run.records.slice(from).map(brief) };
+  return { result, basis, requests: run.records.slice(from).map((r) => brief(r, [...new Set(run.records.map((one) => one.channel_id))])) };
 }
 
 // 同一格重跑一次，两次都没过才算数，免得把模型偶尔没照做当成网关的问题。
@@ -102,7 +102,7 @@ async function control(run, cell, spec, item, first) {
 export async function runCell(cell, spec, dir, onHub) {
   const report = { cell: cell.id, mode: spec.mode, rows: [cell.from, ...(cell.column === "切换" ? [cell.to] : [])], checks: [] };
   const work = join(dir, "work"), records = [], log = spec.log;
-  let hub, found, broken, used = 0;
+  let hub, found, used = 0;
   mkdirSync(work, { recursive: true });
   log("== " + cell.id + "，走法 " + spec.mode);
   const ready = async () => {
@@ -112,7 +112,6 @@ export async function runCell(cell, spec, dir, onHub) {
     if (lacks.length) throw new Broken("读网关配置", "目录里没有 " + lacks.join("、"));
     await hub?.close();
     hub = await gateway({ exe: spec.exe, config: spec.config, dir, limit: spec.limit, mode: spec.mode });
-    hub.used = used;
     onHub(hub);
     log("网关 " + hub.version + "，客户端 " + found.version);
   };

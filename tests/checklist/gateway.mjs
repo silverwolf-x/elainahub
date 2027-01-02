@@ -131,11 +131,12 @@ export async function gateway({ exe, config, dir, limit, mode }) {
   // 客户端连这个本机转发，不直接连网关：在这里数请求、到上限就拦下。内容原样转给网关。
   let missing = 0, counting = false, onTrip = () => {};
   const sent = [];
-  const hub = { base: "", key, admin, candidates, use, sent, limit, version: state.version, child, used: 0, tripped: null, broken: null, counts: [], set onTrip(call) { onTrip = call; } };
+  const hub = { base: "", key, admin, candidates, use, sent, version: state.version, child, tripped: null, broken: null, counts: [], set onTrip(call) { onTrip = call; } };
   const trip = (why) => { hub.tripped ??= why; onTrip(); };
-  const full = () => hub.used + sent.length >= limit ? "到了请求数上限 " + limit : null;
-  // 每一项开始时调用。连续 404 只中止当前这一项，请求数上限管整格。
-  hub.rearm = () => { missing = 0; hub.tripped = full(); };
+  // 每一项开始时调用，重跑和对照也各算一次。404 次数和请求数都从头数，前面的项不挤后面的。
+  let item, begun = 0;
+  const full = () => sent.length - begun >= limit ? item + " 到了每项的请求数上限 " + limit : null;
+  hub.rearm = (name) => { item = name; begun = sent.length; missing = 0; hub.tripped = null; };
   const broke = (why) => { if (!closing) { hub.broken ??= why; onTrip(); } };
   let closing = false;
   child.gone.then((why) => broke("网关中途退出，" + why));
@@ -144,7 +145,7 @@ export async function gateway({ exe, config, dir, limit, mode }) {
     incoming.on("data", (chunk) => chunks.push(chunk));
     incoming.on("end", () => {
       const body = Buffer.concat(chunks), text = body.toString();
-      const call = { path: incoming.url.split("?")[0], snapshot: text.includes("state_snapshot") };
+      const call = { path: incoming.url.split("?")[0], body: text, snapshot: text.includes("state_snapshot") }; // 正文只留在内存里，不进结果。
       if (/count_?tokens/i.test(call.path)) counting = true;
       else if (incoming.method === "POST") {
         if (full()) trip(full());
@@ -154,6 +155,7 @@ export async function gateway({ exe, config, dir, limit, mode }) {
       const { connection, host, ...headers } = incoming.headers;
       const out = request(base + incoming.url, { method: incoming.method, headers }, (answer) => {
         call.status = answer.statusCode;
+        call.id = answer.headers["x-elaina-request-id"];
         if (call.status === 400) call.tools = toolNames(text);
         missing = answer.statusCode === 404 ? missing + 1 : 0;
         if (missing >= 4) trip("网关连续 4 次返回 404（没有渠道提供客户端要的模型）");

@@ -22,7 +22,7 @@ export default {
     const kind = { commandExecution: "tool", imageView: "tool", webSearch: "search", collabAgentToolCall: "agent" };
     const send = lines(child, (m) => {
       if (m.id !== undefined && m.method) {
-        // 设了不询问，还来问就是意料之外的动作，拒绝并报成框架出错。
+        // 设了不询问，还来问就是意料之外的动作，拒绝，让这一轮重来。
         on?.declined(m.method);
         return send({ id: m.id, result: { decision: "decline" } });
       }
@@ -49,7 +49,8 @@ export default {
     thread = (await rpc("thread/start", { model, modelProvider: "checklist", cwd: work, approvalPolicy: "never", sandbox: "read-only",
       config: { ...(needs.includes("search") && { web_search: "live" }), ...(auto && { model_auto_compact_token_limit: 32_000 }) } })).thread.id;
     return {
-      child, searchTool: "web_search", sleepCommand: process.platform === "win32" ? "Start-Sleep -Seconds 20" : "sleep 20",
+      child, searchTool: "web_search", hosted: true, // 上游自己搜，看到时已经在搜了，晚一点按就搜完了。
+      sleepCommand: process.platform === "win32" ? "Start-Sleep -Seconds 20" : "sleep 20",
       prompt: (events, text, images) => begin(events, async () => {
         turn = (await rpc("turn/start", { threadId: thread, ...(switched && { model: switched }), input: [{ type: "text", text }, ...images.map((i) => ({ type: "localImage", path: i.path }))] })).turn.id;
       }),

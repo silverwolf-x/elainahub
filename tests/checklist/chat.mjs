@@ -1,7 +1,7 @@
 // 一次客户端会话。按停时机、超时、收记录只在这里写一遍，适配器只管各自的协议。
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
-import { Broken, Failed, NotTested } from "./gateway.mjs";
+import { Broken, Failed, NotTested, Untriggered } from "./gateway.mjs";
 import { sleep, stop } from "./process.mjs";
 
 // 从看到这类内容到按停的间隔。工具、搜索和子代理要等它真的跑起来。
@@ -16,7 +16,7 @@ export async function openChat(run, options) {
   const home = mkdtempSync(join(run.dir, "home-"));
   const opening = client.open({ hub, format: run.format, command: run.command, home, work: run.work, models: run.models, model: run.from.model, needs: [], ...options });
   const session = await Promise.race([opening.catch((error) => { throw new Broken("启动客户端", error.message); }), sleep(60_000).then(() => { throw new Broken("启动客户端", "60 秒内没准备好"); })]);
-  const chat = { turns: [] };
+  const chat = { turns: [], packed: [] }; // packed 是压缩期间客户端发出的请求。
   await run.chat?.close();
   run.chat = chat;
 
@@ -44,20 +44,23 @@ export async function openChat(run, options) {
 
   // stopOn 是按停的时机。没按到就是没测到，不往下判。
   chat.ask = async (text, { images = [], stopOn } = {}) => {
-    const turn = { text: "", thought: 0, tools: [], compacted: null, stopped: false };
+    const turn = { text: "", thought: 0, thoughts: "", tools: [], compacted: null, stopped: false };
+    const from = hub.sent.length;
     let timer, grace, overdue = false;
     const press = (kind) => {
       if (kind !== stopOn || turn.stopped) return;
-      timer ??= setTimeout(() => {
+      const halt = () => {
         turn.stopped = true;
         turn.stoppedAt = Date.now();
         session.cancel();
         grace = setTimeout(() => { overdue = true; stop(session.child); }, GRACE);
-      }, DELAY[kind]);
+      };
+      if (kind === "search" && session.hosted) halt();
+      else timer ??= setTimeout(halt, DELAY[kind]);
     };
     const on = {
       text(delta) { turn.text += delta; if (turn.text.length > 40) press("text"); },
-      thought(delta) { turn.thought += delta.length; if (delta) press("thought"); },
+      thought(delta) { turn.thought += delta.length; turn.thoughts += delta; if (delta) press("thought"); },
       tool(id, kind, name) { if (!turn.tools.some((t) => t.id === id)) { turn.tools.push({ id, kind, name, output: "" }); press(kind); } },
       toolEnd(id, output, error) {
         const tool = turn.tools.find((t) => t.id === id);
@@ -74,6 +77,8 @@ export async function openChat(run, options) {
     turn.final = end.final;
     turn.error = turn.stopped ? undefined : end.error;
     turn.records = await collect();
+    turn.sent = hub.sent.slice(from);
+    if (turn.compacted) chat.packed.push(...turn.sent);
     chat.turns.push(turn);
     log("  " + JSON.stringify({ 问: text.slice(0, 40), 答: turn.text.slice(-60), 思考: turn.thought, 工具: turn.tools.map((t) => t.kind === "search" ? t.name + "：" + t.output.slice(0, 300) : t.name), 按停: turn.stopped, 错误: end.error, 请求: turn.records.map((r) => r.protocol + ">" + r.upstream_protocol + " " + r.status + " " + r.result) }));
     if (overdue) {
@@ -85,7 +90,7 @@ export async function openChat(run, options) {
     if (end.expired) throw new NotTested("超过 --timeout 的 " + timeout / 1000 + " 秒，被脚本截断，已收到 " + turn.text.length + " 字");
     if (stopOn && !turn.stopped) throw new NotTested("没在" + NAMES[stopOn] + "时按到停" + (turn.error ? "：" + turn.error : stopOn === "thought" ? "，客户端没收到思考" : ""));
     if (!turn.records.length) throw new Broken("读请求记录", "这一轮在网关里没有记录，状态码 " + (hub.sent.at(-1)?.status ?? "无") + "：" + (end.error ?? "客户端没报错"));
-    if (turn.declined) throw new Broken("放行规则", "客户端的动作被拒 " + turn.declined.slice(0, 200));
+    if (turn.declined) throw new Untriggered("模型用了这一项不许用的工具，被放行规则拒绝：" + turn.declined.slice(0, 200));
     const last = turn.records.at(-1);
     if (turn.error && last && !last.compact && (last.status === 429 || last.status >= 500 || [401, 402, 403].includes(last.status) || ACCOUNT.test(JSON.stringify(last.error) + turn.error)))
       throw new NotTested("上游拒绝，状态码 " + last.status + "：" + turn.error.slice(0, 200));
@@ -93,8 +98,9 @@ export async function openChat(run, options) {
   };
   // 压缩前刚正常聊过，所以压缩的报错算没过，不当成上游限流。
   chat.compact = async () => {
-    const end = await finish(session.compact());
+    const from = hub.sent.length, end = await finish(session.compact());
     const records = await collect();
+    chat.packed.push(...hub.sent.slice(from));
     log("  " + JSON.stringify({ 压缩: end.error ?? end.unmet ?? end.broken ?? end.crashed ?? (end.expired ? "超时" : "完成"), 请求: records.map((r) => r.status + " " + r.result + (r.compact ? " compact" : "")) }));
     if (end.crashed) throw new Broken("压缩", "客户端自己退出，" + end.crashed);
     if (end.unmet) throw new NotTested("客户端没有压缩：" + end.unmet);

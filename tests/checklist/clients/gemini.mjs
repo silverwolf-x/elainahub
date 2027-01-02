@@ -4,13 +4,13 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { cleanEnv, lines, own, sleep, start, stop } from "../process.mjs";
 
-const DENY = ["run_shell_command", "write_file", "replace", "web_fetch", "google_web_search", "invoke_agent"];
+const DENY = ["run_shell_command", "write_file", "replace", "web_fetch", "google_web_search", "invoke_agent", "enter_plan_mode", "activate_skill"];
 
 export default {
   command: "gemini",
   // 搜索请求的模型写死在客户端里，别的上游没有渠道提供，只会一直 404。
   noSearch: (family) => family === "Gemini" ? undefined : "Gemini CLI 的联网搜索固定用 Gemini 模型，" + family + " 渠道提供不了",
-  async open({ hub, command, home, work, model, childModel, auto }) {
+  async open({ hub, command, home, work, model, childModel, needs, auto }) {
     const config = join(home, ".gemini"), policy = join(home, "policy.toml");
     mkdirSync(config, { recursive: true });
     const settings = (current) => writeFileSync(join(config, "settings.json"), JSON.stringify({
@@ -22,7 +22,9 @@ export default {
       ...(childModel && childModel !== model && { agents: { overrides: { generalist: { modelConfig: { model: childModel } } } } }),
     }));
     settings(model);
-    writeFileSync(policy, '[[rule]]\ntoolName = ["invoke_agent", "generalist"]\ndecision = "allow"\npriority = 900\n\n[[rule]]\nsubagent = "generalist"\ntoolName = ' + JSON.stringify(DENY) + '\ndecision = "deny"\npriority = 950\n');
+    // 整个禁用的工具模型看不到，也就不会去调用。这一项用得到的才留着。
+    const unused = DENY.filter((name) => !({ run_shell_command: needs.includes("shell"), google_web_search: needs.includes("search"), invoke_agent: childModel })[name]);
+    writeFileSync(policy, '[[rule]]\ntoolName = ' + JSON.stringify(unused) + '\ndecision = "deny"\npriority = 940\n\n[[rule]]\ntoolName = ["invoke_agent", "generalist"]\ndecision = "allow"\npriority = 900\n\n[[rule]]\nsubagent = "generalist"\ntoolName = ' + JSON.stringify(DENY) + '\ndecision = "deny"\npriority = 950\n');
     const env = cleanEnv(home, { GEMINI_CLI_HOME: home, GEMINI_API_KEY: hub.key, GOOGLE_GEMINI_BASE_URL: hub.base, NO_BROWSER: "1" });
     const flags = ["--skip-trust", "-e", "none", "--policy", policy];
     let current = model, on, final, next = 0, session, send;
