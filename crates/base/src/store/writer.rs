@@ -13,13 +13,14 @@ use elaina_plugin::{operation, outcome};
 
 use super::clean::Cleaner;
 use super::query::{RATED, result_name, said};
-use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour};
+use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour, succeeded};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::store::cost::{self, Cost};
-use crate::store::parse::{Parsed, ParsedTry, parse};
+use crate::types::{Compact, Search};
+use crate::store::parse::{Parsed, ParsedTry, compact, parse};
 use crate::store::redact::{HeaderList, HeaderRules};
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
 use crate::types::{Finding, HealthRow, ReqFacts, RequestView, StorageConfig, Transport, Usage, UsageState};
@@ -220,6 +221,10 @@ fn open(path: &Path) -> Result<Db, DbError> {
          CREATE TABLE IF NOT EXISTS attempt_result (
             request_id INTEGER NOT NULL, seq INTEGER NOT NULL, started_ms INTEGER NOT NULL, error TEXT,
             PRIMARY KEY (request_id, seq)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS request_search (request_id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS attempt_search (
+            request_id INTEGER NOT NULL, seq INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (request_id, seq)
          ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS usage_upstream_hourly (
             hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
@@ -452,6 +457,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         time_ms: p.time_ms,
         protocol: p.protocol,
         task_query: p.operation == operation::TASK_QUERY,
+        search_api: p.operation == operation::ALPHA_SEARCH,
         channel: last.map(|t| t.channel.as_ref().to_owned()).unwrap_or_default(),
         model: p.model.clone(),
         reported_model: reported_model.to_owned(),
@@ -471,7 +477,8 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         key: p.client.as_ref().to_owned(),
         client: p.app.clone(),
         class: class_name(p.class),
-        compact: p.compact,
+        compact: p.compact.map(|c| Compact { failed: !succeeded(p.status, p.outcome), ..c }),
+        search: Search::of(p.operation, last.map_or(0, |t| t.searches), succeeded(p.status, p.outcome)),
         result: result_name(p.outcome),
         channel_id: p.channel_id,
         account_id: p.account_id,
@@ -494,9 +501,9 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
 
 fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let last = p.tries.last();
-    let bad = failed(p.status, p.outcome);
-    let ttft = p.ttft_ms.filter(|_| !bad);
-    let upstream = last.filter(|_| !bad).and_then(|t| t.timing.first_content_ms?.checked_sub(t.timing.sent_ms?));
+    let good = succeeded(p.status, p.outcome);
+    let ttft = p.ttft_ms.filter(|_| good);
+    let upstream = last.filter(|_| good).and_then(|t| t.timing.first_content_ms?.checked_sub(t.timing.sent_ms?));
     let generation = rate(p);
     let key = HourKey {
         hour: request_hour(p.id as i64),
@@ -509,7 +516,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     };
     let hour = Hour {
         n: 1,
-        errors: u64::from(bad),
+        errors: u64::from(failed(p.status, p.outcome, p.ttft_ms, p.tries.iter().map(|t| t.rule))),
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
@@ -576,6 +583,7 @@ struct Inserts<'a> {
     attempt: Stmt<'a>,
     timing: Stmt<'a>,
     result: Stmt<'a>,
+    search: Stmt<'a>,
     delivery: Stmt<'a>,
     headers: Stmt<'a>,
     trace: Stmt<'a>,
@@ -603,6 +611,7 @@ impl<'a> Inserts<'a> {
             )?,
             timing: tx.cached("INSERT INTO attempt_timing VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?,
             result: tx.cached("INSERT INTO attempt_result VALUES (?1,?2,?3,?4)")?,
+            search: tx.cached("INSERT INTO request_search VALUES (?1,?2)")?,
             delivery: tx.cached("INSERT INTO request_timing VALUES (?1,?2,?3)")?,
             headers: tx.cached("INSERT INTO headers VALUES (?1,?2,?3,?4)")?,
             trace: tx.cached("INSERT INTO header_trace (key, early, ws, send) VALUES (?1,?2,?3,?4)")?,
@@ -676,6 +685,9 @@ impl<'a> Inserts<'a> {
             view.upstream_protocol.map_or(Value::Null, |p| Value::Int(p as i64)),
             Value::Int(view.upstream_ws.into()),
         ])?;
+        if let Some(n) = p.tries.last().map(|t| t.searches).filter(|&n| n > 0) {
+            self.search.run(&[Value::Int(id), Value::Int(n.into())])?;
+        }
         if p.first_text_ms.is_some() || p.total_ms != p.duration_ms {
             self.delivery.run(&[Value::Int(id), Value::Int(p.total_ms.into()), maybe(p.first_text_ms)])?;
         }
@@ -887,10 +899,56 @@ impl Extra {
     }
 }
 
+/// 字节数折成 token，向上取整。英文约 4 字节一个，中文 3 字节约 0.75 个。只是近似，不分模型，
+/// 和 new-api 缺用量时在本地估算是同一个思路（cd1e97eb，service/usage_helpr.go）。
+fn approx_tokens(bytes: u64) -> u64 {
+    bytes.div_ceil(4)
+}
+
+/// 同一个会话、同一个上游模型，上一条用量完整的请求有多少输入。走 `request_session`。
+const PREVIOUS: &str = "SELECT in_uncached + in_cache_read + in_cache_write FROM request
+    WHERE session = ?1 AND id < ?2 AND coalesce(sent, model) = ?3 AND usage_state = 0 ORDER BY id DESC LIMIT 1";
+
+/// 可能计费、收到了内容、用量却不全的尝试，按内容补齐，记为不全。上游报过的不改小，报过输入就不估输入。
+/// 估过的 `received` 归零，事务失败重写时不会再估一遍。
+fn estimate(tx: &Tx<'_>, p: &mut Parsed) -> Result<(), DbError> {
+    // 搜索按次计费，不看用量。
+    if !operation::token_priced(p.operation) {
+        return Ok(());
+    }
+    let due: Vec<usize> = p.billable_tries()
+        .filter(|(_, t)| t.received > 0 && t.usage_state != UsageState::Complete)
+        .map(|(at, _)| at)
+        .collect();
+    for at in due {
+        let t = &mut p.tries[at];
+        let mut usage = t.usage;
+        usage.output = usage.output.max(approx_tokens(t.received));
+        if usage.context() == 0 {
+            let input = approx_tokens(p.facts.text_bytes);
+            let previous = if p.facts.session_known && input > 0 {
+                let of = [Value::Int(p.facts.session as i64), Value::Int(p.id as i64), Value::Text(&t.facts.model_sent)];
+                tx.rows(PREVIOUS, &of, |r| r.int(0))?.pop()
+            } else {
+                None
+            };
+            usage.cache_read = previous.map_or(0, |n| u64::try_from(n).unwrap_or(0)).min(input);
+            usage.input = input - usage.cache_read;
+            t.context = input;
+        }
+        (t.usage, t.usage_state, t.received) = (usage, UsageState::Partial, 0);
+        if at + 1 == p.tries.len() {
+            (p.usage, p.usage_state) = (usage, UsageState::Partial);
+            p.compact = compact(p.facts.compact, p.tries.last());
+        }
+    }
+    Ok(())
+}
+
 /// 一个事务：插件的行、记录、小时汇总、冷却。时间 O(记录数 × 尝试数 × 头数)。
 fn save(
     tx: &Tx<'_>,
-    records: &[Box<Parsed>],
+    records: &mut [Box<Parsed>],
     extra: &Extra,
     slot: &mut Option<Cache>,
     keep_headers: bool,
@@ -913,7 +971,10 @@ fn save(
     if !records.is_empty() {
         let mut inserts = Inserts::new(tx)?;
         let mut input = tx.cached("INSERT INTO attempt_cost_input VALUES (?1,?2,?3,?4)")?;
+        // 每次尝试搜了几次，重算费用用；`request_search` 只记最后一次的，给列表看。
+        let mut searched = tx.cached("INSERT INTO attempt_search VALUES (?1,?2,?3)")?;
         for p in records {
+            estimate(tx, p)?;
             let (key, mut hour) = hour_of(p);
             // 插件先记，请求那一行就能带上钱。
             let done = p.plugins.record(p, tx);
@@ -926,6 +987,9 @@ fn save(
             for (_, attempt) in p.billable_tries() {
                 billed = true;
                 input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context), Value::Int(p.time_ms)])?;
+                if attempt.searches > 0 {
+                    searched.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), Value::Int(attempt.searches.into())])?;
+                }
             }
             let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted(), p.multiple_for_cost())?;
             inserts.add(tx, p, cost, cache, keep_headers)?;
@@ -1312,7 +1376,7 @@ impl Writer {
         }
         while let Some(p) = self.batch.pop_front() {
             let current = self.current.insert(p);
-            let one = std::slice::from_ref(&*current);
+            let one = std::slice::from_mut(current);
             let extra = Extra::default();
             let result = db.transaction(|tx| save(tx, one, &extra, &mut self.cache, self.headers.enabled));
             if result.is_err() {
@@ -1342,7 +1406,7 @@ impl Writer {
 
     /// 把前 `n` 条和附带的数据放进一个事务。失败时什么都不丢。
     fn commit(&mut self, db: &Db, n: usize) -> Result<(), DbError> {
-        let records = &self.batch.make_contiguous()[..n];
+        let records = &mut self.batch.make_contiguous()[..n];
         let (extra, cache, keep) = (&self.extra, &mut self.cache, self.headers.enabled);
         match db.transaction(|tx| save(tx, records, extra, cache, keep)) {
             Ok(errors) => {

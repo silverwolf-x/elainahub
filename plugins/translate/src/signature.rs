@@ -8,15 +8,13 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use elaina_plugin::protocol;
+use elaina_plugin::{mark, protocol};
 
 use crate::carry;
 use crate::gemini::NO_SIGNATURE;
 use crate::ir::{Losses, Part, Request, Seal, Text, Thinking};
 use crate::json::{self, Kind, Node};
 use crate::search;
-
-pub const TAG: &str = "elaina:";
 
 /// 伪造思考签名的厂商标记。值放在后面，读回来当没签名处理。
 pub const FORGED: &str = "forged";
@@ -49,7 +47,7 @@ pub fn forged(seed: u64, index: u64) -> String {
 
 /// 签名值是不是我们的“没签名”标记：`elaina:carry:` 或伪造签名 `elaina:forged:...`。
 fn unsigned(sealed: &str) -> bool {
-    sealed.strip_prefix(TAG).is_some_and(|rest| rest == "carry:" || rest.starts_with("forged:"))
+    sealed.strip_prefix(mark::SEAL).is_some_and(|rest| rest == "carry:" || rest.starts_with("forged:"))
 }
 
 /// 签名缺省、空的，或者是我们自己标的无签名。
@@ -76,7 +74,7 @@ pub fn bind(request: &mut Request<'_>, losses: &mut Losses) {
         message.parts.retain_mut(|part| {
             if let Some((image, seal)) = pending.take() {
                 match part {
-                    Part::Text(block) if !image => block.seal = Some(seal),
+                    Part::Text(block) | Part::Hosted(block, _) if !image => block.seal = Some(seal),
                     Part::Media(media) if image => media.seal = Some(seal),
                     _ => losses.add("thoughtSignature"),
                 }
@@ -121,7 +119,7 @@ pub fn for_client(client: u8, upstream: u8, vendor: &str, text: &str, value: &st
     if !matches!(client, protocol::MESSAGES | protocol::RESPONSES) {
         return None;
     }
-    let mut out = format!("{TAG}{vendor}:");
+    let mut out = format!("{}{vendor}:", mark::SEAL);
     if client == protocol::RESPONSES && upstream == protocol::MESSAGES {
         json::list(&mut out, |l| {
             if !redacted {
@@ -138,7 +136,7 @@ pub fn for_client(client: u8, upstream: u8, vendor: &str, text: &str, value: &st
 /// 读客户端发回来的签名。`own` 是没有标记时的出处。标记后面读不懂时，这个签名谁也不给。
 pub fn read<'a>(text: Text<'a>, sealed: Text<'a>, own: &'static str) -> Thinking<'a> {
     let unreadable = |text| Thinking { text, seal: Some(seal("", "".into())) };
-    let Some(tagged) = sealed.strip_prefix(TAG) else {
+    let Some(tagged) = sealed.strip_prefix(mark::SEAL) else {
         return Thinking { text, seal: Some(seal(own, sealed)) };
     };
     let Some((vendor, value)) = tagged.split_once(':') else { return unreadable(text) };
@@ -190,7 +188,11 @@ pub fn plain_id(id: &str) -> Text<'_> {
 
 /// 同协议直通前的清洗：本厂的签名去掉标记，别家的连推理一起去掉。其余字节不动。
 /// 时间 O(正文)，只复制一次。
-pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, history: carry::Policy, losses: &mut Losses) -> String {
+/// `padded` 记下有没有给 Messages 历史回复补空思考。
+pub fn scrub(
+    body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, history: carry::Policy, padded: &mut bool,
+    losses: &mut Losses,
+) -> String {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     // Gemini 的模型名在路径里。
     if let Some(old) = root.get("model").filter(|_| client != protocol::GEMINI) {
@@ -213,7 +215,7 @@ pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str,
         let mut cleaned = match client {
             protocol::RESPONSES => reasoning_item(item, vendor, history),
             protocol::GEMINI => content(item, vendor),
-            _ => message(item, vendor, history, &mut bare_tools),
+            _ => message(item, vendor, history, &mut bare_tools, padded),
         };
         if client == protocol::RESPONSES && history.plain {
             let kind = item.str("type").unwrap_or_default();
@@ -301,7 +303,7 @@ fn replaced(whole: &str, part: &str, new: &str) -> String {
 fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
     let Some(sealed) = block.get(key) else { return Cleaned::Same };
     let text = sealed.text().unwrap_or_default();
-    let Some(tagged) = text.strip_prefix(TAG) else { return Cleaned::Same };
+    let Some(tagged) = text.strip_prefix(mark::SEAL) else { return Cleaned::Same };
     match tagged.strip_prefix(vendor).and_then(|t| t.strip_prefix(':')).filter(|v| !v.is_empty() && !v.starts_with('['))
     {
         Some(own) => {
@@ -314,7 +316,7 @@ fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
 }
 
 fn reasoning_item(item: &Node<'_>, vendor: &str, history: carry::Policy) -> Cleaned {
-    if item.str("type") == Some("web_search_call") && item.str("id").is_some_and(|id| id.starts_with("ws_elaina:")) {
+    if item.str("type") == Some("web_search_call") && item.str("id").is_some_and(|id| id.starts_with(mark::RESPONSES_SEARCH)) {
         let mut text = String::new();
         json::object(&mut text, |o| {
             o.str("role", "assistant");
@@ -329,7 +331,7 @@ fn reasoning_item(item: &Node<'_>, vendor: &str, history: carry::Policy) -> Clea
     let sealed = item.str("encrypted_content").unwrap_or_default();
     let carried = history.plain && unsigned(sealed);
     // 官方地址不认密文时，没标记的也是换渠道前别家留下的。中转站的密文可能是它自己的，不动。
-    let foreign = history.unsealed && !sealed.is_empty() && !sealed.starts_with(TAG);
+    let foreign = history.unsealed && !sealed.is_empty() && !sealed.starts_with(mark::SEAL);
     if carried || foreign || history.content && sealed.is_empty() {
         let words = |key| {
             let texts = item.list(key).iter().filter_map(|part| part.str("text")).filter(|text| !text.is_empty());
@@ -412,10 +414,11 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
 }
 
 /// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。
-fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &mut bool) -> Cleaned {
+fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &mut bool, padded: &mut bool) -> Cleaned {
     let anthropic = vendor == "anthropic";
     let Some(content) = item.get("content") else { return Cleaned::Same };
     if item.str("role") == Some("assistant") && history.every && let Some(words) = content.text() {
+        *padded = true;
         let mut text = String::new();
         json::list(&mut text, |l| {
             l.item().push_str(r#"{"type":"thinking","thinking":""}"#);
@@ -494,6 +497,7 @@ fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &m
             text.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
             changed = true;
             thinks = true;
+            *padded = true;
         }
         *bare_tools = lost && tools && !thinks;
     }
@@ -505,7 +509,7 @@ fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &m
 }
 
 fn ours(block: &Node<'_>) -> bool {
-    block.str("id").or_else(|| block.str("tool_use_id")).is_some_and(|id| id.starts_with(search::OURS))
+    block.str("id").or_else(|| block.str("tool_use_id")).is_some_and(|id| id.starts_with(mark::MESSAGES_SEARCH))
 }
 
 fn renumbered(block: &Node<'_>, key: &str) -> Cleaned {

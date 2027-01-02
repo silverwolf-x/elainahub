@@ -2,7 +2,7 @@
 //! 移植自 pansy `proto/gemini.rs`（MIT，提交 2c32011）。工具返回的图片、结构化输出和丢失报告是补的。
 use std::collections::{HashMap, VecDeque};
 
-use elaina_plugin::{about, protocol};
+use elaina_plugin::{about, mark, protocol};
 
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, SearchStatus, Searched, Writer as Write, data_url};
@@ -14,7 +14,7 @@ use crate::ir::{
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::messages::object_text;
 use crate::names::Name;
-use crate::search::{self, Search};
+use crate::search::Search;
 use crate::token_details::TokenDetails;
 use crate::{Context, chat, custom_tools, signature};
 
@@ -61,11 +61,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     };
     if let Some(mut thinking) = config.fields("thinkingConfig") {
         let effort = thinking.text("thinkingLevel").and_then(|e| Effort::parse(&e));
+        let budget = thinking.take("thinkingBudget");
         // 负数是让模型自己定。
-        let budget = thinking.take("thinkingBudget").and_then(|n| n.as_u64());
-        request.hide_thoughts = thinking.take("includeThoughts").and_then(|n| n.as_bool()) == Some(false);
+        let dynamic = budget.as_ref().and_then(Node::as_f64).is_some_and(|n| n < 0.0);
+        let budget = budget.and_then(|n| n.as_u64());
+        let shown = thinking.take("includeThoughts").and_then(|n| n.as_bool());
+        request.hide_thoughts = shown == Some(false);
         context.losses.rest("generationConfig.thinkingConfig.", thinking);
-        request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
+        request.reasoning = Reasoning::read(effort, budget, dynamic || shown == Some(true));
     }
     let schema = config.take("responseJsonSchema").map(|n| Text::Borrowed(n.raw));
     let schema = schema.or_else(|| config.take("responseSchema").map(|n| lowered(&n).into()));
@@ -251,6 +254,25 @@ fn read_part<'a>(mut item: Fields<'a>, parts: &mut Vec<Part<'a>>, calls: &mut Ca
     } else if let Some(mut media) = read_media(&mut item)? {
         media.seal = seal;
         parts.push(Part::Media(media));
+    } else if let Some(call) = either(&mut item, "toolCall", "tool_call") {
+        if server_search_kind(&call) {
+            let queries = server_search_queries(call.get("args"));
+            let text = queries.join(", ");
+            let text = if text.is_empty() {
+                "[Web search call]".to_owned()
+            } else {
+                format!("[Web search call: {text}]")
+            };
+            parts.push(Part::Hosted(Block::new(text), None));
+        } else {
+            context.losses.add("contents[].parts[].toolCall");
+        }
+    } else if let Some(done) = either(&mut item, "toolResponse", "tool_response") {
+        if server_search_kind(&done) {
+            parts.push(Part::Hosted(Block::new("[Web search result]"), None));
+        } else {
+            context.losses.add("contents[].parts[].toolResponse");
+        }
     } else if let Some(mut call) = either(&mut item, "functionCall", "function_call").and_then(Node::into_fields) {
         let name = call.text("name").unwrap_or_default();
         parts.push(Part::Call(Call {
@@ -420,7 +442,7 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                     }
                 }),
                 Part::Thinking(_) => {}
-                Part::Missing(_) | Part::Refusal(_) => unreachable!("fit_media"),
+                Part::Missing(_) | Part::Refusal(_) | Part::Hosted(..) => unreachable!("fit_media"),
             }
         });
     }
@@ -538,6 +560,10 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
         let off = reasoning.off();
         o.object("thinkingConfig", |o| {
             o.put("includeThoughts", !off && !request.hide_thoughts);
+            // 强度由模型定时只要思考文字，预算和档位都不写。
+            if reasoning.auto() {
+                return;
+            }
             if context.gemini_budget() {
                 let forced = context.about.thinks == about::ALWAYS_THINKING || context.model_lower.contains("pro");
                 let least = if off && !forced { 0 } else { MIN_BUDGET };
@@ -599,7 +625,7 @@ fn stop_text(stop: Stop) -> &'static str {
     match stop {
         Stop::MaxTokens => "MAX_TOKENS",
         Stop::Refusal => "SAFETY",
-        Stop::End | Stop::ToolUse | Stop::Sequence => "STOP",
+        Stop::End | Stop::ToolUse | Stop::Sequence | Stop::Pause => "STOP",
     }
 }
 
@@ -611,9 +637,90 @@ pub struct Upstream {
     queries: Vec<String>,
     found: Vec<(String, String)>,
     seen: std::collections::HashSet<String>,
+    rounds: Vec<ServerSearch>,
+    round_ids: HashMap<String, VecDeque<usize>>,
+    pending_rounds: VecDeque<usize>,
+}
+
+struct ServerSearch {
+    id: String,
+    queries: Vec<String>,
+    returned: bool,
+}
+
+fn server_search_kind(node: &Node<'_>) -> bool {
+    let kind = node.str("toolType").or_else(|| node.str("tool_type")).unwrap_or_default();
+    kind.eq_ignore_ascii_case("GOOGLE_SEARCH_WEB") || kind.eq_ignore_ascii_case("GOOGLE_SEARCH_IMAGE")
+}
+
+fn server_search_queries(args: Option<&Node<'_>>) -> Vec<String> {
+    let Some(args) = args else { return Vec::new() };
+    let queries = args.get("queries");
+    if let Some(queries) = queries {
+        if let Kind::List(items) = &queries.kind {
+            return items
+                .iter()
+                .filter_map(Node::text)
+                .filter(|query| !query.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(query) = queries.text().filter(|query| !query.is_empty()) {
+            return vec![query.to_owned()];
+        }
+    }
+    args.str("query").filter(|query| !query.is_empty()).map(str::to_owned).into_iter().collect()
+}
+
+fn next_unreturned(rounds: &[ServerSearch], queue: &mut VecDeque<usize>) -> Option<usize> {
+    while let Some(at) = queue.pop_back() {
+        if !rounds[at].returned {
+            return Some(at);
+        }
+    }
+    None
 }
 
 impl Upstream {
+    fn server_call(&mut self, call: &Node<'_>, flow: &mut Flow) {
+        if !server_search_kind(call) {
+            flow.losses.add("candidates[].content.parts[].toolCall");
+            return;
+        }
+        let at = self.rounds.len();
+        let id = call.str("id").unwrap_or_default().to_owned();
+        if !id.is_empty() {
+            self.round_ids.entry(id.clone()).or_default().push_back(at);
+        }
+        self.pending_rounds.push_back(at);
+        self.rounds.push(ServerSearch {
+            id,
+            queries: server_search_queries(call.get("args")),
+            returned: false,
+        });
+    }
+
+    fn server_response(&mut self, done: &Node<'_>, flow: &mut Flow) {
+        let kind = done.str("toolType").or_else(|| done.str("tool_type")).unwrap_or_default();
+        if !kind.is_empty() && !server_search_kind(done) {
+            flow.losses.add("candidates[].content.parts[].toolResponse");
+            return;
+        }
+        let id = done.str("id").unwrap_or_default();
+        let at = if id.is_empty() {
+            next_unreturned(&self.rounds, &mut self.pending_rounds)
+        } else {
+            self.round_ids
+                .get_mut(id)
+                .and_then(|queue| next_unreturned(&self.rounds, queue))
+        };
+        if let Some(at) = at {
+            self.rounds[at].returned = true;
+        } else {
+            flow.losses.add("candidates[].content.parts[].toolResponse");
+        }
+    }
+
     fn part(&mut self, part: &Node<'_>, flow: &mut Flow) -> Result<(), String> {
         let seal = part.str("thoughtSignature").unwrap_or_default();
         if part.get("thought").and_then(Node::as_bool) == Some(true) {
@@ -626,6 +733,16 @@ impl Upstream {
             flow.signed_call(self.calls, call.str("id").unwrap_or_default(), call.str("name").unwrap_or_default(), seal);
             flow.args(self.calls, call.get("args").map_or("{}", |n| n.raw))?;
             flow.call_end(self.calls);
+        } else if let Some(call) = part.get("toolCall").or_else(|| part.get("tool_call")) {
+            if !seal.is_empty() {
+                flow.losses.add("candidates[].content.parts[].toolCall.thoughtSignature");
+            }
+            self.server_call(call, flow);
+        } else if let Some(done) = part.get("toolResponse").or_else(|| part.get("tool_response")) {
+            if !seal.is_empty() {
+                flow.losses.add("candidates[].content.parts[].toolResponse.thoughtSignature");
+            }
+            self.server_response(done, flow);
         } else if let Some(text) = part.get("text") {
             flow.seal_from(Some("text"), seal, false);
             flow.text(text.text().unwrap_or_default());
@@ -704,12 +821,39 @@ impl Upstream {
         for part in candidate.get("content").map(|c| c.list("parts")).unwrap_or_default() {
             self.part(part, flow)?;
         }
-        // 引用：有 citationMetadata 用它，不然用搜索依据里的网页（同 AxonHub）。它按字节计位置，不带。
+        // citationMetadata 是模型直接给出的引用；groundingSupports 指向的来源才算回答用到的网页。
         let sources = candidate.get("citationMetadata").map(|m| [m.list("citationSources"), m.list("citations")]);
         let grounding = candidate.get("groundingMetadata");
         let chunks = grounding.map(|g| g.list("groundingChunks")).unwrap_or_default();
-        let web = chunks.iter().filter_map(|c| c.get("web").or_else(|| c.get("retrievedContext")));
-        for source in sources.into_iter().flatten().flatten().chain(web) {
+        let supports = grounding.map(|g| g.list("groundingSupports")).unwrap_or_default();
+        if supports
+            .iter()
+            .any(|support| support.get("segment").is_some_and(|segment| !matches!(segment.kind, Kind::Null)))
+        {
+            flow.losses.add("response.groundingMetadata.groundingSupports[].segment");
+        }
+        let mut supported = std::collections::HashSet::new();
+        for support in supports {
+            for at in support.list("groundingChunkIndices") {
+                if let Some(at) = at.as_u64().and_then(|at| usize::try_from(at).ok()) {
+                    supported.insert(at);
+                }
+            }
+        }
+        for source in sources.into_iter().flatten().flatten() {
+            if let Some(url) = source.str("uri").filter(|u| !u.is_empty()) {
+                let title = source.str("title").unwrap_or_default().to_owned();
+                flow.cite(Cite { url: url.to_owned(), title, span: None });
+            }
+        }
+        for (at, source) in chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(at, chunk)| chunk.get("web").map(|web| (at, web)))
+        {
+            if !supports.is_empty() && !supported.contains(&at) {
+                continue;
+            }
             if let Some(url) = source.str("uri").filter(|u| !u.is_empty()) {
                 let title = source.str("title").unwrap_or_default().to_owned();
                 flow.cite(Cite { url: url.to_owned(), title, span: None });
@@ -727,7 +871,9 @@ impl Upstream {
             }
         }
         if let Some(Kind::Object(fields)) = grounding.map(|g| &g.kind) {
-            for (key, _) in fields.0.iter().filter(|(k, _)| !matches!(&**k, "groundingChunks" | "webSearchQueries")) {
+            for (key, _) in fields.0.iter()
+                .filter(|(k, _)| !matches!(&**k, "groundingChunks" | "groundingSupports" | "webSearchQueries"))
+            {
                 flow.losses.add(&format!("response.groundingMetadata.{key}"));
             }
         }
@@ -753,10 +899,29 @@ impl Upstream {
 
 impl Reader for Upstream {
     fn done(&mut self, flow: &mut Flow) {
+        if !self.rounds.is_empty() {
+            let rounds = std::mem::take(&mut self.rounds);
+            for (at, round) in rounds.into_iter().enumerate() {
+                let queries = if at == 0 && round.queries.is_empty() {
+                    std::mem::take(&mut self.queries)
+                } else {
+                    round.queries
+                };
+                let sources = if at == 0 { std::mem::take(&mut self.found) } else { Vec::new() };
+                let raw = if round.id.is_empty() { format!("gemini_{}", at + 1) } else { round.id };
+                let id = format!("{}{}", mark::MESSAGES_SEARCH, crate::signature::plain_id(&raw));
+                let status =
+                    if round.returned { SearchStatus::Completed } else { SearchStatus::InProgress };
+                flow.searched(Searched { id, queries, sources, status });
+            }
+            self.queries.clear();
+            self.found.clear();
+            return;
+        }
         if self.queries.is_empty() && self.found.is_empty() {
             return;
         }
-        let id = format!("{}{}", search::OURS, self.calls);
+        let id = format!("{}{}", mark::MESSAGES_SEARCH, self.calls);
         let queries = std::mem::take(&mut self.queries);
         let sources = std::mem::take(&mut self.found);
         flow.searched(Searched { id, queries, sources, status: SearchStatus::Completed });

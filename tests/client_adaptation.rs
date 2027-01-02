@@ -116,6 +116,9 @@ impl hyper::body::Body for Split {
     }
 }
 
+/// 网关代写摘要那次生成请求的回复。
+const SUMMARY: &str = r#"{"id":"m","type":"message","role":"assistant","model":"claude-sonnet-5-6","content":[{"type":"text","text":"recap"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+
 const CROSS: &str = r#"{"id":"m","type":"message","role":"assistant","model":"claude-sonnet-5-6","content":[
     {"type":"tool_use","id":"t1","name":"proxy_mcp__cal__add","input":{"name":"proxy_apply_patch"}},
     {"type":"tool_use","id":"t2","name":"proxy_apply_patch","input":{"input":"patch text"}}],
@@ -162,7 +165,13 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         let first = tail.split_to(STREAM.find("proxy_Read").unwrap() + 3);
                         Split(Some(first), Some(tail))
                     } else {
-                        let reply = if text.contains("proxy_apply_patch") { CROSS } else { BODY };
+                        let reply = if text.contains("proxy_apply_patch") {
+                            CROSS
+                        } else if text.contains("context checkpoint compaction") {
+                            SUMMARY
+                        } else {
+                            BODY
+                        };
                         Split(Some(Bytes::from_static(reply.as_bytes())), None)
                     });
                     response.headers_mut().insert(
@@ -212,7 +221,7 @@ fn claude_adaptation() {
     api.rt.spawn(upstream(seen.clone(), listener));
     let dir = tmp().join(format!("client-adaptation-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
-    let gateway = Gateway::start(dir, Some("127.0.0.1:0".into())).expect("start");
+    let gateway = Gateway::start(dir.clone(), Some("127.0.0.1:0".into())).expect("start");
     api.set(&gateway, "/server/retry_delay_ms", &json!(1));
     let (first, first_id) = login_channel(&api, &gateway, "claude-access-one");
     let (second, second_id) = login_channel(&api, &gateway, "claude-access-two");
@@ -242,7 +251,8 @@ fn claude_adaptation() {
         body["system"] = json!([{"type": "text", "text": BILLING}]);
         body
     };
-    // 默认关：非官方客户端原样发送，不补身份句、不改地址、不改工具名。
+    // 关掉（默认开）：非官方客户端原样发送，不补身份句、不改地址、不改工具名。
+    api.set(&gateway, "/feature/codex-fidelity/claude_adaptation", &json!(false));
     let mut off_headers = vec![("authorization", auth.as_str()), ("user-agent", "third-party/1.0"), ("anthropic-beta", "custom-beta")];
     off_headers.extend(ATTRIBUTION);
     off_headers.push(("x-custom", "keep"));
@@ -266,6 +276,8 @@ fn claude_adaptation() {
 
     // 打开开关。
     api.set(&gateway, "/feature/codex-fidelity/claude_adaptation", &json!(true));
+    let saved = std::fs::read_to_string(dir.join("config.toml")).expect("config");
+    assert!(saved.contains("claude_adaptation = true"), "{saved}");
 
     // 1. 非官方客户端：补头、合并 beta、身份句、按账号和正文会话 user_id、工具名前缀、?beta=true、响应还原。
     let (status, reply) = api.send(
@@ -490,6 +502,131 @@ fn claude_adaptation() {
     // 没有无限重试。
     let total = seen.lock().expect("lock").len();
     assert!(total >= 6 && total <= 12, "{total}");
+
+    // system 和 metadata 是 null 时原位替换，不多插一个同名键。
+    let mut nulls = ask.clone();
+    nulls["system"] = json!(null);
+    nulls["metadata"] = json!(null);
+    let (status, reply) =
+        api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "third-party/1.0")], nulls.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let filled = last(&seen);
+    for key in ["\"system\":", "\"metadata\":"] {
+        assert_eq!(filled.body.matches(key).count(), 1, "{}", filled.body);
+    }
+    let body: Value = serde_json::from_str(&filled.body).expect("json");
+    assert_eq!(body["system"][1]["text"], SENTENCE);
+    assert!(body["metadata"]["user_id"].is_string(), "{}", filled.body);
+
+    // metadata 不是对象：丢掉原值重建，照常补头和正文，会话头和 user_id 一致，详情里只写字段名。
+    let mut broken = ask.clone();
+    broken["metadata"] = json!("third-party");
+    let (status, reply) =
+        api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "third-party/1.0")], broken.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let rebuilt = last(&seen);
+    assert_eq!(rebuilt.path, "/claude/v1/messages?beta=true");
+    assert!(rebuilt.headers.contains("user-agent=claude-cli/2.1.358 (external, cli)"), "{}", rebuilt.headers);
+    assert!(rebuilt.headers.contains("x-stainless-lang=js"), "{}", rebuilt.headers);
+    let body: Value = serde_json::from_str(&rebuilt.body).expect("json");
+    assert_eq!(body["metadata"].as_object().map(serde_json::Map::len), Some(1), "{}", rebuilt.body);
+    let user: Value = serde_json::from_str(body["metadata"]["user_id"].as_str().expect("user_id")).expect("user json");
+    assert_eq!(header_of(&rebuilt, "x-claude-code-session-id"), user["session_id"].as_str());
+    assert!(!rebuilt.body.contains("third-party"), "丢掉的原值不能搬到别处: {}", rebuilt.body);
+    assert_eq!(body["messages"], broken["messages"]);
+    assert_eq!(body["tools"][0]["input_schema"], broken["tools"][0]["input_schema"]);
+    assert_eq!(body["system"][1]["text"], SENTENCE);
+    let replied = String::from_utf8_lossy(&reply).into_owned();
+    assert!(replied.contains("\"name\":\"Read\""), "{replied}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let id = api.admin(&gateway, "GET", "/api/requests", json!(null))["items"][0]["id"].clone();
+        let lost = api.admin(&gateway, "GET", &format!("/api/plugins/translate/view/0?subject={id}"), json!(null));
+        if lost["rows"].as_array().is_some_and(|rows| rows.iter().any(|row| row[1] == "claude_adaptation.metadata.invalid")) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "详情没有写明原因：{lost}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // 正文不是合法 JSON、system 类型或数组成员不对：本地 400，不发上游。
+    let before = seen.lock().expect("lock").len();
+    let head = r#"{"model":"claude-sonnet-5-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]"#;
+    let cases = [
+        (format!("{head},"), ""),
+        (format!(r#"{head},"system":5}}"#), "system must be"),
+        (format!(r#"{head},"system":{{"type":"text","text":"x"}}}}"#), "system must be"),
+        (format!(r#"{head},"system":["x"]}}"#), "system[0]"),
+        (format!(r#"{head},"system":[{{"type":"text","text":"ok"}},{{"type":"image","text":"x"}}]}}"#), "system[1]"),
+        (format!(r#"{head},"system":[{{"type":"text","text":5}}]}}"#), "system[0]"),
+    ];
+    for (raw, detail) in cases {
+        let (status, reply) = api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "third-party/1.0")], raw.clone());
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        assert_eq!(status, 400, "{raw}: {reply}");
+        assert!(reply.contains(detail), "{raw}: {reply}");
+    }
+    assert_eq!(seen.lock().expect("lock").len(), before, "本地 400 不能发上游");
+
+    // 键名写成 \u 转义是合法 JSON：按解码后的名字认，照常改写计费行，其它块不动。
+    let escaped = format!(r#"{head},"system":[{{"typ\u0065":"text","t\u0065xt":"{BILLING}"}},{{"type":"text","text":"keep"}}]}}"#);
+    let (status, reply) = api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "third-party/1.0")], escaped);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let sent = last(&seen);
+    assert!(sent.body.contains(r#""t\u0065xt":"x-anthropic-billing-header: cc_version=2.1.358."#), "{}", sent.body);
+    let body: Value = serde_json::from_str(&sent.body).expect("json");
+    assert_eq!(body["system"][1]["text"], SENTENCE);
+    assert_eq!(body["system"][2]["text"], "keep");
+    assert_eq!(body["system"].as_array().map(Vec::len), Some(3));
+
+    // #311 Pi 的提示词压缩也是生成请求：照样补计费行、身份句和工具名前缀，原来的摘要要求一字不动。
+    let summary = json!({"model": "claude-sonnet-5-6", "max_tokens": 16,
+        "system": [{"type": "text", "text": "You are a context summarization assistant. Summarize the conversation so far."}],
+        "messages": [{"role": "user", "content": "<conversation>hi</conversation>\n\nCreate a structured context checkpoint summary."}],
+        "tools": [{"name": "Read", "input_schema": {"type": "object"}}]});
+    let (status, reply) = api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "pi/1.0")], summary.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let sent = last(&seen);
+    assert_eq!(sent.path, "/claude/v1/messages?beta=true");
+    assert!(sent.headers.contains("user-agent=claude-cli/2.1.358 (external, cli)"), "{}", sent.headers);
+    let body: Value = serde_json::from_str(&sent.body).expect("json");
+    assert!(body["system"][0]["text"].as_str().expect("billing").starts_with("x-anthropic-billing-header: cc_version=2.1.358."), "{}", sent.body);
+    assert_eq!(body["system"][1]["text"], SENTENCE);
+    assert_eq!(body["system"][2], summary["system"][0]);
+    assert_eq!(body["system"].as_array().map(Vec::len), Some(3));
+    assert_eq!(body["messages"], summary["messages"]);
+    assert_eq!(body["tools"][0]["name"], "proxy_Read");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while api.admin(&gateway, "GET", "/api/requests", json!(null))["items"][0]["compact"]["kind"] != "prompt" {
+        assert!(std::time::Instant::now() < deadline, "这次要记成提示词压缩");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // #311 Responses 客户端的原生压缩转给 Claude 登录账号时，网关代写摘要，那次生成请求也补 Claude Code 特征。
+    let compact = json!({"model": "claude-sonnet-5-6", "input": [{"role": "user", "content": "keep this"}]});
+    let (status, reply) =
+        api.send("POST", &format!("{base}/v1/responses/compact"), &[("authorization", &auth), ("user-agent", "third-party/1.0")], compact.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    assert_eq!(serde_json::from_slice::<Value>(&reply).expect("json")["object"], "response.compaction");
+    let sent = last(&seen);
+    assert_eq!(sent.path, "/claude/v1/messages?beta=true");
+    assert!(sent.headers.contains("user-agent=claude-cli/2.1.358 (external, cli)"), "{}", sent.headers);
+    assert!(sent.body.contains("x-anthropic-billing-header: cc_version=2.1.358.") && sent.body.contains(SENTENCE), "{}", sent.body);
+    assert!(sent.body.contains("context checkpoint compaction") && sent.body.contains("keep this"), "{}", sent.body);
+
+    // 关掉开关不校验：system 和 metadata 类型不对也原样发给上游。
+    api.set(&gateway, "/feature/codex-fidelity/claude_adaptation", &json!(false));
+    let saved = std::fs::read_to_string(dir.join("config.toml")).expect("config");
+    assert!(!saved.contains("claude_adaptation = true"), "{saved}");
+    let bad_system = json!({"model": "claude-sonnet-5-6", "max_tokens": 16, "system": 5, "metadata": "third-party",
+        "messages": [{"role": "user", "content": "hi"}]});
+    let (status, _) =
+        api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "third-party/1.0")], bad_system.to_string());
+    assert_eq!(status, 200);
+    let passed = last(&seen);
+    assert_eq!(passed.path, "/claude/v1/messages");
+    assert_eq!(serde_json::from_str::<Value>(&passed.body).expect("json"), bad_system);
+    api.set(&gateway, "/feature/codex-fidelity/claude_adaptation", &json!(true));
 
     api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/disable", json!({}));
     let (status, _) = api.send("POST", &messages, &[("authorization", &auth)], native_ask.to_string());
@@ -789,6 +926,16 @@ fn codex_adaptation() {
             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"input":"hello"}));
         }
     }
+    // 中转站把子代理任务明文放进 encrypted_content：改成 input_text，官方密文不动。
+    let sealed = json!({"type":"encrypted_content","encrypted_content":"gAAAAABsealed_-=="});
+    let task = json!({"input":[{"type":"agent_message","author":"/root","recipient":"/root/t","content":[
+        {"type":"input_text","text":"Payload:\n"},{"type":"encrypted_content","encrypted_content":"reply PAPAYA"},sealed]}]});
+    let sent = base::forward::adapt::codex_agent_plaintext(&serde_json::to_vec(&task).unwrap()).unwrap();
+    let sent: Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(sent["input"][0]["content"][1], json!({"type":"input_text","text":"reply PAPAYA"}));
+    assert_eq!(sent["input"][0]["content"][2], sealed);
+    let only_sealed = json!({"input":[{"type":"agent_message","content":[sealed]}]});
+    assert!(base::forward::adapt::codex_agent_plaintext(&serde_json::to_vec(&only_sealed).unwrap()).is_none());
     let replay = json!({"tools":[],"input":[{"type":"web_search_call"},
         {"type":"message","role":"user","id":"item_kept","content":"hi"},
         {"type":"item_reference","id":"item_kept"},{"type":"configuration_update","reasoning":{"effort":"none"}},
@@ -821,6 +968,8 @@ fn codex_adaptation() {
     std::fs::create_dir_all(&dir).expect("dir");
     let gateway = Gateway::start(dir, Some("127.0.0.1:0".into())).expect("start");
     api.set(&gateway, "/server/retry_delay_ms", &json!(1));
+    // 默认开，先关掉看原样转发。
+    api.set(&gateway, "/feature/codex-fidelity/codex_adaptation", &json!(false));
     let (first, first_id) = codex_channel(&api, &gateway, "codex-access-one");
     let (second, second_id) = codex_channel(&api, &gateway, "codex-access-two");
     assert_ne!(first_id, second_id);
@@ -1419,6 +1568,7 @@ fn codex_client_version_gate() {
     assert_eq!(defaults["enabled"], true);
     let defaults = &defaults["settings"];
     assert_eq!(defaults["account_request_fields"], false);
+    assert_eq!((&defaults["claude_adaptation"], &defaults["codex_adaptation"]), (&json!(true), &json!(true)));
     assert_eq!(defaults["catalog_refresh_seconds"], 1800);
     assert_eq!(defaults["quota_warmup_seconds"], 900);
     assert_eq!(defaults["require_codex_client"], false);

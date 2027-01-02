@@ -7,6 +7,9 @@ import { Amount, Label, Pill, type PillSpec } from "../../ui";
 const VENDORS: Record<string, string> = { openai: "OpenAI", anthropic: "Anthropic", gemini: "Google", google: "Google", deepseek: "DeepSeek", moonshot: "Moonshot", moonshotai: "Moonshot", kimi: "Moonshot", get zhipu() { return t("brand.zhipu"); }, get zai() { return t("brand.zhipu"); }, qwen: "Qwen", xai: "xAI", mistral: "Mistral" };
 export const vendorName = (id: string) => VENDORS[id] ?? (id || t("common.other"));
 
+/** 每次搜索的美元价。 */
+export const perCall = (usd: number | undefined) => (usd === undefined ? "–" : `$${usd}`);
+
 export const KEYS = [["in", "common.input"], ["read", "common.cache_read"], ["write", "common.cache_write"], ["out", "common.output"]] as const;
 
 /** 分时段的价比基本价低时，显示空闲时段。 */

@@ -110,7 +110,7 @@ let ticking: ReturnType<typeof setInterval> | undefined;
 const tick = () => now.set(Date.now());
 const NO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0, reasoning: 0 } as Row["usage"];
 /** 结束后才知道的字段。别的都由实时推送给，写法和记录一样。 */
-const BLANK = { reported_model: "", model_mismatch: false, tier_used: null, compact: null, result: "ok", aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, usage: NO_USAGE, cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
+const BLANK = { reported_model: "", model_mismatch: false, tier_used: null, compact: null, search: null, result: "ok", aborted: false, error: "", gw_us: 0, gen_ms: 0, gen_tokens: 0, usage: NO_USAGE, cost_usd: null, cost_state: "unknown", cost_pending: false, flying: true } as const;
 // 连接本来就一直开着（横幅要用），在途表在这里记，切到请求页时马上就有。
 listen((event, data) => {
   if (event === "plugin") {
@@ -156,12 +156,12 @@ const KNOWN: Partial<Record<string, (row: Row, value: string) => boolean>> = {
   account: (row, value) => value === String(row.account_id),
   // 归一规则在后端：`model_names` 是这一行归到的官方名。
   model: (row, value) => value === row.model || value === row.upstream_model || !!row.model_names?.includes(value),
-  protocol: (row, value) => value === row.protocol,
+  protocol: (row, value) => value === (row.search_api ? "search" : row.protocol),
   client: (row, value) => value === row.client,
   key: (row, value) => value === row.key,
   effort: (row, value) => row.effort === (value === "unset" ? "" : value),
   session: (row, value) => row.session === value.toLowerCase().padStart(16, "0"),
-  class: (row, value) => value === row.class,
+  class: (row, value) => (value === "search" ? !!row.search : value === row.class),
   transport: (row, value) => value === (row.upstream_ws ? "ws" : row.stream ? "stream" : "sync"),
 };
 /** 翻到后面、或看一段已经截止的时间时，不混进进行中的行。 */
@@ -246,7 +246,8 @@ function clamp() {
 }
 
 let turn = 0;
-let loadedPage = "";
+/** 表里现在这些行是按哪组条件取的。和行一起换，列宽按它重新定。 */
+export const loadedPage = signal("");
 let refreshAfterReload = false;
 /** 条件或页变了：重新取这一页。旧的行留着，取到了再换。 */
 export async function reload() {
@@ -262,15 +263,14 @@ export async function reload() {
     if (mine !== turn) return;
     if (latest.length) edge = latest[0].id;
     if (lost) return latest.length ? setQuery({ ...query(), upto: String(edge) }, "replace") : change({}, "replace");
-    const keep = loadedPage === page && mark() !== null;
-    loadedPage = page;
-    batch(() => { showPage(items, keep, started); phase.set("ready"); problem.set(""); });
-    if (!keep) release();
+    const keep = loadedPage() === page && mark() !== null;
+    // 停住的位置一起放开：分两步的话，中间会按旧位置滤掉新行，列宽就照残缺的一页定了。
+    batch(() => { loadedPage.set(page); showPage(items, keep, started); if (!keep) release(); phase.set("ready"); problem.set(""); });
     clamp();
   } catch (error) {
     if (mine !== turn) return;
     batch(() => {
-      if (page !== loadedPage) phase.set("failed");
+      if (page !== loadedPage()) phase.set("failed");
       problem.set(why(error));
     });
     if (timedOut(error)) list.retry();

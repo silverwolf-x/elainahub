@@ -36,12 +36,13 @@
 
 ```ts
 class: 'main' | 'subagent' | 'workflow' | 'compaction' | 'auxiliary' | 'unknown';
-compact: null | { kind: 'prompt' | 'remote' | 'inline'; before: number; out: number; after: number | null };
+compact: null | { kind: 'prompt' | 'remote' | 'inline'; before: number; out: number; failed: boolean };
+search: null | { count: number; failed: boolean };
 ```
 
-  `before` 是送去压缩的全部输入，含缓存。`out` 是摘要的输出。`after` 是同一会话下一次主对话的全部输入，也就是压缩后真正的上下文；还没有下一次时是 `null`，读的时候按会话索引查，O(log n)。
+  `before` 是送去压缩的全部输入，含缓存。`out` 是摘要的输出。`failed` 是这条请求没成功，读的时候按结果判断：界面显示“压缩失败”，不显示大小，不计入次数，花费照实合计。
 - **筛选。** 参数 `class`。合计里加 `compactions` 和 `compaction_cost_usd`。
-- **看。** 请求页那一行有灰色药丸“压缩”，点它只看压缩。tokens 格第二行写 `182K → 12K`。会话里在这一行上画一条细线，标出这里压缩过。
+- **看。** 请求页那一行有灰色药丸“压缩”，点它只看压缩。tokens 格第二行写 `182K → 摘要 4K`。会话里在这一行上画一条细线，标出这里压缩过。
 
 ## 上游没有压缩接口时
 

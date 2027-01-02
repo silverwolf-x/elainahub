@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use elaina_plugin::{agent, operation};
+use elaina_plugin::{about, agent, operation};
 use hyper::body::Incoming;
 use hyper::header::{
     ALLOW, AUTHORIZATION, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
@@ -26,10 +26,11 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+use base::channels::names::{Names, at, named};
 use base::config::Role;
 use base::forward::native::Api;
 use base::plugins::CodexFidelity;
-use base::reply::{Body, coded_reply, error_reply, json_reply, plugin_reply, reply};
+use base::reply::{Body, Unrecorded, coded_reply, error_reply, json_reply, plugin_reply, reply};
 use base::said::Said;
 use base::store::{next_id, redact};
 use base::types::{Protocol, ReqFacts, RequestState};
@@ -41,6 +42,8 @@ use crate::webui::Site;
 
 const ANTHROPIC_BETA: &str = "anthropic-beta";
 const HOST_REFUSED: &str = "error.host_refused";
+/// 值是请求页里那条记录的编号。
+const REQUEST_ID: HeaderName = HeaderName::from_static("x-elaina-request-id");
 
 /// 有没有 `.` 或 `..` 这样的一段，写成 `%2e` 也算。上游会顺着它走出渠道的前缀。
 fn climbs(path: &str) -> bool {
@@ -197,12 +200,31 @@ fn host_allowed(headers: &HeaderMap, allowed: &[String], local: SocketAddr) -> b
         || allowed.iter().any(|h| h.eq_ignore_ascii_case(host) || h.eq_ignore_ascii_case(&name))
 }
 
-fn model_list(names: &[String]) -> Value {
+/// 能力字段取自价表，没有的不写。叫法见 docs/plans/13-models.md。每个模型 O(1)。
+fn model_list(names: &[String], index: &Names) -> Value {
     let data: Vec<Value> = names
         .iter()
         .map(|id| {
-            json!({"id": id, "object": "model", "type": "model", "display_name": id,
-                   "created": 0, "created_at": "1970-01-01T00:00:00Z", "owned_by": "elainahub"})
+            let mut row = json!({"id": id, "object": "model", "type": "model", "display_name": id,
+                                 "created": 0, "created_at": "1970-01-01T00:00:00Z", "owned_by": "elainahub"});
+            let card = index.about(id);
+            if card.context > 0 {
+                row["context_length"] = card.context.into();
+                row["max_input_tokens"] = card.context.into();
+            }
+            if card.output > 0 {
+                row["max_output_tokens"] = card.output.into();
+                row["max_tokens"] = card.output.into();
+            }
+            if card.efforts > 0 {
+                let levels = || named(&about::EFFORTS, u16::from(card.efforts));
+                row["reasoning"] = json!({"supported_efforts": levels().rev().collect::<Vec<_>>()});
+                if let Some(effort) = at(&about::EFFORTS, card.effort) {
+                    row["reasoning"]["default_effort"] = effort.into();
+                }
+                row["supported_reasoning_levels"] = levels().map(|effort| json!({"effort": effort})).collect();
+            }
+            row
         })
         .collect();
     json!({"object": "list", "data": data, "has_more": false,
@@ -243,7 +265,7 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
             .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name) && !snapshot.routes.is_off(name))
             .unwrap_or_else(|why| error_reply(Protocol::Responses, StatusCode::INTERNAL_SERVER_ERROR, &why.text(&snapshot.config.language))),
         (_, Some(plugin)) => plugin_reply(plugin),
-        (_, None) => json_reply(StatusCode::OK, &model_list(&req.models)),
+        (_, None) => json_reply(StatusCode::OK, &model_list(&req.models, &snapshot.routes.index)),
     }
 }
 
@@ -324,16 +346,21 @@ async fn infer(engine: &Arc<Engine>, id: u64, mut request: Request<Incoming>, lo
     if lists_models {
         return list_models(&engine.app, &snapshot, call).await;
     }
-    if let Some(upgrade) = live {
+    let mut response = if let Some(upgrade) = live {
         if responses_ws {
+            // 握手没有请求记录，连接里每一轮各有各的编号。
             return proxy::responses::upgrade(engine, call, body, upgrade, alive);
         }
-        return session::realtime(engine, &snapshot, call, body, upgrade, alive).await;
+        session::realtime(engine, &snapshot, call, body, upgrade, alive).await
+    } else if let Some(job) = job {
+        session::jobs::forward(engine, &snapshot, call, job, body).await
+    } else {
+        proxy::forward(engine, &snapshot, call, body).await
+    };
+    if response.extensions().get::<Unrecorded>().is_none() {
+        response.headers_mut().insert(REQUEST_ID, id.into());
     }
-    if let Some(job) = job {
-        return session::jobs::forward(engine, &snapshot, call, job, body).await;
-    }
-    proxy::forward(engine, &snapshot, call, body).await
+    response
 }
 
 /// 本机链接只对真实回环连接开放；网络链接使用带有效期的随机授权名。

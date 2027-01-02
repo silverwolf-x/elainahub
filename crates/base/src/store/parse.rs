@@ -16,6 +16,7 @@ use serde_json::value::RawValue;
 use crate::forward::encoding::encoded;
 use crate::forward::native::generates;
 use crate::forward::scan::session_header;
+use crate::forward::tap;
 use crate::forward::events::ROLLBACK_WHY;
 use crate::plugins::Plugins;
 use crate::routing::rules;
@@ -25,7 +26,8 @@ use crate::store::{add_usage, cost};
 pub use crate::store::redact::HeaderList;
 use crate::store::redact::{self, Known, redact, redact_pairs};
 use crate::types::{
-    AttemptFacts, AttemptTiming, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Try, Usage, UsageState,
+    AttemptFacts, AttemptTiming, Compact, CompactKind, Origin, Protocol, ReqFacts, RequestRecord, Transport, Try, Usage,
+    UsageState,
 };
 
 const MAX_ERROR: usize = 300;
@@ -59,8 +61,12 @@ pub struct ParsedTry {
     pub usage_state: UsageState,
     /// 边答边压的那几轮，已经加在 `usage` 里。
     pub compacted: Option<Usage>,
+    /// 回复里发生的网页搜索次数。
+    pub searches: u32,
     /// 最大的一轮有多少输入，含缓存。长上下文价看它。
     pub context: u64,
+    /// 用量不全时收到的有效内容有多少字节，写库前拿它估用量，估完归零。
+    pub received: u64,
     pub req_headers: HeaderList,
     pub res_headers: HeaderList,
     /// 流内事件带来的头。
@@ -115,7 +121,7 @@ pub struct Parsed {
     pub usage: Usage,
     pub usage_state: UsageState,
     pub compact: Option<Compact>,
-    /// 提交前失败时的请求正文，至多 1 MiB。
+    /// 提交前失败时的请求正文，至多 1 MiB，超出的省掉中间。
     pub request_body: String,
     /// 上游错误正文全文，至多 64 KiB。
     pub error_body: String,
@@ -144,8 +150,9 @@ impl Parsed {
                 return *at == last && cost::search_billable(t.status, t.rule, self.outcome, sent);
             }
             let canceled = self.outcome == outcome::CANCELED && *at == last;
+            // 搜过就可能收了搜索费，失败的尝试也算。
             sent && operation::token_priced(self.operation)
-                && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing, canceled)
+                && (t.searches > 0 || elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing, canceled))
         })
     }
 }
@@ -413,6 +420,8 @@ pub struct InteractionUsage {
     cached: Option<u64>,
     thoughts: Option<u64>,
     tier: Option<String>,
+    /// 创建的是后台任务。
+    pub background: bool,
 }
 
 impl InteractionUsage {
@@ -953,6 +962,19 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
     } else {
         found.usage_state(last && ctx.cut)
     };
+    let received = match t.events.as_slice() {
+        _ if usage_state == UsageState::Complete => 0,
+        [body] if t.received == 0 && t.transport == Transport::Http
+            && t.interaction.as_ref().is_none_or(|report| !report.background) =>
+        {
+            tap::body_bytes(t.protocol, t.interaction.is_some(), body)
+        }
+        _ => t.received,
+    };
+    let searches = match t.events.as_slice() {
+        [body] if t.transport == Transport::Http => t.searches.max(tap::body_searches(t.protocol, body)),
+        _ => t.searches,
+    };
     let name = |value: Option<String>| value.map(|v| redact::text(v, &ctx.known, MAX_NAME));
     let changed = ctx.efforts.iter().find(|(seq, _)| *seq == t.seq);
     let effort = changed.map_or(&ctx.sent.effort, |(_, effort)| effort);
@@ -1019,8 +1041,10 @@ fn attempt(t: Try, last: bool, ctx: &Context<'_>) -> (ParsedTry, u32) {
         timing,
         usage: found.usage,
         usage_state,
+        searches,
         compacted: found.rounds.as_ref().map(|rounds| rounds.compacted),
         context: found.rounds.map_or(found.usage.context(), |rounds| rounds.context),
+        received,
         req_headers: redact(&t.req_headers, &ctx.known),
         res_headers: redact(&t.res_headers, &ctx.known),
         stream_headers: redact_pairs(stream_headers, &ctx.known),
@@ -1051,6 +1075,37 @@ fn body(chunks: &[Bytes], known: &Known<'_>, max: usize) -> String {
     redact::cut(masked, keep)
 }
 
+/// 拼起来、遮盖。超过 `max` 时留开头和结尾，中间写明省略了多少字节。时间 O(正文长度)。
+/// 标记以 U+001E 开头，JSON 正文里不会直接出现它，失败请求留存插件靠它认出截断。
+fn ends(chunks: &[Bytes], known: &Known<'_>, max: usize) -> String {
+    let total: usize = chunks.iter().map(Bytes::len).sum();
+    let mask = |from: usize, to: usize| {
+        let (mut raw, mut at) = (Vec::with_capacity(to - from), 0);
+        for chunk in chunks {
+            let end = at + chunk.len();
+            if end > from && at < to {
+                raw.extend_from_slice(&chunk[from.saturating_sub(at)..(to - at).min(chunk.len())]);
+            }
+            at = end;
+        }
+        redact::text(String::from_utf8_lossy(&raw).into_owned(), known, usize::MAX)
+    };
+    // 太长的只读两头。切口处可能有半个密钥认不出来，紧挨切口的 `TORN` 字节丢掉。
+    let (side, torn) = if total > max { (max / 2 + TORN, TORN) } else { (total, 0) };
+    let first = mask(0, side);
+    if total <= max && first.len() <= max {
+        return first;
+    }
+    let second = (total > max).then(|| mask(total - side, total));
+    let last = second.as_deref().unwrap_or(&first);
+    // 给标记留出位置。
+    let keep = max / 2 - 64;
+    let head = &first[..first.floor_char_boundary(keep.min(first.len().saturating_sub(torn)))];
+    let tail = &last[last.ceil_char_boundary(torn.max(last.len().saturating_sub(keep)).min(last.len()))..];
+    let gone = second.as_ref().map_or(first.len(), |_| total).saturating_sub(head.len() + tail.len());
+    format!("{head}\n\u{1e}… 省略 {gone} 字节 / {gone} bytes omitted …\n{tail}")
+}
+
 /// 遮盖并截断一句 `Said` 的参数。编号不动，参数里还可以有别的 `Said`。
 fn hide(said: &mut Value, known: &Known<'_>) {
     match said {
@@ -1064,12 +1119,12 @@ fn hide(said: &mut Value, known: &Known<'_>) {
 }
 
 /// 压缩的种类和用量。响应里说边答边压过，就以它为准。
-fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compact> {
+pub(super) fn compact(asked: Option<CompactKind>, last: Option<&ParsedTry>) -> Option<Compact> {
     let round = last.and_then(|t| t.compacted);
     let ended = last.is_some_and(|t| t.facts.finish.as_deref() == Some("compaction"));
     let kind = if round.is_some() || ended { CompactKind::Inline } else { asked? };
     let usage = round.or(last.map(|t| t.usage)).unwrap_or_default();
-    Some(Compact { kind, before: usage.context(), out: usage.output, after: None })
+    Some(Compact { kind, before: usage.context(), out: usage.output, failed: false })
 }
 
 /// 时间 O(事件字节 + 正文字节 + 头字节 × 密钥数)。
@@ -1157,7 +1212,7 @@ pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
         usage: last.map(|t| t.usage).unwrap_or_default(),
         usage_state: last.map(|t| t.usage_state).unwrap_or_default(),
         compact: compact(r.req.facts.compact, last),
-        request_body: body(&r.body, known, MAX_BODY),
+        request_body: ends(&r.body, known, MAX_BODY),
         error_body,
         unread,
         tries,

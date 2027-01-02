@@ -18,7 +18,7 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 - `release` 单独一个任务，因为它要 `contents: write` 建 Release，而任务的权限不能按事件变，并进 `build` 会让 PR 也拿到。页面上没轮到的那个显示“跳过”，是正常的。
 - 推送不代表写完，所以不触发编译。写完了跑 `node .github/scripts/land.mjs --build <PR 号>`，脚本把 PR 转草稿再转正式，触发一次。发往 dev 和 main 的 PR 一样。同一个 PR 又触发时，取消还没编完的旧运行。
 - main 的分支规则按名字要求 `build` 通过。要改名，就连仓库设置里的规则一起改；不能加路径过滤，没跑就合不了。发往 main 的 PR 触发以后又有新提交，要再触发一次。
-- PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。只改界面时跳过 Cargo 和 Rust 缓存。打包界面时设 `CARGO=none`。`nsh package` 不查类型，类型错误和缺的翻译由 `i18n.mjs` 里的 `nsh check` 拦下。
+- PR 用实际检出的合并提交与首父提交比较输入键。Rust 输入含 SDK、插件源码和内嵌的 `instructions.md`，界面输入含 UI 源码、`ui.sh`、`i18n.mjs` 和 `first-screen.mjs`。CI 里的工具链与构建策略也参与计算。界面的键还含 NSH 最新正式版的标签，每次运行现查：NSH 出了新版，旧的界面产物就不再复用，用新版重新打包。只改界面时跳过 Cargo 和 Rust 缓存。打包界面时设 `CARGO=none`。`nsh package` 不查类型，类型错误和缺的翻译由 `i18n.mjs` 里的 `nsh check` 拦下。
 - `build` 用[后台步骤](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsbackground)装工具链、检出代码、取增量数据，三样同时开始。检出完就找旧产物、解析依赖、取依赖缓存，编 Rust 前用 `wait` 等前面的都做完。打包界面也是后台步骤，用 `nice` 降低优先级，组包前用 `wait-all` 等它。界面没改时那一步被跳过，`wait-all` 不等被跳过的步骤。`release` 在后台装 NSH、打包界面、生成发版说明、下载解开 Inno Setup，再等 `program` 编完。等待时任一边失败，任务就失败。
 - 编译器警告判为失败（`CARGO_BUILD_WARNINGS=deny`）。不要设 `RUSTFLAGS`，它会盖掉 `.cargo/config.toml` 里的参数。
 
@@ -32,12 +32,12 @@ GitHub Actions 只编译和打包，不跑测试，也不查格式和 clippy。�
 | 托盘面板 | 用 NSH 的 Windows 运行库链接，版本信息和 manifest 来自 `ui/tray.res` | NSH 官方办法 |
 
 - 仓库里没有 C 代码要编，所以 Linux 上不装 mingw，也不下微软的 SDK。链接用 Rust 自带的 `rust-lld`，运行库和导入库用官方的 `rust-mingw` 包，参数在 `.cargo/config.toml`。
-- NSH 官方只支持在 Windows 上打 Windows 桌面包，Linux 上打的托盘面板只给 PR 的产物用，发布版不用。`ui.sh` 在 Linux 上下载最新版 NSH 的 Linux 包和 Windows 包，校验官方的 sha256，前者取 `nsh`，后者取运行库，再用 Rust 自带的 `rust-lld` 链接。
+- NSH 官方只支持在 Windows 上打 Windows 桌面包，Linux 上打的托盘面板只给 PR 的产物用，发布版不用。`ui.sh` 在 Linux 上按输入键里的那个标签下载 NSH 的 Linux 包和 Windows 包，校验官方的 sha256，前者取 `nsh`，后者取运行库，再用 Rust 自带的 `rust-lld` 链接。
 - `nsh` 在 Linux 上不能往程序里写资源，所以版本信息和 manifest 放在 `ui/tray.res`，随链接带进去。它取自官方办法打出的托盘程序。NSH 改了 manifest，或 `nsh.json` 改了名字、版本、加了图标，要重新取一份。
 - 链接失败时 `nsh` 只警告，换成一份没有版本信息和 manifest 的预编程序。`ui.sh` 会检查这两样，缺一样就失败。
 - 加依赖时不能带进 C 代码，否则 Linux 上找不到交叉编译器，编译会失败。
 - PR 的产物用了 Rust 还没转正的开关 `-Zthreads`：编本仓库的 crate 时，编译前端用多线程。它靠 `RUSTC_BOOTSTRAP=1` 打开，写在 `check.sh` 的 `job_build` 里，只包住本仓库的 crate。依赖、发布版、测试版和插件 DLL 都不用：同一台机器上，发布版主程序开和不开都是 80 秒（运行 52969067713）。编译器更新后若出问题，删掉那一段就恢复。
-- 两边优化不同：PR 的产物编过、测过，不等于发布版没问题。发版前在本机测草稿里的便携包。
+- 两边优化不同：PR 的产物编过、测过，不等于发布版没问题。发版前要不要在本机测草稿，见 [release.md](agents/release.md) 的“正式版流程”。
 
 ## 编译和合进 dev
 
@@ -56,7 +56,7 @@ node .github/scripts/land.mjs <PR 号>@<审过的提交>… [--dry-run]
 | 两边改了同一个文件，但没冲突 | 把 dev 合进分支并推送，再编一次，成功才合 |
 | 有冲突 | 列出文件，跳过 |
 
-合完读回提交，核对标题和正文，打印 dev 的新提交号；写了 `Closes` 的 issue 这时关掉，写了 `Refs` 的列出还没打勾的项。没合好的打印原因，接着合下一个，最后退出 1。推过合并提交后中断的，重跑时用脚本打印的新提交号。`--dry-run` 只检查和预览，不编译、不推送、不合并。
+合完读回提交，核对标题和正文，打印 dev 的新提交号；关联的 issue 由 GitHub 关掉，脚本最多等 30 秒核对，没关只警告。全部处理完后列出缺类型或缺模块标签的开着的 issue（`--dry-run` 也查），只提醒。没合好的打印原因，接着合下一个，最后退出 1。推过合并提交后中断的，重跑时用脚本打印的新提交号。`--dry-run` 只检查和预览，不编译、不推送、不合并。
 
 ## 配套产物
 

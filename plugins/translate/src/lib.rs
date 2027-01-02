@@ -4,8 +4,8 @@
 //! 签名标记、推理回传、自定义工具、缓存断点各是一个文件和一个设置开关。
 use std::{borrow::Cow, sync::Arc};
 
-use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, event, hook, plugin, protocol};
-use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
+use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, class, event, hook, plugin, protocol};
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY, PADDED, REQUEST_ONLY};
 
 mod aisdk;
 mod cache_marks;
@@ -14,6 +14,7 @@ mod chat;
 mod custom_tools;
 mod flow;
 mod gemini;
+mod hosted;
 mod images;
 mod ir;
 mod json;
@@ -75,6 +76,7 @@ impl Settings {
 struct Context<'c> {
     history: carry::Policy,
     client: u8,
+    class: u8,
     /// 上游的模型名。
     model: &'c str,
     model_lower: &'c str,
@@ -92,6 +94,8 @@ struct Context<'c> {
     floor: Effort,
     /// 写进上游请求的强度，报给主程序记录。
     sent: Option<&'static str>,
+    /// 给历史回复补了空思考，报给主程序。
+    padded: bool,
 }
 
 impl Context<'_> {
@@ -112,9 +116,7 @@ impl Context<'_> {
     }
 
     fn adaptive(&self) -> bool {
-        let wire = self.about.wire;
-        wire & about::ADAPTIVE != 0
-            || wire & about::NOT_ADAPTIVE == 0 && models::claude(self.model).is_some_and(|v| v >= (4, 6))
+        models::claude(self.model).is_some_and(|v| v >= (4, 6))
     }
 
     /// Gemini 写预算还是档位：价表说了就听价表的，没说按型号名。
@@ -294,10 +296,72 @@ fn drop_sampling(request: &mut Request<'_>, context: &mut Context<'_>) {
     }
 }
 
+/// 这段系统提示词是不是 Pi 的摘要开头。
+fn opens_pi_summary(node: &Node<'_>) -> bool {
+    match &node.kind {
+        json::Kind::Text(text) => text.trim_ascii_start().starts_with(class::PI_SUMMARY),
+        json::Kind::List(parts) => parts.iter().any(|part| part.get("text").is_some_and(opens_pi_summary)),
+        json::Kind::Object(_) => node.get("parts").is_some_and(opens_pi_summary),
+        _ => false,
+    }
+}
+
+/// Pi 的摘要请求收到工具调用就报错，所以去掉工具、附带的选择和搜索来源，逐项记丢失，其余字段照抄。
+/// 跨协议和 Responses 直通共用。不是 Pi 摘要时返回 None。时间 O(正文)，只有 Pi 摘要多用 O(正文) 空间。
+fn without_pi_tools(body: &Node<'_>, losses: &mut Losses) -> Option<String> {
+    let json::Kind::Object(fields) = &body.kind else { return None };
+    let top = ["instructions", "system", "systemInstruction", "system_instruction"].iter().filter_map(|key| body.get(key));
+    let inner = ["input", "messages"].iter().flat_map(|key| body.list(key))
+        .filter(|item| matches!(item.str("role"), Some("system" | "developer")))
+        .filter_map(|item| item.get("content"));
+    if !top.chain(inner).any(opens_pi_summary) {
+        return None;
+    }
+    const SEARCH: &str = "tools[].web_search (compaction)";
+    let mut out = String::with_capacity(body.raw.len());
+    json::object(&mut out, |o| {
+        for (key, value) in &fields.0 {
+            match key.as_ref() {
+                "tools" => {
+                    for tool in body.list("tools") {
+                        let search = tool.str("type").is_some_and(|kind| kind.starts_with("web_search"))
+                            || tool.get("googleSearch").or_else(|| tool.get("google_search")).is_some();
+                        losses.add(if search { SEARCH } else { "tools[] (compaction)" });
+                    }
+                }
+                "web_search_options" => losses.add(SEARCH),
+                "tool_choice" | "parallel_tool_calls" | "max_tool_calls" | "toolConfig" | "tool_config" => {
+                    if !matches!(value.kind, json::Kind::Null) {
+                        losses.add(key);
+                    }
+                }
+                "include" => {
+                    let all = body.list("include");
+                    let search = |one: &&Node<'_>| one.text().is_some_and(|text| text.starts_with("web_search_call."));
+                    let kept: Vec<_> = all.iter().filter(|one| !search(one)).collect();
+                    if kept.len() == all.len() {
+                        o.raw(key, value.raw);
+                        continue;
+                    }
+                    losses.add("include[] (compaction)");
+                    if !kept.is_empty() {
+                        o.list(key, |l| kept.iter().for_each(|one| l.item().push_str(one.raw)));
+                    }
+                }
+                _ => o.raw(key, value.raw),
+            }
+        }
+    });
+    Some(out)
+}
+
 /// 顶层指令只取连续前缀。中途指令保留时序，Claude 还要检查相邻轮次。
 /// 时间 O(消息数 + 内容长度)，除输出及文本解码外额外空间 O(1)。
 fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -> Result<bool, String> {
     use ir::Role;
+    if target == protocol::MESSAGES {
+        fit_claude(&mut request.messages, context);
+    }
     let messages = &mut request.messages;
     let instruction = |role| matches!(role, Role::System | Role::Developer);
     let path = if context.client == protocol::RESPONSES { "input[].role" } else { "messages[].role" };
@@ -360,6 +424,51 @@ fn fit_input(request: &mut Request<'_>, context: &mut Context<'_>, target: u8) -
     Ok(safe_tail)
 }
 
+/// Claude 的历史整理：去掉没有结果的服务端工具历史，拒绝预填的型号去掉末尾的助手消息，收预填的型号去掉它末尾的思考块。
+/// 要在判断缓存断点之前做。时间 O(消息块数)。
+fn fit_claude(messages: &mut Vec<ir::Message<'_>>, context: &mut Context<'_>) {
+    use ir::Role;
+    messages.retain_mut(|message| {
+        let parts = &mut message.parts;
+        let before = parts.len();
+        parts.retain(|part| {
+            let Part::Hosted(_, Some(path)) = part else { return true };
+            context.losses.add(path);
+            false
+        });
+        parts.len() == before || !parts.is_empty()
+    });
+    // Anthropic 只有 4.5 及更早的型号收预填，认不出版本的按最新算：
+    // https://platform.claude.com/docs/en/build-with-claude/working-with-messages#putting-words-in-claudes-mouth
+    if models::claude(context.model).is_some_and(|v| v >= (4, 6))
+        && let Some(last) = messages.iter().rposition(|m| m.role != Role::Assistant)
+        && last + 1 < messages.len()
+        // 只剩开头的指令时，提出去以后就没有消息了。
+        && messages[..=last].iter().any(|m| !matches!(m.role, Role::System | Role::Developer))
+    {
+        for mut message in messages.drain(last + 1..) {
+            cache_marks::clear_parts(&mut message.parts, &mut context.losses);
+        }
+        context.losses.add(match context.client {
+            protocol::RESPONSES => "input[].prefill",
+            protocol::GEMINI => "contents[].prefill",
+            _ => "messages[].prefill",
+        });
+    }
+    // 上游不收以思考块结尾的助手消息（CLIProxyAPI `stripTrailingClaudeThinkingBlocks`）。去掉历史后可能露出它。
+    let alone = messages.len() == 1;
+    if let Some(last) = messages.last_mut().filter(|m| m.role == Role::Assistant) {
+        let keep = last.parts.iter().rposition(|p| !matches!(p, Part::Thinking(_))).map_or(0, |at| at + 1);
+        if keep < last.parts.len() && (keep > 0 || !alone) {
+            last.parts.truncate(keep);
+            context.lose(Field::Thinking);
+            if keep == 0 {
+                messages.pop();
+            }
+        }
+    }
+}
+
 /// 只有末条用户消息直接提供的附件不可替换。返回是否改写过块，供外层工具结果和缓存判断。
 fn fit_media(
     parts: &mut [Part<'_>], context: &mut Context<'_>, target: u8, role: ir::Role, strict: bool,
@@ -367,6 +476,9 @@ fn fit_media(
     use ir::{Block, Role, Source, unsupported};
     let mut changed = false;
     for part in parts {
+        if let Part::Hosted(block, _) = part {
+            *part = Part::Text(block.clone());
+        }
         let seal = match &*part {
             Part::Text(block) => &block.seal,
             Part::Media(media) => &media.seal,
@@ -490,7 +602,7 @@ fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         // 一样近时取高的。
         fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), std::cmp::Reverse(*e)))
     };
-    // LiteLLM 的单档标注可能不全。DeepSeek Responses 明确收 none，其他未知型号不冒险发。
+    // 价表的档位里没有 none 就不发。DeepSeek Responses 例外：价表只写它能关，官方明确收 none。
     // https://api-docs.deepseek.com/api/create-response/
     let off_bit = 1u8 << Effort::None as u8;
     context.exact = levels & !off_bit != 0;
@@ -499,7 +611,6 @@ fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         let deepseek = upstream == protocol::RESPONSES
             && (context.vendor == "deepseek" || name.starts_with("deepseek-"));
         let none = context.about.thinks != about::ALWAYS_THINKING
-            && context.about.wire & about::NO_NONE == 0
             && (levels & off_bit != 0 || deepseek);
         context.floor = if none { Effort::None } else { nearest(Effort::Minimal).unwrap_or(Effort::Low) };
         return;
@@ -609,6 +720,14 @@ impl Plugin for Translate {
         }
         let input = view.body.bytes().unwrap_or_default();
         let body = json::parse(input)?;
+        let mut losses = Losses::default();
+        let shared = view.from != view.to || view.from == protocol::RESPONSES;
+        let stripped = (shared && view.request.class == class::COMPACTION)
+            .then(|| without_pi_tools(&body, &mut losses)).flatten();
+        let body = match &stripped {
+            Some(text) => json::parse(text.as_bytes())?,
+            None => body,
+        };
         let quirks = json::parse(view.quirks.bytes().filter(|q| !q.is_empty()).unwrap_or(b"{}"))
             .map_err(|e| elaina_plugin::said!("quirk_bad", detail = serde_json::from_str::<serde_json::Value>(&e).unwrap_or_else(|_| e.to_string().into())).to_string())?;
         let (client, upstream) = (view.from, view.to);
@@ -618,30 +737,36 @@ impl Plugin for Translate {
             history: carry::Policy::new(settings.reasoning_carry, &body, &quirks,
                 upstream == protocol::CHAT && quirks.str("vendor") == Some("mistral")),
             client,
+            class: view.request.class,
             model,
             model_lower: &model_lower,
             stream: view.stream != 0,
             quirks: &quirks,
             settings: &settings,
             vendor: quirks.str("vendor").unwrap_or(signature::vendor_of(upstream)).to_owned(),
-            losses: Losses::default(),
+            losses,
             about: view.about,
             exact: false,
             floor: Effort::Low,
             sent: None,
+            padded: false,
         };
         if client == upstream {
             if client == protocol::CHAT {
                 let clean = chat::native_request(&body, &mut context);
-                out.bytes(clean.as_deref().map_or(input, str::as_bytes));
+                let clean = clean.as_deref().map_or(input, str::as_bytes);
+                let padded = if context.padded { PADDED } else { 0 };
+                out.put(elaina_plugin::op::BYTES, REQUEST_ONLY | padded, elaina_plugin::Str::new(clean), elaina_plugin::Str::NONE);
                 if let Some(word) = context.sent {
                     out.effort(word);
                 }
                 return Ok(Convert::Same(client));
             }
             let Context { model, vendor, history, mut losses, .. } = context;
-            let clean = signature::scrub(body.raw, &body, client, model, &vendor, history, &mut losses);
-            out.bytes(clean.as_bytes());
+            let mut padded = false;
+            let clean = signature::scrub(body.raw, &body, client, model, &vendor, history, &mut padded, &mut losses);
+            let flags = if padded { PADDED } else { 0 };
+            out.put(elaina_plugin::op::BYTES, flags, clean.as_str().into(), elaina_plugin::Str::NONE);
             report(&mut losses, settings.loss_report, out);
             return Ok(Convert::Same(client));
         }
@@ -663,7 +788,7 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
-        if request.reasoning.is_some_and(|r| r.off()) {
+        if request.reasoning.is_some_and(|r| r.off()) && context.quirk("reasoning_retry") != Some(true) {
             context.history = Default::default();
         }
         if request.logprobs.is_some() && (context.stream || !logprobs::supported(client, upstream)) {
@@ -717,7 +842,8 @@ impl Plugin for Translate {
         }
         let cache = if auto { AUTO_CACHE } else { 0 };
         let search = if request.search.is_some() { NO_REPLAY } else { 0 };
-        out.put(elaina_plugin::op::BYTES, cache | search, text.as_str().into(), elaina_plugin::Str::NONE);
+        let padded = if context.padded { PADDED } else { 0 };
+        out.put(elaina_plugin::op::BYTES, cache | search | padded, text.as_str().into(), elaina_plugin::Str::NONE);
         let Context { model, vendor, mut losses, sent, .. } = context;
         if let Some(word) = sent {
             out.effort(word);

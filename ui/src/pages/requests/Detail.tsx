@@ -5,9 +5,10 @@ import * as T from "../../text";
 import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill, Empty, Label, Mini, modelBrand, Pill, protocolPill, Segments, StateMark, Stats, Switch, Tap, type StatItem, type Tone, transportPill } from "../../ui";
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
-import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole } from "./cells";
+import { approximate, SearchLine } from "./Cost";
+import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole, compactLine, compactSize, searchText, apiOf, apiPill } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, RECORD_GRACE_MS, reload, rows, sum } from "./state";
-import { showUnpriced } from "../Models";
+import { showPriceForm } from "../Models";
 import { showPlugin } from "../Plugins";
 
 const TIMES = [
@@ -33,12 +34,12 @@ const DOUBTS = ["upstream.incomplete", "bill.no_tier", "bill.capped", "bill.cach
 const unpriced = (bill: Bill) => bill.state === "unpriced" && !bill.pending;
 /** 缺价而且填了价能重算的才上警告色、给填价按钮。 */
 const fillable = (full: Full, bill: Bill) => full.can_reprice && unpriced(bill);
-/** 去现有的填价界面。认得出官方型号的在模型页；搜索单价和认不出的名字只有费用插件的设置能填。 */
-async function fillPrice(search: boolean, model: string) {
+/** 去填价。认得出官方型号的直达模型页的填价表单；认不出的名字只有费用插件的设置能填。 */
+async function fillPrice(model: string) {
   try {
-    const official = search ? undefined : (await getModels()).names.find((one) => one.official === model || one.members.some((member) => member.model === model))?.official;
+    const official = (await getModels()).names.find((one) => one.official === model || one.members.some((member) => member.model === model))?.official;
     opened.set(null);
-    if (official) showUnpriced(official);
+    if (official) showPriceForm(official);
     else showPlugin("cost");
   } catch (error) {
     complain(error);
@@ -48,10 +49,13 @@ async function fillPrice(search: boolean, model: string) {
 function doubts(full: Full, bill: Bill): string[] {
   const told = bill.note.filter((one) => one.key !== "upstream.incomplete" && DOUBTS.includes(one.key)).map(say);
   const out: string[] = [];
-  if (bill.note.some((one) => one.key === "upstream.incomplete")) out.push(t("requests.bill_cut"));
+  const cut = bill.note.some((one) => one.key === "upstream.incomplete");
+  // 缺档位之类也会记成部分，用量全不全要看这次尝试自己的。
+  const short = bill.state === "partial" && full.tries.find((one) => one.seq === bill.seq)?.usage_state !== "complete";
   if (bill.state === "unknown") out.push(t("requests.bill_unknown"));
-  else if (bill.state === "partial" && !told.length && !out.length) out.push(t(full.result === "canceled" && bill.seq === full.tries.at(-1)?.seq ? "requests.bill_canceled" : "requests.bill_part"));
-  if (unpriced(bill)) out.push(t(bill.search ? "requests.bill_unpriced_search" : "requests.bill_unpriced"));
+  else if (cut) out.push(t("requests.bill_cut"));
+  else if (short) out.push(t(full.result === "canceled" && bill.seq === full.tries.at(-1)?.seq ? "requests.bill_canceled" : "requests.bill_part"));
+  if (unpriced(bill) && !bill.searches) out.push(t(bill.search ? "requests.bill_unpriced_search" : "requests.bill_unpriced"));
   if (bill.state === "off") out.push(t("requests.bill_off"));
   if (bill.state === "unclassified") out.push(t("requests.bill_gone"));
   return [...out, ...told];
@@ -295,7 +299,8 @@ function summary(row: Row & { first_text_ms?: number | null }, attempt?: Try): S
   const output = row.stream && attempt && phases(attempt, true).parts?.output;
   return [first, { key: "output", label: t("common.output"), icon: "output", value: output ? T.duration(output) : "–",
     ...(speed == null ? {} : { note: <Label size="xs" tone={speedTone(row, speed)} text={T.speed(speed)} tip={t("requests.speed_window")} /> }) },
-    duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd) }];
+    duration, { key: "cost", label: t("common.cost"), icon: "cost", value: row.cost_usd == null ? "–" : T.money(row.cost_usd),
+      ...(approximate(row.cost_state, row.cost_usd) ? { sign: "≈", spoken: t("ui.about", { value: T.money(row.cost_usd!) }) } : {}) }];
 }
 
 function timeline(full: Full, evidence?: Evidence) {
@@ -380,7 +385,7 @@ function Attempts(props: { full: Full; evidence: Evidence }) {
 const COST_ICONS = { input: "input", cache_read: "cache", cache_write: "cacheWrite", cache_write_1h: "cacheWrite", output: "output" } as const;
 function Costs(props: { full: Full }) {
   const tries = computed(() => new Map(props.full.tries.map((one) => [one.seq, one])));
-  const billed = computed(() => props.full.bill.filter((bill) => bill.usd !== 0));
+  const billed = computed(() => props.full.bill.filter((bill) => bill.usd !== 0 || bill.searches?.per_call === null));
   const narrow = () => windowSize().width < 520;
   return <>
     <CostNotes row={props.full} detail />
@@ -388,7 +393,7 @@ function Costs(props: { full: Full }) {
     <Each of={billed()} key={(bill) => bill.seq}>{(bill) => {
       const usage = () => tries().get(bill().seq)?.usage ?? props.full.usage;
       return <View class="gap-1">
-        <If when={billed().length > 1}><View class="flex-row items-center gap-2"><Label strong grow text={tries().get(bill().seq)?.channel || t("requests.attempt_n", { n: bill().seq })} /><Amount kind="money" digits={4} value={bill().usd} /></View></If>
+        <If when={billed().length > 1}><View class="flex-row items-center gap-2"><Label strong grow text={tries().get(bill().seq)?.channel || t("requests.attempt_n", { n: bill().seq })} /><Amount kind="money" digits={4} value={bill().usd} approx={approximate(bill().state, bill().usd)} /></View></If>
         <If when={bill().source === "manual"}><View class="flex-row"><Pill text={t("requests.price_manual")} /></View></If>
         <Each of={bill().lines.filter((one) => one.tokens > 0)} key={(one) => one.kind}>{(one) => (
           <View class={narrow() ? "gap-1 border-b border-line py-1" : "min-h-8 flex-row items-center border-b border-line"}>
@@ -404,8 +409,9 @@ function Costs(props: { full: Full }) {
             </View>
           </View>
         )}</Each>
+        <If when={bill().searches}>{(searches) => <SearchLine searches={searches()} narrow={narrow()} />}</If>
         <If when={doubts(props.full, bill()).length}><Label size="xs" tone={fillable(props.full, bill()) ? "yellow" : "muted"} wrap text={doubts(props.full, bill()).join(" · ")} /></If>
-        <If when={fillable(props.full, bill())}><View class="flex-row"><Button size="sm" icon="edit" text={t("requests.fill_price")} onPress={() => void fillPrice(!!bill().search, tries().get(bill().seq)?.model_sent || props.full.model)} /></View></If>
+        <If when={fillable(props.full, bill()) || (props.full.can_reprice && bill().searches?.per_call === null)}><View class="flex-row"><Button size="sm" icon="edit" text={t("requests.fill_price")} onPress={() => void fillPrice(tries().get(bill().seq)?.model_sent || props.full.model)} /></View></If>
       </View>;
     }}</Each>
   </>;
@@ -495,7 +501,7 @@ export function Detail() {
           <If when={row().error}><Label text={errorText(row().error)} tone="red" wrap /></If>
           <If when={!bare()}>
             <View class="flex-row flex-wrap items-center gap-1.5">
-              <View class="shrink-0 flex-row items-center gap-1"><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).tip}><Pill {...protocolPill(row().protocol)} /></See><ProtocolConversion row={row()} /></View>
+              <View class="shrink-0 flex-row items-center gap-1"><See kind="protocol" value={apiOf(row())} name={apiPill(row()).text}><Pill {...apiPill(row())} /></See><ProtocolConversion row={row()} /></View>
               <TaskQuery row={row()} />
               <If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If>
               <If when={guardTip(row())}>{(hint) => <Pill text={t("channels.guard_badge")} tip={hint()} tone="yellow" />}</If>
@@ -522,8 +528,9 @@ export function Detail() {
         <>
           <Comparison full={detail()} attempt={detail().tries.at(-1)!} evidence={pluginRows().evidence} />
           <RequestPluginRows list={pluginRows().views} />
-          <If when={detail().compact}>{(one) => <Mini icon="reasoning" tip={t("requests.compaction")} text={`${t("requests.compaction")} ${T.tokens(one().before)} → ${one().after == null ? "–" : T.tokens(one().after!)}`} />}</If>
-          <If when={detail().cost_peak || detail().cost_over || !detail().bill.length || detail().bill.some((bill) => bill.usd !== 0)}><View class="gap-1" ref={(view: ViewRef) => (places.cost = view)}><Costs full={detail()} /></View></If>
+          <If when={detail().compact}>{() => <Mini icon="reasoning" tip={compactLine(detail())} text={detail().compact!.failed ? compactSize(detail()) : `${t("requests.compaction")} ${compactSize(detail())}`} />}</If>
+          <If when={detail().search && (!detail().search_api || detail().search!.failed)}>{() => <Mini icon="log" tip={searchText(detail())} text={searchText(detail())} />}</If>
+          <If when={detail().cost_peak || detail().cost_over || !detail().bill.length || detail().bill.some((bill) => bill.usd !== 0 || bill.searches?.per_call === null)}><View class="gap-1" ref={(view: ViewRef) => (places.cost = view)}><Costs full={detail()} /></View></If>
           <If when={blocks().length}><View class="gap-3" style={{ minHeight: Math.max(0, windowSize().height - 150) }} ref={(view: ViewRef) => (places.head = view)}>
             <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
               <Label size="xs" tone="muted" wrap grow text={t("requests.headers_note")} />

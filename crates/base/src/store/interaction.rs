@@ -96,7 +96,7 @@ fn record(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, final_usage: Usage,
     if tx.changes() != 1 {
         return Err(DbError::new(1, Said::new("error.db.cost_bucket").with("hour", request_hour(request))));
     }
-    let errors = owed::reprice(tx, plugins, request, true, false)?
+    let errors = owed::reprice(tx, plugins, request, true, false, None)?
         .ok_or_else(|| DbError::new(1, Said::new("error.feed.nothing")))?;
     Ok((Backfill::Done, cell.account, errors))
 }

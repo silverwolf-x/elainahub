@@ -33,6 +33,7 @@ use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Output, Tap, type_of};
 use crate::forward::upload::Upload;
+use crate::reply::numbered;
 use crate::resends;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -95,9 +96,6 @@ pub struct Log {
     pub asked: Option<String>,
     /// 失败的回复交出去之前算好的请求体指纹，那时正文还没放掉。
     hashed: Option<u64>,
-    failure_counted: bool,
-    pub upstream_failure: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub upstream_success: Option<Box<dyn Fn() + Send + Sync>>,
     /// 这个请求已经按猜测冷却过几次。
     guesses: u8,
 }
@@ -112,7 +110,6 @@ impl Log {
         Log {
             app, record, flight, upload: None, start, live: None, tap: None, complete: None, handed: None, reached: [false; 2],
             committed: false, early: None, skip_request_body: false, skip_record: false, asked: None, hashed: None, guesses: 0,
-            failure_counted: false, upstream_failure: None, upstream_success: None,
         }
     }
 
@@ -145,7 +142,6 @@ impl Log {
         self.flight.routed(req, &entry.model_sent, pick.protocol, pick.channel.id, pick.account.id);
         self.live = Some(Live { pick, began_ms: millis(self.start) });
         self.reached = [false; 2];
-        self.failure_counted = false;
         self.record().tries.push(entry);
     }
 
@@ -195,16 +191,8 @@ impl Log {
         self.live.as_ref().map_or(AccountKind::ApiKey, |live| live.pick.account.kind)
     }
 
-    pub fn note_upstream_failure(&mut self) {
-        if !self.failure_counted && let Some(failure) = &self.upstream_failure {
-            self.failure_counted = true;
-            failure();
-        }
-    }
-
     /// 响应头成功，但正文或流内事件报了错。内部探测只记录判定，不在这里操作号池。
     pub fn rejection(&mut self, error: &[u8]) -> Decision {
-        self.note_upstream_failure();
         self.classify(rules::normalize(error), &HeaderMap::new(), error, None)
     }
 
@@ -237,7 +225,7 @@ impl Log {
     /// 回复定下来了，正文不会再重放，放掉它。失败的先算指纹给重发认领用，成功的不算。失败时 O(正文)。
     pub fn release(&mut self, status: u16, outcome: u8) {
         let Some(upload) = &self.upload else { return };
-        if crate::store::failed(status, outcome) && self.asked.is_some()
+        if !crate::store::succeeded(status, outcome) && self.asked.is_some()
             && self.record.as_deref().is_some_and(|record| record.req.facts.session_known)
         {
             self.hashed = resends::hash(upload);
@@ -330,6 +318,10 @@ impl Log {
         if output.any() {
             this.timing.first_content_ms.get_or_insert(now);
         }
+        // 后台任务的用量查到结束时再补，不估。查询没有 `interaction`，也不算。
+        if this.interaction.as_ref().is_some_and(|report| !report.background) {
+            this.received = this.received.saturating_add(output.bytes);
+        }
         self.reached[0] |= output.any() || output.call;
         self.reached[1] |= output.text;
     }
@@ -365,6 +357,8 @@ impl Log {
     fn keep_stream(&mut self) {
         if let Some(tap) = self.tap.take() {
             self.this().timing.unknown_event = tap.unknown().map(Into::into);
+            self.this().received = tap.received();
+            self.this().searches = tap.searches();
             self.keep(tap.into_events());
         }
     }
@@ -456,9 +450,6 @@ impl Log {
         this.duration_ms = stopped.saturating_sub(this.timing.sent_ms.unwrap_or(live.began_ms));
         let took_ms = this.duration_ms;
         // 用户中途按停的，上游已经建好了缓存。数 token 走单独的限流，不说明这个账号能用。
-        if outcome == outcome::OK && let Some(success) = &self.upstream_success {
-            success();
-        }
         let served = outcome == outcome::OK || outcome == outcome::CANCELED && committed;
         if let Some(record) = self.record.as_deref().filter(|_| served)
             && matches!(record.req.operation, operation::GENERATE | operation::COMPACT)
@@ -515,8 +506,8 @@ impl Drop for Log {
             record.error_identifiers = None;
         }
         // 在客户端拿到结果之前记好，它紧接着重发时才认得出。
-        // 流式已经交出过内容才断的不算，和旧库搬迁一个口径。
-        if crate::store::failed(record.status, record.outcome) && record.ttft_ms.is_none()
+        // 客户端等不及取消再重发的也要认。流式已经交出过内容才断的不算，和旧库搬迁一个口径。
+        if !crate::store::succeeded(record.status, record.outcome) && record.ttft_ms.is_none()
             && let (Some(model), Some(upload)) = (self.asked.take(), &self.upload)
         {
             self.app.resends.failed(&record.req, model, self.hashed.or_else(|| resends::hash(upload)));
@@ -1075,6 +1066,8 @@ pub fn ping(protocol: Protocol, client: u8, opened: bool) -> Bytes {
         Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
         // Codex 只认事件。其他 Responses 客户端在 response.created 之前只能收注释。
         Protocol::Responses if opened || client == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
+        // Gemini CLI 用的 @google/genai 1.30.0 遇到注释就切不出后面的事件。官方 Go 库按两个换行切，只发一个会粘坏下一个事件。
+        Protocol::Gemini => b"\n\n",
         _ => b": keepalive\n\n",
     })
 }
@@ -1427,6 +1420,7 @@ impl Relay {
         let text = reason.text(&self.log.language());
         if self.answer.sse {
             let message = self.log.masked(text.clone());
+            let message = numbered(&message, self.log.record().req.id);
             let told = match &mut self.answer.pipe {
                 // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {

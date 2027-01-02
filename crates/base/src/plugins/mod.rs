@@ -11,6 +11,8 @@ mod table;
 mod task;
 mod view;
 
+pub use manifest::Same;
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
-use elaina_plugin::{BodyView, Entry, RuleHit, Str, hook, status};
+use elaina_plugin::{BodyView, Entry, RuleHit, Str, hook, operation, status};
 use hyper::Uri;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,7 @@ use tokio::sync::Notify;
 
 use crate::channels::{discover, names::Model};
 use crate::config::FeatureConfig;
+use crate::reply::numbered;
 use crate::said::{self as locale, Said};
 use crate::secrets::Secrets;
 use crate::store::parse::Parsed;
@@ -642,10 +645,12 @@ impl Plugins {
         self.running(PRICES).is_ok()
     }
 
-    /// 两份快照的价格设置不一样。
+    /// 两份快照里会影响金额的设置不一样：手写的价，和用的是哪份插件文件。
     pub fn price_settings_differ(&self, other: &Plugins) -> bool {
-        let of = |all: &Plugins| all.features.get(PRICES).map(|f| f.settings.clone());
-        of(self) != of(other)
+        ["prices", "alpha_search_prices", PIN].into_iter().any(|key| {
+            let of = |all: &Plugins| all.features.get(PRICES).and_then(|f| f.settings.get(key).cloned());
+            of(self) != of(other)
+        })
     }
 
     /// 用户开着算花费的插件。插件出错停用时，符合条件的请求还会等着补算。
@@ -722,8 +727,12 @@ impl Plugins {
             if let Err(why) = result
                 && plugin.must_not_skip()
             {
-                let error =
-                    json!({"type": "error", "error": {"type": "gateway_error", "message": failure(plugin, &why).text(&self.core.language())}});
+                let mut message = failure(plugin, &why).text(&self.core.language());
+                // 取模型列表没有请求记录。
+                if req.operation != operation::MODELS {
+                    message = numbered(&message, req.id);
+                }
+                let error = json!({"type": "error", "error": {"type": "gateway_error", "message": message}});
                 return Some(Reply {
                     status: 500,
                     content_type: "application/json".into(),
@@ -1200,6 +1209,11 @@ impl Converter {
     /// 出错时要不要让请求失败，而不是跳过。
     pub fn must_not_skip(&self) -> bool {
         self.0.must_not_skip()
+    }
+
+    /// 清单里声明的：同协议请求什么时候要经过它。
+    pub fn same(&self) -> &[Same] {
+        &self.0.manifest.same
     }
 
     /// 出了错但请求照走，记在插件上给用户看。

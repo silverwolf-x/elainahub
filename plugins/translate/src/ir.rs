@@ -131,6 +131,8 @@ pub enum Part<'a> {
     Media(Media<'a>),
     /// 原厂的文件编号等无法跨协议读取的附件，留到知道所在轮次时再处理。
     Missing(&'static str),
+    /// 历史里服务端工具的调用或结果；还没有结果的带上去掉它时记的损失路径。按目标适配时落成文字或去掉。
+    Hosted(Block<'a>, Option<&'static str>),
     Thinking(Thinking<'a>),
     Call(Call<'a>),
     Result(ToolResult<'a>),
@@ -300,6 +302,16 @@ pub struct Reasoning {
 }
 
 impl Reasoning {
+    /// 入口共用：给了强度或预算照写；只要求显示思考（或预算写负数）时开着、强度由模型定；都没写不开。照 CLIProxyAPI。
+    pub fn read(effort: Option<Effort>, budget: Option<u64>, shown: bool) -> Option<Reasoning> {
+        (effort.is_some() || budget.is_some() || shown).then_some(Reasoning { effort, budget })
+    }
+
+    /// 开着，强度由模型定。
+    pub fn auto(&self) -> bool {
+        self.effort.is_none() && self.budget.is_none()
+    }
+
     pub fn off(&self) -> bool {
         self.effort == Some(Effort::None) || self.budget == Some(0)
     }
@@ -463,6 +475,7 @@ pub enum Stop {
     ToolUse,
     Sequence,
     Refusal,
+    Pause,
 }
 
 /// `input` 含缓存读写，`output` 含推理。
