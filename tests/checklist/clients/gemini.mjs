@@ -18,7 +18,7 @@ export default {
       general: { enableAutoUpdate: false, enableAutoUpdateNotification: false }, privacy: { usageStatisticsEnabled: false }, context: { fileName: "NO_CONTEXT_FILE.md" }, ui: { theme: "Default" },
       // 压缩默认用 Gemini 模型，改成这一格的模型，否则网关没有渠道可用。
       modelConfigs: { customAliases: { "chat-compression-default": { modelConfig: { model: current } }, "summarizer-default": { modelConfig: { model: current } } } },
-      ...(auto && { model: { compressionThreshold: 0.005 } }),
+      ...(auto && { model: { compressionThreshold: 0.029 } }),
       ...(childModel && childModel !== model && { agents: { overrides: { generalist: { modelConfig: { model: childModel } } } } }),
     }));
     settings(model);

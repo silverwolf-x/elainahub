@@ -47,7 +47,7 @@ export default {
     await rpc("initialize", { clientInfo: { name: "checklist", version: "1" } });
     send({ method: "initialized" });
     thread = (await rpc("thread/start", { model, modelProvider: "checklist", cwd: work, approvalPolicy: "never", sandbox: "read-only",
-      config: { ...(needs.includes("search") && { web_search: "live" }), ...(auto && { model_auto_compact_token_limit: 5000 }) } })).thread.id;
+      config: { ...(needs.includes("search") && { web_search: "live" }), ...(auto && { model_auto_compact_token_limit: 32_000 }) } })).thread.id;
     return {
       child, searchTool: "web_search", sleepCommand: process.platform === "win32" ? "Start-Sleep -Seconds 20" : "sleep 20",
       prompt: (events, text, images) => begin(events, async () => {

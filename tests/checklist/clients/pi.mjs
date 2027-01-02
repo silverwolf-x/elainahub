@@ -13,8 +13,8 @@ export default {
     const [api, suffix] = API[format];
     const entry = (id) => ({ id, reasoning: true, input: ["text", "image"], contextWindow: WINDOW, maxTokens: 8192, ...(format === "messages" && id.startsWith("claude") && { compat: { forceAdaptiveThinking: true } }) });
     writeFileSync(join(home, "models.json"), JSON.stringify({ providers: { checklist: { baseUrl: hub.base + suffix, api, apiKey: hub.key, models: models.map(entry) } } }));
-    // 保留得很少，短对话也能压缩；自动压缩时把触发线压到 1000 个 token。
-    writeFileSync(join(home, "settings.json"), JSON.stringify({ compaction: { enabled: Boolean(auto), keepRecentTokens: 50, reserveTokens: auto ? WINDOW - 1000 : 2000 } }));
+    // 保留得很少，短对话也能压缩；自动压缩的触发线是 2 万 token。
+    writeFileSync(join(home, "settings.json"), JSON.stringify({ compaction: { enabled: Boolean(auto), keepRecentTokens: 50, reserveTokens: auto ? WINDOW - 20_000 : 2000 } }));
     const extension = [];
     if (childModel) {
       const path = join(dirname(command.at(-1)), "../../examples/extensions/subagent/index.ts");

@@ -251,7 +251,10 @@ export const FLOWS = {
     async (run) => { const chat = await openChat(run); await before(run, "压缩", history(run, chat, { tool: true })); await compacted(run, chat); return "客户端报告压缩完成"; },
     async (run) => {
       const chat = await openChat(run, { auto: true }), values = await before(run, "压缩", history(run, chat, { tool: true }));
-      for (let n = 0; n < 3 && !chat.turns.some((t) => t.compacted); n++) await say(chat, ESSAY);
+      // 触发线写在各客户端里：CC 约 2.2 万、CX 3.2 万、Pi 2 万、GC 约 3 万 token。
+      // 造完历史实测最多 1.4、2.4、1.3、2.3 万（上游自己会加提示词，差别很大），一段长文字约 5 千，逐段垫到触发，压缩后留有余地不会马上再压。
+      if (chat.turns.some((t) => t.compacted)) throw new NotTested("造历史时就触发了自动压缩，触发线太低");
+      for (let n = 0; n < 6 && !chat.turns.some((t) => t.compacted); n++) await say(chat, ESSAY);
       const result = chat.turns.find((t) => t.compacted)?.compacted;
       if (!result?.auto) throw new NotTested("没触发自动压缩");
       if (result.error) {
