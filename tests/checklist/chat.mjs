@@ -82,8 +82,11 @@ export async function openChat(run, options) {
     chat.turns.push(turn);
     log("  " + JSON.stringify({ 问: text.slice(0, 40), 答: turn.text.slice(-60), 思考: turn.thought, 工具: turn.tools.map((t) => t.kind === "search" ? t.name + "：" + t.output.slice(0, 300) : t.name), 按停: turn.stopped, 错误: end.error, 请求: turn.records.map((r) => r.protocol + ">" + r.upstream_protocol + " " + r.status + " " + r.result) }));
     if (overdue) {
-      // 网关里的请求一直开着才是没停下；请求早就结束，只是客户端没报告，不能怪网关。
-      if (turn.records.some((r) => r.time_ms + r.duration_ms - turn.stoppedAt > GRACE - 1000)) throw new Failed("按停后 " + GRACE / 1000 + " 秒，网关里的请求还没结束");
+      // 按停前发出的请求一直开着才是没停下；请求早就结束，只是客户端没报告，不能怪网关。
+      const open = turn.records.filter((r) => r.time_ms + r.duration_ms - turn.stoppedAt > GRACE - 1000);
+      // DSH 打断子代理后会自己再开一轮，那一轮慢不是旧请求没停。
+      if (open.length && open.every((r) => r.time_ms >= turn.stoppedAt)) throw new NotTested("按停后客户端自己又发了请求 " + open[0].id + "，" + GRACE / 1000 + " 秒内没跑完");
+      if (open.length) throw new Failed("按停后 " + GRACE / 1000 + " 秒，网关里的请求还没结束");
       throw new Broken("按停", GRACE / 1000 + " 秒内客户端没报告结束");
     }
     if (end.crashed) throw new Broken("运行中", "客户端自己退出，" + end.crashed);
