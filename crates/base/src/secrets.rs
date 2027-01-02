@@ -22,9 +22,6 @@ use crate::store::mask::Known;
 use crate::store::redact;
 use crate::types::{Finding, Secret, StorageConfig};
 
-/// 指纹的派生域，别的派生输入都不以它开头。
-const FINGERPRINT_DOMAIN: &[u8] = b"elainahub.fingerprint.v1\0";
-
 /// 程序自己用的，不属于任何账号或客户端。
 const INTERNAL: &str = "internal.";
 const HMAC_KEY: &str = "internal.hmac";
@@ -359,13 +356,9 @@ impl Secrets {
         serde_json::from_value(value).map_err(raw)
     }
 
-    /// 能看出“是不是同一个”，看不出是谁。重启后不变。指纹会写进请求记录，单独一个派生域，
-    /// 免得客户端送来的值恰好等于别的用途的派生输入，从记录里读出那份密钥的开头。
+    /// 能看出“是不是同一个”，看不出是谁。重启后不变。
     pub fn fingerprint(&self, value: &[u8]) -> u64 {
-        let mut tag = self.fingerprint.clone();
-        tag.update(FINGERPRINT_DOMAIN);
-        tag.update(value);
-        tag.finish().as_ref().iter().take(8).fold(0, |all, b| all << 8 | u64::from(*b))
+        self.derive(value).iter().take(8).fold(0, |all, b| all << 8 | u64::from(*b))
     }
 
     /// 由本机密钥派生一个稳定的 32 字节值。同一个库、同样输入结果不变，换库就不同。

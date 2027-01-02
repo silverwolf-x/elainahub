@@ -18,7 +18,7 @@ use crate::secrets::Secrets;
 const TRIGGER: &str = r#"{"type":"compaction_trigger"}"#;
 const CAPSULE_PREFIX: &str = "elaina-compact-v1:";
 const CAPSULE_DOMAIN: &[u8] = b"elainahub.compaction.v1\0";
-/// 信封密钥的派生域，和附加认证数据分开，也和指纹的域分开。
+/// 信封密钥的派生域，和附加认证数据分开。
 const KEY_DOMAIN: &[u8] = b"elainahub.compaction.key.v1\0";
 const NONCE: usize = 12;
 const TAG: usize = 16;
@@ -41,8 +41,9 @@ fn binding(identity: &[u8]) -> Result<Vec<u8>, Said> {
     Ok(value)
 }
 
+/// 嵌套派生：指纹只能算出 derive(客户端给的值) 的开头，外层输入是内层的秘密结果，客户端给不出。
 fn capsule_key(identity: &[u8], secrets: &Secrets) -> [u8; 32] {
-    secrets.derive(&[KEY_DOMAIN, identity].concat())
+    secrets.derive(&secrets.derive(&[KEY_DOMAIN, identity].concat()))
 }
 
 /// 将摘要封成 ``encrypted_content`` 字段可携带的自包含值，绑定下游身份；时间和空间均为 O(摘要)。
