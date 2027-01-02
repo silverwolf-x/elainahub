@@ -138,14 +138,15 @@ impl Kit {
     fn open(&self, pair: (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
         let mut quirks = self.quirks.clone();
         quirks.as_object_mut().unwrap().extend(rule(model).as_object().unwrap().clone());
-        self.open_with(&quirks, pair, model, stream, body)
+        self.open_with(0, &quirks, pair, model, stream, body)
     }
 
-    fn open_with(&self, quirks: &Value, (from, to): (u8, u8), model: &str, stream: bool, body: &str) -> Result<Turn<'_>, String> {
+    fn open_with(&self, class: u8, quirks: &Value, (from, to): (u8, u8), model: &str, stream: bool, body: &str)
+        -> Result<Turn<'_>, String> {
         let request = RequestView {
             protocol: from,
             operation: 0,
-            class: 0,
+            class,
             stream: stream.into(),
             id: 1,
             client: Str::NONE,
@@ -1044,7 +1045,7 @@ fn usage_is_right(kit: &Kit) -> Check {
 fn losses_are_told(kit: &Kit) -> Check {
     let body = json!({
         "model": "a", "max_tokens": 9, "top_k": 5, "temperature": 0.5,
-        "context_management": {"edits": [{"type": "x"}]},
+        "context_management": {"edits": [{"type": "clear_thinking_20251015"}]},
         "thinking": {"type": "enabled", "budget_tokens": 2048},
         "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "citations": [{"a": 1}]}]}],
         "tools": [{"name": "run", "input_schema": {"type": "object"}, "eager_input_streaming": true}],
@@ -1055,6 +1056,19 @@ fn losses_are_told(kit: &Kit) -> Check {
         turn.losses,
         ["context_management", "messages[].content[].citations", "thinking", "tools[].eager_input_streaming", "top_k"]
     );
+    let compact = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "context_management": {"edits": [{"type": "compact_20260112"}]},
+    });
+    same!(kit.open((MESSAGES, CHAT), "m", false, &compact.to_string()).err(),
+        Some(elaina_plugin::said!("compact_messages").to_string()));
+    let mut compact = json!({"input": "hi", "context_management": [{"type": "compaction", "compact_threshold": 1000}]});
+    same!(kit.open((RESPONSES, CHAT), "m", false, &compact.to_string()).err(),
+        Some(elaina_plugin::said!("compact_responses").to_string()));
+    compact["context_management"] = json!([]);
+    let turn = kit.open((RESPONSES, CHAT), "m", false, &compact.to_string())?;
+    same!(turn.sent["messages"][0]["content"], json!("hi"));
+    same!(turn.losses, Vec::<String>::new());
     let body = json!({
         "model": "a", "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}],
         "tools": [
@@ -1260,10 +1274,10 @@ fn carry_on_every_target(kit: &Kit) -> Check {
     quirks["vendor"] = json!("deepseek");
     let relay = quirks.clone();
     quirks["reasoning_sealed"] = json!(false);
-    let official = kit.open_with(&quirks, (RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
+    let official = kit.open_with(0, &quirks, (RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
     same!(official.sent["input"], json!(after));
     // 中转站全是 DeepSeek 型号时 vendor 也是 deepseek。它的密文可能是自己的，带密文的那条不动；别的厂商一个字节都不动。
-    let relay = kit.open_with(&relay, (RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
+    let relay = kit.open_with(0, &relay, (RESPONSES, RESPONSES), "deepseek-flash", false, &switched("deepseek-flash"))?;
     for at in [1, 7] {
         same!(relay.sent["input"][at], before[at]);
     }
@@ -1523,13 +1537,102 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     unpaid.quirks = support.clone();
     let mut denied = Kit::new(&json!({"claude_search": true}));
     denied.quirks = json!({"web_search": {"supported": false, "source": "models", "max_uses": true}});
+    let mut compact = Kit::new(&json!({"hosted_tools": "drop", "claude_search": true, "paid_search": true}));
+    compact.about.can = 1 << 10;
+    // Pi 摘要去掉工具和搜索并逐项上报，其余和普通生成一样转换。
+    let mut summary = mixed.clone();
+    summary["input"] = json!([
+        {"type":"message","role":"developer","content":[{"type":"input_text",
+            "text":"You are a context summarization assistant. Preserve constraints."}]},
+        {"type":"message","role":"user","content":[{"type":"input_text",
+            "text":"<conversation>permission: read-only</conversation>"}]},
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Noted."}]},
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Summarize in order."}]},
+    ]);
+    summary["max_output_tokens"] = json!(12288);
+    summary["prompt_cache_key"] = json!("pi-summary");
+    summary["reasoning"] = json!({"effort":"low","summary":"auto"});
+    summary["text"] = json!({"format":{"type":"json_schema","name":"summary",
+        "schema":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}},"verbosity":"high"});
+    summary["service_tier"] = json!("priority");
+    summary["tool_choice"] = json!("auto");
+    summary["parallel_tool_calls"] = json!(true);
+    summary["include"] = json!(["reasoning.encrypted_content","web_search_call.action.sources"]);
+    let turn = compact.open_with(4, &support, target, "claude-opus-4-6", false, &summary.to_string())?;
+    let ordinary = compact.open_with(0, &support, target, "claude-opus-4-6", false, &summary.to_string())?;
+    let mut want = ordinary.sent.clone();
+    for key in ["tools", "tool_choice"] {
+        holds!(want.as_object_mut().expect("object").remove(key).is_some(), "{key}: {}", ordinary.raw);
+    }
+    same!(turn.sent, want);
+    for key in ["thinking", "output_config"] {
+        holds!(turn.sent.get(key).is_some(), "{key}: {}", turn.raw);
+    }
+    same!(turn.sent["max_tokens"], json!(12288));
+    same!(turn.sent["metadata"]["user_id"], json!("pi-summary"));
+    same!(turn.sent["system"].as_array().map(Vec::len), Some(1));
+    holds!(turn.sent["system"][0]["text"].as_str().is_some_and(|text| text.contains("Preserve constraints")),
+        "{}", turn.raw);
+    let history = turn.sent["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+    same!(history.iter().map(|message| message["role"].as_str()).collect::<Vec<_>>(),
+        [Some("user"), Some("assistant"), Some("user")]);
+    same!(history[0]["content"][0]["text"], json!("<conversation>permission: read-only</conversation>"));
+    same!(history[1]["content"][0]["text"], json!("Noted."));
+    same!(history[2]["content"][0]["text"], json!("Summarize in order."));
+    holds!(!turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
+    let mut added: Vec<_> = turn.losses.iter().filter(|loss| !ordinary.losses.contains(loss)).collect();
+    added.sort();
+    let dropped = ["include[] (compaction)", "parallel_tool_calls", "tool_choice", "tools[] (compaction)",
+        "tools[].web_search (compaction)"];
+    same!(added, dropped);
+    // 别的客户端压缩时只少搜索。logprobs 转 Messages 一律拒绝，压缩也不例外。
+    let mut codex = summary.clone();
+    codex["input"][0]["content"][0]["text"] = json!("You are performing a CONTEXT CHECKPOINT COMPACTION.");
+    let turn = compact.open_with(4, &support, target, "claude-opus-4-6", false, &codex.to_string())?;
+    let mut ordinary = compact.open_with(0, &support, target, "claude-opus-4-6", false, &codex.to_string())?;
+    ordinary.sent["tools"].as_array_mut().expect("tools").retain(|tool| tool["name"] != "web_search");
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    same!(turn.sent, ordinary.sent);
+    let added: Vec<_> = turn.losses.iter().filter(|loss| !ordinary.losses.contains(loss)).collect();
+    same!(added, ["tools[].web_search (compaction)"]);
+    for body in [&summary, &codex] {
+        let mut body = body.clone();
+        body["top_logprobs"] = json!(2);
+        holds!(compact.open_with(4, &support, target, "claude-opus-4-6", false, &body.to_string()).is_err(), "{body}");
+    }
+    // Responses 直通用同一条规则：Pi 摘要只少这几项，别的客户端和普通生成一字不改。
+    let same = (RESPONSES, RESPONSES);
+    let mut want = summary.clone();
+    for key in ["tools", "tool_choice", "parallel_tool_calls"] {
+        want.as_object_mut().expect("object").remove(key);
+    }
+    want["include"] = json!(["reasoning.encrypted_content"]);
+    let direct = compact.open_with(4, &support, same, "claude-opus-4-6", false, &summary.to_string())?;
+    same!(direct.sent, want);
+    let mut lost = direct.losses.clone();
+    lost.sort();
+    same!(lost, dropped);
+    for (class, body) in [(4, &codex), (0, &summary)] {
+        let direct = compact.open_with(class, &support, same, "claude-opus-4-6", false, &body.to_string())?;
+        same!(direct.raw, body.to_string());
+    }
+    mixed["tool_choice"] = json!({"type": "web_search"});
+    let turn = compact.open_with(4, &support, target, "m", false, &mixed.to_string())?;
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    same!(turn.sent["tool_choice"]["type"], json!("auto"));
+    same!(turn.losses, ["tools[].web_search (compaction)"]);
+    mixed.as_object_mut().expect("object").remove("tool_choice");
     // 能力未知、没有许可、明确不支持，都只去掉搜索。
-    for one in [&enabled, &unpaid, &denied] {
+    for (one, loss) in [
+        (&enabled, "tools[].web_search (search_denied)"),
+        (&unpaid, "tools[].web_search (search_off_messages)"),
+        (&denied, "tools[].web_search (search_denied:models)"),
+    ] {
         let turn = one.open(target, "m", false, &mixed.to_string())?;
         same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
         same!(turn.sent["tools"][0]["name"], json!("run"));
         same!(turn.sent["tool_choice"]["type"], json!("auto"));
-        same!(turn.losses, ["tools[].web_search"]);
+        same!(turn.losses, [loss]);
         same!(turn.flags & NO_REPLAY, 0);
     }
     enabled.about.can = 1 << 10;
@@ -1565,6 +1668,11 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
     }
     mixed.as_object_mut().expect("object").remove("max_tool_calls");
     mixed["tools"][1]["external_web_access"] = json!(false);
+    mixed["tool_choice"] = json!("auto");
+    let turn = enabled.open(target, "m", false, &mixed.to_string())?;
+    same!(turn.losses, ["tools[].web_search (search_limits)"]);
+    holds!(turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
+    mixed["tool_choice"] = json!({"type": "web_search"});
     same!(enabled.open(target, "m", false, &mixed.to_string()).err(),
         Some(elaina_plugin::said!("search_limits").to_string()));
     mixed["tools"][1] = json!({"type": "web_search"});
@@ -1632,7 +1740,7 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
 /// 22. Mistral：请求字段清理、思考块、停止原因、工具编号和 FastAPI 错误形状。
 fn mistral_channel(kit: &Kit) -> Check {
     let quirks = json!({"vendor": "mistral", "stream_options": false});
-    let mistral = |pair, model: &str, stream, body: &str| kit.open_with(&quirks, pair, model, stream, body);
+    let mistral = |pair, model: &str, stream, body: &str| kit.open_with(0, &quirks, pair, model, stream, body);
     let carry = kit.settings["reasoning_carry"] != false;
     let report = kit.settings["loss_report"] != false;
 

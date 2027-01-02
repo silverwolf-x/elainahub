@@ -273,6 +273,8 @@ pub mod class {
     pub const WORKFLOW: u8 = 3;
     pub const COMPACTION: u8 = 4;
     pub const AUXILIARY: u8 = 5;
+    /// Pi 摘要请求的系统提示词用它开头。
+    pub const PI_SUMMARY: &str = "You are a context summarization assistant.";
 }
 
 #[repr(C)]
