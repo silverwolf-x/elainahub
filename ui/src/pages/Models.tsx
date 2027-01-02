@@ -9,7 +9,7 @@ import { able, Caps, COMMON, sizeOf } from "./models/about";
 import { KEYS, marks, Marks, perCall, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { channelName, New, naming } from "./models/Route";
-import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, pricingFor, problem, pulling, reload, setAuto, setPattern, split, turn } from "./models/state";
+import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, pricingFor, problem, pulling, reload, setPattern, setRestrict, split, turn } from "./models/state";
 import { Cached } from "./requests/cells";
 
 type Tab = "all" | "off" | "unpriced" | "held" | "loose" | "custom";
@@ -21,14 +21,9 @@ const tab = signal<Tab>("all");
 const adding = signal(false);
 const confirming = signal<string[] | null>(null);
 
-// 和网关归类时一样清理名字（src/channels/names.rs 的 clean）：规则比的是清理后的写法。
-function cleaned(model: string) {
-  const untag = (text: string) => text.replace(/^(\s*(\[[^\]]*\]|【[^】]*】))+/, "");
-  return untag(untag(model).split("/").pop()!).trim().toLowerCase().replace(/(\d)p(?=\d)/g, "$1-")
-    .replace(/[-._:@\s]+/g, "-").replace(/^-|-$/g, "").replace(/(-free)+$/, "").replace(/^(claude.*?)(-(free|thinking))+$/, "$1");
-}
-const literal = (model: string) => cleaned(model).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const rule = (name: string) => literal(name).replace(/(?<!\d)-|-(?!\d)/g, "-?");
+const literal = (model: string) => model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** 官方名的默认规则：横线可有可无，`5.6` 也认 `5-6`。 */
+const rule = (name: string) => literal(name).replace(/\\\.|(?<!\d)-|-(?!\d)/g, (at) => (at === "-" ? "-?" : "[-.]"));
 const names = () => data()?.names ?? [];
 const byName = computed(() => new Map(names().map((one) => [one.official, one])));
 const looseByName = computed(() => new Map((data()?.unnamed ?? []).map((one) => [one.model, one])));
@@ -53,7 +48,7 @@ const rows = computed(() => {
   if (tab() === "loose") return [...looseByName().keys()].filter(has).map((name) => `l${name}`);
   const customs = () => (data()?.models ?? []).filter((one) => has(one.name)).map((one) => `c${one.name}`);
   if (tab() === "custom") return customs();
-  /** 没关联的和自定义的也能请求到，“全部”里要有；关掉自动启用后，上游新来的停用名字多半没关联，“已禁用”里也要有。它们没有能力说明，按能力筛时不列。 */
+  /** 没关联的和自定义的也能请求到，“全部”里要有；开了限制模型后，上游新来的停用名字多半没关联，“已禁用”里也要有。它们没有能力说明，按能力筛时不列。 */
   const rest = () => (canFilter() ? [] : tab() === "all" ? [...customs(), ...[...looseByName().keys()].filter(has).map((name) => `l${name}`)] : tab() === "off" ? looseOffNames().filter(has).map((name) => `l${name}`) : []);
   const vendors = [...groups().keys()].sort((a, b) => Number(!a) - Number(!b) || vendorName(a).localeCompare(vendorName(b)));
   return vendors.flatMap((vendor) => [`g${vendor}`, ...(folded().has(vendor) ? [] : groups().get(vendor)!.map((one) => `m${one.official}`))]).concat(rest());
@@ -295,14 +290,6 @@ const tabs = (): { value: Tab; text: string }[] => {
     ...some("held", t("models.held"), heldByName().size), ...some("loose", t("models.loose"), looseByName().size), { value: "custom", text: `${t("models.custom")} ${data()?.models.length || ""}`.trim() }];
 };
 
-/** 对外提供几个、上游共有几个。O(名字数)。 */
-const exposed = () => {
-  const listed = names().filter((one) => one.members.length);
-  const loose = data()?.unnamed ?? [];
-  const on = new Set([...listed.filter((one) => one.enabled).map((one) => one.official), ...loose.filter((one) => one.enabled).map((one) => one.model), ...(data()?.models ?? []).map((one) => one.name)]);
-  return { n: on.size, custom: data()?.models.length ?? 0, total: listed.length + loose.length };
-};
-
 function Toolbar() {
   const able = () => COMMON.find((one) => one.key === canFilter());
   return (
@@ -316,10 +303,10 @@ function Toolbar() {
       <If when={tab() === "off"}><Button text={t("models.enable_all")} onPress={() => void turn([...named(shown()), ...(data()?.unnamed ?? []).filter((one) => !one.enabled && has(one.model)).map((one) => ({ name: one.model, enabled: false }))], true)} /></If>
       <If when={tab() === "loose" && [...looseByName().values()].some((one) => !one.enabled)}><Button text={t("models.enable_all")} onPress={() => void turn([...looseByName().values()].filter((one) => has(one.model)).map((one) => ({ name: one.model, enabled: one.enabled })), true)} /></If>
       <If when={!narrow()}><View class="flex-1" /></If>
-      <Label size="xs" tone="muted" text={t("models.exposed", exposed())} />
-      <View tooltip={tip(t("models.auto_new_help"))} class="flex-row items-center gap-2">
-        <Label size="xs" text={t("models.auto_new")} />
-        <Switch label={t("models.auto_new")} on={data()!.auto_enable_models} onChange={(on) => void setAuto(on)} />
+      <Label size="xs" tone="muted" text={t("models.exposed", data()!.exposed)} />
+      <View tooltip={tip(t("models.restrict_help"))} class="flex-row items-center gap-2">
+        <Label size="xs" text={t("models.restrict")} />
+        <Switch label={t("models.restrict")} on={data()!.restrict_models} onChange={(on) => void setRestrict(on)} />
       </View>
       <Source />
     </View>

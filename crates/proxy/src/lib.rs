@@ -47,7 +47,7 @@ use base::forward::upload::{SendBody, Unread, Upload, UploadReadError};
 use base::forward::upstream::{HttpClient, explain, first_proxy, permanent_connect_error, unwritten};
 use base::forward::{compact, ws};
 use base::plugins::{BodyEdit, BodyStates, Opening, Same};
-use base::routing::route::{CLOSED, PATIENCE, Pick, PickError, Queue, Route, Tried, bare};
+use base::routing::route::{CLOSED, PATIENCE, Pick, Queue, Route, Tried, bare};
 use base::routing::rules::{self, Lost, Seen, classify};
 use base::said::Said;
 use base::reply::{Body, Unrecorded, coded_reply, json_reply, numbered, plugin_reply, reply};
@@ -615,19 +615,25 @@ fn shown_status(protocol: Protocol, status: StatusCode) -> StatusCode {
 
 pub(crate) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot, detailed: bool) -> Response<Body> {
     let model = log.record().req.model.as_str();
-    let detail = if snapshot.routes.is_off(model) {
-        Some(Said::new("error.model_off").with("model", model))
-    } else if only_off(snapshot, model) {
-        Some(Said::new("error.model_channels_off").with("model", model))
+    let off = if snapshot.routes.turned_off(model, snapshot.plugins.live_catalog()) {
+        Some("error.model_off")
     } else {
-        let reasons = unready(app, &snapshot.config);
-        (!reasons.is_empty()).then(|| Said::new("attempt.unserved").with("model", model).with("reasons", reasons))
+        only_off(snapshot, model).then_some("error.model_channels_off")
     };
-    let skip_record = detail.is_none() && !model.is_empty();
-    let reason = detail.filter(|_| detailed).unwrap_or_else(|| Said::new("error.model_unserved").with("model", model));
+    // 不存在的模型不留记录，渠道还在检测时也一样，原因只写在回复和运行日志里。
+    let skip_record = off.is_none() && !model.is_empty();
+    let reason = match off.filter(|_| detailed) {
+        Some(key) => Said::new(key).with("model", model),
+        None => {
+            let reasons = if detailed { unready(app, &snapshot.config) } else { Vec::new() };
+            let key = if reasons.is_empty() { "error.model_unserved" } else { "attempt.unserved" };
+            Said::new(key).with("model", model).with("reasons", reasons)
+        }
+    };
     log.skip_record = skip_record;
     let status = shown_status(log.record().req.protocol, StatusCode::NOT_FOUND);
-    let mut response = reject(log, status, reason);
+    let code = skip_record.then(|| "model_not_found".to_owned());
+    let mut response = refused(log, status, reason, code, None, None);
     if skip_record {
         response.extensions_mut().insert(Unrecorded);
     }
@@ -930,7 +936,7 @@ impl Flow {
                         let why = pick.why;
                         (pick, why)
                     }
-                    Err(error) => {
+                    Err(earliest) => {
                         if self.engine.stopped.has_changed().unwrap_or(true) {
                             return shutting_down(self.log);
                         }
@@ -939,17 +945,12 @@ impl Flow {
                         {
                             return missing_reference(self.log, kind);
                         }
-                        if matches!(error, PickError::LoginModel) && self.sent == 0 {
-                            return reject_missing_model(self.log, &self.engine.app, &self.snapshot, true);
-                        }
                         if self.tried.restart() {
                             retry_by = recovery_end;
                             retry_at = restart_at.take();
                             continue;
                         }
-                        if let PickError::Unavailable(earliest) = error {
-                            until = earliest;
-                        }
+                        until = earliest;
                         break;
                     }
                 },
@@ -1040,16 +1041,12 @@ impl Flow {
     }
 
     /// 选下一个候选。没有就返回最早的恢复时间，0 表示不知道。
-    async fn choose(&mut self, route: &Route, send_by: Option<Instant>) -> Result<Pick, PickError> {
+    async fn choose(&mut self, route: &Route, send_by: Option<Instant>) -> Result<Pick, i64> {
         self.clock.pause();
-        let (record, flight, secrets) = self.log.routing();
-        let RequestRecord { req, skipped, credentials, .. } = record;
-        let first = self.first.is_none();
-        let named = |req: &RequestState| {
-            if first {
-                flight.named(req, credentials, secrets);
-            }
-        };
+        if self.first.is_none() {
+            self.log.named();
+        }
+        let RequestRecord { req, skipped, .. } = self.log.record();
         let mut stop = self.engine.stopped.clone();
         let owner = self.bound.as_ref().map(|bound| &bound.owner);
         let sticky = self.engine.app.pool.sticky();
@@ -1057,14 +1054,14 @@ impl Flow {
             let session = search.session.as_deref()?;
             search.references.iter().find_map(|id| sticky.cited(&req.client, session, id.as_bytes()))
         });
-        let picking = route.pick(req, &self.tried, owner, cited, &self.snapshot.plugins, skipped, self.left, &mut self.queue, named);
+        let picking = route.pick(req, &self.tried, owner, cited, &self.snapshot.plugins, skipped, self.left, &mut self.queue);
         let picked = tokio::select! {
             biased;
-            _ = stop.changed() => Err(PickError::Unavailable(0)),
+            _ = stop.changed() => Err(0),
             result = before(send_by, base::forward::upload::wait(&mut self.left, picking)) => {
                 match result {
                     Ok(Some(pick)) => pick,
-                    Ok(None) | Err(_) => Err(PickError::Unavailable(0)),
+                    Ok(None) | Err(_) => Err(0),
                 }
             },
         };
@@ -1854,7 +1851,7 @@ impl Flow {
             source = self.log.decode(&mut head, body);
         }
         let mut answer = Box::new(Answer::new(head, source, pipe));
-        if self.snapshot.plugins.codex_fidelity().is_some_and(|p| p.catalog_refresh_seconds > 0)
+        if self.snapshot.plugins.live_catalog()
             && let Some(account) = self.log.account().filter(|a| a.kind == AccountKind::Codex)
         {
             answer.watch_catalog(account, self.log.this().model_sent.clone());

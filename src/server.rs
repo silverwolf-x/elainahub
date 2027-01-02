@@ -254,15 +254,14 @@ async fn list_models(app: &App, snapshot: &Snapshot, call: Call<'_>) -> Response
     if official.is_some() {
         req.models = snapshot.routes.names.clone();
     } else {
-        let use_catalog = snapshot.plugins.codex_fidelity().is_some_and(|p| p.catalog_refresh_seconds > 0);
-        let (names, native) = snapshot.routes.listed(&req, use_catalog);
+        let (names, native) = snapshot.routes.listed(Some(&req), snapshot.plugins.live_catalog());
         req.models = names;
         official = client_login::Catalogue::cached(native);
     }
     req.models.retain(|name| client.allows(name));
     match (official, snapshot.plugins.request(&mut req, &|_| true)) {
         (Some(official), plugin) if plugin.as_ref().is_none_or(|reply| reply.status == 200) => official
-            .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name) && !snapshot.routes.is_off(name))
+            .join(plugin.as_ref().map(|reply| &*reply.body), |name| client.allows(name) && snapshot.routes.find(Protocol::Responses, name).is_some())
             .unwrap_or_else(|why| error_reply(Protocol::Responses, StatusCode::INTERNAL_SERVER_ERROR, &why.text(&snapshot.config.language))),
         (_, Some(plugin)) => plugin_reply(plugin),
         (_, None) => json_reply(StatusCode::OK, &model_list(&req.models, &snapshot.routes.index)),

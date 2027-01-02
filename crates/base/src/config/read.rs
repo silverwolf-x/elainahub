@@ -630,7 +630,7 @@ pub fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Config, Ve
     }
     if let Some(server) = root.child("server")? {
         server.known(&[
-            "listen", "allowed_hosts", "image_base_url", "proxy", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
+            "listen", "allowed_hosts", "image_base_url", "proxy", "restrict_models", "sticky_minutes", "quota_percent", "retry_empty",
             "retry_search",
             "strategy", "sticky", "max_tries", "max_same_channel_retries", "retry_delay_ms", "auto_disable_times", "stream_timeout", "first_timeout",
             "stream_header_after", "stream_keepalive", "stream_preamble_idle", "stream_progress_timeout",
@@ -648,7 +648,7 @@ pub fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Config, Ve
             return Err(server.wrong("image_base_url", Said::new("error.detail").with("detail", "Expected an HTTP(S) base URL")));
         }
         config.proxy = proxy(&server, secret)?;
-        config.auto_enable_models = server.flag("auto_enable_models")?.unwrap_or(true);
+        config.restrict_models = server.flag("restrict_models")?.unwrap_or(false);
         config.sticky_minutes = server.number("sticky_minutes", config.sticky_minutes, 0..=1440)?;
         config.quota_percent = server.number("quota_percent", config.quota_percent, 0..=100)?;
         config.retry_empty = server.flag("retry_empty")?.unwrap_or(false);

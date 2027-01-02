@@ -636,6 +636,11 @@ impl Plugins {
         found.cloned().ok_or_else(|| coded(Said::new("error.plugin.not_running").with("id", id)))
     }
 
+    /// Codex 账号的模型目录要不要实时刷新。
+    pub fn live_catalog(&self) -> bool {
+        self.codex_fidelity().is_some_and(|settings| settings.catalog_refresh_seconds > 0)
+    }
+
     pub fn codex_fidelity(&self) -> Option<&CodexFidelity> {
         self.codex_fidelity.as_ref().filter(|(plugin, _)| !plugin.stopped()).map(|(_, settings)| settings)
     }

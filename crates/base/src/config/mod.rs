@@ -223,6 +223,11 @@ impl Channel {
     pub(crate) fn has_api_key(&self) -> bool {
         self.accounts.iter().any(|a| a.kind == AccountKind::ApiKey)
     }
+
+    /// 只有登录账号、又没写模型列表。只有它接没列出的名字；有 API 密钥的列表空着多半是没抓到，不猜。
+    pub(crate) fn unlisted_login(&self) -> bool {
+        self.discovery.models.is_empty() && !self.has_api_key()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -295,8 +300,8 @@ pub struct Config {
     pub image_base_url: String,
     /// 全局代理。渠道和账号没有写自己的代理时用它。
     pub proxy: String,
-    /// 没写开关的模型名算启用。关掉后只对外提供模型页里打开的和自定义的。
-    pub auto_enable_models: bool,
+    /// 限制模型：只放行模型页里打开的和自定义的。关着时没写开关的名字都放行。
+    pub restrict_models: bool,
     /// 会话多少分钟没有请求就不再固定账号，0 是不固定。
     pub sticky_minutes: u32,
     /// 账号额度用到百分之几就先用别的，0 是不管。
@@ -351,7 +356,7 @@ impl Default for Config {
             allowed_hosts: Vec::new(),
             image_base_url: String::new(),
             proxy: String::new(),
-            auto_enable_models: true,
+            restrict_models: false,
             sticky_minutes: 60,
             quota_percent: 95,
             retry_empty: false,
