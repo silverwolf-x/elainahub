@@ -11,6 +11,8 @@ mod table;
 mod task;
 mod view;
 
+pub use manifest::Same;
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -1207,6 +1209,11 @@ impl Converter {
     /// 出错时要不要让请求失败，而不是跳过。
     pub fn must_not_skip(&self) -> bool {
         self.0.must_not_skip()
+    }
+
+    /// 清单里声明的：同协议请求什么时候要经过它。
+    pub fn same(&self) -> &[Same] {
+        &self.0.manifest.same
     }
 
     /// 出了错但请求照走，记在插件上给用户看。

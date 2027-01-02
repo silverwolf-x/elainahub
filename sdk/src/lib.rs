@@ -40,6 +40,15 @@
 //! plugin_requests = true      # record 也看插件代发的和网关自己发的（探测、检测、测试）推理请求，它们的 client 是空的。省略就只看客户端发来的
 //! converts = ["messages>chat"] # 只有 CONVERT 钩子要写：客户端协议>上游协议
 //!
+//! [[same]]                    # 同协议请求默认直通、不调用插件。满足任一条才经过 CONVERT，一条里写了的条件都要满足
+//! protocols = ["chat"]        # 必填，每个都要在 converts 里写成 chat>chat
+//! vendors = ["mistral"]       # 渠道预设编号。以下条件可省略，除 marked 外都只看生成请求
+//! replay = true               # 渠道和模型要求回传历史思考
+//! class = "compaction"        # 请求类别，写法同请求记录
+//! mentions = "固定开头"        # 正文里要出现的原文
+//! # marked = true             # 正文带网关写进历史的标记，单独成一条
+//! strict = true               # 插件出错时请求失败；不写就带着原文照发
+//!
 //! [text]                      # 运行时给人看的话，用 [`said!`] 按键给出。参数写 %{n}，名字别和 name、about、off 重复
 //! sent = { zh = "发了 %{n} 个", en = "Sent: %{n}" }
 //!
@@ -704,6 +713,8 @@ pub mod convert_flags {
     pub const AUTO_CACHE: u64 = 1;
     /// 请求可能触发单独计费的操作。`retry_search` 关着时，只有确认未发送或上游直接拒绝才再发。
     pub const NO_REPLAY: u64 = 2;
+    /// 同协议时只改了请求，回复不经插件原样转发。
+    pub const REQUEST_ONLY: u64 = 4;
 }
 
 #[repr(C)]

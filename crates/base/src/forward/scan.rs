@@ -122,11 +122,6 @@ fn compacting(text: &[u8]) -> bool {
     COMPACTING.iter().any(|opening| text.starts_with(opening))
 }
 
-/// 正文里有没有 Pi 的摘要开头，只用来决定要不要过转换插件，是不是 Pi 摘要由插件精确判断。O(正文)。
-pub fn mentions_pi_summary(body: &[u8]) -> bool {
-    memmem::find(body, class::PI_SUMMARY.as_bytes()).is_some()
-}
-
 /// 请求的类别，写法和 Claude Code 自报的相同。
 pub static CLASSES: [(&str, u8); 6] = [
     ("main", class::MAIN),
