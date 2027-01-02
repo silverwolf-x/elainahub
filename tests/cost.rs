@@ -121,8 +121,11 @@ fn dead_proxy() -> String {
     config
 }
 
-/// 代替 models.dev 的网站：问什么都回 `body` 现在的内容，写明是 gzip。
-fn serve(body: Arc<Mutex<Vec<u8>>>) -> String {
+/// 供应商和它那份文件，压好的。空的是下载失败。
+type Files = BTreeMap<String, Vec<u8>>;
+
+/// 代替 models.dev 的网站：按供应商回 `files` 现在的内容，写明是 gzip。没写的供应商一个型号都没有。
+fn serve(files: Arc<Mutex<Files>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     std::thread::spawn(move || {
@@ -131,9 +134,12 @@ fn serve(body: Arc<Mutex<Vec<u8>>>) -> String {
             let lines = BufReader::new(&stream).lines().map(|line| line.expect("read").to_lowercase());
             let asked: Vec<String> = lines.take_while(|line| !line.is_empty()).collect();
             assert!(asked.iter().any(|line| line == "accept-encoding: gzip"), "{asked:?}");
-            let body = body.lock().expect("body").clone();
-            let head = "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\nconnection: close\r\ncontent-length: ";
-            write!(stream, "{head}{}\r\n\r\n", body.len()).expect("head");
+            let path = asked[0].strip_prefix("get /experimental/v2.0/providers/").and_then(|rest| rest.split_once(".json "));
+            let vendor = path.expect("path").0;
+            let body = files.lock().expect("files").get(vendor).cloned().unwrap_or_else(|| gzip(r#"{"models": {}}"#));
+            let status = if body.is_empty() { "500 Internal Server Error" } else { "200 OK" };
+            let head = "content-encoding: gzip\r\nconnection: close\r\ncontent-length: ";
+            write!(stream, "HTTP/1.1 {status}\r\n{head}{}\r\n\r\n", body.len()).expect("head");
             stream.write_all(&body).expect("write");
         }
     });
@@ -146,8 +152,12 @@ fn gzip(text: &str) -> Vec<u8> {
     all.finish().expect("gzip")
 }
 
-/// models.dev v2 的形状。`gpt-5.2` 和 `claude-haiku-5-5` 同内嵌的价，其他内嵌价表里没有。
-/// `gpt-96` 的条件不认识，`deepseek-v98` 和 `openrouter` 是别家托管的，都不收。`gemini-99` 有一条没填价，用填了的。
+fn files(table: &Value) -> Files {
+    table.as_object().expect("vendors").iter().map(|(name, one)| (name.clone(), gzip(&one.to_string()))).collect()
+}
+
+/// models.dev v2 各家的文件，键是供应商。`gpt-5.2` 和 `claude-haiku-5-5` 同内嵌的价，其他内嵌价表里没有。
+/// `gpt-96` 的条件不认识，`deepseek-v98` 是别家托管的，都不收。`gemini-99` 有一条没填价，用填了的。
 const MODELS_DEV: &str = r#"{
   "openai": {"id": "openai", "models": {
     "gpt-5.2": {"type": "chat", "cost": {
@@ -241,15 +251,11 @@ const MODELS_DEV: &str = r#"{
   }},
   "mistral": {"id": "mistral", "models": {
     "deepseek-v98": {"type": "chat", "cost": {"text": {"input": {"price": 1}, "output": {"price": 1}}}}
-  }},
-  "openrouter": {"id": "openrouter", "models": {
-    "openai/gpt-5.2": {"type": "chat", "cost": {"text": {"input": {"price": 9}, "output": {"price": 9}}}}
   }}
 }"#;
 
 /// 收下一份错的价表，之后每个请求都会算错钱。网站给出一份，走真实的下载，看用的是哪个价。
-fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>) {
-    const PATH: &str = "/experimental/v2.0/api.json";
+fn only_believable_prices_are_used(dir: &Path, site: &Mutex<Files>) {
     const PRICE: &str = "/models/gpt-5.2/in";
     const SURCHARGE: &str = "/models/claude-haiku-5-5/more/0/in";
     const OVER: &str = "/models/claude-haiku-5-5/more/0/over";
@@ -287,10 +293,16 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     fewer["openai"]["models"].as_object_mut().expect("models").remove("gpt-5.2");
     let mut odd = set(old * 2.0);
     odd["openai"]["models"]["gpt-5.2"]["cost"]["multipliers"][0]["when"] = json!({"moon": {"equals": "full"}});
-    let cut = gzip(&good.to_string());
+    // 别家都是好的新价，只有 Google 那份不对。
+    let google = |body: Vec<u8>| {
+        let mut all = files(&set(old * 2.0));
+        all.insert("google".to_owned(), body);
+        (all, false)
+    };
+    let cut = files(&good).remove("google").expect("google");
     let cut = cut[..cut.len() / 2].to_vec();
-    let send = |table: Value| (gzip(&table.to_string()), true);
-    // 正常的调价收下。变成 0、差一千倍、少了型号、有不认识的条件、少了长上下文价，都仍按原来的价。没下载完和没有模型的整份不收。
+    let send = |table: Value| (files(&table), true);
+    // 正常的调价收下。变成 0、差一千倍、少了型号、有不认识的条件、少了长上下文价，都仍按原来的价。有一家没下载完、读不懂或下载失败就整次不收。
     let cases = [
         (send(set(old * 2.0)), PRICE, old * 2.0),
         (send(set(0.0)), PRICE, old),
@@ -299,8 +311,9 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         (send(none), SURCHARGE, surcharge),
         (send(moved), OVER, over),
         (send(flat), SURCHARGE, surcharge),
-        ((cut, false), PRICE, old),
-        ((gzip("{}"), false), PRICE, old),
+        (google(cut), PRICE, old),
+        (google(gzip("{}")), PRICE, old),
+        (google(Vec::new()), PRICE, old),
         (send(set(old * 1000.0)), PRICE, old),
     ];
     for (n, ((body, fine), at, used)) in cases.into_iter().enumerate() {
@@ -310,6 +323,7 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
         assert_eq!(price(&got, at), Some(used), "{n} {at}");
         assert_eq!(got["error"].is_null(), fine, "{n} {}", got["error"]);
+        assert!(fine || got["error"].to_string().contains("google"), "{n} {}", got["error"]);
         gateway.shutdown();
     }
     // 最后那份还存着。用户确认了千倍价，就用它，重启也不变回去。
@@ -375,10 +389,8 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     let mut future = built;
     future["updated"] = "2099-01-01".into();
     future["models"]["gpt-5.2"]["in"] = (old * 2.0).into();
-    *site.lock().expect("site") = gzip(&good.to_string());
+    *site.lock().expect("site") = files(&good);
     std::fs::write(feeds.join("cost.prices.data"), future.to_string()).expect("data");
-    let note = json!({"url": format!("{base}{PATH}"), "fetched_ms": 1}).to_string();
-    std::fs::write(feeds.join("cost.prices.json"), note).expect("note");
     let gateway = start();
     let got = ask(&rt, &gateway, "GET", "/api/prices", String::new());
     assert_eq!(price(&got, PRICE), Some(old));
@@ -431,7 +443,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
 #[test]
 fn cost_of_every_protocol_matches_hand_arithmetic() {
     elainahub::init();
-    let site = Arc::new(Mutex::new(Vec::new()));
+    let site = Arc::new(Mutex::new(Files::new()));
     let base = serve(site.clone());
     // SAFETY: CI 让每个测试各占一个进程，这时还没有别的线程读环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", &base) };
@@ -1172,6 +1184,6 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     gateway.shutdown();
 
     names_fold_to_the_priced_model(&dir.join("gateway"));
-    only_believable_prices_are_used(&dir.join("saved"), &base, &site);
+    only_believable_prices_are_used(&dir.join("saved"), &site);
     std::fs::remove_dir_all(&dir).expect("clean");
 }

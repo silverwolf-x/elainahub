@@ -9,7 +9,6 @@ mod names;
 mod prices;
 mod table;
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -19,8 +18,8 @@ use elaina_plugin::{
 use serde_json::{Value as Json, json};
 
 use merge::merge;
-use prices::{Manual, Price, Terms, date, find, priced, search_listed, today};
-use table::{Rates, Table, Tier, Why, why};
+use prices::{Manual, Price, Terms, find, priced, search_listed, today};
+use table::{Rates, Table, Tier, Why, date, dollars, listed, why};
 
 /// 联不上网时用的那份。
 const EMBEDDED: &str = include_str!("../prices.json");
@@ -99,44 +98,32 @@ fn fingerprint(model: &str, price: &Price) -> i64 {
 }
 
 impl Cost {
-    /// 换上下载的或上次存盘的价表。返回要存盘的内容，`None` 表示照原样存。
+    /// 换上下载的或上次存盘的价表。返回要存盘的内容，`None` 表示存盘的不用改。
     fn renew(&self, view: &TaskView<'_>, out: &Out) -> Result<Option<String>, Why> {
         let text = view.data.text().ok_or_else(|| why("not_text", json!({})))?;
-        // `status` 是 0 表示上次存盘的，已经换算过；刚下载的是 models.dev 的原样。
-        let text = if view.status == 0 {
-            text.to_owned()
+        // `status` 是 0 表示上次存盘的，已经换算并过；刚下载的是来源的原样。
+        let saved = view.status == 0;
+        let table = if saved {
+            Table::parse(text)?
         } else {
             // 来源没写日期，用今天的。电脑的钟慢了，也不比内嵌的早。
             let today = date(view.now_ms);
-            models_dev::convert(text, today.as_str().max(&self.built))?
+            let today = today.as_str().max(&self.built);
+            Table::new(today, models_dev::convert(text, today)?, Json::Null, Vec::new())?
         };
-        let table = Table::parse(Cow::Owned(text))?;
         let ahead = table.day - view.now_ms.div_euclid(DAY_MS);
         if ahead > AHEAD_DAYS {
             return Err(why("prices_ahead", json!({ "date": &*table.updated, "days": ahead })));
         }
-        let now = self.table.get();
-        // 正在用的日期比今天晚（收下时允许晚两天）就不拿它比，免得之后的好表被挡住。
-        // 比程序内嵌的还旧的任何时候都不收。
-        let older = table.updated < now.updated && now.day <= view.now_ms.div_euclid(DAY_MS);
-        if older || table.updated < self.built {
-            return match now.text {
-                // 刚升级程序时，内嵌的可以比网上的新，不算出错。
-                Cow::Borrowed(_) => Ok(None),
-                Cow::Owned(_) => Err(why("prices_older", json!({ "date": &*table.updated, "used": &*now.updated }))),
-            };
-        }
-        // 并过的不再和内嵌的比，否则用户点过的“用新价”重启后又被扣下。
-        if view.status == 0 && table.checked {
-            self.table.set(table);
-            out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+        // 刚升级程序时，内嵌的可以比存盘的新，不算出错。
+        if table.updated < self.built {
             return Ok(None);
         }
-        let table = merge(&table, &now, &HashSet::new(), view.now_ms)?;
-        let text = table.text.clone().into_owned();
-        self.table.set(table);
-        out.put(op::MODELS, 0, Str::NONE, Str::NONE);
-        Ok(Some(text))
+        // 存盘的不再和内嵌的比，否则用户点过的“用新价”重启后又被扣下。
+        let table = if saved { table } else { merge(&table, &self.table.get(), &HashSet::new(), view.now_ms)? };
+        let text = (!saved).then(|| table.text());
+        self.install(table, out);
+        Ok(text)
     }
 
     /// 用户确认了几个型号的新价。返回要存盘的内容。
@@ -144,24 +131,25 @@ impl Cost {
         let args: Json = serde_json::from_str(view.data.text().unwrap_or_default()).map_err(|e| e.to_string())?;
         let names: HashSet<&str> = args["models"].as_array().into_iter().flatten().filter_map(Json::as_str).collect();
         let now = self.table.get();
-        let mut all: Json = serde_json::from_str(&now.text).map_err(|e| e.to_string())?;
-        let offered = all["offered"].take();
-        if offered.is_null() {
+        if now.offered.is_empty() {
             return Err(elaina_plugin::said!("nothing_pending").to_string());
         }
-        all["models"] = offered;
-        let table = Table::parse(all.to_string().into()).and_then(|next| merge(&next, &now, &names, view.now_ms));
-        let table = table.map_err(|why| why.0.to_string())?;
-        let text = table.text.clone().into_owned();
+        let next = Table::new(&now.updated, now.offered.clone(), Json::Null, Vec::new());
+        let table = next.and_then(|next| merge(&next, &now, &names, view.now_ms)).map_err(|why| why.0.to_string())?;
+        let text = table.text();
+        self.install(table, out);
+        Ok(text)
+    }
+
+    /// 换上新价表，叫主程序重读型号。
+    fn install(&self, table: Table, out: &Out) {
         self.table.set(table);
         out.put(op::MODELS, 0, Str::NONE, Str::NONE);
-        Ok(text)
     }
 
     /// 记下用到的单价，返回编号。每次都按主键查：库坏了会换成空的，记在内存里就再也不写了。
     fn price_id(&self, model: &str, price: &Price, time_ms: i64, out: &Out) -> Result<i64, String> {
         let id = fingerprint(model, price);
-        let dollars = |v: u64| v as f64 / 1e6;
         let r = &price.rates;
         self.store_price(id, time_ms, model, &price.source, out, || json!({
             "in": dollars(r.input), "read": r.read.map(dollars), "write": r.write.map(dollars),
@@ -290,7 +278,7 @@ impl Plugin for Cost {
     type Convert = ();
 
     fn create(host: Host, text: &str) -> Result<Self, String> {
-        let table = Table::parse(Cow::Borrowed(EMBEDDED)).map_err(|why| why.0.to_string())?;
+        let table = Table::parse(EMBEDDED).map_err(|why| why.0.to_string())?;
         let built = table.updated.clone();
         Ok(Cost { host, manual: Live::new(settings(text)?), table: Live::new(table), built })
     }
@@ -311,8 +299,8 @@ impl Plugin for Cost {
             (task::ACTION, Some("accept")) => json!({ "save": self.accept(view, out)? }),
             (task::ACTION, Some("prices")) => {
                 let table = self.table.get();
-                let mut all: Json = serde_json::from_str(&table.text).map_err(|e| e.to_string())?;
-                json!({ "updated": &*table.updated, "models": all["models"].take(), "held": all["held"].take(), "own": &self.manual.get().own })
+                let (updated, models) = (&*table.updated, listed(&table.models));
+                json!({ "updated": updated, "models": models, "held": table.held, "own": &self.manual.get().own })
             }
             _ => return Ok(()),
         };
@@ -325,12 +313,8 @@ impl Plugin for Cost {
         let table = self.table.get();
         let all = table.models.iter().map(|m| {
             let row = m.rows.iter().find(|r| r.tier == table::Tier::Standard && r.over == 0);
-            // 皮美元每 token 换成美元每百万 token。
-            let price = row.map(|r| (r.rates.input + r.rates.output) as f64 / 1e6);
-            let about = m.about.as_ref().map(|(a, deprecated, released)| {
-                json!([a.context, a.output, a.can, a.efforts, a.thinks, a.effort, a.wire, deprecated, released])
-            });
-            json!({ "name": m.name, "vendor": m.vendor, "same": m.same, "price": price, "about": about })
+            let price = row.map(|r| dollars(r.rates.input + r.rates.output));
+            json!({ "name": m.name, "vendor": m.vendor, "same": m.same, "price": price, "about": m.details() })
         });
         Ok(all.collect::<Json>().to_string())
     }
