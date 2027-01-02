@@ -631,24 +631,13 @@ impl fmt::Display for Codes {
     }
 }
 
-/// 渠道的两张表改这次失败的下一步：`pass` 里的原样交给客户端，优先；`retry` 里的原地重试，次数用完照内置规则走。
-/// 没改返回 `None`。冷却、编号和统计不动。只管上游回了 400 到 599、下一步是停下、换人或重试的规则：
+/// 渠道的重试状态码要不要把这次失败改成原地重试。冷却、编号和统计不动。只管上游回了 400 到 599、下一步是停下或换人的规则：
 /// 客户端自己的登录（R2）、读不了的旧密文（R46），以及网关先修再发的（刷新登录、剥推理、换写法压缩、去缓存标记）不听它的；
-/// 没有状态码的取消、断线、已交付后断流也不听。按次收费已经发出的由调用方再压成停下。时间 O(规则数)，只在失败时跑。
-pub fn steer(decision: &Decision, seen: &Seen<'_>, retry: Codes, pass: Codes) -> Option<Next> {
+/// 没有状态码的取消、断线、已交付后断流也不听；本来就是重试的不用改。按次收费已经发出的由调用方挡掉。时间 O(规则数)，只在失败时跑。
+pub fn steer(decision: &Decision, seen: &Seen<'_>, retry: Codes) -> bool {
     let plain = rule(decision.rule)
-        .is_some_and(|r| matches!(r.next, Next::Stop | Next::Candidate | Next::Route | Next::Endpoint | Next::Retry));
-    if seen.lost.is_some() || !plain || matches!(decision.rule, 2 | 46) {
-        return None;
-    }
-    let next = if pass.has(seen.status) {
-        Next::Stop
-    } else if retry.has(seen.status) {
-        Next::Retry
-    } else {
-        return None;
-    };
-    (next != decision.next).then_some(next)
+        .is_some_and(|r| matches!(r.next, Next::Stop | Next::Candidate | Next::Route | Next::Endpoint));
+    seen.lost.is_none() && plain && !matches!(decision.rule, 2 | 46) && decision.next != Next::Retry && retry.has(seen.status)
 }
 
 pub fn rule(id: u8) -> Option<&'static Rule> {

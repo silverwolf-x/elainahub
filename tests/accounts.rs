@@ -119,7 +119,6 @@ fn many_requests_refresh_once_and_save_first() {
         first_timeout: 120,
         own_first_timeout: None,
         retry_codes: Default::default(),
-        pass_codes: Default::default(),
         own_strategy: None,
         own_sticky: None,
         proxy: String::new(),

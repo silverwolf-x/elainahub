@@ -26,7 +26,6 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         own_stream_timeout: channel.own_stream_timeout,
         own_first_timeout: channel.own_first_timeout,
         retry_codes: channel.retry_codes.to_string(),
-        pass_codes: channel.pass_codes.to_string(),
         proxy: mask_proxy(&channel.proxy),
         discovery: discover::shown(channel),
         models_written: channel.models_written,

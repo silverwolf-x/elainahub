@@ -255,9 +255,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
                     } else if path.starts_with("/down/") {
                         *response.status_mut() = hyper::StatusCode::BAD_GATEWAY;
-                    } else if path.starts_with("/unauthorized/") {
-                        *response.status_mut() = hyper::StatusCode::UNAUTHORIZED;
-                        *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"message":"Invalid API key"}}"#));
+                    } else if path.starts_with("/conflict/") {
+                        *response.status_mut() = hyper::StatusCode::CONFLICT;
+                        *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"message":"conflict"}}"#));
                     } else if path == "/refusal/v1/messages" {
                         let reply = SSE.replace(r#""stop_reason":"end_turn""#, r#""stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"synthetic refusal"}"#);
                         *response.body_mut() = Full::new(reply.into());
@@ -1567,8 +1567,8 @@ fn failover_stream_usage_and_restart() {
     // 第二把密钥的上一轮仍在 limited，这次首选 spare，没有请求内重试可帮它删头。
     send_limit(isolation_bearer.as_str(), "next-request", LIMITED_STATE, &[("spare", false)]);
     send_limit(isolation_bearer.as_str(), "replay-after-switch", LIMITED_STATE, &[("spare", false)]);
-    // 渠道自己定的状态码：429 在原账号共发三次才换；401 两张表都有时直接交给客户端，不再换到 spare。写错的存不进去。
-    let steer: Vec<Value> = ["limited", "unauthorized", "spare"]
+    // 渠道自己定的重试状态码：409 内置直接停下，填了先在原账号共发三次，用完换下一个渠道。写错的存不进去。
+    let steer: Vec<Value> = ["conflict", "spare"]
         .into_iter()
         .map(|name| {
             let mut one = channel(format!("{mock}/{name}/v1"));
@@ -1579,13 +1579,11 @@ fn failover_stream_usage_and_restart() {
         })
         .collect();
     let retry_path = format!("/upstream/{}/retry_codes", steer[0]["id"]);
-    api.set(&gateway, &retry_path, &json!("429"));
-    api.set(&gateway, &format!("/upstream/{}/retry_codes", steer[1]["id"]), &json!("401"));
-    api.set(&gateway, &format!("/upstream/{}/pass_codes", steer[1]["id"]), &json!("429，401"));
+    api.set(&gateway, &retry_path, &json!("409"));
     let state = api.admin(&gateway, "GET", "/api/state", json!(null));
     let channels = state["channels"].as_array().expect("channels");
-    let shown = channels.iter().find(|c| c["id"] == steer[1]["id"]).expect("channel");
-    assert_eq!((&shown["retry_codes"], &shown["pass_codes"]), (&json!("401"), &json!("401, 429")));
+    let shown = channels.iter().find(|c| c["id"] == steer[0]["id"]).expect("channel");
+    assert_eq!(shown["retry_codes"], json!("409"));
     let url = gateway.url();
     let (root, token) = url.split_once("/#t=").expect("url");
     let wrong = json!({"revision": state["revision"], "set": {retry_path: "99"}});
@@ -1595,10 +1593,10 @@ fn failover_stream_usage_and_restart() {
     let before = seen.lock().expect("lock").len();
     let ask = json!({"model": "steer-model", "input": "rate-limit", "stream": true});
     let (status, _) = api.send("POST", &responses, &[("authorization", bearer.as_str())], ask.to_string());
-    assert_eq!(status, 401);
+    assert_eq!(status, 200);
     let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
-    let limited = "/limited/v1/responses";
-    assert_eq!(paths, [limited, limited, limited, "/unauthorized/v1/responses"]);
+    let conflict = "/conflict/v1/responses";
+    assert_eq!(paths, [conflict, conflict, conflict, "/spare/v1/responses"]);
     // 官方渠道没有模型列表时什么名字都接，别家的除外。
     let mut official = channel(format!("{mock}/official/v1"));
     official["channel"] = json!("anthropic");

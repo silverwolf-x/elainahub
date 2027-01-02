@@ -997,8 +997,6 @@ impl Flow {
                         }
                         same = Some((pick, REPLAY));
                         retry_at = Some(now + recovery_delay);
-                    } else if then == Next::Stop {
-                        break;
                     } else {
                         route.exclude(slot, then, &mut self.tried, again);
                         // 换别家时不受这个期限管，重新轮选时才算。
@@ -2486,17 +2484,17 @@ impl Flow {
             _ => Next::Candidate,
         };
         // 渠道自己定的状态码，在冷却记完之后才改，统计照内置规则。发出去过的按次收费接口仍然停下。
-        if !billed
-            && let Some(next) = rules::steer(&decision, &seen, pick.channel.retry_codes, pick.channel.pass_codes)
-        {
-            if next == Next::Retry {
-                then = decision.next;
-                self.steered = Some(decision.rule);
-                if may_have_sent {
-                    self.empty = None;
-                }
+        if !billed && rules::steer(&decision, &seen, pick.channel.retry_codes) {
+            // 内置规则本来停下的，重试用完改问下一个候选。
+            then = match decision.next {
+                Next::Stop => Next::Candidate,
+                next => next,
+            };
+            decision.next = Next::Retry;
+            self.steered = Some(decision.rule);
+            if may_have_sent {
+                self.empty = None;
             }
-            decision.next = next;
         }
         // 欠费、凭据失效只是这个账号的事。前面有账号过会儿能好时留着那个错误，客户端才知道可以重试。
         let keep = self.passing && decision.next != Next::Stop && matches!(decision.rule, 21 | 23 | 31 | 34 | 35);

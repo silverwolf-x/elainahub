@@ -240,7 +240,6 @@ pub struct ChannelView {
     pub own_first_timeout: Option<u32>,
     /// 写成 `429, 500-599`，空串是只用内置规则。
     pub retry_codes: String,
-    pub pass_codes: String,
     /// 代理里的密码已遮住。
     pub proxy: String,
     pub accounts: Vec<AccountView>,

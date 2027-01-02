@@ -36,7 +36,7 @@
 - **账号隔离**。客户端 Cookie 从不发给上游。Codex 轮次状态只回给签发它的出站身份，来源未知时删除。
 - **客户端特征适配**。`claude_adaptation` 和 `codex_adaptation` 默认开，只给官方 Claude、Codex 登录账号发往对应官方地址的生成请求补客户端特征，真实官方客户端透传；新标识按本机密钥和账号编号生成，不搬运被隐私过滤删掉的值。
 - **转发 → 账号选择**。等空位的时间默认不限（0 秒），账号名额和正文额度共用。
-- **转发 → 失败与超时**。最大尝试次数默认不限（0 次），包含首次。等上游响应默认 600 秒，内容后流式空闲默认 180 秒。渠道可跟随全局或指定秒数，设 0 关闭对应限制。结果不明时默认报错，非流式请求可开启一次重发。
+- **转发 → 失败与超时**。最大尝试次数默认不限（0 次），包含首次。等上游响应默认 600 秒，内容后流式空闲默认 180 秒。渠道可跟随全局或指定秒数，设 0 关闭对应限制。结果不明时默认报错。
 - **转发 → SSE 保活和流式时限**。从收到请求起，默认 60 秒先发送 SSE 响应头，每隔 30 秒保活。等首字时，上游连续 300 秒无字节或请求达到 600 秒绝对时限即结束。各项可单独调节，设 0 关闭对应计时。
 - **高级**。单个请求正文和请求正文总上限均以 MiB 计，默认不限（0）。只限制上传。总额度不足时排队，默认内存占用随并发正文总量增长。
 
@@ -82,7 +82,7 @@
 | 一个字段的字节替换 | 只改 `model`，其余字节不动，签名和缓存都不坏 | [aisix `src/model_echo.rs:81-124`](https://github.com/api7/aisix/blob/b2a819c6de0397f732b21733a197ca19da1e701b/crates/aisix-proxy/src/model_echo.rs#L81-L124)，移植<br/>[GoModel `server/messages_native.go:205`](https://github.com/ENTERPILOT/GoModel/blob/51e11f61467fef933a47bf82334d39f0db1697ae/internal/server/messages_native.go#L205)，思路 | `crates/base/src/forward/scan.rs`、`crates/base/src/forward/upload.rs` |
 | 关闭自动解压 | 流原样通过，不多一次解压和缓冲 | [olla `olla/service.go:174-205`](https://github.com/thushan/olla/blob/d1935161ab266985777d53b67452ec9538e3c972/internal/adapter/proxy/olla/service.go#L174-L205)，思路 | `crates/base/src/forward/outgoing.rs` |
 | 判定结果是一个值 | 范围、是否重试、冷却到何时、规则编号，日志能指到一行 | [gpt-load `health/decision.go:70-80`](https://github.com/tbphp/gpt-load/blob/d10066049c55db8bf4648ac39dac28ca4f0d2a9e/internal/health/decision.go#L70-L80)，移植 | `crates/base/src/routing/rules.rs` |
-| 渠道自己定重试的状态码 | 上游回错状态码时用户改下一步，不等发版 | [axonhub `orchestrator/retry.go:35-60`](https://github.com/looplj/axonhub/blob/f444826/internal/server/orchestrator/retry.go#L35-L60)，移植<br/>[magpie `gateway/retry_rules.go:72-86`](https://github.com/yetone/magpie/blob/3c6f0fc/internal/gateway/retry_rules.go#L72-L86)，移植 | `crates/base/src/routing/rules.rs` steer、`crates/proxy/src/lib.rs` fail |
+| 渠道自己定重试的状态码 | 上游回错状态码时用户改下一步，不等发版 | [axonhub `orchestrator/retry.go:35-60`](https://github.com/looplj/axonhub/blob/f444826/internal/server/orchestrator/retry.go#L35-L60)，移植<br/>[magpie `settings/retrycodes.go:21-38`](https://github.com/yetone/magpie/blob/3c6f0fc/internal/settings/retrycodes.go#L21-L38)，移植 | `crates/base/src/routing/rules.rs` steer、`crates/proxy/src/lib.rs` fail |
 | 失败分类枚举 | 一处分类，全程通用 | [bifrost `schemas/failureclass.go:20-55`](https://github.com/maximhq/bifrost/blob/d53e3f8fb720b9b76f874bcc62a0af2173301482/core/schemas/failureclass.go#L20-L55)，移植 | `crates/base/src/routing/rules.rs` |
 | 从错误正文读恢复时间 | 有的厂商不给头，只在正文里写何时恢复 | [pansy `src/upstream.rs:246-325`](https://github.com/pansy-ai/pansy/blob/2c32011859d269d193d3d02636bf33f5b47eb4be/crates/pansy-gateway/src/upstream.rs#L246-L325)，移植 | `crates/base/src/routing/rules.rs` |
 | 提交点 | 先扣住前导事件，出错还能换上游 | [claude-code-hub `stream-gate/stream-content-gate.ts`](https://github.com/ding113/claude-code-hub/blob/9c7e4ea8cdd9bafa10e7cfafc60e94c48016d9e4/src/app/v1/_lib/proxy/stream-gate/stream-content-gate.ts)，移植<br/>[gpt-load `gateway/encrypted_recovery.go:48`](https://github.com/tbphp/gpt-load/blob/d10066049c55db8bf4648ac39dac28ca4f0d2a9e/internal/gateway/encrypted_recovery.go#L48)，思路 | `crates/base/src/forward/tap.rs`、`crates/proxy/src/lib.rs` |
