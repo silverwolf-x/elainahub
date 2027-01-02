@@ -4,7 +4,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { CLIENTS, COLUMNS, controls, ROWS } from "./cells.mjs";
 import { FLOWS, needsSearch } from "./flows.mjs";
-import { Broken, CONFIG_FILES, Failed, gateway, NotTested, Untriggered } from "./gateway.mjs";
+import { Broken, CONFIG_FILES, Failed, gateway, NotTested, Untriggered, Upstream } from "./gateway.mjs";
 import { cleanEnv, locate } from "./process.mjs";
 
 const TRIES = 3; // 模型没照做时，最多开几次新会话。
@@ -46,7 +46,7 @@ function proven(run, records) {
 }
 
 // 渠道只写匿名序号，按这一格里出现的先后编。
-const brief = (r, channels) => ({ id: String(r.id), channel: "渠道" + (channels.indexOf(r.channel_id) + 1), path: r.protocol + " -> " + r.upstream_protocol, model: r.model, status: r.status, result: r.result, usage: r.usage, cost_usd: r.cost_usd, ...(r.error && { error: r.error }), ...(r.search && { search: r.search }) });
+const brief = (r, channels) => ({ id: String(r.id), channel: r.channel_id ? "渠道" + (channels.indexOf(r.channel_id) + 1) : "没选到渠道", path: r.protocol + " -> " + r.upstream_protocol, model: r.model, status: r.status, result: r.result, usage: r.usage, cost_usd: r.cost_usd, ...(r.error && { error: r.error }), ...(r.search && { search: r.search }) });
 
 async function runItem(base, cell, spec, item) {
   const run = { ...base, chat: undefined }, from = run.records.length;
@@ -59,19 +59,31 @@ async function runItem(base, cell, spec, item) {
     run.noSearch = run.client.noSearch?.(run.from.family);
     if (needsSearch(cell.column, item) && run.noSearch) throw new NotTested(run.noSearch);
     run.models = [run.from.model, ...(run.to ? [run.to.model] : [])];
+    run.hub.direct = needsSearch(cell.column, item) || (cell.column === "压缩" && item === 5) ? run.client.direct : undefined;
     await run.hub.use([run.from]);
+    let first;
     for (let n = 1; ; n++) {
       try { basis = await FLOWS[cell.column][item - 1](run); break; } catch (error) {
+        if (first) { if (error instanceof NotTested) error.message = first + "；换第二个渠道：" + error.message; throw error; }
+        if (error instanceof Upstream) {
+          first = error.message;
+          try { run.from = pickChannels(run.hub, { ...cell, column: "" }, { ...spec, channel: (spec.channel ?? 1) + 1 }).from; } catch (none) { error.message += "；" + none.message; throw error; }
+          run.log("    上游的问题，换第二个渠道再试：" + first);
+          await run.hub.use([run.from]);
+          continue;
+        }
         if (!(error instanceof Untriggered) || n === TRIES) throw error;
         run.log("    第 " + n + " 次没触发，开新会话再试：" + error.message);
       }
     }
   } catch (error) {
     let cause = error;
-    if (cause instanceof Failed) try { proven(run, run.records.slice(from)); } catch (missing) { cause = missing; }
+    // 网关自己拒的搜索还没选渠道，不用核对走没走指定渠道。
+    if (cause instanceof Failed && !cause.refused) try { proven(run, run.records.slice(from)); } catch (missing) { cause = missing; }
     result = cause instanceof Failed ? "没过" : cause instanceof NotTested ? "没测到" : "框架出错";
     basis = cause instanceof Failed || cause instanceof NotTested || cause instanceof Broken ? cause.message : "脚本异常：" + (cause.stack ?? cause).split("\n").slice(0, 2).join(" ");
   } finally { await run.chat?.close(); }
+  if (base.hub.direct && [run.from, run.to].some((c) => c?.family === base.hub.direct)) basis += "（" + base.hub.direct + " 渠道走直连，Codex 的独立搜索不转换格式）";
   return { result, basis, requests: run.records.slice(from).map((r) => brief(r, [...new Set(run.records.map((one) => one.channel_id))])) };
 }
 

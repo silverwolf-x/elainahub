@@ -4,7 +4,7 @@ import { unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { openChat } from "./chat.mjs";
-import { Broken, Failed, NotTested, Untriggered } from "./gateway.mjs";
+import { Broken, Failed, NotTested, Untriggered, Upstream } from "./gateway.mjs";
 
 const number = () => String(randomInt(2001, 10000)); // 避开 ESSAY 里的占位数字。
 const COUNT = "不要调用工具。从 1 写到 1500，用空格分隔，不要省略。";
@@ -118,9 +118,25 @@ async function history(run, chat, { tool, image, search, spoken } = {}) {
   return values;
 }
 
+// Codex 独立搜索的那条请求记录，没有就返回 undefined。
+async function standalone(run, turn) {
+  if (!turn.sent.some((c) => c.path.endsWith("/alpha/search"))) return;
+  for (const r of turn.records) if ((await run.hub.admin("GET", "/api/requests/" + r.id)).operation === 4) return r;
+}
+
 // 只认网关记下的搜索次数。工具结果里有网址不算：上游没搜时，模型会凭记忆写一个出来。
 async function searched(run, chat, text = searchFor(chat)) {
-  const turn = await say(chat, text);
+  const had = chat.turns.length;
+  let turn, cut;
+  try { turn = await say(chat, text); } catch (error) { if (chat.turns.length === had) throw error; turn = chat.turns.at(-1); cut = error; }
+  // Codex 的独立搜索是单独一条请求（operation 4），成不成只看它。网关自己拒的没过，上游的问题说明不了网关。
+  const apart = await standalone(run, turn);
+  if (apart && apart.result !== "ok") {
+    const why = "搜索请求 " + apart.id + " 状态码 " + (apart.status || "无（到截断时还没返回）") + (apart.error ? "：" + JSON.stringify(apart.error) : "");
+    if (apart.channel_id) throw new Upstream("上游没搜成，" + why);
+    throw Object.assign(new Failed("网关拒了搜索，" + why), { refused: true });
+  }
+  if (cut) throw cut;
   if (turn.records.some((r) => r.search?.count > 0 && !r.search.failed)) return turn;
   if (!turn.tools.some((t) => t.kind === "search")) {
     // 网关转换时拿掉搜索工具会留下记录，有记录才怪网关，没有就是模型自己没搜。0 是 translate 插件按请求查“转换丢失字段”的视图，每行是尝试序号、字段、模型。
@@ -149,7 +165,8 @@ async function interrupted(run, kind, prompt) {
   const chat = await openChat(run, { needs: kind === "search" ? ["search"] : kind === "tool" ? ["shell"] : [] });
   const code = await before(run, "按停", remember(chat));
   const turn = await chat.ask(kind === "search" ? searchFor(chat) : prompt ?? "用命令行工具前台运行这一条命令，等它结束：" + chat.sleepCommand, { stopOn: kind });
-  if (kind === "search" && !turn.records.some((r) => r.search?.count > 0)) throw new NotTested("按停时网关没记到搜索，没真的搜起来");
+  // 独立搜索取消时不记次数，请求已经发给渠道就算搜起来了。
+  if (kind === "search" && !turn.records.some((r) => r.search?.count > 0) && !(await standalone(run, turn))?.channel_id) throw new NotTested("按停时网关没记到搜索，没真的搜起来");
   return "按停后接着问，" + await recall(chat, { 暗号: code });
 }
 
@@ -255,8 +272,17 @@ export const FLOWS = {
     },
     async (run) => {
       const again = run.records.filter((r) => r.status === 200 && r.attempts > 1 && !r.aborted);
-      if (!again.length) throw new NotTested("这次运行没遇到限流或中途断开");
-      return "请求 " + again[0].id + " 试了 " + again[0].attempts + " 次后成功";
+      if (!again.length) throw new NotTested("这次运行前面各项没遇到限流或中途断开");
+      // 换渠道也可能是别的原因，第一次真是限流、5xx、连不上或断流才算。
+      const lost = /^attempt\.(connect_failed|no_reply|silent|unfinished|reply_(closed|stalled)|stream_(broken|error)|read_(timeout|failed))$/;
+      const seen = [];
+      for (const r of again) {
+        const { tries } = await run.hub.admin("GET", "/api/requests/" + r.id);
+        const basis = "请求 " + r.id + " 试了 " + tries.length + " 次：" + tries.map((t) => (t.status || "没有状态码") + (t.error ? " " + (t.error.args?.detail ?? t.error.key).slice(0, 80) : "")).join("，");
+        if (tries[0].status === 429 || tries[0].status >= 500 || lost.test(tries[0].error?.key)) return basis + "，最后成功";
+        seen.push(basis);
+      }
+      throw new NotTested("重试的原因不是限流或断开，" + seen.join("；"));
     },
     async (run) => {
       const [record] = passed(await say(await openChat(run), "不要调用工具。只回复 OK。"));
