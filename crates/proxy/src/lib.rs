@@ -1565,7 +1565,8 @@ impl Flow {
             self.scope.hash(&mut hasher);
             parts.headers.get(hyper::header::COOKIE).hash(&mut hasher);
             let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
-                .chain(["chatgpt-account-id", "openai-beta", "version", "user-agent", "x-codex-guardian", "x-codex-routing-hint", "x-openai-subagent", "x-codex-installation-id"]);
+                .chain(["chatgpt-account-id", "openai-beta", "version", "user-agent", "originator", "x-codex-guardian", "x-codex-routing-hint",
+                    "x-openai-subagent", "x-codex-installation-id", "x-codex-exclude", "x-codex-exclude-stream-fields"]);
             hash_headers(&parts.headers, names, &mut hasher);
             req.headers.get("session_id").hash(&mut hasher);
             req.headers.get("thread_id").hash(&mut hasher);
