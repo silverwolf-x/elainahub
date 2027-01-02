@@ -766,7 +766,8 @@ fn responses_inbound_websocket() {
             for account in &accounts {
                 assert_eq!(answer(reset(account)).await.0, 200);
             }
-            // 同一会话 15 秒内原样重发，旧记录并进新的这一行。            let resent = refused(http("drain")).await;
+            // 同一会话 15 秒内原样重发，旧记录并进新的这一行。
+            let resent = refused(http("drain")).await;
             for account in &accounts {
                 assert_eq!(answer(reset(account)).await.0, 200);
             }
