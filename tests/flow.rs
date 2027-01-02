@@ -213,6 +213,33 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         };
                         *response.body_mut() = Full::new(Bytes::from_static(payload.as_bytes()));
                         response.headers_mut().insert("content-type", mime.parse().unwrap());
+                    } else if path == "/chat-compact/v1/chat/completions" {
+                        let compact = body.windows(b"compact-chat-source".len()).any(|part| part == b"compact-chat-source");
+                        let content = if compact { "synthetic chat summary" } else { "ordinary chat answer" };
+                        let ask: Value = serde_json::from_slice(&body).expect("chat request");
+                        let streamed = ask["stream"].as_bool() == Some(true);
+                        let (mime, payload) = if streamed {
+                            let chunks = [
+                                json!({"id":"chat-compact-1", "object":"chat.completion.chunk",
+                                    "choices":[{"index":0,"delta":{"role":"assistant","content":content},"finish_reason":null}]}),
+                                json!({"id":"chat-compact-1", "object":"chat.completion.chunk",
+                                    "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                                json!({"id":"chat-compact-1", "object":"chat.completion.chunk",
+                                    "choices":[],
+                                    "usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}),
+                            ];
+                            let mut reply = chunks.iter().map(|chunk| format!("data: {chunk}\n\n")).collect::<String>();
+                            reply.push_str("data: [DONE]\n\n");
+                            ("text/event-stream", reply)
+                        } else {
+                            ("application/json", json!({
+                                "id":"chat-compact-1", "object":"chat.completion", "model":"chat-compact",
+                                "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+                                "usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10},
+                            }).to_string())
+                        };
+                        *response.body_mut() = Full::new(Bytes::from(payload));
+                        response.headers_mut().insert("content-type", mime.parse().unwrap());
                     } else if path.starts_with("/slow/") {
                         // 等测试把密钥换掉，再回显旧密钥（原样和转义过的）和客户端凭据。
                         gate[0].notify_one();
@@ -235,6 +262,35 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         let reply = SSE.replace(r#""stop_reason":"end_turn""#, r#""stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"synthetic refusal"}"#);
                         *response.body_mut() = Full::new(reply.into());
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path == "/compacted/v1/messages" {
+                        // 按需压缩整块在开始事件里，阈值压缩是一段增量。
+                        let summary = if body.windows(13).any(|w| w == br#""compaction":"#) {
+                            r#"{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":"recap","signature":"sealed"}}"#
+                        } else {
+                            r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"recap"}}"#
+                        };
+                        let reply = SSE.replace("end_turn", "compaction")
+                            .replace(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#, summary);
+                        *response.body_mut() = Full::new(reply.into());
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path.starts_with("/blank-") {
+                        // 没有内容的回复。前两种跑过压缩但没写出摘要，最后一种只是空的。
+                        let ask: Value = serde_json::from_slice(&body).expect("json");
+                        let kind = ask["messages"][0]["content"].as_str().expect("text");
+                        let round = if kind == "plain" { "message" } else { "compaction" };
+                        let usage = json!({"input_tokens": 0, "output_tokens": 0,
+                            "iterations": [{"type": round, "input_tokens": 144, "output_tokens": 276}]});
+                        let (mime, reply) = if kind == "sse" {
+                            let start = json!({"type": "message_start", "message": {"model": "real-model"}});
+                            let delta = json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": usage});
+                            let stop = json!({"type": "message_stop"});
+                            ("text/event-stream", [start, delta, stop].map(|event| format!("data: {event}\n\n")).concat())
+                        } else {
+                            ("application/json", json!({"type": "message", "role": "assistant", "model": "real-model",
+                                "content": [], "stop_reason": "max_tokens", "usage": usage}).to_string())
+                        };
+                        *response.body_mut() = Full::new(reply.into());
+                        response.headers_mut().insert("content-type", mime.parse().expect("header"));
                     } else if path.starts_with("/pings/") {
                         *response.body_mut() = Full::new(Bytes::from(PING.repeat(PINGS) + SSE));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
@@ -255,7 +311,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                     } else if path == "/early-answer/v1/responses" {
                         *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
-                    } else if path == "/drain/v1/responses" && body.windows(7).any(|w| w == br#""drain""#) {
+                    } else if path == "/drain/v1/messages" && body.windows(7).any(|w| w == br#""drain""#) {
                         // 前两个账号限流，第三个余额不足。
                         if parts.headers["authorization"] == "Bearer sk-drain-3" {
                             *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
@@ -264,8 +320,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                             *response.status_mut() = hyper::StatusCode::TOO_MANY_REQUESTS;
                             response.headers_mut().insert("retry-after", "3600".parse().expect("header"));
                         }
-                    } else if path == "/drain/v1/responses" {
-                        *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
+                    } else if path == "/drain/v1/messages" {
+                        let reply = SSE.replace(r#""text":"hi""#, r#""text":"synthetic summary""#);
+                        *response.body_mut() = Full::new(Bytes::from(reply));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if matches!(path.as_str(), "/limited/v1/responses" | "/spare/v1/responses") {
                         let id = if path.starts_with("/limited/") {
@@ -277,6 +334,20 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         };
                         *response.body_mut() = Full::new(Bytes::from(ANSWER.replace("resp_answer", id)));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path == "/bad-summary/v1/responses" {
+                        let bad = r#""object":"response","created_at":null,"status":"completed""#;
+                        let reply = ANSWER.replace(r#""object":"response","status":"completed""#, bad);
+                        *response.body_mut() = Full::new(reply.into());
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path.ends_with("/responses")
+                        && body.windows(29).any(|w| w == br#"context checkpoint compaction"#)
+                    {
+                        *response.body_mut() = Full::new(Bytes::from_static(ANSWER.as_bytes()));
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path.starts_with("/unknown-compact/")
+                        && body.windows(b"compaction_trigger".len()).any(|w| w == b"compaction_trigger")
+                    {
+                        *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                     } else if path.ends_with("/responses") {
                         // 不会压缩的上游当成普通对话回答。
                         let plain = body.windows(7).any(|w| w == br#""plain""#);
@@ -534,12 +605,9 @@ fn responses_inbound_websocket() {
     }
 
     fn masked(opcode: u8, payload: &[u8]) -> Vec<u8> {
-        let key = [1, 2, 3, 4];
-        assert!(payload.len() < 126);
-        let mut frame = vec![0x80 | opcode, 0x80 | payload.len() as u8];
-        frame.extend(key);
-        frame.extend(payload.iter().enumerate().map(|(at, byte)| byte ^ key[at % 4]));
-        frame
+        let mut frame = bytes::BytesMut::new();
+        base::forward::ws::pack(&mut frame, true, opcode, payload, true).expect("pack WebSocket frame");
+        frame.to_vec()
     }
 
     async fn read(socket: &mut BufReader<TcpStream>) -> (u8, Vec<u8>) {
@@ -573,13 +641,14 @@ fn responses_inbound_websocket() {
         .as_str().expect("key").to_owned();
     let mut drain = channel(format!("http://{upstream_address}/drain/v1"));
     drain["key"] = json!("sk-drain-1\nsk-drain-2\nsk-drain-3");
-    drain["discovery"]["models"] = json!(["drain-model"]);
-    drain["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+    drain["discovery"]["models"] = json!(["claude-summary"]);
+    drain["discovery"]["endpoints"][0]["protocol"] = json!("messages");
     let drain = api.admin(&gateway, "POST", "/api/upstreams", drain);
     let accounts = drain["accounts"]["added"].as_array().expect("accounts").clone();
     for (at, account) in accounts.iter().enumerate() {
         api.set(&gateway, &format!("/upstream/{}/account/{account}/priority", drain["id"]), &json!(at + 1));
     }
+    api.set(&gateway, &format!("/upstream/{}/aliases", drain["id"]), &json!({"pi-summary": "claude-summary"}));
     let url = gateway.url();
     let (base, token) = url.split_once("/#t=").expect("url");
     let address = base.trim_start_matches("http://");
@@ -643,48 +712,92 @@ fn responses_inbound_websocket() {
             socket.get_mut().write_all(&bad).await.expect("send rejected prompt");
             let (_, bytes) = read(&mut socket).await;
             assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["status"], 400);
-            // 一个请求换过三个账号（429、429、余额不足）都失败，账号恢复后同一会话照常选路。
-            let ok = |request: Request<_>| {
+            // Pi 的 Responses 摘要请求经真实网关转到 Claude Messages。前三个账号（429、429、余额不足）
+            // 都失败时仍回 429，账号恢复后同一会话照常拿到摘要。
+            let pi_summary = |input: &str| json!({
+                "model": "pi-summary", "stream": true,
+                "input": [
+                    {"role": "developer", "content": [{"type": "input_text",
+                        "text": "You are a context summarization assistant. Preserve constraints."}]},
+                    {"role": "user", "content": [{"type": "input_text", "text": input}]}
+                ],
+                "max_output_tokens": 12288,
+                "prompt_cache_key": "pi-summary-session",
+                "store": false,
+                "tools": [{"type": "web_search"}],
+                "reasoning": {"effort": "low", "summary": "auto"},
+                "include": ["reasoning.encrypted_content", "web_search_call.action.sources"]
+            });
+            let ws_summary = |input: &str| {
+                let mut body = pi_summary(input);
+                body["type"] = json!("response.create");
+                body.to_string()
+            };
+            let answer = |request: Request<_>| {
                 let pending = api.client.request(request);
                 async {
                     let response = pending.await.unwrap();
                     let status = response.status().as_u16();
-                    response.into_body().collect().await.unwrap();
-                    status
+                    let body = response.into_body().collect().await.unwrap().to_bytes();
+                    (status, body)
                 }
             };
             let http = |input: &str| Request::post(format!("http://{address}/v1/responses"))
                 .header("authorization", format!("Bearer {key}"))
                 .header("session-id", "flow-session")
                 .header("content-type", "application/json")
-                .body(Bytes::from(json!({"model":"drain-model","input":input}).to_string()).into()).unwrap();
+                .body(Bytes::from(pi_summary(input).to_string()).into()).unwrap();
             let reset = |account: &Value| Request::post(format!("http://{address}/api/accounts/{account}/reset"))
                 .header("host", address)
                 .header("x-elaina-admin", token)
                 .body(Bytes::new().into()).unwrap();
             // 限流过会儿能好，不能被最后一个账号的欠费 400 盖住，否则客户端不会重试。
-            assert_eq!(ok(http("drain")).await, 429);
+            assert_eq!(answer(http("drain")).await.0, 429);
             for account in &accounts {
-                assert_eq!(ok(reset(account)).await, 200);
+                assert_eq!(answer(reset(account)).await.0, 200);
             }
-            assert_eq!(ok(http("fine")).await, 200);
-            let drain = br#"{"type":"response.create","model":"drain-model","input":"drain"}"#;
-            socket.get_mut().write_all(&masked(1, drain)).await.expect("drain");
+            let (status, body) = answer(http("fine")).await;
+            assert_eq!(status, 200);
+            assert!(String::from_utf8_lossy(&body).contains("synthetic summary"), "{}", String::from_utf8_lossy(&body));
+            let drain = ws_summary("drain");
+            socket.get_mut().write_all(&masked(1, drain.as_bytes())).await.expect("drain");
             let (_, bytes) = read(&mut socket).await;
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], "error");
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["type"], "error");
+            assert_eq!(error["status"], 429);
             for account in &accounts {
-                assert_eq!(ok(reset(account)).await, 200);
+                assert_eq!(answer(reset(account)).await.0, 200);
             }
-            let fine = br#"{"type":"response.create","model":"drain-model","input":"fine"}"#;
-            socket.get_mut().write_all(&masked(1, fine)).await.expect("recovered");
-            for kind in ["response.created", "response.output_text.delta", "response.completed"] {
+            let fine = ws_summary("fine");
+            socket.get_mut().write_all(&masked(1, fine.as_bytes())).await.expect("recovered");
+            let mut summary = String::new();
+            loop {
                 let (_, bytes) = read(&mut socket).await;
-                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["type"], kind);
+                let event: Value = serde_json::from_slice(&bytes).unwrap();
+                match event["type"].as_str() {
+                    Some("response.output_text.delta") => summary.push_str(event["delta"].as_str().unwrap()),
+                    Some("response.completed") => break,
+                    Some(_) => {}
+                    None => panic!("响应事件没有 type：{event}"),
+                }
             }
+            assert_eq!(summary, "synthetic summary");
             socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
             assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
         }).await.expect("Responses WebSocket timed out");
     });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let items = api.admin(&gateway, "GET", "/api/requests?model=pi-summary", json!(null))["items"]
+            .as_array().expect("Pi summary records").clone();
+        if items.iter().any(|item| item["status"] == 200) && items.iter().any(|item| item["status"] == 429) {
+            assert!(items.iter().all(|item| item["class"] == "compaction"), "{items:?}");
+            assert!(items.iter().all(|item| item["upstream_model"] == "claude-summary"), "{items:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "Pi 摘要请求没有入账：{items:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let seen = seen.lock().expect("seen");
     let requests: Vec<Value> = seen.iter().filter(|call| call.path == "/early-answer/v1/responses")
         .map(|call| {
@@ -692,8 +805,29 @@ fn responses_inbound_websocket() {
             serde_json::from_str(&call.body).expect("upstream body")
         }).collect();
     assert_eq!(requests.len(), 5);
-    // 两轮各是三次失败加一次恢复后的成功。
-    assert_eq!(seen.iter().filter(|call| call.path == "/drain/v1/responses").count(), 8);
+    // 两轮各是三次失败加一次恢复后的成功，全部从 Responses 转到 Claude Messages。
+    let summaries: Vec<_> = seen.iter().filter(|call| call.path == "/drain/v1/messages").collect();
+    assert_eq!(summaries.len(), 8);
+    assert_eq!(seen.iter().filter(|call| call.path == "/drain/v1/responses").count(), 0);
+    for call in summaries {
+        let body: Value = serde_json::from_str(&call.body).expect("Claude Messages body");
+        assert_eq!(body["model"], "claude-summary", "{}", call.body);
+        assert_eq!(body["max_tokens"], 12288, "{}", call.body);
+        assert_eq!(body["metadata"]["user_id"], "pi-summary-session", "{}", call.body);
+        assert!(body.get("thinking").is_some(), "{}", call.body);
+        for field in ["tools", "tool_choice", "speed", "cache_control"] {
+            assert!(body.get(field).is_none(), "{field}: {}", call.body);
+        }
+        assert_eq!(body["system"].as_array().map(Vec::len), Some(1), "{}", call.body);
+        assert!(body["system"][0]["text"].as_str().is_some_and(|text| text.contains("Preserve constraints")),
+            "{}", call.body);
+        assert_eq!(body["messages"].as_array().map(Vec::len), Some(1), "{}", call.body);
+        assert_eq!(body["messages"][0]["role"], "user", "{}", call.body);
+        assert!(body["messages"][0]["content"][0]["text"].as_str()
+            .is_some_and(|text| text == "drain" || text == "fine"), "{}", call.body);
+        assert!(!call.body.contains("web_search"), "{}", call.body);
+        assert!(!call.body.contains("Web search is unavailable"), "{}", call.body);
+    }
     assert_eq!(requests[..2], [
         json!({"model":"real-model","input":"one","stream":true}),
         json!({"model":"real-model","input":"two","stream":true}),
@@ -904,7 +1038,7 @@ fn failover_stream_usage_and_restart() {
     let (status, body) = api.send("POST", &messages, &headers, r#"{"model":"moved-model"}"#.into());
     assert_eq!(status, 502);
     assert!(String::from_utf8_lossy(&body).contains("http://other.invalid"));
-    // 只有别家能接时，让原厂压缩的请求要报错，不能得到一段普通回答：客户端会拿它替下整段对话。
+    // 只有别家能接时，空的原生压缩触发项没有可摘要历史，不能得到一段普通回答：客户端会拿它替下整段对话。
     let responses = messages.replace("/messages", "/responses");
     {
         let mut one = channel(format!("{mock}/refusal/v1"));
@@ -930,10 +1064,70 @@ fn failover_stream_usage_and_restart() {
         assert_eq!(terminal["output"][0]["content"][0]["text"], "hi");
         assert_eq!(terminal["output"][1]["content"][0], part);
     }
+    // Claude 原生压缩的流式回复只有一块摘要：原样交给客户端，算有内容，不记成空回复。
+    {
+        let mut one = channel(format!("{mock}/compacted/v1"));
+        one["discovery"]["models"] = json!(["compacted-model"]);
+        api.admin(&gateway, "POST", "/api/upstreams", one);
+        for (key, value) in [
+            ("compaction", json!({"type": "summarize"})),
+            ("context_management", json!({"edits": [{"type": "compact_20260112"}]})),
+        ] {
+            let mut ask = json!({"model": "compacted-model", "max_tokens": 9, "stream": true,
+                "messages": [{"role": "user", "content": "long talk"}]});
+            ask[key] = value;
+            let (status, body) = api.send("POST", &messages, &headers, ask.to_string());
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains(r#""content":"recap""#) && body.contains(r#""stop_reason":"compaction""#), "{body}");
+            assert_eq!(body.contains(r#""signature":"sealed""#), key == "compaction", "{body}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let spent = loop {
+            let spent: Vec<_> = api.records(&gateway).into_iter().filter(|r| r["model"] == "compacted-model").collect();
+            if spent.len() == 2 || Instant::now() > deadline {
+                break spent;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(spent.len(), 2, "{spent:?}");
+        assert!(spent.iter().all(|r| r["ttft_ms"].is_number()), "{spent:?}");
+    }
+    // 开了空回复重试：压缩那一轮已经计费的不换渠道重发，普通空回复照旧换。三种都记成空回复，没有首字时间。
+    {
+        for name in ["blank-one", "blank-two"] {
+            let mut one = channel(format!("{mock}/{name}/v1"));
+            one["discovery"]["models"] = json!(["blank-model"]);
+            api.admin(&gateway, "POST", "/api/upstreams", one);
+        }
+        api.set(&gateway, "/server/retry_empty", &json!(true));
+        for (kind, sends) in [("json", 1), ("sse", 1), ("plain", 2)] {
+            let before = seen.lock().expect("lock").len();
+            let ask = json!({"model": "blank-model", "max_tokens": 9, "messages": [{"role": "user", "content": kind}]});
+            let (status, body) = api.send("POST", &messages, &headers, ask.to_string());
+            assert_eq!(status, 200, "{kind}: {}", String::from_utf8_lossy(&body));
+            assert_eq!(seen.lock().expect("lock").len() - before, sends, "{kind}");
+        }
+        api.set(&gateway, "/server/retry_empty", &json!(false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let blank = loop {
+            let all = api.admin(&gateway, "GET", "/api/requests?result=empty", json!(null));
+            let blank: Vec<_> = all["items"].as_array().expect("items").iter()
+                .filter(|r| r["model"] == "blank-model").cloned().collect();
+            if blank.len() == 3 || Instant::now() > deadline {
+                break blank;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(blank.len(), 3, "{blank:?}");
+        assert!(blank.iter().all(|r| r["ttft_ms"].is_null()), "{blank:?}");
+    }
     let trigger = json!({"model": "moved-model", "input": [{"type": "compaction_trigger"}]});
+    let sent_before = seen.lock().expect("lock").len();
     let (status, body) = api.send("POST", &responses, &headers, trigger.to_string().into());
     assert_eq!(status, 400);
-    assert!(String::from_utf8_lossy(&body).contains("对话压缩仅原厂支持"));
+    assert!(String::from_utf8_lossy(&body).contains("压缩请求的 input 无效，无法转换为新格式"));
+    assert_eq!(seen.lock().expect("lock").len(), sent_before);
     // 上游没有旧压缩接口：同一个账号改用新写法。换了渠道缓存就全掉，回复变错了客户端会丢掉整段对话。
     for name in ["left", "right"] {
         let mut one = channel(format!("{mock}/{name}/v1"));
@@ -962,6 +1156,244 @@ fn failover_stream_usage_and_restart() {
         let want = format!(r#"{{"stream":true,"model":"compact-model","input":[{said}{trigger}}}"#);
         assert_eq!(seen[before + 1].body, want);
     }
+    {
+        use base::forward::compact::{open, restore, seal};
+        use base::secrets::Secrets;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        const LIMIT: usize = 1024 * 1024;
+        const PREFIX: &str = "elaina-compact-v1:";
+        let secrets = Secrets::new().expect("secrets");
+        let identity = b"downstream-a";
+        let summary = "a".repeat(LIMIT);
+        let sealed = seal(&summary, identity, &secrets).expect("seal");
+        assert_eq!(open(&sealed, identity, &secrets).expect("open").as_deref(), Some(summary.as_str()));
+        assert!(seal("", identity, &secrets).is_err());
+        assert!(seal(&"a".repeat(LIMIT + 1), identity, &secrets).is_err());
+
+        let sealed = seal("private summary", identity, &secrets).expect("seal");
+        assert!(open(&sealed, b"downstream-b", &secrets).is_err());
+        assert!(open(&sealed, identity, &Secrets::new().expect("secrets")).is_err());
+        assert!(seal("private summary", b"", &secrets).is_err());
+        assert!(open(&sealed, b"", &secrets).is_err());
+
+        let encoded = sealed.strip_prefix(PREFIX).expect("prefix");
+        let mut raw = URL_SAFE_NO_PAD.decode(encoded).expect("decode");
+        *raw.last_mut().expect("tag") ^= 1;
+        let damaged = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(raw));
+        assert!(open(&damaged, identity, &secrets).is_err());
+        let oversized_payload = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(vec![0; 28 + LIMIT + 1]));
+        assert!(open(&oversized_payload, identity, &secrets).is_err());
+        let oversized_value = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(vec![0; 28 + LIMIT + 2]));
+        assert!(open(&oversized_value, identity, &secrets).is_err());
+        assert_eq!(open("another-gateway:v1:opaque", identity, &secrets).expect("foreign"), None);
+
+        let first = seal("first summary", identity, &secrets).expect("first");
+        let second = seal("second summary", identity, &secrets).expect("second");
+        let compaction = |value: &str| serde_json::to_string(&json!({"type":"compaction","encrypted_content":value})).expect("compaction");
+        let entries = vec![
+            r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"before"}]}"#.to_owned(),
+            compaction(&first),
+            r#"{"type":"function_call","call_id":"call-1","name":"tool","arguments":"{}"}"#.to_owned(),
+            compaction("foreign-capsule"),
+            r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"between"}]}"#.to_owned(),
+            compaction(&second),
+            r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"after"}]}"#.to_owned(),
+        ];
+        let input = format!(r#"{{"model":"gpt-5","input":[{}],"stream":true}}"#, entries.join(",")).into_bytes();
+        let restored = restore(&input, identity, &secrets).expect("restore").expect("changed");
+        let text = String::from_utf8(restored).expect("utf8");
+        assert!(text.starts_with(r#"{"model":"gpt-5","input":["#));
+        assert!(text.ends_with(r#"],"stream":true}"#));
+        let preserved = [&entries[0], &entries[2], &entries[3], &entries[4], &entries[6]];
+        let preserved_at: Vec<_> = preserved.iter().map(|item| text.find(item.as_str()).expect("preserved bytes")).collect();
+        assert!(preserved_at.windows(2).all(|pair| pair[0] < pair[1]));
+        let ordered = ["before", "first summary", "call-1", "foreign-capsule", "between", "second summary", "after"];
+        let positions: Vec<_> = ordered.iter().map(|needle| text.find(needle).expect("ordered marker")).collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!text.contains(&first) && !text.contains(&second));
+        let parsed: Value = serde_json::from_str(&text).expect("json");
+        let items = parsed["input"].as_array().expect("input array");
+        assert_eq!(items.len(), 7);
+        assert_eq!(items[1]["role"], "user");
+        assert_eq!(items[1]["content"][0]["text"], "Context summary from earlier in this conversation:\nfirst summary");
+        assert_eq!(items[3], json!({"type":"compaction","encrypted_content":"foreign-capsule"}));
+        assert_eq!(items[5]["content"][0]["text"], "Context summary from earlier in this conversation:\nsecond summary");
+        let failed = format!(r#"{{"model":"gpt-5","input":[{}]}}"#, compaction(&damaged)).into_bytes();
+        assert!(restore(&failed, identity, &secrets).is_err());
+    }
+    // 预设明确只有生成接口时，旧压缩入口直接走一次显式摘要，不先盲打 /compact 或 trigger。
+    let mut known = channel(format!("{mock}/known/v1"));
+    known["channel"] = json!("deepseek");
+    known["discovery"]["models"] = json!(["known-summary"]);
+    known["discovery"]["endpoints"] = json!([{
+        "protocol": "responses", "status": "yes", "prefix": format!("{mock}/known/v1"),
+        "reason": {"key": "detect.manual", "args": {}}
+    }]);
+    api.admin(&gateway, "POST", "/api/upstreams", known);
+    let before = seen.lock().expect("lock").len();
+    let known_compact = json!({"model": "known-summary", "input": [{"role": "user", "content": "plain"}]});
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, known_compact.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(body["object"], "response.compaction");
+    let known_item = body["output"][0].clone();
+    let known_trigger = json!({"model": "known-summary", "stream": true,
+        "input": [{"role": "user", "content": "plain"}, {"type": "compaction_trigger"}]});
+    let (status, body) = api.send("POST", &responses, &talk, known_trigger.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(body.windows(19).any(|w| w == br#""type":"compaction""#));
+    {
+        let seen = seen.lock().expect("lock");
+        let requests = &seen[before..];
+        assert_eq!(requests.iter().map(|one| one.path.as_str()).collect::<Vec<_>>(),
+            ["/known/v1/responses", "/known/v1/responses"]);
+        for one in requests {
+            assert!(one.body.contains("context checkpoint compaction"), "{}", one.body);
+            assert!(!one.body.contains("compaction_trigger"), "{}", one.body);
+        }
+    }
+    // 代写后的下一轮同协议直通 Responses、不走转换插件：上游收到展开后的普通历史，信封不能原样发出去。
+    let before = seen.lock().expect("lock").len();
+    let next_turn = json!({"model": "known-summary", "input": [known_item, {"role": "user", "content": "next question"}]});
+    let (status, body) = api.send("POST", &responses, &talk, next_turn.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 1);
+        let sent = &seen[before];
+        assert_eq!(sent.path, "/known/v1/responses");
+        assert!(sent.body.contains("Context summary from earlier in this conversation:") && sent.body.contains("next question"), "{}", sent.body);
+        assert!(!sent.body.contains("elaina-compact-v1:") && !sent.body.contains("encrypted_content"), "{}", sent.body);
+    }
+    // 摘要回复的形态不合规（created_at 是 null）：回 502 写明原因，不把上游回答当压缩结果交给客户端。
+    let mut malformed = channel(format!("{mock}/bad-summary/v1"));
+    malformed["channel"] = json!("deepseek");
+    malformed["discovery"]["models"] = json!(["bad-summary"]);
+    malformed["discovery"]["endpoints"] = json!([{
+        "protocol": "responses", "status": "yes", "prefix": format!("{mock}/bad-summary/v1"),
+        "reason": {"key": "detect.manual", "args": {}}
+    }]);
+    api.admin(&gateway, "POST", "/api/upstreams", malformed);
+    let before = seen.lock().expect("lock").len();
+    let bad_compact = json!({"model": "bad-summary", "input": [{"role": "user", "content": "plain"}]});
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, bad_compact.to_string());
+    let shown = String::from_utf8_lossy(&body);
+    assert_eq!(status, 502, "{shown}");
+    assert!(!shown.contains("hello") && !shown.contains("resp_answer"), "{shown}");
+    assert_eq!(seen.lock().expect("lock").len() - before, 1);
+    // 旧 /compact 往只有 Messages 的渠道转换时，只能发送明确的摘要请求。
+    let mut translated = channel(format!("{mock}/translated/v1"));
+    translated["discovery"]["models"] = json!(["translated-summary"]);
+    api.admin(&gateway, "POST", "/api/upstreams", translated);
+    let before = seen.lock().expect("lock").len();
+    // 历史以助手消息结尾：摘要要求要作为最后一条用户消息发出，不能让助手消息留在末尾被当成预填。
+    let translated_compact = json!({"model": "translated-summary",
+        "input": [{"role": "user", "content": "summarize this"}, {"role": "assistant", "content": "OK"}],
+        "reasoning": {"effort": "low"}});
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, translated_compact.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(body["object"], "response.compaction");
+    {
+        let seen = seen.lock().expect("lock");
+        let requests = &seen[before..];
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/translated/v1/messages");
+        assert!(requests[0].body.contains("\"thinking\""), "{}", requests[0].body);
+        assert!(requests[0].body.contains("context checkpoint compaction"), "{}", requests[0].body);
+        assert!(!requests[0].body.contains("compaction_trigger"), "{}", requests[0].body);
+        let sent: Value = serde_json::from_str(&requests[0].body).expect("json");
+        let messages = sent["messages"].as_array().expect("messages");
+        let [.., answer, ask] = messages.as_slice() else { panic!("{}", requests[0].body) };
+        assert_eq!(answer["role"], "assistant", "{}", requests[0].body);
+        assert_eq!(ask["role"], "user", "{}", requests[0].body);
+        assert!(ask.to_string().contains("context checkpoint compaction"), "{}", requests[0].body);
+    }
+    // 渠道明确写 yes 时盖过 deepseek 预设的 no，保留旧接口失败后的原厂新式 fallback。
+    let mut native = channel(format!("{mock}/native/v1"));
+    native["channel"] = json!("deepseek");
+    native["compact"] = json!("yes");
+    native["discovery"]["models"] = json!(["native-summary"]);
+    native["discovery"]["endpoints"] = json!([{
+        "protocol": "responses", "status": "yes", "prefix": format!("{mock}/native/v1"),
+        "reason": {"key": "detect.manual", "args": {}}
+    }]);
+    api.admin(&gateway, "POST", "/api/upstreams", native);
+    let before = seen.lock().expect("lock").len();
+    let native_compact = json!({"model": "native-summary", "input": [{"role": "user", "content": "keep"}]});
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, native_compact.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    {
+        let seen = seen.lock().expect("lock");
+        let requests = &seen[before..];
+        assert_eq!(requests.iter().map(|one| one.path.as_str()).collect::<Vec<_>>(),
+            ["/native/v1/responses/compact", "/native/v1/responses"]);
+        assert!(requests[1].body.contains("compaction_trigger"), "{}", requests[1].body);
+        assert!(!requests[1].body.contains("context checkpoint compaction"), "{}", requests[1].body);
+    }
+    // 未知 Responses 明确报不支持后，同账号只改一次显式摘要；后续直接走摘要。
+    let mut unknown = channel(format!("{mock}/unknown-compact/v1"));
+    unknown["discovery"]["models"] = json!(["unknown-summary"]);
+    unknown["discovery"]["endpoints"] = json!([{
+        "protocol": "responses", "status": "yes", "prefix": format!("{mock}/unknown-compact/v1"),
+        "reason": {"key": "detect.manual", "args": {}}
+    }]);
+    api.admin(&gateway, "POST", "/api/upstreams", unknown);
+    let before = seen.lock().expect("lock").len();
+    let unknown_trigger = json!({"model": "unknown-summary", "stream": true,
+        "input": [{"role": "user", "content": "keep"}, {"type": "compaction_trigger"}]});
+    let (status, body) = api.send("POST", &responses, &talk, unknown_trigger.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    {
+        let seen = seen.lock().expect("lock");
+        let requests = &seen[before..];
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.iter().map(|one| one.path.as_str()).collect::<Vec<_>>(),
+            ["/unknown-compact/v1/responses", "/unknown-compact/v1/responses"]);
+        let without_length = |one: &Seen| {
+            let mut headers: Value = serde_json::from_str(&one.headers).expect("headers");
+            headers.as_object_mut().expect("headers").remove("content-length");
+            headers
+        };
+        assert_eq!(without_length(&requests[0]), without_length(&requests[1]));
+        assert!(requests[0].body.contains("compaction_trigger"), "{}", requests[0].body);
+        assert!(!requests[0].body.contains("context checkpoint compaction"), "{}", requests[0].body);
+        assert!(requests[1].body.contains("context checkpoint compaction"), "{}", requests[1].body);
+        assert!(!requests[1].body.contains("compaction_trigger"), "{}", requests[1].body);
+    }
+    let before = seen.lock().expect("lock").len();
+    let (status, body) = api.send("POST", &responses, &talk, unknown_trigger.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 1);
+        assert!(seen[before].body.contains("context checkpoint compaction"), "{}", seen[before].body);
+        assert!(!seen[before].body.contains("compaction_trigger"), "{}", seen[before].body);
+    }
+    // Pi 摘要直通 Responses 也不带工具和搜索，其余字段不变；普通请求不改。
+    let mut pi = json!({"model": "unknown-summary", "stream": true, "max_output_tokens": 12288,
+        "instructions": "You are a context summarization assistant. Preserve constraints.",
+        "input": [{"role": "user", "content": "keep"}], "reasoning": {"effort": "low"},
+        "include": ["reasoning.encrypted_content", "web_search_call.action.sources"],
+        "tools": [{"type": "function", "name": "must-not-run", "parameters": {"type": "object"}}, {"type": "web_search"}],
+        "tool_choice": "auto", "parallel_tool_calls": false});
+    let mut ordinary = pi.clone();
+    ordinary["instructions"] = json!("You are a helpful assistant.");
+    let before = seen.lock().expect("lock").len();
+    for ask in [&pi, &ordinary] {
+        let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    }
+    for key in ["tools", "tool_choice", "parallel_tool_calls"] {
+        pi.as_object_mut().expect("object").remove(key);
+    }
+    pi["include"] = json!(["reasoning.encrypted_content"]);
+    {
+        let seen = seen.lock().expect("lock");
+        let sent: Vec<Value> = seen[before..].iter().map(|one| serde_json::from_str(&one.body).expect("body")).collect();
+        assert_eq!(sent, [pi, ordinary]);
+    }
     // 客户端自己用新写法：压成了原样给，没压成要报错。普通回答给出去，客户端会拿它替下整段对话。
     for (said, want) in [("sealed", 200), ("plain", 400)] {
         let input = json!([{"role": "user", "content": said}, {"type": "compaction_trigger"}]);
@@ -969,6 +1401,106 @@ fn failover_stream_usage_and_restart() {
         let (status, body) = api.send("POST", &responses, &talk, ask.to_string());
         assert_eq!(status, want, "{}", String::from_utf8_lossy(&body));
         assert_eq!(body == COMPACTED.as_bytes(), want == 200);
+    }
+    // 只有 Chat 时，V2 和旧接口都做一次无工具摘要。网关自己的信封只能在签发它的下游还原。
+    let mut chat = channel(format!("{mock}/chat-compact/v1"));
+    chat["discovery"]["models"] = json!(["chat-compact"]);
+    chat["discovery"]["endpoints"][0]["protocol"] = json!("chat");
+    api.admin(&gateway, "POST", "/api/upstreams", chat);
+    api.admin(&gateway, "POST", "/api/clients", json!({"id":"compact-outsider", "models":["chat-compact"]}));
+    let outsider = api.admin(&gateway, "GET", "/api/clients/compact-outsider/key", json!(null));
+    let outsider = format!("Bearer {}", outsider["key"].as_str().expect("outsider key"));
+    let compact_talk = [headers[0], ("session_id", "chat-compact")];
+    let outsider_talk = [("authorization", outsider.as_str()), ("session_id", "chat-compact")];
+    let before = seen.lock().expect("lock").len();
+    let mut ask = json!({
+        "model": "chat-compact", "stream": true,
+        "input": [{"type":"message","role":"user","content":[{"type":"input_text","text":"compact-chat-source"}]}],
+        "max_output_tokens": 12288,
+        "tools": [{"type":"function","name":"must-not-run","parameters":{"type":"object"}}, {"type":"web_search"}],
+        "tool_choice": {"type":"function","name":"must-not-run"}, "parallel_tool_calls": false,
+        "reasoning": {"effort":"low", "summary":"auto"}, "text": {"format":{"type":"json_object"}},
+        "service_tier": "priority", "include": ["reasoning.encrypted_content"],
+        "truncation": "auto",
+    });
+    ask["input"].as_array_mut().expect("input").push(json!({"type":"compaction_trigger"}));
+    let (status, body) = api.send("POST", &responses, &compact_talk, ask.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let text = std::str::from_utf8(&body).expect("summary stream");
+    assert!(!text.contains("synthetic chat summary"), "{text}");
+    let frames: Vec<Value> = text.lines().filter_map(|line| line.strip_prefix("data: "))
+        .filter(|frame| *frame != "[DONE]").map(|frame| serde_json::from_str(frame).expect("event")).collect();
+    for frame in &frames {
+        if matches!(frame["type"].as_str(), Some("response.output_item.added" | "response.output_item.done")) {
+            assert_eq!(frame["item"]["type"], "compaction", "{frame}");
+        }
+        if let Some(output) = frame.pointer("/response/output").and_then(Value::as_array) {
+            assert!(output.iter().all(|item| item["type"] == "compaction"), "{frame}");
+        }
+    }
+    assert!(!frames.iter().any(|frame| frame["type"] == "response.output_text.delta"), "{frames:?}");
+    let terminal = frames.iter().find(|frame| frame["type"] == "response.completed").expect("completed");
+    let output = terminal["response"]["output"].as_array().expect("output");
+    assert_eq!(output.len(), 1, "{terminal}");
+    assert_eq!(output[0]["type"], "compaction", "{terminal}");
+    let opaque = output[0]["encrypted_content"].as_str().expect("opaque item");
+    assert!(opaque.starts_with("elaina-compact-v1:"), "{terminal}");
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 1);
+        let sent = &seen[before];
+        assert_eq!(sent.path, "/chat-compact/v1/chat/completions");
+        let body: Value = serde_json::from_str(&sent.body).expect("chat body");
+        assert_eq!(body["max_tokens"], 12288, "{body}");
+        assert_eq!(body["service_tier"], "priority", "{body}");
+        assert_eq!(body["response_format"]["type"], "json_object", "{body}");
+        for field in ["tools", "tool_choice", "parallel_tool_calls"] {
+            assert!(body.get(field).is_none(), "{field}: {body}");
+        }
+        assert!(!sent.body.contains("must-not-run") && !sent.body.contains("web_search"), "{}", sent.body);
+        assert!(!sent.body.contains("compaction_trigger"), "{}", sent.body);
+    }
+    let retained = json!({"type":"message","role":"user","content":[{"type":"input_text","text":"retained-after-compaction"}]});
+    let follow = json!({"model":"chat-compact", "stream":false, "input":[output[0].clone(), retained]});
+    let (status, body) = api.send("POST", &responses, &compact_talk, follow.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("ordinary chat answer"));
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 2);
+        let sent = &seen[before + 1];
+        assert_eq!(sent.path, "/chat-compact/v1/chat/completions");
+        let summary = sent.body.find("synthetic chat summary").expect("restored summary");
+        assert!(sent.body.contains("Context summary from earlier in this conversation:"), "{}", sent.body);
+        assert!(sent.body.find("retained-after-compaction").is_some_and(|at| summary < at), "{}", sent.body);
+        assert!(!sent.body.contains(opaque) && !sent.body.contains("elaina-compact-v1:"), "{}", sent.body);
+        assert!(!sent.body.contains("\"type\":\"compaction\"") && !sent.body.contains("encrypted_content"), "{}", sent.body);
+    }
+    let (status, body) = api.send("POST", &responses, &outsider_talk, follow.to_string());
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(seen.lock().expect("lock").len() - before, 2, "跨下游在发送前拒绝");
+    assert!(!String::from_utf8_lossy(&body).contains(opaque) && !String::from_utf8_lossy(&body).contains("synthetic chat summary"));
+    let old = json!({
+        "model":"chat-compact", "input":[{"role":"user","content":"compact-chat-source"}],
+        "tools":[{"type":"function","name":"must-not-run","parameters":{"type":"object"}}],
+    });
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &compact_talk, old.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(!String::from_utf8_lossy(&body).contains("synthetic chat summary"));
+    let envelope: Value = serde_json::from_slice(&body).expect("compact envelope");
+    assert_eq!(envelope["object"], "response.compaction", "{envelope}");
+    let output = envelope["output"].as_array().expect("compact output");
+    assert_eq!(output.len(), 1, "{envelope}");
+    assert_eq!(output[0]["type"], "compaction", "{envelope}");
+    assert!(output[0]["encrypted_content"].as_str().is_some_and(|value| value.starts_with("elaina-compact-v1:")), "{envelope}");
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 3);
+        let sent = &seen[before + 2];
+        assert_eq!(sent.path, "/chat-compact/v1/chat/completions");
+        let body: Value = serde_json::from_str(&sent.body).expect("chat body");
+        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none(), "{body}");
+        assert!(!sent.body.contains("must-not-run"), "{}", sent.body);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

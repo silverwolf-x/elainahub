@@ -1086,11 +1086,17 @@ fn mend(app: &App, draft: &mut Draft, id: u32, seen: Seen<'_>, mut pots: Vec<Pot
     }
 
     let (mut off, mut on, mut groups_off, mut groups_on) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mine: BTreeSet<u32> = known.values().copied().collect();
+    // 装着站点上还能用的密钥的渠道，这次新加的密钥都能用。
+    let mut alive: BTreeSet<u32> = placed.channels.iter().copied().collect();
     for (token, account) in &known {
         let Some((channel, account)) = config.account(*account) else { continue };
         let live = by_id.get(token).is_some_and(|t| t.live);
         // 挪过的账号在新渠道里。
         let at = places.get(&account.id).copied().unwrap_or(channel.id);
+        if live {
+            alive.insert(at);
+        }
         let turn = if account.enabled && !live {
             stopped.insert(account.id);
             off.push(json!({ "channel": channel.name, "id": account.id, "label": account.label }));
@@ -1107,12 +1113,15 @@ fn mend(app: &App, draft: &mut Draft, id: u32, seen: Seen<'_>, mut pots: Vec<Pot
     for (name, at) in &groups {
         let Some(channel) = config.channel(*at) else { continue };
         // 一把都没对上过的分组（粘贴来的、站点上认不出的）不归同步管。
-        let tracked = channel.accounts.iter().any(|a| known.values().any(|account| *account == a.id));
-        let turn = if channel.own_enabled && tracked && !names.contains(name.as_str()) {
+        let tracked = channel.accounts.iter().any(|a| mine.contains(&a.id));
+        // 站点还列着、对上的密钥却都不能用了也算停；用户自己加的密钥还开着就不算。
+        let usable = alive.contains(at) || channel.accounts.iter().any(|a| a.enabled && !mine.contains(&a.id));
+        let listed = names.contains(name.as_str());
+        let turn = if channel.own_enabled && tracked && !(listed && usable) {
             stopped.insert(channel.id);
             groups_off.push(name.clone());
             false
-        } else if !channel.own_enabled && names.contains(name.as_str()) && stopped.remove(&channel.id) {
+        } else if !channel.own_enabled && listed && usable && stopped.remove(&channel.id) {
             groups_on.push(name.clone());
             true
         } else {

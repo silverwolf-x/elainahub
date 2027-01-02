@@ -71,6 +71,9 @@ pub struct Preset {
     pub endpoints: Prefixes,
     /// 转换插件要知道的怪癖。
     pub quirks: Map<String, Value>,
+    /// 明确知道这个协议能不能原生做 Responses 远程压缩；不知道时不猜。
+    #[serde(default)]
+    pub compact: Availability,
     /// 这家后端对生成请求正文的硬要求。
     pub forced: Forced,
 }
@@ -1083,8 +1086,8 @@ pub async fn discover(
         return Err(Broken::fixed(Fault::Key, Said::new("login.key_chars")));
     }
 
-    let started_ms = now_ms();
-    let record = |result| payer.app.pool.probed(payer, base_url, key, result, started_ms);
+    let sent = payer.app.pool.sent(payer.account.0);
+    let record = |result| payer.app.pool.probed(payer, base_url, key, result, sent);
     let list = list_models(client, &base, key).await?;
     let models = &list.models;
     let price = |model: &str| payer.price(model);

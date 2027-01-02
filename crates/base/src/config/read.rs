@@ -299,6 +299,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "name",
         "enabled",
         "channel",
+        "compact",
         "base_url",
         "endpoints",
         "models",
@@ -472,12 +473,16 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
             .map_err(|part| node.wrong(key, Said::new("config.codes").with("key", key).with("part", part)))
     };
     let own_enabled = node.flag("enabled")?.unwrap_or(true);
+    let compact = node.choice("compact", &["yes", "no", "unknown"])?
+        .or_else(|| discover::preset(&preset).map(|preset| preset.compact))
+        .unwrap_or_default();
     Ok(Channel {
         id,
         name: node.required("name")?,
         enabled: own_enabled,
         own_enabled,
         preset,
+        compact,
         strategy: own_strategy.unwrap_or(usual.strategy),
         sticky: own_sticky.unwrap_or(usual.sticky),
         websocket: node.flag("websocket")?.unwrap_or(false),
@@ -629,7 +634,7 @@ pub fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Config, Ve
         server.known(&[
             "listen", "allowed_hosts", "image_base_url", "proxy", "auto_enable_models", "sticky_minutes", "quota_percent", "retry_empty",
             "retry_search",
-            "strategy", "sticky", "max_tries", "max_same_channel_retries", "retry_delay_ms", "stream_timeout", "first_timeout",
+            "strategy", "sticky", "max_tries", "max_same_channel_retries", "retry_delay_ms", "auto_disable_times", "stream_timeout", "first_timeout",
             "stream_header_after", "stream_keepalive", "stream_preamble_idle", "stream_progress_timeout",
             "max_body_mb", "max_total_body_mb", "wait_timeout",
         ]);
@@ -656,6 +661,7 @@ pub fn read(text: &str, cache: &Cache, secret: Lookup<'_>) -> Result<(Config, Ve
         config.max_tries = server.number("max_tries", config.max_tries, 0..=u32::MAX)?;
         config.max_same_channel_retries = server.number("max_same_channel_retries", config.max_same_channel_retries, 0..=u32::MAX)?;
         config.retry_delay_ms = server.number("retry_delay_ms", config.retry_delay_ms, 0..=u32::MAX)?;
+        config.auto_disable_times = server.number("auto_disable_times", config.auto_disable_times, 0..=u32::MAX)?;
         config.stream_timeout = server.number("stream_timeout", config.stream_timeout, 0..=u32::MAX)?;
         config.first_timeout = server.number("first_timeout", config.first_timeout, 0..=u32::MAX)?;
         config.stream_header_after = server.number("stream_header_after", config.stream_header_after, 0..=u32::MAX)?;

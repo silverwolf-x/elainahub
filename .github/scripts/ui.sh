@@ -3,10 +3,9 @@
 set -euo pipefail
 
 if [ "$(uname)" = Linux ]; then
-  # Windows 包里有托盘的运行库，Linux 包里没有。先定下版本，两个包才一定配套。
-  base=https://github.com/longbridge/nsh/releases
-  tag=$(curl -fsSI --retry 3 -o /dev/null -w '%{redirect_url}' $base/latest)
-  base=$base/download/${tag##*/}
+  # Windows 包里有托盘的运行库，Linux 包里没有，两个包要同一版。版本由 artifacts.mjs plan 查好，和输入键用的是同一个。
+  tag=$(node -p 'require("./dist/build-inputs.json").nsh')
+  base=https://github.com/longbridge/nsh/releases/download/$tag
   root=$PWD kit=$RUNNER_TEMP/nsh-kit
   mkdir -p "$kit/nsh/runtime"
   cd "$kit"

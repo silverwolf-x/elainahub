@@ -58,7 +58,7 @@ impl Core {
         let mut state = a.state();
         let stopped = state.stopped.take().is_some();
         let refused = state.refused != 0;
-        state.authenticated(now_ms());
+        a.authenticated(&mut state);
         if refused {
             a.cooling.authenticated();
         }

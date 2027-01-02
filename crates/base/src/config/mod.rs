@@ -24,7 +24,8 @@ use crate::said::Said;
 use crate::secrets::hex;
 use crate::store::redact::HeaderRules;
 use crate::types::{
-    AccountConfig, AccountKind, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy, WebSearchModels, WebSearchSupport,
+    AccountConfig, AccountKind, Availability, Discovery, HiddenCheck, Protocol, StorageConfig, Strategy, WebSearchModels,
+    WebSearchSupport,
 };
 
 /// 一个渠道的发现缓存。
@@ -155,6 +156,8 @@ pub struct Channel {
     pub own_enabled: bool,
     /// 预设名，见 `channels/`。空串表示没有用预设。
     pub preset: String,
+    /// 原生 Responses 压缩能力。渠道写明的值盖过预设，没写就继承预设。
+    pub compact: Availability,
     pub strategy: Strategy,
     /// 同一会话尽量回到同一账号。
     pub sticky: bool,
@@ -313,6 +316,8 @@ pub struct Config {
     pub max_same_channel_retries: u32,
     /// 暂态失败后再次发送前的等待毫秒数，实际至少 1 毫秒。
     pub retry_delay_ms: u32,
+    /// 凭据连续被上游拒绝（R31）几次就停用账号。0 不停用，只按 R31 冷却。
+    pub auto_disable_times: u32,
     /// 渠道没写时的流中断超时（秒）。
     pub stream_timeout: u32,
     /// 渠道没写时等上游响应头的超时（秒）。
@@ -359,6 +364,7 @@ impl Default for Config {
             max_tries: 0,
             max_same_channel_retries: 2,
             retry_delay_ms: 1000,
+            auto_disable_times: 3,
             stream_timeout: 180,
             first_timeout: 600,
             stream_header_after: 60,

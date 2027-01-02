@@ -34,6 +34,7 @@ pub(super) fn channel(app: &App, channel: &Channel) -> ChannelView {
         aliases: channel.aliases.clone(),
         base_url: channel.base_url.clone(),
         preset: channel.preset.clone(),
+        compact: channel.compact,
         allow_private: channel.allow_private,
         hidden: channel.hidden.iter().map(hidden::view).collect(),
         check: app.checks().get(&channel.id).cloned(),
@@ -96,7 +97,10 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
     }
     let rules =
         index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || rule.set.is_some() || !members.is_empty());
-    let names = rules.map(|(rule, members)| {
+    let mut rules: Vec<_> = rules.collect();
+    // 新发布的在前，没有日期的在最后，同一天的保持名字顺序。只排给页面看的。O(n log n)。
+    rules.sort_by(|(a, _), (b, _)| b.released().cmp(&a.released()));
+    let names = rules.into_iter().map(|(rule, members)| {
         json!({
             "official": &*rule.official,
             "vendor": rule.vendor,
@@ -167,6 +171,7 @@ pub(super) fn state(app: &App) -> Value {
         "max_tries": config.max_tries,
         "max_same_channel_retries": config.max_same_channel_retries,
         "retry_delay_ms": config.retry_delay_ms,
+        "auto_disable_times": config.auto_disable_times,
         "stream_timeout": config.stream_timeout,
         "first_timeout": config.first_timeout,
         "stream_header_after": config.stream_header_after,

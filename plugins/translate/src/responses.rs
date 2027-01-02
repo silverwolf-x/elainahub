@@ -12,7 +12,7 @@ use crate::ir::{
     Thinking, Tool, ToolResult, Usage, joined, push, source_of, write_url,
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
-use crate::names::{Name, qualified};
+use crate::names::{Name, qualified, space};
 use crate::hosted;
 use crate::search::{self, Search};
 use crate::{Context, carry, chat, custom_tools, logprobs, messages, models, signature};
@@ -23,6 +23,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         if body.take(key).is_some() {
             return Err(elaina_plugin::said!("stored_chat", key = key).to_string());
         }
+    }
+    if body.0.iter().any(|(key, value)| key.as_ref() == "context_management" && match &value.kind {
+        Kind::Null | Kind::Bool(false) => false,
+        Kind::List(items) => !items.is_empty(),
+        Kind::Object(fields) => !fields.0.is_empty(),
+        _ => true,
+    }) {
+        return Err(elaina_plugin::said!("compact_responses").to_string());
     }
     body.skip(&["model", "stream", "stream_options", "store"]);
     let include_scores = match body.take("include").map(|field| field.kind) {
@@ -54,9 +62,10 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             }
             known
         });
-        reasoning.skip(&["summary", "generate_summary"]);
+        // 只要了摘要也是要看思考。
+        let shown = ["summary", "generate_summary"].map(|key| reasoning.text(key).is_some_and(|s| s != "none")).contains(&true);
         context.losses.rest("reasoning.", reasoning);
-        request.reasoning = effort.map(|e| Reasoning { effort: Some(e), budget: None });
+        request.reasoning = Reasoning::read(effort, None, shown);
     }
     if let Some(mut text) = body.fields("text") {
         request.verbosity = text.text("verbosity");
@@ -87,9 +96,10 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         }
         _ => return Err(elaina_plugin::said!("no_input").to_string()),
     }
-    // 同一个工具会被搜出来好几次。
+    // 同一个工具会被搜出来好几次；Codex 切模型后还会在 tools 和 additional_tools 的 functions 组里各声明一次。
+    // 先声明的留下（顶层 tools 在前），同 CLIProxyAPI、sub2api。
     let mut seen = HashSet::new();
-    request.tools.retain(|tool| seen.insert((tool.namespace.clone(), tool.name.clone())));
+    request.tools.retain(|tool| seen.insert((space(tool.namespace.as_deref()).map(str::to_owned), tool.name.clone())));
     request.tool_choice = body.take("tool_choice").map(|node| chat::allowed(node, &mut request)).transpose()?.flatten();
     context.losses.rest("", body);
     Ok(request)
@@ -124,7 +134,7 @@ fn read_tool<'a>(
             context.losses.add(&format!("{path}[].{kind}"));
             return Ok(());
         }
-        if search::responses_kind(&kind) {
+        if elaina_plugin::search::responses_tool(&kind) {
             return Search::read(request, tool, &mut context.losses);
         }
         return Err(elaina_plugin::said!("search_version", kind = kind.as_ref()).to_string());
@@ -266,6 +276,30 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
             read_tools(item.list("tools"), request, context, "input[].tools")?;
             item.skip(&["role"]);
             (Role::User, Vec::new())
+        }
+        // Codex 多代理 v2 派给子代理的任务或子代理的回复：信封在 input_text，正文在 encrypted_content。
+        // 第三方上游给的是明文，接在信封后面拼成一条用户消息（同 sub2api、CLIProxyAPI）；官方密文别家打不开，记丢失。
+        "agent_message" => {
+            let mut texts: Vec<Text<'a>> = Vec::new();
+            for mut part in item.list("content").into_iter().filter_map(Node::into_fields) {
+                let kind = part.text("type").unwrap_or_default();
+                let text = match &*kind {
+                    "input_text" | "output_text" | "text" => part.text("text"),
+                    "encrypted_content" => part.text("encrypted_content").filter(|t| !elaina_plugin::agent::sealed(t)),
+                    _ => None,
+                };
+                match text {
+                    Some(text) if !text.is_empty() => texts.push(text),
+                    Some(_) => {}
+                    None => context.losses.add(&format!("input[].agent_message.content[].{kind}")),
+                }
+            }
+            item.skip(&["author", "recipient"]);
+            if texts.is_empty() {
+                context.losses.rest("input[].", item);
+                return Ok(());
+            }
+            (Role::User, vec![Part::Text(Block::new(joined(texts.iter(), "").into_owned()))])
         }
         "reasoning" => {
             let texts = ["content", "summary"].map(|key| {
@@ -540,16 +574,16 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             context.lose(Field::Stop);
         }
         let mut sealed = false;
-        match request.reasoning.and_then(|r| r.effort()) {
+        match request.reasoning.map(|r| r.effort()) {
             Some(_) if plain => context.lose(Field::Reasoning),
             // 型号收 `none` 就照写；不收的关不掉，用最低一档。
-            Some(Effort::None) => {
+            Some(Some(Effort::None)) => {
                 o.object("reasoning", |o| o.str("effort", context.send(context.word(context.floor))));
                 if context.floor != Effort::None {
                     context.lose(Field::Reasoning);
                 }
             }
-            Some(effort) => {
+            Some(Some(effort)) => {
                 o.object("reasoning", |o| {
                     o.str("effort", context.send(context.word(effort)));
                     if !request.hide_thoughts {
@@ -558,7 +592,12 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 });
                 sealed = context.settings.signature;
             }
-            None => {}
+            // 强度由模型定：只要摘要。
+            Some(None) if !request.hide_thoughts => {
+                o.object("reasoning", |o| o.str("summary", "auto"));
+                sealed = context.settings.signature;
+            }
+            _ => {}
         }
         // 搜索结果的链接需要显式请求。
         let sources = request.search.is_some();
@@ -1172,6 +1211,7 @@ impl Item {
         match self.shape {
             Shape::WebSearch(SearchStatus::Failed) if done => o.str("status", "failed"),
             Shape::WebSearch(SearchStatus::Incomplete) if done => o.str("status", "incomplete"),
+            Shape::WebSearch(SearchStatus::InProgress) if done => o.str("status", "in_progress"),
             Shape::Reasoning => {}
             _ => o.str("status", if done { "completed" } else { "in_progress" }),
         }
@@ -1284,6 +1324,9 @@ fn write_response(o: &mut Object<'_>, head: &Head<'_>, stop: Stop, usage: Option
     o.put("created_at", head.created);
     o.str("status", head.status);
     o.str("model", head.model);
+    if stop == Stop::Pause {
+        o.put("end_turn", false);
+    }
     if !head.tier.is_empty() {
         o.str("service_tier", head.tier);
     }

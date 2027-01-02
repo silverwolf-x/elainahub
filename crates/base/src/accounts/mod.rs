@@ -1,7 +1,7 @@
 //! 账号的运行状态：凭据、冷却、在途、额度。改配置不清空，换凭据才重来。
 //! 请求路径 O(1)：能不能用只读几个原子量，有冷却时才加锁。规则见 docs/plans/03-accounts.md。
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
@@ -44,13 +44,19 @@ const RECENT: usize = 13;
 const WINDOWS: usize = 8;
 /// 令牌剩不到这么久，请求就等它刷新。
 const MARGIN_MS: i64 = 60_000;
-/// 连续几次被判为密钥失效就停用。
-const MAX_REFUSED: u32 = 3;
 
 pub enum KeyCheck {
     Accepted,
     Rejected,
     Unknown,
+}
+
+/// 一次发往上游的尝试：开始时间，和发出前读到的账号与被拒版本。
+#[derive(Clone, Copy)]
+pub struct Sent {
+    pub ms: i64,
+    account: u64,
+    seen: u64,
 }
 
 const BALANCE_USED_MS: i64 = 600_000;
@@ -336,18 +342,12 @@ struct State {
     stopped_as: Option<(Cause, i64)>,
     /// 已经存盘的停用记录的键，撤销时按它删。
     stopped_row: Option<String>,
-    /// 连续几次 R31，以及不再接受更早在途失败的时间。
+    /// 连续几次 R31。
     refused: u32,
-    refused_ms: i64,
     token: refresh::Token,
 }
 
 impl State {
-    fn authenticated(&mut self, now_ms: i64) {
-        self.refused = 0;
-        self.refused_ms = now_ms;
-    }
-
     fn push(&mut self, ok: bool, now_ms: i64) {
         if self.recent.len() == RECENT {
             self.recent.pop_front();
@@ -388,6 +388,8 @@ pub struct Account {
     /// 账号和渠道都启用着。
     active: AtomicBool,
     stopped: AtomicBool,
+    /// 记过几次 R31 或成功。尝试发出前读下，失败回来时没变才算新的一次被拒；变了说明它和记下的那次同时在途。
+    refusals: AtomicU64,
     /// 令牌到期时间。0 表示不会过期或不知道。
     expires_ms: AtomicI64,
     /// 刷新失败后，这个时间之前不再试。
@@ -437,6 +439,7 @@ impl Account {
             turn: AtomicU64::new(0),
             active: AtomicBool::new(channel.enabled && config.enabled),
             stopped: AtomicBool::new(headers.is_err()),
+            refusals: AtomicU64::new(0),
             expires_ms: AtomicI64::new(expires_ms),
             retry_ms: AtomicI64::new(0),
             cooling: Cooling::default(),
@@ -455,6 +458,17 @@ impl Account {
 
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// 发往上游之前调用，`ms` 是这次尝试的开始时间。
+    pub fn sent(&self, ms: i64) -> Sent {
+        Sent { ms, account: self.generation, seen: self.refusals.load(Acquire) }
+    }
+
+    /// 凭据刚被上游接受：连续被拒清零，之前发出、后回来的被拒不再算。调用方拿着 `state` 锁。
+    fn authenticated(&self, s: &mut State) {
+        s.refused = 0;
+        self.refusals.fetch_add(1, Release);
     }
 
     /// 凭据没变，只换配置。
@@ -769,6 +783,8 @@ pub struct Core {
     upstreams: Arc<Upstreams>,
     /// 全局代理，`sync` 时记下。
     proxy: RwLock<String>,
+    /// 凭据连续被拒几次就停用，0 是不停用，`sync` 时记下。
+    auto_disable_times: AtomicU32,
     accounts: RwLock<HashMap<u32, Arc<Account>>>,
     channels: RwLock<HashMap<u32, Arc<Channel>>>,
     gates: Mutex<Gates>,
@@ -810,6 +826,7 @@ impl Pool {
             secrets,
             upstreams,
             proxy: RwLock::default(),
+            auto_disable_times: AtomicU32::default(),
             accounts: RwLock::default(),
             channels: RwLock::default(),
             gates: Mutex::default(),
@@ -823,10 +840,11 @@ impl Pool {
     }
 
     /// 让账号集合和配置一致。凭据没变的账号保留运行状态。
-    pub fn sync(&self, channels: &[Channel], proxy: &str) {
+    pub fn sync(&self, channels: &[Channel], proxy: &str, auto_disable_times: u32) {
         let core = &self.0;
         let _swap = lock(&core.swap);
         proxy.clone_into(&mut write(&core.proxy));
+        core.auto_disable_times.store(auto_disable_times, Relaxed);
         let mut next = HashMap::new();
         {
             let accounts = read(&core.accounts);
@@ -966,12 +984,13 @@ impl Pool {
         let client = self.0.upstreams.for_account(&channel, &a, &read(&self.0.proxy))?;
         let (base, _) = discover::normalize(&channel.base_url)?;
         let last = a.state().balance.as_ref().map_or("", |b| b.source);
+        let sent = a.sent(now_ms());
         let (mut found, auth) = balance::read(&client, &base, &key, last).await;
         // 读的时候地址改了，这次读到的是旧地址的。
         if read(&self.0.channels).get(&a.channel).is_none_or(|now| now.base_url != channel.base_url) {
             return Ok(found);
         }
-        self.checked_key(&a, auth, found.checked_ms);
+        self.checked_key(&a, auth, sent);
         let mut state = a.state();
         if found.error.is_some() {
             state.balance_failed = state.balance_failed.saturating_add(1);
@@ -1169,7 +1188,7 @@ impl Pool {
             let auth = self.auth(a).await?;
             let mut headers = HeaderMap::new();
             auth.apply(Protocol::Messages, &mut headers);
-            let started_ms = now_ms();
+            let sent = a.sent(now_ms());
             let result = oauth::usage(&client, a.kind, headers).await;
             let known = auth.credential().is_some();
             if known && matches!(&result, Ok(_) | Err((200, ..))) {
@@ -1195,7 +1214,7 @@ impl Pool {
                             Err(error) => error.into(),
                         }
                     };
-                    self.refused(a, started_ms);
+                    self.refused(a, sent);
                     return Err(why);
                 }
                 Err((_, _, why)) => return Err(why),
@@ -1235,7 +1254,7 @@ impl Pool {
         let mut failed = Said::new("login.usage_none");
         for model in models {
             let to = (Protocol::Messages, &*prefix, model.as_str());
-            let started_ms = now_ms();
+            let sent = a.sent(now_ms());
             let asked = discover::ask(&payer, &client, to, ("hi", 1), None, system.as_ref(), &apply).await;
             let reply = asked.sent.map_err(|f| f.message)?;
             if let Some(rule) = rules::claude_generation_rejection(
@@ -1251,7 +1270,7 @@ impl Pool {
                 if credential.is_none() {
                     return Err(Said::new("detect.http").with("status", reply.status));
                 }
-                self.refused(a, started_ms);
+                self.refused(a, sent);
                 return Err(a.refused_reason());
             }
             if reply.ok() && credential.is_some() {
@@ -1362,7 +1381,13 @@ impl Pool {
     }
 
     /// 临时密钥、试填的地址和检测期间更换的凭据都不归到现有账号。
-    pub(crate) fn probed(&self, payer: &Payer<'_>, base: &str, key: &str, result: KeyCheck, started_ms: i64) {
+    /// 渠道检测发出前记下。账号不存在时 [`Self::probed`] 不会用它。
+    pub(crate) fn sent(&self, id: u32) -> Sent {
+        let now_ms = now_ms();
+        self.get(id).map_or(Sent { ms: now_ms, account: 0, seen: 0 }, |a| a.sent(now_ms))
+    }
+
+    pub(crate) fn probed(&self, payer: &Payer<'_>, base: &str, key: &str, result: KeyCheck, sent: Sent) {
         let Some(a) = self.get(payer.account.0) else { return };
         if a.id == 0 || a.channel != payer.channel.0
             || read(&self.0.channels).get(&a.channel).is_none_or(|c| c.base_url != base)
@@ -1370,20 +1395,20 @@ impl Pool {
         {
             return;
         }
-        self.checked_key(&a, result, started_ms);
+        self.checked_key(&a, result, sent);
     }
 
-    fn checked_key(&self, a: &Account, result: KeyCheck, started_ms: i64) {
+    fn checked_key(&self, a: &Account, result: KeyCheck, sent: Sent) {
         match result {
             KeyCheck::Accepted => self.0.revive(a),
-            KeyCheck::Rejected => self.refused(a, started_ms),
+            KeyCheck::Rejected => self.refused(a, sent),
             KeyCheck::Unknown => {}
         }
     }
 
     /// 手动测试的回答和真实请求记同一份账号状态。只记成功和账号本身的错（R31、402、403、429）：
-    /// 别的错可能只是测试请求的写法上游不收，不能因此冷却好账号。`started_ms` 见 [`Self::punish`]。
-    pub fn tested(&self, a: &Account, prefix: &str, model: &str, reply: &discover::Reply, started_ms: i64) {
+    /// 别的错可能只是测试请求的写法上游不收，不能因此冷却好账号。`sent` 见 [`Self::punish`]。
+    pub fn tested(&self, a: &Account, prefix: &str, model: &str, reply: &discover::Reply, sent: Sent) {
         let gate = self.gate(a.channel, &prefix.into());
         let job = Job { model, op: elaina_plugin::operation::GENERATE, login: 0 };
         if reply.ok() {
@@ -1405,26 +1430,29 @@ impl Pool {
                 sealed: false,
             });
             if reply.status != 400 || decision.rule == 31 {
-                self.punish(a, &gate, &job, &decision, started_ms);
+                self.punish(a, &gate, &job, &decision, sent);
             }
         }
     }
 
     /// R31 只作用于被拒的账号，和探测的模型、协议地址无关。
-    fn refused(&self, a: &Account, started_ms: i64) {
+    /// 发出之后账号又记过被拒或成功的，和记下的那次同时在途，同一批只算一次。发出后账号对象换过的照常算。
+    fn refused(&self, a: &Account, sent: Sent) {
         let now_ms = now_ms();
         let why = a.refused_reason();
         let mut s = a.state();
-        // 同时在途的一批 R31 只算一次。
-        if started_ms < s.refused_ms {
+        // 版本只在 state 锁里改，比较和加一不会和别的请求交错。
+        let seen = a.refusals.load(Relaxed);
+        if sent.account == a.generation && sent.seen != seen {
             return;
         }
+        a.refusals.store(seen + 1, Release);
         s.push(false, now_ms);
         s.last_error = Some(why.clone());
         s.refused = s.refused.saturating_add(1);
-        s.refused_ms = now_ms;
-        let stop = s.refused >= MAX_REFUSED && s.stopped.is_none();
-        a.cooling.punish(Key { login: 0, model: "", op: ANY_OP }, 31, None, started_ms, now_ms);
+        let limit = self.0.auto_disable_times.load(Relaxed);
+        let stop = limit != 0 && s.refused >= limit && s.stopped.is_none();
+        a.cooling.punish(Key { login: 0, model: "", op: ANY_OP }, 31, None, sent.ms, now_ms);
         if stop {
             a.stop_locked(&mut s, AuthError::NeedsLogin(why), Cause::Refused, now_ms);
         }
@@ -1435,10 +1463,10 @@ impl Pool {
         a.changed();
     }
 
-    /// `started_ms` 是请求发出的时间，`gate` 和 `job` 决定冷却落在哪一格。
-    pub fn punish(&self, a: &Account, gate: &Gate, job: &Job<'_>, d: &Decision, started_ms: i64) {
+    /// `sent` 是这次尝试发出前记下的，`gate` 和 `job` 决定冷却落在哪一格。
+    pub fn punish(&self, a: &Account, gate: &Gate, job: &Job<'_>, d: &Decision, sent: Sent) {
         if d.rule == 31 {
-            self.refused(a, started_ms);
+            self.refused(a, sent);
             return;
         }
         let now_ms = now_ms();
@@ -1456,7 +1484,7 @@ impl Pool {
             }
             Scope::Account | Scope::AccountModel => (&a.cooling, a.key(job, d.scope), Owner::Account(a)),
         };
-        if cooling.punish(key, d.rule, d.until_ms, started_ms, now_ms) {
+        if cooling.punish(key, d.rule, d.until_ms, sent.ms, now_ms) {
             match d.scope {
                 Scope::Endpoint | Scope::Route => self.0.queues.changed_gate(gate),
                 _ => a.changed(),
@@ -1475,7 +1503,7 @@ impl Pool {
         }
         let mut s = a.state();
         a.cooling.succeed(a.key(job, Scope::AccountModel), now_ms);
-        s.authenticated(now_ms);
+        a.authenticated(&mut s);
         s.push(true, now_ms);
     }
 
