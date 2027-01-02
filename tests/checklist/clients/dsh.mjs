@@ -1,11 +1,12 @@
 // DeepSeek Harness（DSH）：SDK 接口，四种格式都走设置里的“自定义提供商”。
+import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cleanEnv, lines, start } from "../process.mjs";
 
 const API = { messages: ["anthropic-messages", ""], responses: ["openai-responses", "/v1"], chat: ["openai-completions", "/v1"], gemini: ["google-generative-ai", "/v1beta"] };
-const WINDOW = 200_000, WINDOWS = process.platform === "win32", KEY = "CHECKLIST_GATEWAY", SESSION = "checklist";
+const WINDOW = 200_000, WINDOWS = process.platform === "win32", KEY = "CHECKLIST_GATEWAY";
 const SLEEP = WINDOWS ? "Start-Sleep -Seconds 20" : "sleep 20";
 
 // 整棵插件树都写在这里，没写的一概不加载：电脑操作、浏览器、终端面板、插件管理、遥测、日志上传、远程配置、定时任务、记忆都不在里面。
@@ -27,7 +28,8 @@ function plugins({ hub, format, home, models, model, childModel, needs, auto }) 
 export default {
   command: "dsh",
   async open(options) {
-    const { hub, command, home, work, model } = options, profile = join(home, "profiles", "checklist");
+    // 会话号会当成缓存键发给上游，写死的话几次运行会在上游串到一起。
+    const { hub, command, home, work, model } = options, profile = join(home, "profiles", "checklist"), SESSION = randomUUID();
     mkdirSync(profile, { recursive: true });
     writeFileSync(join(profile, "package.json"), JSON.stringify({ name: "checklist", private: true, dsh: { profile: { bundles: [] } } }));
     const tree = Object.entries(plugins(options)).map(([id, config]) => ({ id, name: "@deepseek-ai/dsh-" + id, config }));

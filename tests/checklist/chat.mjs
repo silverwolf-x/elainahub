@@ -98,12 +98,15 @@ export async function openChat(run, options) {
   };
   // 压缩前刚正常聊过，所以压缩的报错算没过，不当成上游限流。
   chat.compact = async () => {
-    const from = hub.sent.length, end = await finish(session.compact());
+    const from = hub.sent.length, due = Date.now() + timeout, end = await finish(session.compact());
     const records = await collect();
     chat.packed.push(...hub.sent.slice(from));
     log("  " + JSON.stringify({ 压缩: end.error ?? end.unmet ?? end.broken ?? end.crashed ?? (end.expired ? "超时" : "完成"), 请求: records.map((r) => r.status + " " + r.result + (r.compact ? " compact" : "")) }));
     if (end.crashed) throw new Broken("压缩", "客户端自己退出，" + end.crashed);
     if (end.unmet) throw new NotTested("客户端没有压缩：" + end.unmet);
+    // 到点时请求还开着，是上游慢；没发请求，或请求早就结束了还卡着，才是客户端的问题。
+    const slow = end.expired && records.find((r) => r.result === "canceled" && r.time_ms + r.duration_ms > due - 1000);
+    if (slow) throw new NotTested("压缩请求 " + slow.id + " 发出后，到 --timeout 的 " + timeout / 1000 + " 秒还没回完");
     if (end.broken || end.expired) throw new Broken("压缩", end.broken ?? "超过 --timeout 的 " + timeout / 1000 + " 秒，没看到完成");
     if (!records.length) throw new NotTested("客户端没有发出压缩请求：" + (end.error ?? "没有报错"));
     return { error: end.error, records };

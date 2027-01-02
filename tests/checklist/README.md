@@ -9,6 +9,8 @@ node tests/checklist/run.mjs tests/checklist/example.json --gateway <网关路�
 
 选项、四种结果和退出码见 `--help`，格子和检查项见 `--list`。正常-6、正常-7 只看同一次运行里前面各项的请求，单独跑必然没测到。
 
+有的 GPT 中转站会自己按缓存键记历史，网关丢了历史也答得出。考记忆的项用到 GPT 渠道前会先发两条小请求探一次，会记的或没探成的不用：没指定渠道就换下一个，指定了就记没测到。
+
 测试结果以清单为准，这里不另记。
 
 ## DSH（DeepSeek Harness）

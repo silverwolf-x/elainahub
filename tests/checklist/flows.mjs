@@ -210,8 +210,8 @@ async function switched(run, { by = "text", thought, back, compact, ...parts } =
   await run.hub.use(same || run.from.family === run.to.family ? [run.from] : [run.from, run.to]);
   const start = run.records.length, chat = await openChat(run, { needs: [...(parts.search ? ["search"] : []), ...(by === "tool" ? ["shell"] : [])], models: [run.from.model, run.to.model] });
   const values = await before(run, "切换", history(run, chat, { ...parts, spoken: compact }));
-  // 切过去时已经说出了第一个暗号，切回来要问另一个。名字也要不同，都叫暗号时模型会一起说出来。
-  const later = back && { 口令: await before(run, "切换", remember(chat, "口令")) };
+  // 切过去时已经说出了第一个暗号，切回来要问另一个。名字也不能相近，都叫暗号会一起说出来，叫口令会答混。
+  const later = back && { 房间号: await before(run, "切换", remember(chat, "房间号")) };
   if (thought && !(await before(run, "切换", say(chat, THINK))).thought) throw new NotTested("切换前的模型没给出思考");
   if (compact) await before(run, "切换", compacted(run, chat));
   const astray = run.records.slice(start).find((r) => r.channel_id !== run.from.id);
@@ -430,3 +430,7 @@ export const FLOWS = {
 
 // 要用到客户端做不到的动作的检查项。
 export const needsSearch = (column, item) => column === "联网搜索" || (column === "打断续问" && item === 4) || (column === "切换" && item === 5);
+
+// 考记忆的检查项：最后一问要靠历史才答得出，就是用到 recall 的，加上问上一轮答案的正常-2。返回最后一问发给哪一侧，别的项没有。
+const MEMORY = { 正常: [2, 5], 打断续问: [1, 2, 3, 4], 子代理: [5], 压缩: [2, 3, 4, 5], 联网搜索: [3, 5], 图片: [4], 切换: [1, 2, 3, 4, 5, 6, 7, 8, 9] };
+export const askedSide = (column, item) => MEMORY[column].includes(item) ? (column === "切换" && item !== 8 ? "to" : "from") : undefined;
