@@ -131,7 +131,7 @@ pub struct Reply {
 /// 对一批候选的意见。下标对应传进来的候选数组。
 #[derive(Clone, Default, Debug)]
 pub struct Advice {
-    /// 位图。第 64 个以后的候选不能被回避。全部都要回避时是 0。
+    /// 位图。第 64 个以后的候选不能被回避。全部都回避时原样给出，由选路决定照常用。
     pub avoid: u64,
     /// 账号编号和给人看的回避原因。
     pub reasons: Vec<(u32, Said)>,
@@ -802,10 +802,6 @@ impl Plugins {
                     _ => {}
                 }
             }
-        }
-        if !all.is_empty() && advice.avoid.count_ones() as usize == all.len() {
-            advice.avoid = 0;
-            advice.reasons.clear();
         }
         advice
     }
