@@ -178,10 +178,14 @@ fn unusable(token: &Token, groups: &[Group]) -> Option<Said> {
 }
 
 /// 站点列出、一把密钥都没有的分组，停用的密钥也算有。auto 不是真的分组。时间 O((分组数 + 密钥数) × log 密钥数)。
-fn keyless(groups: &[Group], tokens: &[Token]) -> Vec<Value> {
+fn keyless<'g>(groups: &'g [Group], tokens: &[Token]) -> impl Iterator<Item = &'g Group> {
     let keyed: BTreeSet<&str> = tokens.iter().map(|t| t.group.as_str()).collect();
-    let bare = groups.iter().filter(|g| g.name != "auto" && !keyed.contains(g.name.as_str()));
-    bare.map(|g| json!({ "group": g.name, "ratio": g.ratio, "platform": g.platform })).collect()
+    groups.iter().filter(move |g| g.name != "auto" && !keyed.contains(g.name.as_str()))
+}
+
+/// `look` 回的没有密钥的分组。
+fn bare_rows(groups: &[Group], tokens: &[Token]) -> Vec<Value> {
+    keyless(groups, tokens).map(|g| json!({ "group": g.name, "ratio": g.ratio, "platform": g.platform })).collect()
 }
 
 /// 用站点登录查一次整站余额，记在站点上。会话能接着用时一个请求，否则重新登录。查不到记原因，不退回逐个密钥查。
@@ -421,7 +425,7 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
         }));
     }
     *app.looked() = Some(Looked { mark, site: shared.0.clone(), at: Instant::now() });
-    let keyless = keyless(groups, &tokens);
+    let keyless = bare_rows(groups, &tokens);
     Ok(json!({ "kind": kind, "base_url": login.base, "reveal": reveal, "keys": rows, "keyless": keyless }))
 }
 
@@ -462,7 +466,7 @@ async fn look_lines(app: &App, ask: &Ask) -> Outcome {
     // 没登录过的站点，种类和分组都无从知道。
     let first = listings.first();
     let kind = first.map(|l| l.site.kind);
-    let keyless = first.map(|l| keyless(&l.groups, &l.tokens)).unwrap_or_default();
+    let keyless = first.map(|l| bare_rows(&l.groups, &l.tokens)).unwrap_or_default();
     // 紧接着的导入接着用这次登录。
     if let Some(last) = listings.last() {
         *app.looked() = Some(Looked { mark: last.mark, site: last.site.clone(), at: Instant::now() });
@@ -1054,15 +1058,10 @@ async fn align(app: &Arc<App>, busy: &Busy, id: u32, login: Login, chosen: Optio
     app.warm();
     app.synced().insert(id, now_ms());
     recheck(app, id);
-    // auto 不是真的分组。
-    let keyed: BTreeSet<&str> = tokens.iter().filter(|t| t.live).map(|t| t.group.as_str()).collect();
     let config = app.config();
     let have = config.sites.iter().find(|s| s.id == id).map(|s| &s.groups);
-    let keyless: Vec<&str> = groups
-        .iter()
-        .map(|g| g.name.as_str())
-        .filter(|name| *name != "auto" && !keyed.contains(name) && !have.is_some_and(|have| have.contains_key(*name)))
-        .collect();
+    let bare = keyless(&groups, &tokens).map(|g| g.name.as_str());
+    let keyless: Vec<&str> = bare.filter(|name| !have.is_some_and(|have| have.contains_key(*name))).collect();
     report["keyless"] = json!(keyless);
     report["need_paste"] = json!(need_paste);
     if let Some(unpicked) = unpicked {
