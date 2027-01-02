@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::cost::Cell;
 use super::query::{usage, usage_state};
 use super::writer::{state_code, tokens};
-use super::{Store, owed, request_hour};
+use super::{Store, cost, owed, request_hour};
 use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::store::sqlite::{DbError, Tx, Value};
@@ -41,11 +41,12 @@ impl Store {
     }
 }
 
-const PICK: &str = "SELECT r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol,
+const PICK: &str = concat!("SELECT r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, ",
+    cost::hour_protocol_sql!("r"), ",
     r.origin IN ('probe', 'hidden', 'test'), a.seq, a.usage_state,
     a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning
     FROM request r JOIN attempt a ON a.request_id = r.id
-    WHERE r.id = ?1 ORDER BY a.seq DESC LIMIT 1";
+    WHERE r.id = ?1 ORDER BY a.seq DESC LIMIT 1");
 
 fn record(tx: &Tx<'_>, plugins: &Arc<Plugins>, request: i64, final_usage: Usage, tier: Option<&str>)
     -> Result<(Backfill, u32, Vec<PluginError>), DbError>

@@ -1196,7 +1196,7 @@ impl UsageBy {
             UsageBy::Key => ("key", "NULL"),
             // 数字是 `Protocol` 的编号。
             UsageBy::Protocol => (
-                "CASE protocol WHEN 0 THEN 'chat' WHEN 1 THEN 'responses' WHEN 2 THEN 'messages' ELSE 'gemini' END",
+                "CASE protocol WHEN 0 THEN 'chat' WHEN 1 THEN 'responses' WHEN 2 THEN 'messages' WHEN 4 THEN 'search' ELSE 'gemini' END",
                 "NULL",
             ),
             UsageBy::Upstream => ("channel_id", "(SELECT name FROM label WHERE kind = 0 AND label.id = channel_id)"),

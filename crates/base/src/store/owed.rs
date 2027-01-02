@@ -119,7 +119,7 @@ fn restore(id: i64, owed: &Owed, plugins: &Arc<Plugins>) -> Parsed {
         client: owed.cell.key.as_str().into(),
         origin: Origin::Client,
         // 花费不看接口。
-        protocol: Protocol::Chat,
+        protocol: 0,
     };
     let hour = Hour { n: owed.lost.into(), usage: owed.usage, ..Hour::default() };
     let mut p = lost_record(&key, &hour, id as u64, plugins);
@@ -191,9 +191,10 @@ pub fn reprice(
     } else {
         String::new()
     };
+    let protocol = cost::hour_protocol_sql!("r");
     let sql = format!("SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
-        i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms,
+        i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, {protocol}, r.origin IN ('probe', 'hidden', 'test'), i.time_ms,
         {MULTIPLE_TRIES}, r.operation, r.outcome,
         (SELECT n FROM attempt_search s WHERE s.request_id = i.request_id AND s.seq = i.seq)
         FROM attempt_cost_input i JOIN attempt a USING (request_id, seq) JOIN request r ON r.id = i.request_id
@@ -305,10 +306,11 @@ pub fn recost(db: &Db, plugins: &Arc<Plugins>, (state, after): Cursor, all: &mut
         return Ok(None);
     }
     let missing = cost::missing_price(db)?;
+    let protocol = cost::hour_protocol_sql!("r");
     let sql = format!(
         "SELECT c.request_id, c.pending = 0 AND (c.state = ?3 OR EXISTS
            (SELECT 1 FROM ft_cost f WHERE f.time_ms = c.request_id >> 10 AND f.request_id = c.request_id AND {missing})),
-           r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test')
+           r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, {protocol}, r.origin IN ('probe', 'hidden', 'test')
          FROM request_cost c JOIN request r ON r.id = c.request_id
          WHERE c.state = ?1 AND c.request_id > ?2 ORDER BY c.request_id LIMIT ?4"
     );

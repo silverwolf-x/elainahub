@@ -13,13 +13,13 @@ use elaina_plugin::{operation, outcome};
 
 use super::clean::Cleaner;
 use super::query::{RATED, result_name, said};
-use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour, succeeded};
+use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour, succeeded, hour_protocol};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::store::cost::{self, Cost};
-use crate::types::{Compact, Search};
+use crate::types::{Compact, Protocol, Search};
 use crate::store::parse::{Parsed, ParsedTry, compact, parse};
 use crate::store::redact::{HeaderList, HeaderRules};
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
@@ -519,7 +519,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
         model: last.map(|t| &t.facts.model_sent).filter(|name| !name.is_empty()).unwrap_or(&p.model).clone(),
         client: p.client.clone(),
         origin: p.origin.clone(),
-        protocol: p.protocol,
+        protocol: hour_protocol(p.protocol, p.operation),
     };
     let hour = Hour {
         n: 1,
@@ -544,7 +544,7 @@ pub(super) fn lost_record(key: &HourKey, hour: &Hour, id: u64, plugins: &Arc<Plu
         origin: key.origin.clone(),
         time_ms: key.hour * HOUR_MS,
         client: key.client.clone(),
-        protocol: key.protocol,
+        protocol: Protocol::ALL.get(usize::from(key.protocol)).copied().unwrap_or(Protocol::Chat),
         operation: operation::GENERATE,
         agent: 0,
         class: 0,
