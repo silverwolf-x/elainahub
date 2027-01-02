@@ -12,7 +12,7 @@ use crate::ir::{
     Thinking, Tool, ToolResult, Usage, joined, push, source_of, write_url,
 };
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
-use crate::names::{Name, qualified};
+use crate::names::{Name, qualified, space};
 use crate::hosted;
 use crate::search::{self, Search};
 use crate::{Context, carry, chat, custom_tools, logprobs, messages, models, signature};
@@ -96,9 +96,10 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         }
         _ => return Err(elaina_plugin::said!("no_input").to_string()),
     }
-    // 同一个工具会被搜出来好几次。
+    // 同一个工具会被搜出来好几次；Codex 切模型后还会在 tools 和 additional_tools 的 functions 组里各声明一次。
+    // 先声明的留下（顶层 tools 在前），同 CLIProxyAPI、sub2api。
     let mut seen = HashSet::new();
-    request.tools.retain(|tool| seen.insert((tool.namespace.clone(), tool.name.clone())));
+    request.tools.retain(|tool| seen.insert((space(tool.namespace.as_deref()).map(str::to_owned), tool.name.clone())));
     request.tool_choice = body.take("tool_choice").map(|node| chat::allowed(node, &mut request)).transpose()?.flatten();
     context.losses.rest("", body);
     Ok(request)

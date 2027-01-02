@@ -1859,6 +1859,18 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         "tools": [{"type": "namespace", "name": "mcp__cal", "tools": [{"type": "function", "name": "add"}]}]});
     let turn = kit.open((RESPONSES, CHAT), "m", false, &body.to_string())?;
     same!(turn.sent["tool_choice"]["function"]["name"], json!("mcp__cal__add"));
+
+    // #331 Codex 从 GPT 切过来：同一个工具在 tools 和 additional_tools 的 functions 组里各一份，只发一份。
+    let tool = json!({"type": "function", "name": "list_agent_models", "parameters": {"type": "object"}});
+    let twice = json!({"model": "a", "tools": [tool], "input": [{"type": "message", "role": "user", "content": "hi"},
+        {"type": "additional_tools", "tools": [{"type": "namespace", "name": "functions", "tools": [tool]}]}]});
+    let turn = kit.open((RESPONSES, MESSAGES), "m", false, &twice.to_string())?;
+    same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
+    // 真的不同的两个工具拼出同一个名字，仍然报错。
+    let clash = json!({"model": "a", "input": "hi", "tools": [{"type": "function", "name": "cal__add"},
+        {"type": "namespace", "name": "cal", "tools": [{"type": "function", "name": "add"}]}]});
+    same!(kit.open((RESPONSES, CHAT), "m", false, &clash.to_string()).err(),
+        Some(elaina_plugin::said!("tool_names", name = "cal__add").to_string()));
     Ok(())
 }
 
