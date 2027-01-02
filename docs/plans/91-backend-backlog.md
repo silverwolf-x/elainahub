@@ -38,7 +38,7 @@
 | `protocol` | 客户端用的接口：`chat`、`responses`、`messages`、`gemini` |
 | `stream` | `1` 或 `0` |
 | `effort` | 客户端要的强度；`unset` 是没有写的 |
-| `result` | `ok`、`error`、`empty`、`canceled`、`incomplete`。`error` 含空响应、不完整，和上游先失败、没等到内容就取消的；`canceled` 是其余的取消。`ok`、`error`、`canceled` 加起来是全部 |
+| `result` | `ok`、`error`、`empty`、`canceled`、`incomplete`、`off`。`error` 含空响应、不完整；`off` 是模型被关掉、或提供它的渠道全关着。`ok`、`error`、`canceled`、`off` 加起来是全部，后两种不算进成功率 |
 | `session` | 一行里的 `session` |
 | `class` | 请求类别：`main`、`subagent`、`workflow`、`compaction`、`auxiliary`、`unknown`。`compaction` 是一切 `compact` 不为空的，含边答边压的主对话 |
 | `origin` | `client`、`plugin`、`probe`、`hidden`、`test` |
@@ -71,7 +71,7 @@ type Row = {
   // 上下文压缩。before 是送去压缩的全部输入（含缓存），out 是摘要的输出，
   // after 是同一会话下一次主对话的全部输入。还没有下一次是 null，/api/live 推来的也是 null
   compact: null | { kind: 'prompt' | 'remote' | 'inline'; before: number; out: number; after: number | null };
-  result: 'ok' | 'error' | 'empty' | 'canceled' | 'incomplete';
+  result: 'ok' | 'error' | 'empty' | 'canceled' | 'incomplete' | 'off';
   status: number; attempts: number; aborted: boolean; error: string;
   gw_us: number; ttft_ms: number | null; duration_ms: number;
   usage: Usage;

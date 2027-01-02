@@ -20,6 +20,7 @@ export const whole = (row: Row) => !row.flying && row.result === "ok" && row.ttf
 export const RESULT: Record<Row["result"], { text: string; icon: IconName; tone: Tone }> = {
   ok: { get text() { return t("requests.ok"); }, icon: "ok", tone: "green" }, error: { get text() { return t("requests.failed"); }, icon: "bad", tone: "red" }, canceled: { get text() { return t("requests.canceled"); }, icon: "cancel", tone: "yellow" },
   empty: { get text() { return t("requests.empty_reply"); }, icon: "warn", tone: "yellow" }, incomplete: { get text() { return t("requests.incomplete"); }, icon: "warn", tone: "yellow" },
+  off: { get text() { return t("requests.off"); }, icon: "cancel", tone: "muted" },
 };
 export const when = (at: number) => (at >= new Date().setHours(0, 0, 0, 0) ? T.clock(at) : `${T.date(at)} ${T.clock(at).slice(0, 5)}`);
 export const only = (kind: Kind, value: string, name: string) => t(query()[kind] === value ? "requests.unfilter" : "requests.filter", { name });

@@ -184,7 +184,7 @@ pub struct RequestView {
     /// 请求的类别，写法见 `scan::CLASSES`。
     pub class: &'static str,
     pub compact: Option<Compact>,
-    /// `ok`、`empty`、`error`、`canceled`、`incomplete`。
+    /// `ok`、`empty`、`error`、`canceled`、`incomplete`、`off`。
     pub result: &'static str,
     /// 最后一次尝试的渠道和账号。0 表示没有选出来，或渠道还没有保存。
     pub channel_id: u32,
@@ -1037,14 +1037,12 @@ pub enum RequestSort {
     Ttft,
 }
 
-/// 请求页按结果筛。`Ok`、`Error`、`Canceled` 合起来是全部，互不重叠。
+/// 请求页按结果筛。`Ok`、`Error`、取消、已关闭合起来是全部，互不重叠。
 #[derive(Clone, Copy, Debug)]
 pub enum ResultFilter {
     Ok,
-    /// 失败的，含空响应、不完整，和上游先失败、没等到内容就取消的。口径同 `RequestTotals::failed`。
+    /// 失败的，含空响应、不完整。口径同 `RequestTotals::failed`。
     Error,
-    /// 取消的，不含已经算进 `Error` 的。
-    Canceled,
     /// 只要这一种，编号见 `elaina_plugin::outcome`。
     Only(u8),
 }
@@ -1239,7 +1237,7 @@ pub struct UsageRow {
     pub requests: u64,
     /// 失败的次数，口径同 `RequestTotals::failed`。
     pub errors: u64,
-    /// 算成功率的条数，不含取消。0 是没有样本。
+    /// 算成功率的条数，不含取消和已关闭。0 是没有样本。
     /// 成功率 = 1 − `errors` ÷ `rated`，按请求的最终结果算。
     pub rated: u64,
     pub usage: Usage,

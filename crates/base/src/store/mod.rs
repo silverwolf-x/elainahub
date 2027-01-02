@@ -91,8 +91,8 @@ fn hour_protocol(protocol: Protocol, op: u8) -> u8 {
 struct Hour {
     n: u64,
     errors: u64,
-    /// 取消的条数，和 `errors` 不重叠。
-    canceled: u64,
+    /// 不算进成功率的条数，见 `unrated`，和 `errors` 不重叠。
+    unrated: u64,
     /// 没算出价钱的条数。
     without_cost: u64,
     usage: Usage,
@@ -113,7 +113,7 @@ impl Hour {
     fn add(&mut self, o: &Hour) {
         self.n += o.n;
         self.errors += o.errors;
-        self.canceled += o.canceled;
+        self.unrated += o.unrated;
         self.without_cost += o.without_cost;
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;
@@ -180,10 +180,15 @@ pub(crate) fn succeeded(status: u16, outcome: u8) -> bool {
     outcome == outcome::OK && (1..400).contains(&status)
 }
 
-/// 按请求的最终结果算，取消的不算失败，中间尝试败在上游的只算在尝试里。网关自己判超时或交出上游错误时结果是
+/// 照样记录、但不算进成功率的：取消的，和用户自己关掉的。口径和 `query` 的 `unrated!` 相同。
+fn unrated(outcome: u8) -> bool {
+    matches!(outcome, outcome::CANCELED | outcome::OFF)
+}
+
+/// 按请求的最终结果算，`unrated` 的不算失败，中间尝试败在上游的只算在尝试里。网关自己判超时或交出上游错误时结果是
 /// `ERROR`，只有没人给出结果就断开的（客户端走了、退出时中断）才是取消。口径和 `query` 的 `FAILED` 相同。O(1)。
 fn failed(status: u16, outcome: u8) -> bool {
-    outcome != outcome::CANCELED && !succeeded(status, outcome)
+    !unrated(outcome) && !succeeded(status, outcome)
 }
 
 /// 输出速率的分子和分母：最后一次尝试的输出（含推理）和它从发给上游到上游说完的时间。不算的两个都是 0。
@@ -344,8 +349,13 @@ impl Queue {
             origin: r.origin.clone(),
             protocol: hour_protocol(r.req.protocol, op),
         };
-        let canceled = r.outcome == outcome::CANCELED;
-        let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), canceled: u64::from(canceled), usage, ..Hour::default() };
+        let one = Hour {
+            n: 1,
+            errors: u64::from(failed(r.status, r.outcome)),
+            unrated: u64::from(unrated(r.outcome)),
+            usage,
+            ..Hour::default()
+        };
         let cost = FoldedCost::of(op, r.outcome, billable, &usage);
         fold_hour(&mut self.lost, &r.plugins, key, &one, cost);
     }

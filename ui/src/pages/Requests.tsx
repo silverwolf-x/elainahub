@@ -26,7 +26,7 @@ const FIXED: Partial<Record<Kind, Option[]>> = {
   cost_state: COST_FILTERS.map((value) => ({ value, get text() { return costName(value); } })),
   transport: (["ws", "stream", "sync"] as const).map((value) => ({ value, get text() { return transportPill(value).text; } })),
   status: ["200", "400", "401", "402", "403", "404", "408", "429", "500", "502", "503", "504", "529"].map((value) => ({ value, text: value })),
-  result: [{ value: "ok", get text() { return t("requests.ok"); } }, { value: "error", get text() { return t("requests.not_ok"); } }, ...(["empty", "canceled", "incomplete"] as const).map((value) => ({ value, get text() { return RESULT[value].text; } }))],
+  result: [{ value: "ok", get text() { return t("requests.ok"); } }, { value: "error", get text() { return t("requests.not_ok"); } }, ...(["empty", "canceled", "incomplete", "off"] as const).map((value) => ({ value, get text() { return RESULT[value].text; } }))],
 };
 /** 能选的模型、渠道、账号、客户端和密钥。进页面时取一次。 */
 const known = signal<Partial<Record<Kind, Option[]>>>({});

@@ -148,7 +148,7 @@ export type Check = ReturnType<typeof guard>;
 // ---- 请求，字段照 docs/plans/91-backend-backlog.md 的“请求接口”
 export type Protocol = "chat" | "responses" | "messages" | "gemini";
 export interface Usage { input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number }
-export type Result = "ok" | "error" | "empty" | "canceled" | "incomplete";
+export type Result = "ok" | "error" | "empty" | "canceled" | "incomplete" | "off";
 export type RequestClass = "main" | "subagent" | "workflow" | "compaction" | "auxiliary" | "unknown";
 /** 上下文压缩，见 docs/plans/94-compaction.md。 */
 export interface Compact { kind: "prompt" | "remote" | "inline"; before: number; out: number; failed: boolean }

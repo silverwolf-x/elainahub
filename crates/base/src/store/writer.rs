@@ -13,7 +13,7 @@ use elaina_plugin::{operation, outcome};
 
 use super::clean::Cleaner;
 use super::query::{RATED, result_name, said};
-use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour, succeeded, hour_protocol};
+use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour, succeeded, unrated, hour_protocol};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
@@ -63,7 +63,7 @@ const RATE: &str = "CREATE TABLE IF NOT EXISTS usage_rate_hourly (
   model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
   window_ms INTEGER NOT NULL, generated_tokens INTEGER NOT NULL,
   PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)) WITHOUT ROWID";
-/// 取消的条数，见 `super::Hour`。主键同 `usage_hourly`，只有取消过的格子才有行。
+/// 不算进成功率的条数：取消的和已关闭的，见 `super::unrated`。表名和列名是只有取消时起的。主键同 `usage_hourly`，只有不为 0 的格子才有行。
 const CANCEL: &str = "CREATE TABLE IF NOT EXISTS usage_cancel_hourly (
   hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
   model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
@@ -524,7 +524,7 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     let hour = Hour {
         n: 1,
         errors: u64::from(failed(p.status, p.outcome)),
-        canceled: u64::from(p.outcome == outcome::CANCELED),
+        unrated: u64::from(unrated(p.outcome)),
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
@@ -850,11 +850,11 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
                 Value::Int(key.origin.is_own().into()), int(h.gen_ms), int(h.gen_tokens),
             ])?;
         }
-        if h.canceled != 0 {
+        if h.unrated != 0 {
             cancel.run(&[
                 Value::Int(key.hour), Value::Int(key.channel.into()), Value::Int(key.account.into()),
                 Value::Text(&key.model), Value::Text(&key.client), Value::Int(key.protocol as i64),
-                Value::Int(key.origin.is_own().into()), int(h.canceled),
+                Value::Int(key.origin.is_own().into()), int(h.unrated),
             ])?;
         }
         if h.upstream_n != 0 {

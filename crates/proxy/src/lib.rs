@@ -615,17 +615,24 @@ fn shown_status(protocol: Protocol, status: StatusCode) -> StatusCode {
 
 pub(crate) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot, detailed: bool) -> Response<Body> {
     let model = log.record().req.model.as_str();
-    let detail = if snapshot.routes.is_off(model) {
-        Some(Said::new("error.model_off").with("model", model))
-    } else if only_off(snapshot, model) {
-        Some(Said::new("error.model_channels_off").with("model", model))
+    let off = if snapshot.routes.is_off(model) {
+        Some("error.model_off")
     } else {
-        let reasons = unready(app, &snapshot.config);
-        (!reasons.is_empty()).then(|| Said::new("attempt.unserved").with("model", model).with("reasons", reasons))
+        only_off(snapshot, model).then_some("error.model_channels_off")
+    };
+    let detail = match off {
+        Some(key) => Some(Said::new(key).with("model", model)),
+        None => {
+            let reasons = unready(app, &snapshot.config);
+            (!reasons.is_empty()).then(|| Said::new("attempt.unserved").with("model", model).with("reasons", reasons))
+        }
     };
     let skip_record = detail.is_none() && !model.is_empty();
     let reason = detail.filter(|_| detailed).unwrap_or_else(|| Said::new("error.model_unserved").with("model", model));
     log.skip_record = skip_record;
+    if off.is_some() {
+        log.record().outcome = outcome::OFF;
+    }
     let status = shown_status(log.record().req.protocol, StatusCode::NOT_FOUND);
     let mut response = reject(log, status, reason);
     if skip_record {
@@ -670,7 +677,9 @@ fn refused(
     if recorded {
         message = numbered(&message, record.req.id);
     }
-    record.outcome = outcome::ERROR;
+    if record.outcome != outcome::OFF {
+        record.outcome = outcome::ERROR;
+    }
     record.error = Some(say);
     if early {
         let event = relay::cut_event(record.req.protocol, &message);
