@@ -129,10 +129,13 @@ export async function gateway({ exe, config, dir, limit, mode }) {
   let active = [];
 
   // 客户端连这个本机转发，不直接连网关：在这里数请求、到上限就拦下。内容原样转给网关。
-  let missing = 0, onTrip = () => {};
+  let missing = 0, counting = false, onTrip = () => {};
   const sent = [];
-  const hub = { base: "", key, admin, candidates, use, sent, limit, version: state.version, child, used: 0, tripped: null, broken: null, set onTrip(call) { onTrip = call; } };
+  const hub = { base: "", key, admin, candidates, use, sent, limit, version: state.version, child, used: 0, tripped: null, broken: null, counts: [], set onTrip(call) { onTrip = call; } };
   const trip = (why) => { hub.tripped ??= why; onTrip(); };
+  const full = () => hub.used + sent.length >= limit ? "到了请求数上限 " + limit : null;
+  // 每一项开始时调用。连续 404 只中止当前这一项，请求数上限管整格。
+  hub.rearm = () => { missing = 0; hub.tripped = full(); };
   const broke = (why) => { if (!closing) { hub.broken ??= why; onTrip(); } };
   let closing = false;
   child.gone.then((why) => broke("网关中途退出，" + why));
@@ -142,8 +145,9 @@ export async function gateway({ exe, config, dir, limit, mode }) {
     incoming.on("end", () => {
       const body = Buffer.concat(chunks), text = body.toString();
       const call = { path: incoming.url.split("?")[0], snapshot: text.includes("state_snapshot") };
-      if (incoming.method === "POST" && !/count_?tokens/i.test(call.path)) {
-        if (hub.used + sent.length >= limit) trip("到了请求数上限 " + limit);
+      if (/count_?tokens/i.test(call.path)) counting = true;
+      else if (incoming.method === "POST") {
+        if (full()) trip(full());
         if (hub.tripped) return void reply.writeHead(400, { "content-type": "application/json" }).end('{"error":{"message":"checklist: stopped"}}');
         sent.push(call);
       }
@@ -169,12 +173,23 @@ export async function gateway({ exe, config, dir, limit, mode }) {
   hub.close = () => { closing = true; relay.closeAllConnections(); relay.close(); stop(child); return child.gone; };
 
   // 取还没取过的请求记录。发了几条就等几条记完账，等不齐 10 秒后有几条算几条。
-  const seen = new Set();
+  const seen = new Set(), operations = new Map();
   let lost = 0;
+  // 客户端另外发的计数请求不算对话，网关拒了客户端会自己估。列表里分不出来，要看详情。
+  const talk = async (r) => {
+    if (!counting) return true;
+    if (!operations.has(r.id)) {
+      operations.set(r.id, (await admin("GET", "/api/requests/" + r.id)).operation);
+      if (operations.get(r.id) === 1) hub.counts.push({ id: String(r.id), path: "count_tokens", status: r.status, error: r.error });
+    }
+    return operations.get(r.id) !== 1;
+  };
   hub.records = async () => {
     let fresh = [];
     for (const end = Date.now() + 10_000; Date.now() < end; await sleep(300)) {
-      fresh = (await admin("GET", "/api/requests?limit=1000&origin=client")).items.filter((r) => !seen.has(r.id)).reverse();
+      const rows = (await admin("GET", "/api/requests?limit=1000&origin=client")).items.filter((r) => !seen.has(r.id)).reverse();
+      fresh = [];
+      for (const r of rows) if (await talk(r)) fresh.push(r);
       if (seen.size + fresh.length + lost >= sent.length && fresh.every((r) => r.cost_state !== "pending")) break;
     }
     lost = Math.max(0, sent.length - seen.size - fresh.length); // 没等到的不再等，免得后面每轮都等 10 秒。

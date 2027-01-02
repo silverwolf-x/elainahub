@@ -3,7 +3,6 @@ import { cleanEnv, lines, start } from "../process.mjs";
 
 export default {
   command: "claude",
-  cannot: {},
   async open({ hub, command, home, work, model, childModel, needs, auto }) {
     // 只给用得到的工具。命令行只在测“工具运行时按停”时给，也只用来等待。
     const tools = ["Read", ...(needs.includes("shell") ? ["Bash"] : []), ...(needs.includes("search") ? ["WebSearch"] : []), ...(childModel ? ["Agent"] : [])];

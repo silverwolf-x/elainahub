@@ -8,7 +8,7 @@ const WINDOW = 200_000;
 
 export default {
   command: "pi",
-  cannot: { search: "命令行版 Pi 没有联网搜索工具" },
+  noSearch: () => "命令行版 Pi 没有联网搜索工具",
   async open({ hub, format, command, home, work, models, model, childModel, needs, auto }) {
     const [api, suffix] = API[format];
     const entry = (id) => ({ id, reasoning: true, input: ["text", "image"], contextWindow: WINDOW, maxTokens: 8192, ...(format === "messages" && id.startsWith("claude") && { compat: { forceAdaptiveThinking: true } }) });

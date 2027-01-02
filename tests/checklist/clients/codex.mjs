@@ -5,7 +5,6 @@ import { cleanEnv, lines, start } from "../process.mjs";
 
 export default {
   command: "codex",
-  cannot: {},
   async open({ hub, command, home, work, model, childModel, needs, auto }) {
     writeFileSync(join(home, "config.toml"), [
       'model_provider = "checklist"', "project_doc_max_bytes = 0", 'model_reasoning_effort = "medium"', 'model_reasoning_summary = "detailed"', "model_supports_reasoning_summaries = true",

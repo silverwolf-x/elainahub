@@ -45,17 +45,19 @@ function proven(run, records) {
   if (!records.at(-1).status) throw new Broken("核对证据", "最后一条请求没有结果");
 }
 
-const brief = (r) => ({ id: String(r.id), path: r.protocol + " -> " + r.upstream_protocol, model: r.model, status: r.status, result: r.result, usage: r.usage, cost_usd: r.cost_usd, ...(r.search && { search: r.search }) });
+const brief = (r) => ({ id: String(r.id), path: r.protocol + " -> " + r.upstream_protocol, model: r.model, status: r.status, result: r.result, usage: r.usage, cost_usd: r.cost_usd, ...(r.error && { error: r.error }), ...(r.search && { search: r.search }) });
 
 async function runItem(base, cell, spec, item) {
   const run = { ...base, chat: undefined }, from = run.records.length;
   let result = "通过", basis;
   try {
     if (run.hub.broken) throw new Broken("运行中", run.hub.broken);
+    run.hub.rearm();
     if (run.hub.tripped) throw new NotTested(run.hub.tripped);
     Object.assign(run, pickChannels(run.hub, cell, spec));
     if (cell.column === "子代理" && item === 2 && !run.to) throw new NotTested("没有 " + cell.to + " 的渠道，派不出另一类模型的子代理");
-    if (needsSearch(cell.column, item) && run.client.cannot.search) throw new NotTested(run.client.cannot.search);
+    run.noSearch = run.client.noSearch?.(run.from.family);
+    if (needsSearch(cell.column, item) && run.noSearch) throw new NotTested(run.noSearch);
     run.models = [run.from.model, ...(run.to ? [run.to.model] : [])];
     await run.hub.use([run.from]);
     for (let n = 1; ; n++) {
@@ -134,6 +136,7 @@ export async function runCell(cell, spec, dir, onHub) {
   Object.assign(report, { client: found?.version, gateway: hub?.version, sent: used + (hub && !hub.broken ? hub.sent.length : 0), cost_usd: records.reduce((sum, r) => sum + (r.cost_usd ?? 0), 0) });
   const rejected = hub?.sent.filter((call) => call.tools).map(({ path, status, tools }) => ({ path, status, tools }));
   if (rejected?.length) report.rejected = rejected;
+  if (hub?.counts.length) report.counts = hub.counts; // 数 token 的请求不参与判断，只留着备查。
   await hub?.close();
   return report;
 }
