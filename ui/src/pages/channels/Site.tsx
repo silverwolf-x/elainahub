@@ -294,7 +294,8 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
       const row = free(one) && one.token != null ? at.get(one.token) : undefined;
       if (row) { at.delete(row.id); ready.push({ ...row, ready: true }); }
       // 名单里没有的行换成负数编号，免得和名单撞上。
-      else (free(one) ? ready : rest).push({ ...rowOf(one), id: -1 - one.id, ready: free(one) });
+      // 站点上对不上的那把，问到的模型不能算在站点头上。
+      else (free(one) ? ready : rest).push({ ...rowOf(one.token == null && !one.usable ? { ...one, models: [] } : one), id: -1 - one.id, ready: free(one) });
     }
     return { rows: [...ready, ...at.values(), ...rest], left: at.size };
   });
@@ -315,7 +316,8 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
             <If when={props.listed.keyless.length}><Segmented label={t("common.status")} value={view()} onChange={view.set} options={[{ value: "paste", text: `${t("channels.site_to_paste")} ${T.count(waiting().length)}` }, { value: "keyless", text: `${t("channels.site_keyless")} ${T.count(props.listed.keyless.length)}` }]} /></If>
             <Button size="sm" icon="refresh" text={t("channels.site_reload")} onPress={props.reload} />
           </Head>
-          <Label size="xs" tone="muted" wrap text={t(view() === "paste" ? "channels.site_no_reveal" : "channels.site_keyless_note")} />
+          {/* 没有要粘贴的了，就不再叫人去复制。 */}
+          <If when={view() !== "paste" || waiting().length}><Label size="xs" tone="muted" wrap text={t(view() === "paste" ? "channels.site_no_reveal" : "channels.site_keyless_note")} /></If>
         </View>
         <If when={view() === "paste"} else={<KeylessList rows={keyless()} />}>
           <View class={`min-h-0 flex-1 ${narrow() ? "" : "flex-row"}`}>
