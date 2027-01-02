@@ -173,6 +173,7 @@ fn delete_details(db: &Db, before: i64) -> Result<Option<(i64, i64)>, DbError> {
         tx.run("DELETE FROM request_search WHERE request_id <= ?1", &[Value::Int(last)])?;
         // 连接的编号在它每一轮之前取，先按主键的开头缩小范围。
         tx.run("DELETE FROM request_connection WHERE connection <= ?1 AND request_id <= ?1", &[Value::Int(last)])?;
+        tx.run("DELETE FROM attempt_search WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM attempt WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM request_timing WHERE request_id <= ?1", &[Value::Int(last)])?;
         tx.run("DELETE FROM request_info WHERE id <= ?1", &[Value::Int(last)])?;

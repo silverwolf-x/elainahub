@@ -152,8 +152,9 @@ impl Parsed {
                 return *at == last && cost::search_billable(t.status, t.rule, self.outcome, sent);
             }
             let canceled = self.outcome == outcome::CANCELED && *at == last;
+            // 搜过就可能收了搜索费，失败的尝试也算。
             sent && operation::token_priced(self.operation)
-                && elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing, canceled)
+                && (t.searches > 0 || elaina_plugin::billed(t.status, t.rule, t.facts.ttft_ms.is_some(), t.usage_state != UsageState::Missing, canceled))
         })
     }
 }

@@ -53,8 +53,8 @@ pub fn provider_id(channel: &Channel) -> &str {
     if channel.preset.is_empty() { &channel.discovery.vendor } else { &channel.preset }
 }
 
-/// 转换用的预设兼容规则及本次候选的联网搜索能力。O(规则数)。
-pub fn quirks(channel: &Channel, prefix: &str, replay: Option<&discover::Replay>, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>, image_budget: usize) -> String {
+/// 转换用的预设兼容规则及本次候选的联网搜索能力。`padding`：上游报过缺思考（R47），每条历史回复都补空思考。O(规则数)。
+pub fn quirks(channel: &Channel, prefix: &str, replay: Option<&discover::Replay>, padding: bool, auto_cache: bool, codex_login: bool, web_search: Option<WebSearchSupport>, image_budget: usize) -> String {
     let id = provider_id(channel);
     let mut all = match discover::preset(id) {
         Some(preset) => {
@@ -75,6 +75,12 @@ pub fn quirks(channel: &Channel, prefix: &str, replay: Option<&discover::Replay>
         if !prefix.parse::<Uri>().is_ok_and(official) {
             all.remove("reasoning_sealed");
         }
+    }
+    if padding {
+        // 发往 Messages、Chat 时只看有没有这一项，写在哪不影响。
+        all.entry("reasoning_field").or_insert_with(|| "summary_text".into());
+        all.insert("reasoning_every".into(), true.into());
+        all.insert("reasoning_retry".into(), true.into());
     }
     if codex_login {
         all.insert("codex_login".into(), true.into());

@@ -110,6 +110,7 @@ fn many_requests_refresh_once_and_save_first() {
         enabled: true,
         own_enabled: true,
         preset: String::new(),
+        compact: Default::default(),
         strategy: Strategy::default(),
         sticky: true,
         websocket: false,

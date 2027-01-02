@@ -18,7 +18,7 @@ export { Confirm, Dialog, Drawer } from "./Overlay";
 export { Popup } from "./Popup";
 export { RangePicker, type Stretch } from "./RangePicker";
 export { tip } from "./Tip";
-export { complain, toast, Toaster } from "./Toast";
+export { complain, covered, toast, Toaster } from "./Toast";
 export { share, textWidth, widthOf } from "./tokens";
 export type { PillTone, Tone } from "./tokens";
 

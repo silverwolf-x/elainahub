@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY, PADDED, REQUEST_ONLY};
 use elaina_plugin::{agent, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -46,13 +46,14 @@ use base::forward::tap::{self, Gate, Reply, Tap};
 use base::forward::upload::{SendBody, Unread, Upload, UploadReadError};
 use base::forward::upstream::{HttpClient, explain, first_proxy, permanent_connect_error, unwritten};
 use base::forward::{compact, ws};
-use base::plugins::{BodyEdit, BodyStates, Opening};
+use base::plugins::{BodyEdit, BodyStates, Opening, Same};
 use base::routing::route::{CLOSED, PATIENCE, Pick, PickError, Queue, Route, Tried, bare};
 use base::routing::rules::{self, Lost, Seen, classify};
 use base::said::Said;
 use base::reply::{Body, Unrecorded, coded_reply, json_reply, numbered, plugin_reply, reply};
 use base::types::{
-    AccountKind, AttemptState, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope, Transport, Try,
+    AccountKind, AttemptState, Availability, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope,
+    Transport, Try,
 };
 use base::{App, Snapshot, apart, now_ms, usable_key};
 
@@ -99,11 +100,19 @@ pub struct Engine {
     pub stopped: tokio::sync::watch::Receiver<bool>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
+    /// 收到明确不支持远程压缩的证据后，只走网关摘要的账号和地址。只放内存，429 和普通回答不会写进来。
+    summary_only: Mutex<HashSet<(u32, Arc<str>)>>,
 }
 
 impl Engine {
     pub fn new(app: Arc<App>, stopped: tokio::sync::watch::Receiver<bool>) -> Engine {
-        Engine { app, stopped, references: Arc::default(), no_compact: Mutex::default() }
+        Engine {
+            app,
+            stopped,
+            references: Arc::default(),
+            no_compact: Mutex::default(),
+            summary_only: Mutex::default(),
+        }
     }
 
     /// 清掉过期的上游对象引用，由监听循环定时调用。
@@ -231,6 +240,15 @@ async fn forward_turn(
     if let Err(unread) = received {
         return cut_short(log, unread);
     }
+    let restored = if protocol == Protocol::Responses {
+        apart(upload.size() as usize, || compact::restore(&upload.whole(), client.id.as_bytes(), &app.secrets))
+    } else {
+        Ok(None)
+    };
+    let restored = match restored {
+        Ok(body) => body.map(Bytes::from),
+        Err(message) => return reject(log, StatusCode::BAD_REQUEST, message),
+    };
 
     if let Some(api @ (Api::Decisions | Api::SystemOne | Api::ImageEdit)) = api
         && upload.form.is_none()
@@ -448,6 +466,7 @@ async fn forward_turn(
         guardian_parent,
         guardian_tier: None,
         upload,
+        restored,
         protocol,
         method,
         query,
@@ -473,6 +492,7 @@ async fn forward_turn(
         version: 0,
         left,
         stripped: None,
+        summary: None,
         edited: None,
         body_states: BodyStates::default(),
         private: BodyCache::default(),
@@ -480,7 +500,6 @@ async fn forward_turn(
         uncached: false,
         auto_cache: false,
         no_replay: false,
-        drops_thoughts: false,
         claude_adapted: false,
         restore_tools: None,
         padded_for: None,
@@ -586,6 +605,14 @@ fn only_off(snapshot: &Snapshot, model: &str) -> bool {
     holders.peek().is_some() && holders.all(|c| !c.enabled)
 }
 
+/// 交给客户端的失败状态码。Gemini CLI 的工具模型收到 404 会不加延时地一直重发，收到 400 就停。
+fn shown_status(protocol: Protocol, status: StatusCode) -> StatusCode {
+    match (protocol, status) {
+        (Protocol::Gemini, StatusCode::NOT_FOUND) => StatusCode::BAD_REQUEST,
+        _ => status,
+    }
+}
+
 pub(crate) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot, detailed: bool) -> Response<Body> {
     let model = log.record().req.model.as_str();
     let detail = if snapshot.routes.is_off(model) {
@@ -599,7 +626,8 @@ pub(crate) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot,
     let skip_record = detail.is_none() && !model.is_empty();
     let reason = detail.filter(|_| detailed).unwrap_or_else(|| Said::new("error.model_unserved").with("model", model));
     log.skip_record = skip_record;
-    let mut response = reject(log, StatusCode::NOT_FOUND, reason);
+    let status = shown_status(log.record().req.protocol, StatusCode::NOT_FOUND);
+    let mut response = reject(log, status, reason);
     if skip_record {
         response.extensions_mut().insert(Unrecorded);
     }
@@ -731,7 +759,8 @@ enum Unsendable {
     NoThinkingChange,
     Convert(Said),
     Reject(StatusCode, Said),
-    PrivateMetadata(Said),
+    /// 客户端正文不合规矩或读不出来，本地回 400，不发上游。
+    BadRequest(Said),
     /// 插件出错又不能跳过。
     Refused(Said),
 }
@@ -760,6 +789,12 @@ enum Held {
     Lost(Lost, Said),
 }
 
+#[derive(Clone, Copy)]
+enum Summary {
+    Legacy,
+    V2 { stream: bool },
+}
+
 struct EditedBody {
     channel: u32,
     protocol: Protocol,
@@ -780,6 +815,7 @@ struct Flow {
     guardian_parent: Option<Bound>,
     guardian_tier: Option<String>,
     upload: Arc<Upload>,
+    restored: Option<Bytes>,
     protocol: Protocol,
     method: Method,
     query: String,
@@ -809,6 +845,7 @@ struct Flow {
     left: Option<Duration>,
     /// 被拒后改过、用来重试的正文：剥掉了加密推理，或者补了空的 thinking 块。
     stripped: Option<Bytes>,
+    summary: Option<Summary>,
     edited: Option<EditedBody>,
     body_states: BodyStates,
     private: BodyCache,
@@ -819,8 +856,6 @@ struct Flow {
     auto_cache: bool,
     /// 本次转换可能发出按次计费的操作，而且设置里关了联网搜索故障转移。
     no_replay: bool,
-    /// 本次正文请官方 Claude 丢掉对不上的思考块，要配一个 beta 头。
-    drops_thoughts: bool,
     /// 本次正文按 Claude Code 适配好了，地址要配 `?beta=true`。
     claude_adapted: bool,
     /// 本次尝试给非官方客户端的工具名加了前缀，回给客户端时要还原。
@@ -1043,9 +1078,9 @@ impl Flow {
     async fn attempt(&mut self, pick: Pick, why: &'static str, retry_by: Option<Instant>) -> Step {
         self.auto_cache = false;
         self.no_replay = false;
-        self.drops_thoughts = false;
         self.claude_adapted = false;
         self.restore_tools = None;
+        self.summary = None;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         if let Some(bound) = &self.bound
@@ -1054,14 +1089,35 @@ impl Flow {
             return Step::MissingReference(bound.kind);
         }
         let target = pick.protocol;
+        let declared_generation_only = account.kind == AccountKind::ApiKey && channel.compact == Availability::No;
+        let learned_summary_only = account.kind == AccountKind::ApiKey
+            && channel.compact == Availability::Unknown
+            && self
+                .engine
+                .summary_only
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&(account.id, pick.prefix.clone()));
+        let summarize = self.protocol == Protocol::Responses
+            && self.log.compacts() == Some(CompactKind::Remote)
+            && (target != Protocol::Responses || declared_generation_only || learned_summary_only);
+        self.summary = summarize.then_some(
+            if self.log.record().req.operation == operation::COMPACT {
+                Summary::Legacy
+            } else {
+                Summary::V2 { stream: self.log.record().req.stream }
+            },
+        );
         let cloud_error = if target != Protocol::Chat
             && let Some(cloud) = Cloud::of(&channel.preset)
         {
             if self.method != Method::POST {
                 Some("attempt.cloud_native_operation")
             } else {
-                let upload = &self.upload;
-                let body = self.cloud_body.get_or_insert_with(|| NativeRequest::read(target, &upload.whole()));
+                let (upload, restored) = (&self.upload, &self.restored);
+                let body = self.cloud_body.get_or_insert_with(|| {
+                    NativeRequest::read(target, &restored.clone().unwrap_or_else(|| upload.whole()))
+                });
                 match body {
                     Ok(body) => body.check(cloud, target).err(),
                     Err(why) => return Step::Reject(StatusCode::BAD_REQUEST, Said::new(*why)),
@@ -1078,7 +1134,7 @@ impl Flow {
         let req = &record.req;
         let fidelity = plugins.codex_fidelity();
         let fidelity_enabled = fidelity.is_some();
-        let claude = adapt::claude_applies(fidelity.is_some_and(|settings| settings.claude_adaptation), req, account.kind, target, &pick.prefix, self.generates);
+        let claude = adapt::claude_applies(fidelity.is_some_and(|settings| settings.claude_adaptation), req, account.kind, target, &pick.prefix, self.generates, self.summary.is_some());
         let codex = adapt::codex_applies(fidelity.is_some_and(|settings| settings.codex_adaptation), req, account.kind, target, &pick.prefix, self.generates);
         let responses = target == Protocol::Responses && self.method == Method::POST
             && self.generates && req.operation == operation::GENERATE;
@@ -1163,7 +1219,7 @@ impl Flow {
             return self.refuse(message.into());
         }
 
-        self.rewritten = target == Protocol::Responses
+        self.rewritten = self.summary.is_none() && target == Protocol::Responses
             && self.log.record().req.operation == operation::COMPACT
             && (account.kind != AccountKind::ApiKey
                 || self.missing.as_ref() == Some(&prefix)
@@ -1176,7 +1232,7 @@ impl Flow {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
-        self.collect = streams && !self.streaming();
+        self.collect = self.summary.is_some() || streams && !self.streaming();
         if self.collect || self.rewritten {
             self.limit_stream_progress();
         }
@@ -1341,7 +1397,7 @@ impl Flow {
                 self.log.end(outcome::ERROR, 14);
                 return Step::Reject(status, message);
             }
-            Err(Unsendable::PrivateMetadata(message)) => {
+            Err(Unsendable::BadRequest(message)) => {
                 self.log.end(outcome::ERROR, 1);
                 return Step::Reject(StatusCode::BAD_REQUEST, message);
             }
@@ -1357,9 +1413,6 @@ impl Flow {
         {
             self.log.end(outcome::ERROR, 1);
             return Step::MissingReference(bound.kind);
-        }
-        if self.drops_thoughts {
-            headers.append("anthropic-beta", HeaderValue::from_static(THINKING_BINDING_BETA));
         }
         if target == self.protocol && !self.query.is_empty() {
             path.push('?');
@@ -1522,7 +1575,8 @@ impl Flow {
             self.scope.hash(&mut hasher);
             parts.headers.get(hyper::header::COOKIE).hash(&mut hasher);
             let names = AUTH_HEADERS.into_iter().chain(WORKSPACE_HEADERS)
-                .chain(["chatgpt-account-id", "openai-beta", "version", "user-agent", "x-codex-guardian", "x-codex-routing-hint", "x-openai-subagent", "x-codex-installation-id"]);
+                .chain(["chatgpt-account-id", "openai-beta", "version", "user-agent", "originator", "x-codex-guardian", "x-codex-routing-hint",
+                    "x-openai-subagent", "x-codex-installation-id", "x-codex-exclude", "x-codex-exclude-stream-fields"]);
             hash_headers(&parts.headers, names, &mut hasher);
             req.headers.get("session_id").hash(&mut hasher);
             req.headers.get("thread_id").hash(&mut hasher);
@@ -1857,6 +1911,7 @@ impl Flow {
                 self.log.this().partial = self.log.tap.is_none() && answer.source.is_some();
                 Step::Deliver(answer, outcome::OK)
             }
+            Held::Good if self.summary.is_some() => self.summarized(answer).await,
             Held::Good if self.rewritten => self.restore(answer).await,
             Held::Good if self.collect && answer.sse => self.collected(answer).await,
             Held::Good => {
@@ -1890,7 +1945,7 @@ impl Flow {
                 if let Err(step) = self.end(outcome::EMPTY, 0) {
                     return step;
                 }
-                if retry {
+                if retry && !self.log.this().events.iter().any(|event| tap::compaction_billed(event)) {
                     self.log.this().rule = classify(&Seen { lost: Some(Lost::Empty), ..self.seen() }).rule;
                     self.empty = Some(answer);
                     return Step::Next;
@@ -2130,7 +2185,7 @@ impl Flow {
             let said = Said::new("attempt.stream_preamble_limit").with("events", events).with("bytes", bytes);
             return Some(Held::Lost(Lost::Preamble, said.with("last", last)));
         }
-        if self.log.compacts() == Some(CompactKind::Remote) {
+        if self.log.compacts() == Some(CompactKind::Remote) && self.summary.is_none() {
             // 收完才知道压没压成，中途不提交。
             return match tap.failed() {
                 Some(error) => Some(Held::Failed(error.clone())),
@@ -2176,12 +2231,14 @@ impl Flow {
         let (events, partial) = tap::keep_body(&mut answer.ready);
         let body = events.first().cloned().unwrap_or_default();
         self.log.keep((events, partial));
+        // 截断后写线程只拿到头尾，数不出搜索（20 次搜索的 Messages 回复约 400 KiB），趁整段还在这里数。O(正文)。
+        let full = partial.then(|| Bytes::from(answer.ready.make_contiguous().concat()));
+        if let Some(full) = &full {
+            let protocol = self.log.this().protocol;
+            self.log.this().searches = apart(full.len(), || tap::body_searches(protocol, full));
+        }
         if self.api == Some(Api::AlphaSearch) {
-            let full = if partial {
-                Bytes::from(answer.ready.make_contiguous().concat())
-            } else {
-                body
-            };
+            let full = full.unwrap_or(body);
             let reply = apart(full.len(), || SearchReply::read(&full));
             return match reply {
                 Ok(SearchReply { error: None }) => {
@@ -2214,7 +2271,7 @@ impl Flow {
             self.log.this().ttft_ms = None;
             return Held::Failed(body);
         }
-        if partial || !self.generates && !remote || remote && tap::compacted_body(&body) {
+        if partial || !self.generates && !remote || remote && self.summary.is_none() && tap::compacted_body(&body) {
             return Held::Good;
         }
         let reply = tap::judge_body(self.log.this().protocol, &body);
@@ -2224,7 +2281,7 @@ impl Flow {
         }
         match reply {
             // 让原厂压缩，却没有压缩条目。
-            Reply::Good if remote => Held::Empty,
+            Reply::Good if remote && self.summary.is_none() => Held::Empty,
             Reply::Good => Held::Good,
             Reply::Empty => Held::Empty,
             Reply::Unreadable => Held::Unreadable,
@@ -2248,6 +2305,54 @@ impl Flow {
             self.engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).insert(pick.prefix);
         }
         Step::Deliver(answer, outcome::OK)
+    }
+
+    async fn summarized(&mut self, mut answer: Box<Answer>) -> Step {
+        let ended = match &answer.pipe {
+            Pipe::Convert(_) if answer.sse => answer.end(),
+            Pipe::Convert(_) => answer.convert_body(),
+            Pipe::Direct => {
+                answer.flush();
+                Ok(())
+            }
+        };
+        let reply = match ended {
+            Ok(()) => answer.ready.make_contiguous().concat(),
+            Err(message) => {
+                return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
+            }
+        };
+        let mode = self.summary.expect("summary mode");
+        let made = {
+            let identity = self.log.record().req.client.as_bytes();
+            let secrets = &self.engine.app.secrets;
+            match mode {
+                Summary::Legacy => compact::summary_body(&reply, identity, secrets),
+                Summary::V2 { stream: false } => compact::summary_response(&reply, identity, secrets),
+                Summary::V2 { stream: true } => compact::summary_stream(&reply, identity, secrets),
+            }
+        };
+        let body = match made {
+            Ok(body) => body,
+            Err(message) if message == Said::new("attempt.not_compacted") => return self.uncompacted(answer),
+            // 上游回答的形态不合规：不能把它当成压缩结果交给客户端，回 502 写明原因。
+            Err(message) => {
+                self.log.this().error = Some(message.clone());
+                self.log.end(outcome::ERROR, elaina_plugin::uncertain::UNDECODABLE);
+                return Step::Reject(StatusCode::BAD_GATEWAY, message);
+            }
+        };
+        self.log.succeed(&answer.head.headers);
+        self.log.this().losses.extend(answer.take_losses());
+        if matches!(mode, Summary::V2 { stream: true }) {
+            answer.source = None;
+            answer.sse = true;
+            answer.replace(body.into());
+            answer.head.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        } else {
+            plain(&mut answer, body.into());
+        }
+        self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
     }
 
     /// 收完的事件流合成客户端要的那一段 JSON。转换过的由插件攒好，同协议的这里拼。O(回复)。
@@ -2308,7 +2413,7 @@ impl Flow {
         {
             self.empty = None;
         }
-        if self.bound.is_some() && decision.next != Next::Retry {
+        if self.bound.is_some() && !matches!(decision.next, Next::Retry | Next::CompactOnce) {
             decision.next = Next::Stop;
         }
         if decision.next == Next::RefreshOnce
@@ -2332,6 +2437,25 @@ impl Flow {
             // 报 400：Codex 见到 404 和 5xx 会自己重试。
             let status = StatusCode::BAD_REQUEST;
             let message = Said::new("attempt.cannot_compact").with("channel", pick.channel.name.as_str());
+            if self.summary.is_some() {
+                return Step::Reject(status, message);
+            }
+            let summary_evidence = self.protocol == Protocol::Responses
+                && pick.protocol == Protocol::Responses
+                && pick.account.kind == AccountKind::ApiKey
+                && pick.channel.compact == Availability::Unknown
+                && (self.log.record().req.operation == operation::GENERATE || self.rewritten);
+            if summary_evidence {
+                self.engine
+                    .summary_only
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((pick.account.id, pick.prefix.clone()));
+                self.passing = false;
+                self.error = None;
+                self.lost = Some((status, message));
+                return Step::Same(pick, "attempt.compact_summary");
+            }
             if self.missing.is_some() || self.rewritten || self.log.record().req.operation != operation::COMPACT {
                 return Step::Reject(status, message);
             }
@@ -2398,25 +2522,20 @@ impl Flow {
         pick
     }
 
-    /// R47 补空历史思考：Messages 补 thinking 块，Chat 补 reasoning_content，跨协议时等转成目标协议再补。
+    /// R47 补空历史思考：记下账号，重试时由转换插件给发往 Messages、Chat 的每条历史回复补空思考。
     /// R41 剥掉加密推理和 thinking。时间、空间 O(正文长度)。
     fn strip(&mut self, rule: u8, pick: &Pick) -> bool {
-        if rule == 47 && self.protocol != pick.protocol {
+        if rule == 47 {
+            if self.protocol == pick.protocol {
+                self.sealed = scan::member(&self.latest(), "input").is_some_and(tap::compacted);
+            }
             self.padded_for = matches!(pick.protocol, Protocol::Messages | Protocol::Chat).then_some(pick.account.id);
             return self.padded_for.is_some();
         }
-        let body = self.upload.whole();
+        let body = self.latest();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
-        let stripped = match rule {
-            47 => match self.protocol {
-                Protocol::Messages => scan::with_thinking(&body),
-                Protocol::Chat => scan::with_reasoning_content(&body),
-                _ => None,
-            },
-            _ => scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body)),
-        };
-        self.stripped = stripped.map(Bytes::from);
-        self.padded_for = (rule == 47 && self.stripped.is_some()).then_some(pick.account.id);
+        self.stripped = scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body)).map(Bytes::from);
+        self.padded_for = None;
         self.stripped.is_some()
     }
 
@@ -2426,9 +2545,14 @@ impl Flow {
         self.stripped.clone().filter(|_| !elsewhere)
     }
 
+    /// 和原始上传不同的完整正文：这次尝试改过的，或解开过网关摘要的；都没有时是 None。
+    fn changed(&self) -> Option<Bytes> {
+        self.retry_body().or_else(|| self.restored.clone())
+    }
+
     /// 完整的正文，改过就是改过的。
     fn latest(&self) -> Bytes {
-        self.retry_body().unwrap_or_else(|| self.upload.whole())
+        self.changed().unwrap_or_else(|| self.upload.whole())
     }
 
     fn edit_body(
@@ -2494,10 +2618,7 @@ impl Flow {
             let (body, conversion) = converter.open(&opening)
                 .map_err(|why| Unsendable::Reject(StatusCode::BAD_REQUEST, why))?;
             let body = if claude {
-                match self.adapt_claude(&body, headers) {
-                    Some(adapted) => adapted,
-                    None => body,
-                }
+                self.adapt_claude(&body, headers)?.unwrap_or(body)
             } else {
                 body
             };
@@ -2513,7 +2634,7 @@ impl Flow {
             let seq = self.log.this().seq;
             self.log.record().efforts.push((seq, effort));
             let pipe = Pipe::Convert(Box::new(Convert::new(conversion, None)));
-            let body = self.send_body(Some(body), None, billing, headers)?;
+            let body = self.send_body(Some(body), true, None, target, billing, headers)?;
             return Ok((native_path(target, model, true), body, pipe));
         }
         let converter = plugins.converter(self.protocol, target);
@@ -2535,7 +2656,7 @@ impl Flow {
         {
             let range = range.clone();
             let field = format!(r#""model":{},"#, serde_json::Value::from(model));
-            let body = self.send_body(adapted, Some((&range, field.into())), billing, headers)?;
+            let body = self.send_body(adapted, false, Some((&range, field.into())), target, billing, headers)?;
             return Ok((self.log.record().req.path.clone(), body, Pipe::Direct));
         }
         let mut path = self.log.record().req.path.clone();
@@ -2544,39 +2665,71 @@ impl Flow {
         {
             path.replace_range(range.clone(), model);
         }
-        if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
+        let compact = self.log.compacts() == Some(CompactKind::Remote);
+        if let Some(summary) = self.summary {
+            let whole = adapted.clone().unwrap_or_else(|| self.latest());
+            let stream = matches!(summary, Summary::V2 { stream: true });
+            adapted = Some(Bytes::from(
+                compact::summary_request(&whole, stream)
+                    .ok_or_else(|| Unsendable::Convert(Said::new("attempt.compact_input")))?,
+            ));
+            if op == operation::COMPACT {
+                path.truncate(path.trim_end_matches("/compact").len());
+            }
+        }
+        if target != self.protocol
+            && (converter.is_none()
+                || !matches!(op, operation::GENERATE | operation::COMPACT)
+                || !self.generates && !compact)
+        {
             return Err(Unsendable::Convert(Said::new("attempt.no_converter")));
         }
         let same = target == self.protocol;
-        let chat_adapter = same && target == Protocol::Chat && converter.as_ref().is_some_and(|c| c.id() == "translate");
-        let chat_request = chat_adapter && op == operation::GENERATE && matches!(provider_id(channel), "bailian" | "mistral");
         let replay = discover::replay(provider_id(channel), model);
-        // 同协议直通也要过插件：要求回传历史思考的厂商，缺思考字段的助手消息要补占位。
-        let carry_request = same && matches!(target, Protocol::Chat | Protocol::Messages | Protocol::Responses)
-            && converter.as_ref().is_some_and(|c| c.id() == "translate")
-            && forced.is_none()
-            && op == operation::GENERATE
-            && replay.is_some();
+        // 上游报过缺思考（R47）的账号，这次每条历史回复都要补空思考，补不了就不发。
+        let padding = matches!(target, Protocol::Messages | Protocol::Chat)
+            && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id));
+        // 同协议只在插件清单 [[same]] 声明的条件下过插件，其余直通。先比不看正文的条件，都不中就不读正文。
+        let (vendor, class) = (provider_id(channel), self.log.record().req.class);
+        let fits = |rule: &Same| {
+            !rule.marked
+                && op == operation::GENERATE
+                && rule.protocols.contains(&target)
+                && (rule.vendors.is_empty() || rule.vendors.iter().any(|v| v == vendor))
+                && (!rule.replay || replay.is_some() || padding)
+                && rule.class.is_none_or(|c| c == class)
+        };
+        let (asked, marks) = converter.as_ref().filter(|_| same).map_or((false, false), |c| {
+            let rules = c.same();
+            (rules.iter().any(fits), rules.iter().any(|rule| rule.marked && rule.protocols.contains(&target)))
+        });
         // 曾经跨协议的对话可能在路由调整后只剩同协议目标，不能把本地标记发给它。
-        let tagged = same && matches!(target, Protocol::Messages | Protocol::Responses) && self.upload.scan.tagged_seal;
-        // 其他同协议转换只在需清理本地签名标记时调用。
+        let tagged = marks && matches!(target, Protocol::Messages | Protocol::Responses) && self.upload.scan.tagged_seal;
+        // 正文还是客户端原文时，标记、元数据和强度在收正文那一遍里都看过了，不再重扫；改过的才重扫。
+        let scanned = adapted.is_none() && self.changed().is_none() && self.upload.scan.done();
+        let mixed = marks && self.snapshot.routes.mixed(self.protocol) && (!scanned || self.upload.scan.marked());
         if let Some(converter) = converter
-            && self.generates
-            && (!same || chat_request || carry_request || tagged || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
+            && (self.generates || compact)
+            && (!same || asked || tagged || mixed)
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            if !same || chat_request || carry_request || tagged || scan::marked(&whole) {
-                let projected = self.project_client_metadata(&whole)?;
+            let rules = if same { converter.same() } else { &[] };
+            let mentioned = |rule: &Same| rule.mentions.as_ref().is_none_or(|m| memchr::memmem::find(&whole, m.as_bytes()).is_some());
+            let strict = rules.iter().any(|rule| rule.strict && fits(rule) && mentioned(rule));
+            let marked = || if scanned { self.upload.scan.marked() } else { scan::marked(&whole) };
+            if !same || strict || rules.iter().any(|rule| fits(rule) && mentioned(rule)) || tagged || marks && marked() {
+                let projected = if scanned && !self.upload.scan.codex_metadata() { None } else { self.project_client_metadata(&whole)? };
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();
                 let req = &self.log.record().req;
-                let stream = req.stream;
+                let stream =
+                    self.summary.map_or(req.stream, |summary| matches!(summary, Summary::V2 { stream: true }));
                 let web_search = if same { None } else { channel.web_search(target, prefix, model, kind) };
                 // 图片展开之前按输入余量给转换器预算，避免短链接绕过上传限制。
                 let limit = [self.snapshot.config.max_body_mb, self.snapshot.config.max_total_body_mb]
                     .into_iter().filter(|&n| n != 0).min().map_or(u64::MAX, |n| u64::from(n) << 20);
                 let budget = limit.saturating_sub(body.len() as u64).min(32 << 20) as usize;
-                let quirks = quirks(channel, prefix, replay, !self.uncached, forced.is_some(), web_search, budget);
+                let quirks = quirks(channel, prefix, replay, padding, !self.uncached, forced.is_some(), web_search, budget);
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body, about };
@@ -2586,33 +2739,27 @@ impl Flow {
                             return Err(Unsendable::Reject(StatusCode::PAYLOAD_TOO_LARGE,
                                 Said::new("attempt.body_too_large").with("mib", limit >> 20)));
                         }
-                        if chat_request || chat_adapter && carry_request {
+                        if padding && conversion.request_flags & PADDED == 0 {
+                            return Err(Unsendable::NoThinkingChange);
+                        }
+                        if same && conversion.request_flags & REQUEST_ONLY != 0 {
                             if let Some(effort) = conversion.effort.take() {
                                 let seq = self.log.this().seq;
                                 self.log.record().efforts.push((seq, Some(effort)));
                             }
-                            return Ok((path, self.send_body(Some(body), None, billing, headers)?, Pipe::Direct));
+                            return Ok((path, self.send_body(Some(body), true, None, target, billing, headers)?, Pipe::Direct));
                         }
                         self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
                         self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same
                             && !self.snapshot.config.retry_search;
-                        if !same
-                            && matches!(target, Protocol::Messages | Protocol::Chat)
-                            && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
-                        {
-                            let padded = if target == Protocol::Messages {
-                                scan::with_thinking(&body)
-                            } else {
-                                scan::with_reasoning_content(&body)
-                            };
-                            body = padded.ok_or(Unsendable::NoThinkingChange)?.into();
-                        }
                         // 转换时历史很难和原来逐字相同，客户端中途也会改工具。只对官方地址写：中转站不一定认。
+                        // beta 头在下面补 Claude Code 特征之前加，适配时并进同一行 anthropic-beta。
                         if !same && binds_thinking(target, prefix, model) && let Some(fixed) = scan::with_drop_block(&body) {
                             body = fixed.into();
-                            self.drops_thoughts = true;
+                            headers.append("anthropic-beta", HeaderValue::from_static(THINKING_BINDING_BETA));
                         }
-                        let mut reread = same;
+                        // 同协议只清洗历史，不动强度。
+                        let mut reread = same && !scanned;
                         if let Some(forced) = forced {
                             let session = scan::cache_session(&self.log.record().req);
                             if let Some(fixed) = forced.apply(&body, session.as_deref()) {
@@ -2621,7 +2768,13 @@ impl Flow {
                             }
                         }
                         // 转换时插件报了强度，不用再扫一遍正文。
-                        let effort = if reread { scan::effort(&body) } else { conversion.effort.take() };
+                        let effort = if reread {
+                            scan::effort(&body)
+                        } else if same {
+                            self.upload.scan.effort().map(Into::into)
+                        } else {
+                            conversion.effort.take()
+                        };
                         let seq = self.log.this().seq;
                         self.log.record().efforts.push((seq, effort));
                         if self.protocol == Protocol::Chat && target == Protocol::Messages
@@ -2635,10 +2788,7 @@ impl Flow {
                         let path = if same { path } else { native_path(target, model, stream) };
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
                         let body = if claude {
-                            match self.adapt_claude(&body, headers) {
-                                Some(adapted) => adapted,
-                                None => body,
-                            }
+                            self.adapt_claude(&body, headers)?.unwrap_or(body)
                         } else {
                             body
                         };
@@ -2650,23 +2800,31 @@ impl Flow {
                         } else {
                             body
                         };
-                        let body = self.send_body(Some(body), None, billing, headers)?;
+                        let body = self.send_body(Some(body), true, None, target, billing, headers)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
-                    Err(why) if !same || chat_request => return Err(Unsendable::Convert(why.into())),
+                    Err(why) if !same || strict => return Err(Unsendable::Convert(why.into())),
                     Err(why) if converter.must_not_skip() => {
                         return Err(Unsendable::Refused(Said::new("attempt.plugin_failed").with("why", why)));
                     }
                     // 协议相同，不清洗也能发。
                     Err(why) => {
                         converter.complain(&why);
-                        adapted = projected.or(adapted);
+                        // 插件读不懂的正文，扫描也可能没看全，原样发之前按整份正文再过滤一遍。
+                        adapted = match projected {
+                            Some(body) => Some(body),
+                            None => self.project_client_metadata(&whole)?.or(adapted),
+                        };
                     }
                 }
             }
         }
+        // 没经过转换插件就补不了思考。
+        if padding {
+            return Err(Unsendable::NoThinkingChange);
+        }
         if self.protocol == Protocol::Gemini {
-            let body = self.send_body(adapted, None, billing, headers)?;
+            let body = self.send_body(adapted, false, None, target, billing, headers)?;
             return Ok((path, body, Pipe::Direct));
         }
         let edited = if self.rewritten {
@@ -2691,13 +2849,10 @@ impl Flow {
         };
         let edited = if claude {
             match edited {
-                Some(body) => Some(match self.adapt_claude(&body, headers) {
-                    Some(adapted) => adapted,
-                    None => body,
-                }),
+                Some(body) => Some(self.adapt_claude(&body, headers)?.unwrap_or(body)),
                 None => {
                     let body = self.latest();
-                    self.adapt_claude(&body, headers)
+                    self.adapt_claude(&body, headers)?
                 }
             }
         } else {
@@ -2723,42 +2878,40 @@ impl Flow {
         {
             let client = self.log.record().req.client.clone();
             let ids = adapt::codex_ids(&self.engine.app.secrets, account.id, &client, Some(session.as_bytes()), 0);
-            let body = edited.unwrap_or_else(|| self.upload.whole());
+            let body = edited.unwrap_or_else(|| self.latest());
             let derived = scan::rewrite_member(&body, "id", |_| Some(format!("\"{}\"", ids.session).into_bytes()))
-                .map_err(|()| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "id")))?;
+                .map_err(|()| Unsendable::BadRequest(Said::new("error.private_metadata").with("field", "id")))?;
             Some(derived.map_or(body, Bytes::from))
         } else {
             edited
         };
         let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
-        let body = self.send_body(edited, rename, billing, headers)?;
+        let body = self.send_body(edited, false, rename, target, billing, headers)?;
         Ok((path, body, Pipe::Direct))
     }
 
-    /// 给 Claude Code 适配改正文，正文没问题才补请求头，免得只改一半。改不了就整项跳过并记下原因。O(正文)。
-    fn adapt_claude(&mut self, body: &[u8], headers: &mut HeaderMap) -> Option<Bytes> {
+    /// 给 Claude Code 适配改正文，正文改好或确认不用改才补请求头，免得只改一半。
+    /// 正文不是 JSON 对象或 `system` 不合规矩时本地回 400；`metadata` 畸形时重建并记下字段名。O(正文)。
+    fn adapt_claude(&mut self, body: &[u8], headers: &mut HeaderMap) -> Result<Option<Bytes>, Unsendable> {
         let carried = adapt::carried_session(body);
         let session = {
             let record = self.log.record();
             scan::cache_session(&record.req).map(|session| session.into_owned())
         };
-        let account = self.log.account()?;
+        let Some(account) = self.log.account() else { return Ok(None) };
         let secrets = &self.engine.app.secrets;
         let session_id = adapt::claude_session_id(secrets, account.id, session.as_deref(), carried.as_deref());
         let user_id = adapt::claude_user_id(secrets, account.id, &session_id);
-        let adapted = match apart(body.len(), || adapt::claude_body(body, &user_id)) {
-            Ok(adapted) => adapted,
-            Err(invalid) => {
-                self.log.this().losses.push(invalid.into());
-                return None;
-            }
-        };
+        let adapted = apart(body.len(), || adapt::claude_body(body, &user_id)).map_err(Unsendable::BadRequest)?;
         adapt::claude_headers(headers);
         headers.insert("x-claude-code-session-id", HeaderValue::from_str(&session_id).expect("session UUID"));
         self.claude_adapted = true;
-        let (body, restore) = adapted?;
-        self.restore_tools = restore;
-        Some(body)
+        let Some(adapted) = adapted else { return Ok(None) };
+        if let Some(dropped) = adapted.dropped {
+            self.log.this().losses.push(dropped.into());
+        }
+        self.restore_tools = adapted.restore;
+        Ok(Some(adapted.body))
     }
 
     /// 正文的来源名跟请求头对齐。畸形的 `client_metadata` 随后由隐私过滤整块删掉，不会和请求头矛盾，所以只记原因。O(正文)。
@@ -2792,40 +2945,50 @@ impl Flow {
                 Ok(Some(body))
             }
             Ok(None) => Ok(None),
-            Err(message) => Err(Unsendable::PrivateMetadata(message)),
+            Err(message) => Err(Unsendable::BadRequest(message)),
         }
     }
 
+    /// `projected`：`edited` 由已投影过元数据的正文经插件转换得来，后面各步都不加元数据键，不用再投影一遍。
     fn send_body(
-        &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>, billing: bool,
+        &mut self, edited: Option<Bytes>, projected: bool, rename: Option<(&Range<usize>, Bytes)>, target: Protocol, billing: bool,
         headers: &mut HeaderMap,
     ) -> Result<SendBody, Unsendable> {
         let edited = if self.codex_request.active() {
-            let input = edited.clone().unwrap_or_else(|| self.upload.whole());
+            let input = edited.clone().unwrap_or_else(|| self.latest());
             self.codex_request.project(&input, headers.get("x-openai-internal-codex-responses-lite")
-                .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"true"))).map_err(Unsendable::PrivateMetadata)?.or(edited)
+                .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"true"))).map_err(Unsendable::BadRequest)?.or(edited)
+        } else {
+            edited
+        };
+        // Codex 客户端的正文都带 client_metadata；只有它会发 agent_message。转给别的协议时插件已经拼成用户消息。
+        let edited = if target == Protocol::Responses && (edited.is_some() || self.upload.scan.codex_metadata()) {
+            let raw = edited.clone().unwrap_or_else(|| self.latest());
+            adapt::codex_agent_plaintext(&raw).or(edited)
         } else {
             edited
         };
         let edited = if self.guardian_wire && self.guardian_role == Some(guardian::Role::Reviewer) {
-            let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+            let raw = edited.clone().unwrap_or_else(|| self.latest());
             let stripped = scan::rewrite_member(&raw, "service_tier", |_| None)
-                .map_err(|_| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "service_tier")))?;
+                .map_err(|_| Unsendable::BadRequest(Said::new("error.private_metadata").with("field", "service_tier")))?;
             stripped.map(Bytes::from).or(edited)
         } else {
             if self.guardian_wire && self.guardian_role.is_none()
                 && (edited.is_some() || self.log.record().req.facts.tier.is_some())
             {
-                let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+                let raw = edited.clone().unwrap_or_else(|| self.latest());
                 self.guardian_tier = scan::member(&raw, "service_tier")
                     .and_then(|tier| serde_json::from_slice(tier).ok());
             }
             edited
         };
-        let projected = if let Some(body) = &edited {
+        let projected = if projected {
+            None
+        } else if let Some(body) = &edited {
             self.project_client_metadata(body)?
         } else if self.upload.scan.codex_metadata() {
-            let body = self.upload.whole();
+            let body = self.latest();
             self.project_client_metadata(&body)?
         } else {
             None
@@ -2834,7 +2997,7 @@ impl Flow {
         let plugins = &self.snapshot.plugins;
         if plugins.wire_enabled() || billing && (edited.is_some() || projected.is_some() || self.upload.scan.billing_candidate()) {
             // 计费行的 cch 按最终字节算：先把模型名换好，再封签，不再交给发送层延后替换。
-            let body = projected.or(edited).unwrap_or_else(|| self.upload.whole());
+            let body = projected.or(edited).unwrap_or_else(|| self.latest());
             let swap = rename.and_then(|(original, name)| {
                 let range = if original.is_empty() {
                     let at = body.len() - body.trim_ascii_start().len() + 1;
@@ -2855,7 +3018,8 @@ impl Flow {
             } else { body };
             return Ok(if billing { adapt::claude_billing(&body).unwrap_or(body) } else { body }.into());
         }
-        let Some(body) = projected.or(edited) else { return Ok(self.upload.body(rename)) };
+        // 没有环节改正文时，改过或解开过网关摘要的正文仍要发出去；只有两者都没有才原样发上传。
+        let Some(body) = projected.or(edited).or_else(|| self.changed()) else { return Ok(self.upload.body(rename)) };
         let length = body.len() as u64;
         if let Some((original, name)) = rename {
             let range = if original.is_empty() {
@@ -2938,8 +3102,9 @@ impl Flow {
             self.log.record().error_body = answer.error;
             return reject(self.log, status, reason);
         }
-        if failed && matches!(answer.pipe, Pipe::Convert(_)) {
-            // 上游的错误是另一种协议的形状，客户端读不懂，换成它自己的。
+        let changed = shown_status(self.protocol, answer.head.status) != answer.head.status;
+        if failed && (changed || matches!(answer.pipe, Pipe::Convert(_))) {
+            // 上游的错误是另一种协议的形状，客户端读不懂，换成它自己的。换了状态码的，正文里的也要跟着换。
             let status = match answer.head.status.is_success() {
                 true => StatusCode::from_u16(rules::normalize(&answer.error)).unwrap_or(StatusCode::BAD_GATEWAY),
                 false => answer.head.status,
@@ -2959,6 +3124,7 @@ impl Flow {
                 Some("prompt_too_long") => Some("context_length_exceeded".to_owned()),
                 _ => code,
             };
+            let status = shown_status(self.protocol, status);
             return refused(self.log, status, message, code, marker, answer.head.headers.remove(RETRY_AFTER));
         }
         if failed {
