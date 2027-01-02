@@ -3,8 +3,8 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanEnv, lines, start } from "../process.mjs";
 
-// 只放行读文件、echo 和等待，其余命令一律拒绝。
-const SAFE = /^['"]?(Start-Sleep -Seconds \d+|sleep \d+|echo \w+|(Get-Content|cat|type)( -Raw| -LiteralPath| -Path| -Encoding \w+)* ['"]?(\.[\\/])?[\w-]+\.txt['"]?( -Raw| -Encoding \w+)*)['"]?$/i;
+// 只放行工作目录里的只读命令、echo 和等待：不许串命令，不许写绝对路径和上级目录。
+const READS = /^(Get-Content|Get-ChildItem|Get-Item|Test-Path|Select-String|Start-Sleep|cat|type|ls|dir|echo|sleep)\b/i, RISKY = /[;&|<>$`{}]|\.\.|~|\b[a-z]:/i;
 
 export default {
   command: "codex",
@@ -14,7 +14,7 @@ export default {
       'model_provider = "checklist"', "project_doc_max_bytes = 0", 'model_reasoning_effort = "medium"', 'model_reasoning_summary = "detailed"', "model_supports_reasoning_summaries = true",
       "[model_providers.checklist]", 'name = "checklist"', 'base_url = "' + hub.base + '/v1"', 'wire_api = "responses"', 'env_key = "CHECKLIST_GATEWAY"', "[analytics]", "enabled = false", ""].join("\n"));
     const child = start(command[0], [...command.slice(1), "app-server"], { cwd: work, env: cleanEnv(home, { CODEX_HOME: home, CHECKLIST_GATEWAY: hub.key }) });
-    const waiting = new Map();
+    const waiting = new Map(), children = new Map();
     let on, done, final, errors, thread, turn, next = 0, switched;
     const rpc = (method, params) => new Promise((resolve, reject) => {
       const id = ++next, timer = setTimeout(() => reject(new Error("Codex " + method + " 30 秒没回应：" + child.tail())), 30_000);
@@ -24,13 +24,15 @@ export default {
     const kind = { commandExecution: "tool", imageView: "tool", webSearch: "search", collabAgentToolCall: "agent" };
     const send = lines(child, (m) => {
       if (m.id !== undefined && m.method) {
-        const command = String(m.params?.command ?? "").replace(/^.*?-Command\s+/, "");
-        const allow = m.method === "item/commandExecution/requestApproval" && SAFE.test(command);
+        const command = String(m.params?.command ?? "").replace(/^.*?-Command\s+/, "").replaceAll("\\\\", "\\").replaceAll(work, ".").replace(/^['"]+/, "");
+        const allow = m.method === "item/commandExecution/requestApproval" && READS.test(command) && !RISKY.test(command);
         if (!allow) on?.declined(command || m.method);
         return send({ id: m.id, result: { decision: allow ? "accept" : "decline" } });
       }
       if (m.id !== undefined) { waiting.get(m.id)?.(m); return waiting.delete(m.id); }
       const p = m.params ?? {};
+      if (m.method === "turn/started") p.threadId === thread ? (turn = p.turn.id) : children.set(p.threadId, p.turn.id);
+      if (m.method === "turn/completed") children.delete(p.threadId);
       if (!on || (p.threadId && p.threadId !== thread)) return;
       if (m.method === "item/agentMessage/delta") on.text(p.delta);
       else if (/reasoning.*delta/i.test(m.method)) on.thought(p.delta ?? "");
@@ -52,8 +54,8 @@ export default {
       prompt: (events, text, images) => begin(events, async () => {
         turn = (await rpc("turn/start", { threadId: thread, ...(switched && { model: switched }), input: [{ type: "text", text }, ...images.map((i) => ({ type: "localImage", path: i.path }))] })).turn.id;
       }),
-      // 按停失败会写进标准错误的末尾，这一轮随后按超时处理。
-      cancel: () => void (turn && rpc("turn/interrupt", { threadId: thread, turnId: turn }).catch((error) => errors.push(error.message))),
+      // Codex 停主代理时不会停子代理，所以先停子代理。按停失败记进这一轮的错误，由 chat.mjs 的时限判没过。
+      cancel() { for (const [threadId, turnId] of [...children, [thread, turn]]) if (turnId) rpc("turn/interrupt", { threadId, turnId }).catch((error) => errors.push(error.message)); },
       setModel: async (model) => { switched = model; },
       async compact() {
         let compacted = false;

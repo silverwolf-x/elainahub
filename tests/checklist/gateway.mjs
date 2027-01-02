@@ -2,15 +2,30 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
-import { sleep, start } from "./process.mjs";
+import { sleep, start, stop } from "./process.mjs";
 
 // 强制转换时，每类模型的渠道只留这一种上游格式。
 const KEEP = { Claude: "messages", GPT: "responses", Gemini: "gemini", DeepSeek: "chat" };
 const FORMATS = ["chat", "responses", "messages", "gemini"];
 export const CONFIG_FILES = ["config.toml", "secrets.dat", "discovery.json"];
 
-// 结果记“没测到”的原因。
+// 没测到：没触发到要测的情况。没过：有正面证据说明不符合标准。框架出错：本框架、客户端或网关进程的问题，与检查项无关。
 export class NotTested extends Error {}
+export class Failed extends Error {}
+export class Broken extends Error {
+  constructor(step, message) { super(step + "：" + message); }
+}
+
+// 配置里不能出现在输出里的词：渠道名、备注、邮箱、域名。起网关前就要取，启动失败的报错里也可能带着。公共厂商名不算。
+export function privateWords(config) {
+  const common = /^(anthropic|openai|deepseek|gemini|google|claude|codex|chat|gpt|messages|responses)$/i;
+  const official = /(^|\.)(anthropic|openai|deepseek|googleapis)\.com$/;
+  return [...config.matchAll(/^\s*(?:name|label|note|email|user\w*|url|base_url|proxy)\s*=\s*"([^"]+)"/gm)].flatMap(([, value]) => {
+    if (!URL.canParse(value) || !new URL(value).hostname) return [value, ...value.split(" · ")];
+    const { host, hostname } = new URL(value);
+    return official.test(hostname) ? [] : [value, host, hostname, hostname.split(".").slice(-2).join(".")];
+  }).filter((word) => word.length > 3 && !common.test(word));
+}
 
 const field = (block, name) => block.map((line) => line.match(new RegExp("^" + name + "\\s*=\\s*\"?([^\"]*)"))?.[1]).find((value) => value !== undefined);
 
@@ -58,12 +73,12 @@ export async function gateway({ exe, config, dir, limit, mode }) {
   const child = start(exe, ["--headless", "--data", data], { env });
   const [base, token] = await new Promise((done, fail) => {
     let text = "";
-    const timer = setTimeout(() => fail(new Error("网关 30 秒内没启动：" + child.tail())), 30_000);
+    const timer = setTimeout(() => fail(new Broken("启动网关", "30 秒内没启动：" + child.tail().trim())), 30_000);
     child.stdout.on("data", (chunk) => {
       const match = (text += chunk).match(/(http:\/\/127\.0\.0\.1:\d+)\/#t=(\w+)/);
       if (match) { clearTimeout(timer); done([match[1], match[2]]); }
     });
-    child.gone.then((why) => fail(new Error("网关没起来，" + why + "：" + child.tail())));
+    child.gone.then((why) => fail(new Broken("启动网关", "网关没起来，" + why + "：" + child.tail().trim())));
   });
 
   const admin = async (method, path, body) => {
@@ -92,7 +107,7 @@ export async function gateway({ exe, config, dir, limit, mode }) {
       await sleep(300);
       const now = await admin("GET", "/api/state");
       const bad = now.banners.filter((b) => b.level === "error");
-      if (bad.length) throw new Error("网关没接受配置：" + JSON.stringify(bad.map((b) => b.say)));
+      if (bad.length) throw new Broken("切换渠道", "网关没接受配置：" + JSON.stringify(bad.map((b) => b.say)));
       const ready = (channel) => {
         const want = on.find((c) => c.id === channel.id);
         return channel.enabled === Boolean(want) && channel.accounts.every((a) => !want || a.enabled === want.accounts.includes(a.id)) &&
@@ -100,15 +115,18 @@ export async function gateway({ exe, config, dir, limit, mode }) {
       };
       if (now.channels.every(ready)) return void (active = on);
     }
-    throw new Error("网关 20 秒内没换好渠道");
+    throw new Broken("切换渠道", "网关 20 秒内没换好");
   };
   let active = [];
 
   // 客户端连这个本机转发，不直接连网关：在这里数请求、到上限就拦下。内容原样转给网关。
   let missing = 0, onTrip = () => {};
   const sent = [];
-  const hub = { base: "", key, admin, candidates, use, sent, limit, version: state.version, tripped: null, set onTrip(call) { onTrip = call; } };
+  const hub = { base: "", key, admin, candidates, use, sent, limit, version: state.version, child, used: 0, tripped: null, broken: null, set onTrip(call) { onTrip = call; } };
   const trip = (why) => { hub.tripped ??= why; onTrip(); };
+  const broke = (why) => { if (!closing) { hub.broken ??= why; onTrip(); } };
+  let closing = false;
+  child.gone.then((why) => broke("网关中途退出，" + why));
   const relay = createServer((incoming, reply) => {
     const chunks = [];
     incoming.on("data", (chunk) => chunks.push(chunk));
@@ -116,7 +134,7 @@ export async function gateway({ exe, config, dir, limit, mode }) {
       const body = Buffer.concat(chunks), text = body.toString();
       const call = { path: incoming.url.split("?")[0], search: /"(type|name)"\s*:\s*"web_search|"google_?[sS]earch"\s*:/.test(text), snapshot: text.includes("state_snapshot") };
       if (incoming.method === "POST" && !/count_?tokens/i.test(call.path)) {
-        if (sent.length >= limit) trip("到了请求数上限 " + limit);
+        if (hub.used + sent.length >= limit) trip("到了请求数上限 " + limit);
         if (hub.tripped) return void reply.writeHead(400, { "content-type": "application/json" }).end('{"error":{"message":"checklist: stopped"}}');
         sent.push(call);
       }
@@ -130,37 +148,34 @@ export async function gateway({ exe, config, dir, limit, mode }) {
         answer.on("error", () => reply.destroy());
       });
       // 客户端按停就断开，网关才能跟着停；网关断开也如实断给客户端。
-      out.on("error", () => reply.destroy());
+      // 还没有回应就断开，是转发没接上；回应到一半断开是要测的内容，留给请求记录去判。
+      out.on("error", (error) => { if (!call.status && !reply.destroyed) broke("本机转发连不上网关，" + error.message); reply.destroy(); });
       reply.on("close", () => out.destroy());
       out.end(body);
     });
   });
   await new Promise((done) => relay.listen(0, "127.0.0.1", done));
   hub.base = "http://127.0.0.1:" + relay.address().port;
-  hub.close = () => { relay.closeAllConnections(); relay.close(); };
+  hub.close = () => { closing = true; relay.closeAllConnections(); relay.close(); stop(child); return child.gone; };
 
   // 取还没取过的请求记录。发了几条就等几条记完账，等不齐 10 秒后有几条算几条。
   const seen = new Set();
+  let lost = 0;
   hub.records = async () => {
     let fresh = [];
     for (const end = Date.now() + 10_000; Date.now() < end; await sleep(300)) {
       fresh = (await admin("GET", "/api/requests?limit=1000&origin=client")).items.filter((r) => !seen.has(r.id)).reverse();
-      if (seen.size + fresh.length >= sent.length && fresh.every((r) => r.cost_state !== "pending")) break;
+      if (seen.size + fresh.length + lost >= sent.length && fresh.every((r) => r.cost_state !== "pending")) break;
     }
+    lost = Math.max(0, sent.length - seen.size - fresh.length); // 没等到的不再等，免得后面每轮都等 10 秒。
     for (const r of fresh) {
       seen.add(r.id);
       const want = active.find((c) => c.id === r.channel_id);
-      if (mode === "convert" && want && r.upstream_protocol && r.upstream_protocol !== KEEP[want.family]) throw new Error("请求 " + r.id + " 没按强制转换走，上游格式是 " + r.upstream_protocol);
+      if (mode === "convert" && want && r.upstream_protocol && r.upstream_protocol !== KEEP[want.family]) throw new Broken("切换走法", "请求 " + r.id + " 没按强制转换走，上游格式是 " + r.upstream_protocol);
     }
     return fresh;
   };
 
-  // 输出里要遮掉的：密钥、口令、渠道名、备注、邮箱、域名。公共厂商名不算。
-  const common = /^(anthropic|openai|deepseek|gemini|google|claude|codex|chat|gpt|messages|responses)$/i;
-  hub.secrets = [key, token, ...state.channels.flatMap((c) => {
-    const { host, hostname } = new URL(c.base_url);
-    const official = /(^|\.)(anthropic|openai|deepseek|googleapis)\.com$/.test(hostname);
-    return [c.name, ...c.name.split(" · "), ...c.accounts.flatMap((a) => [a.label, a.email, a.note]), ...(official ? [] : [c.base_url, host, hostname.split(".").slice(-2).join(".")])];
-  })].filter((word) => word?.length > 3 && !common.test(word));
+  hub.secrets = [key, token, ...state.channels.flatMap((c) => c.accounts.map((a) => a.email))].filter((word) => word?.length > 3);
   return hub;
 }

@@ -53,6 +53,7 @@ export default {
       },
       async compact() {
         const reply = await call({ type: "compact" });
+        if (/nothing to compact/i.test(reply.error)) return { unmet: reply.error };
         return { error: reply.success ? undefined : String(reply.error).slice(0, 300) };
       },
       delegate: (tasks) => "调用一次 subagent 工具" + (tasks.length > 1 ? "，用并行模式，tasks 为：" : "：") + "\n" + tasks.map((t) => JSON.stringify({ agent: "worker", task: t })).join("\n"),

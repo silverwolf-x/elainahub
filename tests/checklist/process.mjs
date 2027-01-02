@@ -1,11 +1,18 @@
 // 起进程、停进程、干净的环境变量。只停自己启动的，按进程号连同子进程一起停。
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { delimiter, dirname, extname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 const owned = new Set();
+
+// 记下进程号，跑完能逐个核对有没有停掉。
+export function own(child, name) {
+  owned.add(child);
+  console.log("启动进程 " + child.pid + " " + name);
+  return child;
+}
 
 // child.tail() 是标准错误的末尾 2000 字，child.gone 在进程退出后完成。
 export function start(command, args, options) {
@@ -14,7 +21,7 @@ export function start(command, args, options) {
   child.stderr.on("data", (chunk) => (tail = (tail + chunk).slice(-2000)));
   child.stdin.on("error", (error) => (tail += "\n写入失败：" + error.message));
   child.tail = () => tail;
-  owned.add(child);
+  own(child, basename(args.find((arg) => /\.[cm]?js$/.test(arg)) ?? command));
   child.gone = new Promise((done) => {
     child.once("error", (error) => { owned.delete(child); done(error.message); });
     child.once("exit", (code) => { owned.delete(child); done("退出码 " + code); });
@@ -22,13 +29,18 @@ export function start(command, args, options) {
   return child;
 }
 
+function alive(pid) {
+  try { return process.kill(pid, 0); } catch (error) { return error.code !== "ESRCH"; }
+}
+
 export function stop(child) {
   if (!owned.delete(child) || !child.pid) return;
   if (process.platform !== "win32") return child.kill("SIGKILL");
   try {
     execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
-  } catch {
-    child.kill(); // 进程刚好自己退出时 taskkill 报找不到，再停一次没有副作用。
+  } catch (error) {
+    // 进程刚好自己退出时也会报错，确认还在才算没停掉。
+    if (alive(child.pid)) console.error("进程 " + child.pid + " 没停掉：" + error.message);
   }
 }
 

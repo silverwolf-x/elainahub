@@ -2,7 +2,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { cleanEnv, lines, sleep, start } from "../process.mjs";
+import { cleanEnv, lines, own, sleep, start, stop } from "../process.mjs";
 
 const DENY = ["run_shell_command", "write_file", "replace", "web_fetch", "google_web_search", "invoke_agent"];
 
@@ -80,12 +80,15 @@ export default {
       async setModel(next) { await call("session/set_model", { sessionId: session, modelId: next }); current = next; settings(next); },
       // 关掉 ACP，在伪终端里接着同一个会话跑 /compress，再用 ACP 载入回来。
       async compact() {
-        api.child.stdin.end();
-        api.child.kill();
-        await api.child.gone;
-        const terminal = createRequire(command.at(-1))("@lydell/node-pty").spawn(command[0], [...command.slice(1), "-r", session, "-m", current, ...flags], { cols: 200, rows: 50, cwd: work, env });
-        let screen = "", closed = false;
-        terminal.onExit(() => (closed = true));
+        const acp = api.child, between = { gone: new Promise(() => {}), tail: () => "" };
+        api.child = between;
+        stop(acp);
+        await acp.gone;
+        const terminal = own(createRequire(command.at(-1))("@lydell/node-pty").spawn(command[0], [...command.slice(1), "-r", session, "-m", current, ...flags], { cols: 200, rows: 50, cwd: work, env }), "Gemini CLI 交互界面");
+        let screen = "", closed = false, result = {};
+        terminal.gone = new Promise((done) => terminal.onExit(({ exitCode }) => { closed = true; done("退出码 " + exitCode); }));
+        terminal.tail = () => screen;
+        api.child = terminal;
         terminal.onData((d) => (screen += d.replace(/\x1b\][^\x07]*\x07|\x1b\[[0-9;?<>]*[ -/]*[@-~]|\x1b[=>()][A-Z0-9]?/g, "")));
         const calls = hub.sent.length, snapshots = () => hub.sent.slice(calls).filter((c) => c.snapshot && c.status);
         try {
@@ -95,21 +98,25 @@ export default {
           terminal.write("\r");
           const from = screen.length;
           let error = "60 秒内没压缩完";
+          const tail = () => "，界面停在 " + JSON.stringify(screen.slice(from).replace(/\s+/g, " ").slice(-200));
           for (let n = 0; n < 120 && !closed && !hub.tripped; n++) {
             await sleep(500);
             const text = screen.slice(from);
             if (/compressed from/i.test(text)) { error = undefined; break; }
+            const unmet = text.match(/compression was not beneficial|compression did not reduce size|nothing to compress/i)?.[0];
+            if (unmet) { error = undefined; result = { unmet }; break; }
             const bad = text.match(/[^\r\n]*(could not compress|failed to compress|error compressing|compression failed|API Error)[^\r\n]*/i)?.[0];
             if (bad) { error = bad.trim().slice(0, 200); break; }
           }
           if (closed) error = "Gemini CLI 交互界面退出：" + screen.slice(-200);
           const failed = snapshots().find((c) => c.status !== 200);
+          if (error === "60 秒内没压缩完") error += tail();
           if (error && failed) error += "（压缩请求状态码 " + failed.status + "）";
           await sleep(500);
           if (error) return { error };
-        } finally { if (!closed) terminal.kill(); }
+        } finally { api.child = between; stop(terminal); }
         await connect(api);
-        return {};
+        return result;
       },
       delegate: (tasks) => "在同一次回复里调用 " + tasks.length + " 次 invoke_agent，agent_name 都是 generalist，你自己不要做：\n" + tasks.map((t, i) => i + 1 + ". " + t).join("\n"),
     };

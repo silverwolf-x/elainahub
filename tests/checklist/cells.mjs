@@ -47,6 +47,19 @@ export const FAMILIES = ["Claude", "GPT", "Gemini", "DeepSeek"];
 const HOME = { Claude: "C1", GPT: "G3", Gemini: "M1", DeepSeek: "D1" };
 const PEER = { Claude: "C4", GPT: "G3", Gemini: "M2", DeepSeek: "D2" };
 
+// 没过时换哪一行做对照，按下游格式排：先选客户端原生格式的，再选能给思考、能搜索的。
+export const CONTROL = {
+  messages: ["C1", "C3", "D1", "D2", "G3"],
+  responses: ["G2", "G3", "C1", "D1", "D2"],
+  chat: ["D1", "D2", "G3", "C1"],
+  gemini: ["M1", "M2", "D1", "D2", "G3", "C1"],
+};
+
+// 对照格子：换掉出问题的那一行。切换表换的是目标。
+export const controls = (cell) => CONTROL[CLIENTS[cell.down].format]
+  .filter((row) => ROWS[row].family !== ROWS[cell.column === "切换" ? cell.to : cell.from].family)
+  .map((row) => cell.column === "切换" ? { ...cell, id: cell.down + "-" + cell.from + "→" + row, to: row } : { ...cell, id: cell.down + "-" + row + "-" + cell.column, from: row, to: ROWS[row].family === "Claude" ? "G3" : "C1" });
+
 export function parseCell(text) {
   const [down, second, third, extra] = text.split("-");
   if (!CLIENTS[down] || extra !== undefined) return null;

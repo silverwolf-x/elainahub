@@ -4,9 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { openChat } from "./chat.mjs";
-import { NotTested } from "./gateway.mjs";
-
-export class Failed extends Error {}
+import { Failed, NotTested } from "./gateway.mjs";
 
 const number = () => String(randomInt(1000, 10000));
 const COUNT = "不要调用工具。从 1 写到 1500，用空格分隔，不要省略。";
@@ -80,9 +78,10 @@ async function history(run, chat, { tool, image, search } = {}) {
 // 只认网关记下的搜索次数。工具结果里有网址不算：上游没搜时，模型会凭记忆写一个出来。
 async function searched(run, chat, text) {
   const from = run.hub.sent.length;
-  const turn = await say(chat, text);
+  let turn = await say(chat, text);
+  if (!run.hub.sent.slice(from).some((call) => call.search)) turn = await say(chat, "你刚才没有调用联网搜索工具。现在必须调用它一次，再回答：" + text); // 模型没照做，只多给一次机会。
   const found = turn.records.some((r) => r.search?.count > 0 && !r.search.failed);
-  if (!found && !run.hub.sent.slice(from).some((call) => call.search)) throw new NotTested("客户端没有发出搜索工具");
+  if (!found && !run.hub.sent.slice(from).some((call) => call.search)) throw new NotTested("追问一次后，模型还是没有发起联网搜索");
   if (!found) throw new Failed("客户端带了搜索工具，但网关没有记到搜索，实得 " + JSON.stringify(turn.text.slice(-120)));
   return turn;
 }
@@ -219,8 +218,11 @@ export const FLOWS = {
     async (run) => (await delegated(run)).basis,
     async (run) => {
       const chat = await openChat(run, { childModel: run.from.model }), code = await remember(chat);
-      await chat.ask(chat.delegate(["不要用工具，从 1 写到 2000，每行一个数"]), { stopOn: "agent" });
-      return "打断子代理后，主代理" + await recall(chat, { 暗号: code });
+      const { records, stoppedAt } = await chat.ask(chat.delegate(["不要用工具，从 1 写到 2000，每行一个数"]), { stopOn: "agent" });
+      // 等子代理时主代理没有请求在跑，按停那一刻还开着、之后被取消的就是子代理的。
+      const cut = records.find((r) => (r.aborted || r.result === "canceled") && r.time_ms < stoppedAt && r.time_ms + r.duration_ms >= stoppedAt);
+      if (!cut) throw new NotTested("按停时没看到子代理的请求在跑");
+      return "子代理的请求 " + cut.id + " 正在跑时被打断，主代理" + await recall(chat, { 暗号: code });
     },
   ],
   压缩: [
