@@ -14,16 +14,16 @@ const ESSAY = "下面的数字只是占位，不用理会：" + Array.from({ len
 // 问训练数据里不会有的事，并点名工具，模型才不会凭记忆直接答。
 const searchFor = (chat) => "调用 " + chat.searchTool + " 工具，查询词填 \"Rust blog latest post\"。告诉我搜到的最新一篇文章的标题和网址。必须先调用工具，不许凭记忆回答；只搜一次。";
 
-// 白底黑字的数字图，5 行 3 列点阵放大。
+// 白底黑字的数字图，5 行 3 列点阵放大。几行字就排几行，长宽都在 768 以内，免得被客户端或上游缩小认错。
 const FONT = ["111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001", "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111"];
 function picture(run, name, digits = number()) {
-  const size = 20, width = (digits.length * 4 + 1) * size, height = 7 * size;
+  const rows = digits.split("\n"), size = 20, width = (rows[0].length * 4 + 1) * size, height = (rows.length * 7) * size;
   const raw = Buffer.alloc((width * 3 + 1) * height, 255);
   for (let y = 0; y < height; y++) {
     raw[y * (width * 3 + 1)] = 0;
     for (let x = 0; x < width; x++) {
-      const column = Math.floor(x / size) - 1, row = Math.floor(y / size) - 1;
-      if (column >= 0 && row >= 0 && row < 5 && column % 4 < 3 && FONT[digits[Math.floor(column / 4)]]?.[row * 3 + (column % 4)] === "1") raw.fill(0, y * (width * 3 + 1) + 1 + x * 3, y * (width * 3 + 1) + 4 + x * 3);
+      const column = Math.floor(x / size) - 1, at = Math.floor(y / size), row = at % 7 - 1, line = rows[Math.floor(at / 7)];
+      if (column >= 0 && row >= 0 && row < 5 && column % 4 < 3 && FONT[line[Math.floor(column / 4)]]?.[row * 3 + (column % 4)] === "1") raw.fill(0, y * (width * 3 + 1) + 1 + x * 3, y * (width * 3 + 1) + 4 + x * 3);
     }
   }
   const chunk = (type, body) => {
@@ -52,8 +52,10 @@ async function say(chat, text, options) {
   }
   return turn;
 }
+// 值是一组时答出其中一个就算。
+const hit = (text, value) => [value].flat().some((one) => text.includes(one));
 function includes(turn, values) {
-  const missing = Object.entries(values).filter(([, value]) => !turn.text.includes(value));
+  const missing = Object.entries(values).filter(([, value]) => !hit(turn.text, value));
   if (missing.length) throw new Failed("期望" + missing.map(([name, value]) => name + " " + value).join("、") + "，实得 " + JSON.stringify(turn.text.slice(-120)));
   return "答对" + Object.entries(values).map(([name, value]) => name + " " + value).join("、");
 }
@@ -64,13 +66,13 @@ async function remember(chat, name = "暗号") {
 }
 async function recall(chat, values) {
   // 值在前面的回复里出现过，抄那段文字就能答对，证明不了历史还在。压缩后只剩摘要，不要求这个。
-  const said = Object.entries(values).find(([, value]) => !chat.packed.length && chat.turns.some((t) => t.text.includes(value)));
+  const said = Object.entries(values).find(([, value]) => !chat.packed.length && chat.turns.some((t) => hit(t.text, value)));
   if (said) throw new NotTested("模型提前说出了" + said[0] + "，之后答对也证明不了历史还在");
   const turn = await say(chat, "前面没做完的任务已经取消，不要继续做，不要调用工具。根据这次对话，只回复这几项的值：" + Object.keys(values).join("、") + "。");
   try { return includes(turn, values); } catch (error) {
     // 答错时先看客户端有没有把值交给网关。交了还答错照旧没过；没交就怪不到网关，压缩过的是丢在摘要里，分不清是谁丢的。
-    const holds = (calls, [name, value]) => calls.find((c) => new RegExp("(?<!\\w)" + value + "(?!\\w)").test(c.body) || (name.startsWith("图里") && /image\/(png|jpe?g|webp)/.test(c.body)));
-    const missing = Object.entries(values).filter(([, value]) => !turn.text.includes(value));
+    const holds = (calls, [name, value]) => calls.find((c) => new RegExp("(?<!\\w)(" + [value].flat().join("|") + ")(?!\\w)").test(c.body) || (name.startsWith("图里") && /image\/(png|jpe?g|webp)/.test(c.body)));
+    const missing = Object.entries(values).filter(([, value]) => !hit(turn.text, value));
     if (chat.packed.length && turn.sent.some((c) => /"type":\s*"(context_)?compaction(_summary)?"/.test(c.body))) throw new Failed(error.message + "（压缩结果是加密的，看不到摘要）");
     if (missing.some((one) => holds(turn.sent, one))) throw error;
     if (!chat.packed.length) throw new NotTested("客户端发来的请求 " + turn.sent.at(-1)?.id + " 里就没有" + missing.map(([name, value]) => name + " " + value).join("、") + "，不是网关丢的");
@@ -80,8 +82,8 @@ async function recall(chat, values) {
 
 // 思考里也可能抄过几个，思考会跟着历史发回去，所以也不能用。
 function unsaid(turn, values) {
-  const left = values.findLast(([, value]) => !(turn.text + turn.thoughts).includes(value));
-  if (!left) throw new Untriggered("模型把所有值都说了出来，之后答对也证明不了历史还在");
+  const left = values.filter((value) => !(turn.text + turn.thoughts).includes(value));
+  if (!left.length) throw new Untriggered("模型把所有值都说了出来，之后答对也证明不了历史还在");
   return left;
 }
 
@@ -97,17 +99,19 @@ async function history(run, chat, { tool, image, search, spoken } = {}) {
     includes(turn, { "one.txt 的内容": code });
     if (spoken) values["one.txt 的内容"] = code;
     else {
-      const [name, value] = unsaid(turn, rest);
+      const value = unsaid(turn, rest.map((one) => one[1])).at(-1), [name] = rest.find((one) => one[1] === value);
       values["one.txt 里 " + name + " 的值"] = value;
       unlinkSync(path); // 免得重新读。
     }
   }
   if (image) {
-    const first = number(), rest = [2, 3, 4].map((n) => ["图里从左数第 " + n + " 个四位数", number()]), shown = picture(run, "history.png", spoken ? first : [first, ...rest.map(([, value]) => value)].join(" "));
-    const turn = await say(chat, "不要调用工具。" + (spoken ? "图里的数字是多少？只回复数字。" : "图里从左到右有四个四位数，只回复最左边的那个四位数，不要提别的。"), { images: [shown] });
-    includes(turn, { 图里的数字: first });
-    const [name, value] = spoken ? ["图里的数字", first] : unsaid(turn, rest);
-    values[name] = value;
+    const first = number(), rest = [number(), number(), number()], shown = picture(run, "history.png", spoken ? first : first + " " + rest[0] + "\n" + rest[1] + " " + rest[2]);
+    // 爱思考的模型会在思考里把四个数都抄一遍。读得出已经证明过，重来时就先不让它看内容。
+    const turn = await say(chat, run.seen ? "这张图后面才用，现在不要看也不要描述图里的内容，只回复 OK。" : "不要调用工具。" + (spoken ? "图里的数字是多少？只回复数字。" : "图里有两行，每行两个四位数。只回复第一行左边的四位数，不要提别的。"), { images: [shown] });
+    if (!run.seen) includes(turn, { 图里的数字: first });
+    // 便宜的模型会认错一位或记错位置，另外三个里答对一个就证明图还在，图丢了一个也蒙不中。
+    if (spoken) values["图里的数字"] = first;
+    else { run.seen = true; values["图里除第一行左边以外的三个四位数"] = unsaid(turn, rest); }
     unlinkSync(shown.path);
   }
   if (search) await searched(run, chat);

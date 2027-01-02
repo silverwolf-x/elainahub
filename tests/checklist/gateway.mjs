@@ -198,6 +198,8 @@ export async function gateway({ exe, config, dir, limit, mode }) {
     for (const r of fresh) {
       seen.add(r.id);
       const want = active.find((c) => c.id === r.channel_id);
+      // 有的判定要靠编号找到这条请求的正文，对不上就不能往下判。
+      if (r.status === 200 && r.result === "ok" && !sent.some((c) => c.id === String(r.id))) throw new Broken("对请求编号", "请求 " + r.id + " 成功了，但转发收到的回复头里没有它的 x-elaina-request-id");
       if (mode === "convert" && want && r.upstream_protocol && r.upstream_protocol !== KEEP[want.family]) throw new Broken("切换走法", "请求 " + r.id + " 没按强制转换走，上游格式是 " + r.upstream_protocol);
     }
     return fresh;
