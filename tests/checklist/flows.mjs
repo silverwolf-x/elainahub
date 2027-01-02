@@ -95,7 +95,7 @@ async function before(run, what, work) {
   try { return await work; } catch (error) {
     if (!(error instanceof Failed)) throw error;
     const id = run.records.at(-1)?.id;
-    throw new NotTested(what + "前就失败：" + error.message + (error.message.includes(id) ? "" : "（请求 " + id + "）"));
+    throw new NotTested(what + "前就失败：" + error.message + (!id || error.message.includes(id) ? "" : "（请求 " + id + "）"));
   }
 }
 

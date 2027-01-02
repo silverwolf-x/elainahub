@@ -121,6 +121,9 @@ export default {
             const failed = screen.slice(from).match(/[^\r\n]*(failed to compress|error compressing|compression failed|API Error)[^\r\n]*/i)?.[0];
             if (failed && snapshots().at(-1)?.status >= 400) { result = { error: failed.trim().slice(0, 200) }; break; }
           }
+          // 界面会一直自动重试，不一定报错。压缩请求发了又全被拒，就是压缩失败，不是框架没看到。
+          const refused = snapshots();
+          if (result.broken && refused.length && refused.every((c) => c.status >= 400)) result = { error: "60 秒内 " + refused.length + " 次压缩请求都被拒，状态码 " + refused.map((c) => c.status).join("、") };
           if (result.broken) result.broken += "，压缩请求状态码 " + (snapshots().map((c) => c.status).join("、") || "无") + "，界面停在 " + JSON.stringify(screen.slice(from).replace(/\s+/g, " ").slice(-200));
           if (closed) result = { broken: "交互界面退出，停在 " + JSON.stringify(screen.slice(-200)) };
           await sleep(1000);
