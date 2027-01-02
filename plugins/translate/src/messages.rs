@@ -1,6 +1,8 @@
 //! Anthropic Messages，Claude Code 用的协议。
 //! 移植自 pansy `proto/anthropic.rs`（MIT，提交 2c32011）。补了缓存断点、结构化输出、文件和丢失报告；
 //! 新款 Claude 改用 adaptive 推理。
+use std::collections::HashSet;
+
 use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
@@ -30,6 +32,12 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     let mut body = body.into_fields().ok_or(elaina_plugin::said!("not_object").to_string())?;
     body.skip(&["model", "stream"]);
     if body.take("compaction").is_some() {
+        return Err(elaina_plugin::said!("compact_messages").to_string());
+    }
+    if body.0.iter().any(|(key, value)| {
+        key.as_ref() == "context_management"
+            && value.list("edits").iter().any(|edit| edit.str("type").is_some_and(|kind| kind.starts_with("compact_")))
+    }) {
         return Err(elaina_plugin::said!("compact_messages").to_string());
     }
     // Anthropic 的快速模式是 `speed`，别家叫 `service_tier: "priority"`（CLIProxyAPI、sub2api、agentgateway 都这么换）。
@@ -73,7 +81,12 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         }
         _ => {}
     }
-    for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
+    let mut messages = body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list();
+    let mut summary = last_summary(&messages).map(|(at, block)| {
+        messages.drain(..at);
+        block
+    });
+    for message in messages {
         let Some(mut message) = message.into_fields() else {
             context.losses.add("messages[]");
             continue;
@@ -90,7 +103,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         };
         let parts = match message.take("content").map(|n| n.kind) {
             Some(Kind::Text(text)) if !text.is_empty() => vec![Part::Text(Block::new(text))],
-            Some(Kind::List(blocks)) => {
+            Some(Kind::List(mut blocks)) => {
+                if let Some(at) = summary.take() {
+                    let rest = blocks.split_off(at + 1);
+                    let block = parts_of(blocks.split_off(at), "messages[].content[]", context)?;
+                    push(&mut request.messages, Role::User, block);
+                    blocks = rest;
+                }
                 parts_of(blocks, "messages[].content[]", context)?
             }
             Some(Kind::Text(_)) => Vec::new(),
@@ -104,7 +123,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     for tool in body.list("tools") {
         match tool.str("type") {
-            Some(kind) if search::CLAUDE.contains(&kind) => {
+            Some(kind) if elaina_plugin::search::CLAUDE_TOOLS.contains(&kind) => {
                 let Some(mut fields) = tool.into_fields() else { continue };
                 fields.skip(&["type"]);
                 Search::read(&mut request, fields, &mut context.losses)?;
@@ -177,6 +196,17 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     Ok(request)
 }
 
+/// 最后一个有摘要的压缩块在第几条消息的第几块。官方接口会丢掉它之前的内容，转给别家时也照做，
+/// 否则摘要和旧历史会一起发出去。`content` 是 null 的没压成，官方忽略它。从后往前找，时间 O(块数)。
+fn last_summary(messages: &[Node<'_>]) -> Option<(usize, usize)> {
+    messages.iter().enumerate().rev().find_map(|(at, message)| {
+        let block = message.list("content").iter().rposition(|block| {
+            block.str("type") == Some("compaction") && block.str("content").is_some_and(|text| !text.is_empty())
+        })?;
+        Some((at, block))
+    })
+}
+
 fn read_tool<'a>(tool: Node<'a>, context: &mut Context<'_>) -> Result<Option<Tool<'a>>, String> {
     let Some(mut fields) = tool.into_fields() else { return Ok(None) };
     let name = fields.text("name").unwrap_or_default();
@@ -239,9 +269,13 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             }
             Part::Text(Block { seal: None, text, cache })
         }
-        // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。
+        // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。开头这句和网关自己的摘要（forward/compact.rs）相同。
         "compaction" => match fields.text("content").filter(|text| !text.is_empty()) {
-            Some(text) => Part::Text(Block { seal: None, text, cache }),
+            Some(text) => Part::Text(Block {
+                seal: None,
+                text: format!("Context summary from earlier in this conversation:\n{text}").into(),
+                cache,
+            }),
             None => {
                 context.losses.add(&format!("{prefix}.compaction"));
                 return Ok(None);
@@ -477,7 +511,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_) | Choice::Search))
         && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());
-    let too_small = request.max_tokens.is_some_and(|limit| limit <= MIN_BUDGET);
+    // 强度由模型定时旧款给最低预算，上限装不下它加回答就不开。
+    let least = if thinks.is_some_and(|r| r.auto()) { MIN_BUDGET + ANSWER } else { MIN_BUDGET + 1 };
+    let too_small = request.max_tokens.is_some_and(|limit| limit < least);
     if thinks.is_some() && !adaptive && (too_small || forced || !context.history.plain && bare_tools(request, context)) {
         // 旧款不许同时强制工具，也要求带工具的那一轮以自己签名的推理开头。
         thinks = None;
@@ -542,6 +578,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 let pad = context.history.pad(message.parts.iter().any(|p| matches!(p, Part::Call(_))));
                 if pad && message.role == Role::Assistant && blocks != "[]" && !message.parts.iter().any(thought) {
                     blocks.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
+                    context.padded = true;
                 }
                 if blocks != "[]" {
                     l.object(|o| {
@@ -570,7 +607,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     .budget
                     .unwrap_or(match reasoning.effort {
                         Some(Effort::None | Effort::Minimal | Effort::Low) => 5000,
-                        Some(Effort::Medium) | None => 15_000,
+                        Some(Effort::Medium) => 15_000,
+                        // 强度由模型定，照 CLIProxyAPI 给最低预算。
+                        None => MIN_BUDGET,
                         Some(Effort::High | Effort::Xhigh | Effort::Max) => 30_000,
                     })
                     .max(MIN_BUDGET);
@@ -742,7 +781,7 @@ fn write_usage(o: &mut Object<'_>, usage: &Usage) {
     });
 }
 
-fn stop_at(data: &Node<'_>, reason: &str, flow: &mut Flow) {
+fn stop_at(data: &Node<'_>, reason: &str, flow: &mut Flow) -> bool {
     if reason == "refusal" && let Some(details) = data.get("stop_details") {
         if let Some(text) = details.str("explanation") {
             flow.refusal(text);
@@ -752,10 +791,7 @@ fn stop_at(data: &Node<'_>, reason: &str, flow: &mut Flow) {
         }
     }
     let stop = match reason {
-        "pause_turn" => {
-            flow.losses.add("response.stop_reason.pause_turn");
-            Stop::MaxTokens
-        }
+        "pause_turn" => Stop::Pause,
         "max_tokens" | "model_context_window_exceeded" => Stop::MaxTokens,
         "tool_use" => Stop::ToolUse,
         "stop_sequence" => Stop::Sequence,
@@ -763,6 +799,7 @@ fn stop_at(data: &Node<'_>, reason: &str, flow: &mut Flow) {
         _ => Stop::End,
     };
     flow.stop(stop);
+    stop == Stop::Pause
 }
 
 fn stop_text(stop: Stop) -> &'static str {
@@ -772,6 +809,7 @@ fn stop_text(stop: Stop) -> &'static str {
         Stop::ToolUse => "tool_use",
         Stop::Sequence => "stop_sequence",
         Stop::Refusal => "refusal",
+        Stop::Pause => "pause_turn",
     }
 }
 
@@ -783,8 +821,9 @@ fn message_of<'n>(node: &'n Node<'_>) -> &'n str {
 #[derive(Default)]
 pub struct Upstream {
     searches: search::Claude,
+    paused: bool,
     /// 流里的块编号就是工具调用的编号，只有它是工具时才有结束。
-    tools: Vec<u64>,
+    tools: HashSet<u64>,
     /// 签名可能分几段到，块结束时一起封。
     signature: String,
 }
@@ -803,7 +842,7 @@ impl Upstream {
             "server_tool_use" if block.str("name") == Some("web_search") => self.searches.start(index, block, flow),
             "web_search_tool_result" => self.searches.result(block, flow),
             "tool_use" => {
-                self.tools.push(index);
+                self.tools.insert(index);
                 flow.call(index, block.str("id").unwrap_or_default(), block.str("name").unwrap_or_default());
             }
             "thinking" => {
@@ -876,7 +915,7 @@ impl Reader for Upstream {
                     flow.usage.merge(usage_of(usage));
                 }
                 if let Some(delta) = data.get("delta") && let Some(reason) = delta.str("stop_reason") {
-                    stop_at(delta, reason, flow);
+                    self.paused |= stop_at(delta, reason, flow);
                 }
             }
             "message_stop" => {
@@ -910,14 +949,14 @@ impl Reader for Upstream {
         }
         let stop = data.str("stop_reason").unwrap_or_default();
 
-        stop_at(data, stop, flow);
+        self.paused |= stop_at(data, stop, flow);
         self.done(flow);
         flow.finish();
         Ok(())
     }
 
     fn done(&mut self, flow: &mut Flow) {
-        self.searches.finish(flow);
+        self.searches.finish(flow, self.paused);
     }
 }
 

@@ -24,10 +24,14 @@ impl Names {
     }
 }
 
+/// Codex 把不属于任何 MCP 的工具放在 functions 组里，和没分组是同一个工具。查重和拼名都用它。
+pub fn space(namespace: Option<&str>) -> Option<&str> {
+    namespace.filter(|space| !matches!(*space, "" | "functions"))
+}
+
 pub fn qualified<'a>(namespace: Option<&str>, name: Text<'a>) -> Text<'a> {
-    match namespace {
-        // Codex 有时把不属于任何 MCP 的工具放在 functions 组里。
-        None | Some("" | "functions") => name,
+    match space(namespace) {
+        None => name,
         Some(space) if name.starts_with("mcp__") || name.starts_with(&format!("{space}__")) || name == space => name,
         Some(space) if space.ends_with("__") => format!("{space}{name}").into(),
         Some(space) => format!("{space}__{name}").into(),
@@ -123,7 +127,7 @@ pub fn apply(request: &mut Request<'_>, upstream: u8) -> Result<Names, String> {
         let name = tool.name.clone();
         tool.name = qualified(tool.namespace.as_deref(), name.clone());
         shorten(&mut tool.name, limit);
-        let from = (tool.namespace.as_deref().map(str::to_owned), name.clone().into_owned());
+        let from = (space(tool.namespace.as_deref()).map(str::to_owned), name.clone().into_owned());
         if sent.insert(tool.name.clone().into_owned(), from.clone()).is_some_and(|before| before != from) {
             return Err(elaina_plugin::said!("tool_names", name = tool.name.as_ref()).to_string());
         }

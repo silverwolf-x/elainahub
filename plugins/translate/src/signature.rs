@@ -188,7 +188,11 @@ pub fn plain_id(id: &str) -> Text<'_> {
 
 /// 同协议直通前的清洗：本厂的签名去掉标记，别家的连推理一起去掉。其余字节不动。
 /// 时间 O(正文)，只复制一次。
-pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, history: carry::Policy, losses: &mut Losses) -> String {
+/// `padded` 记下有没有给 Messages 历史回复补空思考。
+pub fn scrub(
+    body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str, history: carry::Policy, padded: &mut bool,
+    losses: &mut Losses,
+) -> String {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     // Gemini 的模型名在路径里。
     if let Some(old) = root.get("model").filter(|_| client != protocol::GEMINI) {
@@ -211,7 +215,7 @@ pub fn scrub(body: &str, root: &Node<'_>, client: u8, model: &str, vendor: &str,
         let mut cleaned = match client {
             protocol::RESPONSES => reasoning_item(item, vendor, history),
             protocol::GEMINI => content(item, vendor),
-            _ => message(item, vendor, history, &mut bare_tools),
+            _ => message(item, vendor, history, &mut bare_tools, padded),
         };
         if client == protocol::RESPONSES && history.plain {
             let kind = item.str("type").unwrap_or_default();
@@ -410,10 +414,11 @@ fn content(item: &Node<'_>, vendor: &str) -> Cleaned {
 }
 
 /// `bare_tools` 记下最后一条助手消息是不是调用了工具却没有推理。
-fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &mut bool) -> Cleaned {
+fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &mut bool, padded: &mut bool) -> Cleaned {
     let anthropic = vendor == "anthropic";
     let Some(content) = item.get("content") else { return Cleaned::Same };
     if item.str("role") == Some("assistant") && history.every && let Some(words) = content.text() {
+        *padded = true;
         let mut text = String::new();
         json::list(&mut text, |l| {
             l.item().push_str(r#"{"type":"thinking","thinking":""}"#);
@@ -492,6 +497,7 @@ fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &m
             text.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
             changed = true;
             thinks = true;
+            *padded = true;
         }
         *bare_tools = lost && tools && !thinks;
     }

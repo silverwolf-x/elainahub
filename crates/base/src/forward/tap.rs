@@ -5,6 +5,7 @@ use std::mem;
 use std::ops::Range;
 
 use bytes::Bytes;
+use elaina_plugin::search;
 use hyper::HeaderMap;
 use hyper::header::{HeaderName, HeaderValue};
 use memchr::{memchr, memmem};
@@ -397,6 +398,13 @@ fn moderated(protocol: Protocol, data: &[u8]) -> bool {
     marks.iter().any(|mark| has(data, mark))
 }
 
+/// Claude 在这次请求里跑过压缩，那一轮已经计费。只说明尝试过，不说明写出了摘要：空回复仍记成空回复，只是不再重发。O(数据)。
+pub fn compaction_billed(data: &[u8]) -> bool {
+    member(data, "usage")
+        .and_then(|usage| member(usage, "iterations"))
+        .is_some_and(|rounds| array_items(rounds).any(|round| text_of(round, "type") == b"compaction"))
+}
+
 fn message_block(block: &[u8]) -> Output {
     match text_of(block, "type") {
         b"text" | b"text_delta" => {
@@ -411,6 +419,12 @@ fn message_block(block: &[u8]) -> Output {
             tool: any_filled(block, &[b"\"input\"", b"\"partial_json\""]),
             call: named(block, ["id", "name"]),
             bytes: args_len(block, "input") + args_len(block, "partial_json"),
+            ..Output::default()
+        },
+        // 原生压缩的摘要。按需压缩整块写在开始事件里，阈值压缩只发一段增量；没写成摘要时 `content` 是 null，不算内容。
+        b"compaction" | b"compaction_delta" => Output {
+            media: any_filled(block, &[b"\"content\""]),
+            bytes: content_len(block, "content"),
             ..Output::default()
         },
         _ => Output::default(),
@@ -697,13 +711,16 @@ pub fn body_bytes(protocol: Protocol, interaction: bool, body: &[u8]) -> u64 {
 struct Searches {
     /// 同一次搜索会出现在几个事件里，按编号只记一遍。
     ids: HashSet<Box<[u8]>>,
-    /// 用量里报的次数，或只看得出搜过时的 1。和编号数取大的。
+    /// 没有编号时看得出的次数，或只看得出搜过时的 1。和编号数取大的。
     told: usize,
+    /// 上游用量里报的收费次数，累计值，后到的算。报了就以它为准；0 多是中转补的默认值，不算。
+    reported: usize,
 }
 
 impl Searches {
     fn count(&self) -> u32 {
-        u32::try_from(self.told.max(self.ids.len())).unwrap_or(u32::MAX)
+        let n = if self.reported > 0 { self.reported } else { self.told.max(self.ids.len()) };
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 
     fn event(&mut self, protocol: Protocol, kind: &[u8], data: &[u8]) {
@@ -731,7 +748,7 @@ impl Searches {
                 let told = member(body, "usage")
                     .and_then(|usage| member(member(usage, "server_tool_use")?, "web_search_requests"))
                     .and_then(|n| std::str::from_utf8(n).ok()?.parse::<usize>().ok());
-                self.told = self.told.max(told.unwrap_or(0));
+                self.reported = told.filter(|&n| n > 0).unwrap_or(self.reported);
             }
             // 引用只说明搜过，看不出几次。
             Protocol::Chat if self.told == 0 && has(body, "\"url_citation\"") => {
@@ -754,17 +771,17 @@ impl Searches {
     }
 
     fn item(&mut self, item: &[u8]) {
-        let searched = match text_of(item, "type") {
-            // 打开网页和页内查找也是这个类型，只数搜完的搜索。
-            b"web_search_call" => {
-                text_of(item, "status") == b"completed"
-                    && matches!(text_of(member(item, "action").unwrap_or_default(), "type"), b"" | b"search")
-            }
-            b"server_tool_use" => text_of(item, "name") == b"web_search",
-            _ => false,
+        let (searched, id) = match text_of(item, "type") {
+            b"web_search_call" => (
+                search::finished(text_of(item, "status"))
+                    && search::searching(text_of(member(item, "action").unwrap_or_default(), "type")),
+                "id",
+            ),
+            b"web_search_tool_result" => (member(item, "content").is_some_and(search::returned), "tool_use_id"),
+            _ => return,
         };
         if searched {
-            match text_of(item, "id") {
+            match text_of(item, id) {
                 b"" => self.told = self.told.max(1),
                 id => {
                     self.ids.insert(id.into());

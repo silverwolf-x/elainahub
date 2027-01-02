@@ -302,6 +302,16 @@ pub struct Reasoning {
 }
 
 impl Reasoning {
+    /// 入口共用：给了强度或预算照写；只要求显示思考（或预算写负数）时开着、强度由模型定；都没写不开。照 CLIProxyAPI。
+    pub fn read(effort: Option<Effort>, budget: Option<u64>, shown: bool) -> Option<Reasoning> {
+        (effort.is_some() || budget.is_some() || shown).then_some(Reasoning { effort, budget })
+    }
+
+    /// 开着，强度由模型定。
+    pub fn auto(&self) -> bool {
+        self.effort.is_none() && self.budget.is_none()
+    }
+
     pub fn off(&self) -> bool {
         self.effort == Some(Effort::None) || self.budget == Some(0)
     }
@@ -465,6 +475,7 @@ pub enum Stop {
     ToolUse,
     Sequence,
     Refusal,
+    Pause,
 }
 
 /// `input` 含缓存读写，`output` 含推理。

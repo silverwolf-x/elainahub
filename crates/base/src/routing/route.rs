@@ -577,7 +577,10 @@ impl Route {
             return Some(Skip::Never(reason));
         }
         if seat.protocol != self.from && !codex_search(req, seat) {
-            if req.operation != operation::GENERATE {
+            let compact_summary = req.protocol == Protocol::Responses
+                && req.operation == operation::COMPACT
+                && seat.protocol != Protocol::Responses;
+            if req.operation != operation::GENERATE && !compact_summary {
                 return Some(Skip::Never("attempt.not_convertible"));
             }
             if !(ask.converts)(seat.protocol) {

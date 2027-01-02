@@ -6,10 +6,10 @@ import { go, toRequests } from "../shell/routes";
 import * as T from "../text";
 import { Amount, Brand, Button, Checkbox, complain, Confirm, Dialog, Empty, Field, FilterChip, FloatBar, Icon, IconButton, type IconName, keepOffset, Label, Mini, modelBrand, Pill, PressArea, SearchField, Segmented, Select, share, StateMark, Switch, TextField, textWidth, tip } from "../ui";
 import { able, Caps, COMMON, sizeOf } from "./models/about";
-import { KEYS, marks, Marks, vendorName } from "./models/cells";
+import { KEYS, marks, Marks, perCall, vendorName } from "./models/cells";
 import { Detail } from "./models/Detail";
 import { channelName, New, naming } from "./models/Route";
-import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, problem, pulling, reload, setAuto, setPattern, split, turn } from "./models/state";
+import { accept, canFilter, change, custom, data, loadPrices, opened, ownPrice, priceOf, prices, priceProblem, pricingFor, problem, pulling, reload, setAuto, setPattern, split, turn } from "./models/state";
 import { Cached } from "./requests/cells";
 
 type Tab = "all" | "off" | "unpriced" | "held" | "loose" | "custom";
@@ -78,6 +78,15 @@ export function showUnpriced(name: string) {
   opened.set(name);
   go("models");
 }
+/** 账单上点“填价”：打开这个模型的抽屉，填价表单直接展开。 */
+export function showPriceForm(name: string) {
+  query.set("");
+  canFilter.set(null);
+  tab.set("all");
+  pricingFor.set(name);
+  opened.set(name);
+  go("models");
+}
 
 /** 顶栏右边：添加。看自定义时加的是自定义名字。 */
 export const ModelsHead = () => <Button text={tab() === "custom" ? t("models.new_custom") : t("models.add")} icon="plus" variant="primary" onPress={() => (tab() === "custom" ? naming : adding).set(true)} />;
@@ -90,6 +99,7 @@ const HEADS: { key: string; icon: IconName; readonly text: string; width: number
   { key: "in", icon: "input", get text() { return t("common.input"); }, width: COLS.price },
   { key: "cache", icon: "cache", get text() { return t("requests.cache_column"); }, width: COLS.price },
   { key: "out", icon: "output", get text() { return t("common.output"); }, width: COLS.price },
+  { key: "search", icon: "search", get text() { return t("common.search"); }, width: COLS.price },
 ];
 const tagsOf = (one: Official) => [...marks(priceOf(one.official)), ...(ownPrice(one.official) ? [{ text: t("models.own_price") }] : []), ...(one.changed ? [{ text: t("models.custom_rule") }] : [])];
 /** 名称列：当前列表里最长的“名称 + 标签”。 */
@@ -152,6 +162,19 @@ function ModelRow(props: { name: string }) {
       </If>
     </View>
   );
+  /** 上面对话里搜索，下面 Codex 单独搜索；都没有只写一个 –。 */
+  const search = () => {
+    const alone = () => price()?.alpha_search ?? price()?.search;
+    const line = (usd: () => number | undefined, label: string) => <View tooltip={tip(label)}><Text class={`text-right text-xs tabular-nums ${usd() === undefined ? "text-faint" : "text-foreground"}`}>{perCall(usd())}</Text></View>;
+    return (
+      <View class="items-end" style={share(COLS.price)}>
+        <If when={alone() !== undefined} else={<Text class="text-sm text-faint">–</Text>}>
+          {line(() => price()?.search, t("models.search_chat"))}
+          {line(alone, t("models.search_alone"))}
+        </If>
+      </View>
+    );
+  };
   const none = () => <Pill text={t("common.unpriced")} tone="yellow" tip={t("models.not_listed")} />;
   const title = () => <View class="min-w-0 flex-row items-center gap-2" style={cards() ? { flex: 1 } : nameCell()}><Label strong text={one().official} /><Marks list={tags()} /></View>;
   const box = () => <Checkbox focusable={false} label={t("models.select", { name: one().official })} on={picked().has(one().official)} onChange={() => picked.update((set) => flipped(set, one().official))} />;
@@ -167,8 +190,8 @@ function ModelRow(props: { name: string }) {
           {box()}{title()}
           <View class="items-center" style={share(COLS.caps, 0)}><Caps about={one().about} /></View>
           {limit(one().about?.context)}{limit(one().about?.output)}
-          <If when={!unpriced(one())} else={<View class="items-end" style={share(COLS.price * 3 + GAP * 2, 3)}>{none()}</View>}>
-            {price1("in")}{cache()}{price1("out")}
+          <If when={!unpriced(one())} else={<View class="items-end" style={share(COLS.price * 4 + GAP * 3, 4)}>{none()}</View>}>
+            {price1("in")}{cache()}{price1("out")}{search()}
           </If>
           <View style={share(COLS.channels)}><Jump label={from()} query={{ model: one().official }} class="items-end"><Text class={`text-right text-sm tabular-nums ${ids().length ? "text-foreground" : "text-faint"}`}>{ids().length ? String(ids().length) : "–"}</Text></Jump></View>
           {requests()}{enable()}

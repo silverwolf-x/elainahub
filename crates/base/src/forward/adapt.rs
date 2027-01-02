@@ -1,10 +1,11 @@
 //! 客户端特征适配：只给网关里的官方登录账号、发往对应官方目标的生成请求补官方客户端特征。
 //! 客户端本来就是官方客户端时原样透传；API 密钥账号和第三方渠道不参与。方案和取舍见 docs/plans/191-client-adaptation.md。
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use bytes::Bytes;
-use elaina_plugin::{agent, operation};
+use elaina_plugin::{agent, operation, search};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use memchr::memmem;
 use serde::{Deserialize, Deserializer};
@@ -13,8 +14,9 @@ use serde_json::value::RawValue;
 use crate::accounts::oauth;
 use crate::forward::privacy::BILLING;
 use crate::forward::scan;
+use crate::said::Said;
 use crate::secrets::{Secrets, hex};
-use crate::types::{AccountKind, Protocol, RequestState};
+use crate::types::{AccountKind, CompactKind, Protocol, RequestState};
 
 /// 官方 Claude Code 在 system 最前面的固定身份句。
 pub(crate) const CLAUDE_CODE_SENTENCE: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
@@ -46,14 +48,16 @@ const CLAUDE_HEADERS: [(&str, &str); 11] = [
     ("x-stainless-timeout", "600"),
 ];
 
-/// 这次尝试要不要给 Claude 登录账号补 Claude Code 特征。O(1)。
+/// 这次尝试要不要给 Claude 登录账号补 Claude Code 特征。客户端让模型写摘要的压缩也是普通生成，照样补；原厂压缩不补。
+/// `summary`：网关把原生压缩改成自己发起的摘要生成，发出去的是普通生成请求，也补。O(1)。
 pub fn claude_applies(
-    enabled: bool, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool,
+    enabled: bool, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool, summary: bool,
 ) -> bool {
     enabled
-        && generates
-        && req.operation == operation::GENERATE
-        && req.facts.compact.is_none()
+        && (summary
+            || generates
+                && req.operation == operation::GENERATE
+                && matches!(req.facts.compact, None | Some(CompactKind::Prompt)))
         && req.agent != agent::CLAUDE_CODE
         && account == AccountKind::Claude
         && target == Protocol::Messages
@@ -155,12 +159,37 @@ pub fn carried_session(body: &[u8]) -> Option<String> {
     text.rsplit_once("session_").map(|(_, id)| id.to_owned()).filter(|id| !id.is_empty())
 }
 
-/// 改不了时记进请求详情的字段名和无效标记，不带正文内容。
+/// 记进请求详情的字段名和无效标记，不带正文内容。
 pub type Invalid = &'static str;
-const CLAUDE_BODY: Invalid = "claude_adaptation.invalid";
-const CLAUDE_SYSTEM: Invalid = "claude_adaptation.system.invalid";
+/// `metadata` 不是对象，原值整块丢掉重建。
 const CLAUDE_METADATA: Invalid = "claude_adaptation.metadata.invalid";
+const SYSTEM_SHAPE: &str = "system must be a string, an array of text blocks, or null";
 const CODEX_METADATA: Invalid = "codex_adaptation.client_metadata.invalid";
+
+/// 改好的 Claude 正文、响应里要还原的工具名，以及重建时丢掉的字段。
+pub struct ClaudeBody {
+    pub body: Bytes,
+    pub restore: Option<Restore>,
+    pub dropped: Option<Invalid>,
+}
+
+/// 本地 400 的原因只写位置和要求，不带正文内容。
+fn bad_body(detail: impl Into<serde_json::Value>) -> Said {
+    Said::new("error.body_invalid").with("detail", detail)
+}
+
+fn bad_block(index: usize) -> Said {
+    bad_body(format!("system[{index}] must be a text block with string text"))
+}
+
+/// system 数组成员：必须是对象，`type` 为 `text`，`text` 是字符串，其它键照留。
+#[derive(Deserialize)]
+struct SystemText<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    text: Cow<'a, str>,
+}
 
 #[derive(Deserialize)]
 struct ClaudeRequest<'a> {
@@ -184,9 +213,15 @@ fn written<'de, D: Deserializer<'de>>(value: D) -> Result<Option<&'de RawValue>,
 type Patch = (usize, usize, Vec<u8>);
 
 /// 给发往官方 Claude 的 Messages 正文补计费行、身份句、按账号的 user_id 和工具名前缀。
-/// 返回改好的正文和响应里要还原的工具名，不用改是 `None`。
-pub fn claude_body(raw: &[u8], user_id: &str) -> Result<Option<(Bytes, Option<Restore>)>, Invalid> {
-    let request: ClaudeRequest<'_> = serde_json::from_slice(raw).map_err(|_| CLAUDE_BODY)?;
+/// 不用改是 `None`。正文不是 JSON 对象，或 `system` 不是字符串、文本块数组、`null` 时返回 400 的原因，不发上游。
+/// `metadata` 不是对象时丢掉原值，重建成只有 `user_id` 的对象。
+pub fn claude_body(raw: &[u8], user_id: &str) -> Result<Option<ClaudeBody>, Said> {
+    let Some(open) = raw.iter().position(|b| !b.is_ascii_whitespace()).filter(|&at| raw[at] == b'{') else {
+        return Err(bad_body("request body must be a JSON object"));
+    };
+    let request: ClaudeRequest<'_> = serde_json::from_slice(raw).map_err(|e| {
+        bad_body(format!("request body is not valid JSON (line {}, column {})", e.line(), e.column()))
+    })?;
     let mut patches: Vec<Patch> = Vec::new();
     let mut head: Vec<Vec<u8>> = Vec::new();
     // 已经有 4 个缓存断点时不再加，Claude 最多收 4 个。
@@ -203,23 +238,26 @@ pub fn claude_body(raw: &[u8], user_id: &str) -> Result<Option<(Bytes, Option<Re
     let block = identity_block(omit_cache);
     match request.system {
         Some(system) => {
-            if let Some(new) = system_with_claude(system.get().as_bytes(), &billing, &block).map_err(|()| CLAUDE_SYSTEM)? {
+            if let Some(new) = system_with_claude(system.get().as_bytes(), &billing, &block)? {
                 patches.push(replace(raw, system.get().as_bytes(), new));
             }
         }
         None => head.push([&b"\"system\":"[..], &system_claude(&billing, &block)].concat()),
     }
-    match request.metadata {
+    let dropped = match request.metadata {
         Some(metadata) => {
-            if let Some(new) = metadata_with_user(metadata.get().as_bytes(), user_id).map_err(|()| CLAUDE_METADATA)? {
+            let (new, dropped) = metadata_with_user(metadata.get().as_bytes(), user_id);
+            if let Some(new) = new {
                 patches.push(replace(raw, metadata.get().as_bytes(), new));
             }
+            dropped
         }
         None => {
-            let value = serde_json::to_vec(user_id).map_err(|_| CLAUDE_METADATA)?;
-            head.push([&b"\"metadata\":{\"user_id\":"[..], &value, b"}"].concat());
+            let value = serde_json::to_vec(&serde_json::json!({ "user_id": user_id })).expect("JSON 值总能序列化");
+            head.push([&b"\"metadata\":"[..], &value].concat());
+            None
         }
-    }
+    };
     // 先保留原生名字（含历史里已不再声明的调用），不能把 Read 映到已存在的 proxy_Read。
     let calls = || scan::array_items(messages).flat_map(blocks).filter(|block| is_call(block));
     let mut reserved: HashSet<String> = scan::array_items(tools).chain(calls())
@@ -251,11 +289,7 @@ pub fn claude_body(raw: &[u8], user_id: &str) -> Result<Option<(Bytes, Option<Re
         }
     }
     if !head.is_empty() {
-        let open = raw.iter().position(|b| !b.is_ascii_whitespace()).ok_or(CLAUDE_BODY)?;
-        if raw.get(open) != Some(&b'{') {
-            return Err(CLAUDE_BODY);
-        }
-        let next = raw[open + 1..].iter().position(|b| !b.is_ascii_whitespace()).map(|at| open + 1 + at).ok_or(CLAUDE_BODY)?;
+        let next = raw[open + 1..].iter().position(|b| !b.is_ascii_whitespace()).map_or(raw.len(), |at| open + 1 + at);
         let mut insert = head.join(&b","[..]);
         if raw.get(next) != Some(&b'}') {
             insert.push(b',');
@@ -266,7 +300,9 @@ pub fn claude_body(raw: &[u8], user_id: &str) -> Result<Option<(Bytes, Option<Re
         return Ok(None);
     }
     let restore = (!reverse.is_empty()).then_some(Restore { tools: reverse, ..Default::default() });
-    apply(raw, patches).map(|body| Some((body.into(), restore))).map_err(|()| CLAUDE_BODY)
+    apply(raw, patches)
+        .map(|body| Some(ClaudeBody { body: body.into(), restore, dropped }))
+        .map_err(|()| bad_body("request body has overlapping fields"))
 }
 
 fn apply(raw: &[u8], mut patches: Vec<Patch>) -> Result<Vec<u8>, ()> {
@@ -386,10 +422,10 @@ fn split_billing(text: &str) -> Option<&str> {
 }
 
 /// 给 system 补计费行和身份句：计费行在最前，已经有的改写版本、来源和 cch 占位；身份句紧跟其后，已有就不重复加。
-fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<Option<Vec<u8>>, Said> {
     match system.first() {
         Some(b'"') => {
-            let text: String = serde_json::from_slice(system).map_err(|_| ())?;
+            let text: String = serde_json::from_slice(system).map_err(|_| bad_body(SYSTEM_SHAPE))?;
             let rest = split_billing(&text).unwrap_or(text.as_str());
             let has_identity = rest.trim_start().starts_with(CLAUDE_CODE_SENTENCE);
             let mut out = vec![b'['];
@@ -401,7 +437,7 @@ fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<O
             if !rest.is_empty() {
                 out.push(b',');
                 out.extend_from_slice(br#"{"type":"text","text":"#);
-                out.extend_from_slice(&serde_json::to_vec(rest).map_err(|_| ())?);
+                out.extend_from_slice(&serde_json::to_vec(rest).expect("JSON 字符串总能序列化"));
                 out.push(b'}');
             }
             out.push(b']');
@@ -412,12 +448,9 @@ fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<O
             let mut billing_at = None;
             let mut identity_at = None;
             for (index, block) in blocks.iter().enumerate() {
-                if scan::member(block, "type").is_none_or(|kind| !scan::json_string_eq(kind, "text")) {
-                    continue;
-                }
-                let Some(text) = scan::member(block, "text").and_then(|raw| serde_json::from_slice::<String>(raw).ok())
-                else {
-                    continue;
+                let text = match serde_json::from_slice::<SystemText<'_>>(block) {
+                    Ok(SystemText { kind, text }) if block.first() == Some(&b'{') && kind == "text" => text,
+                    _ => return Err(bad_block(index)),
                 };
                 if billing_at.is_none() && is_billing(&text) {
                     billing_at = Some(index);
@@ -436,10 +469,11 @@ fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<O
             }
             for (index, block) in blocks.iter().enumerate() {
                 if billing_at == Some(index) {
-                    let text: String = serde_json::from_slice(scan::member(block, "text").ok_or(())?).map_err(|_| ())?;
+                    let text: String = scan::member(block, "text").and_then(|raw| serde_json::from_slice(raw).ok())
+                        .ok_or_else(|| bad_block(index))?;
                     let rest = split_billing(&text).unwrap_or("");
                     let line = if rest.is_empty() { billing.to_owned() } else { format!("{billing}\n{rest}") };
-                    let patched = replace_text(block, &line).ok_or(())?;
+                    let patched = replace_text(block, &line).ok_or_else(|| bad_block(index))?;
                     changed |= patched.as_slice() != *block;
                     out.push(patched);
                     if identity_at.is_none() {
@@ -464,11 +498,11 @@ fn system_with_claude(system: &[u8], billing: &str, identity: &[u8]) -> Result<O
             Ok(Some(array))
         }
         Some(b'n') => Ok(Some(system_claude(billing, identity))),
-        _ => Err(()),
+        _ => Err(bad_body(SYSTEM_SHAPE)),
     }
 }
 
-/// 只换文本块里的 text，其它字段和写法不动。
+/// 只换文本块里的 text，其它字段和写法不动。键名写成 `\u` 转义也按解码后的名字认。
 fn replace_text(block: &[u8], text: &str) -> Option<Vec<u8>> {
     let value = scan::member(block, "text")?;
     let at = offset(block, value);
@@ -536,15 +570,18 @@ fn billing_value(value: &[u8]) -> bool {
     content[start..].get(..BILLING.len()).is_some_and(|head| head.eq_ignore_ascii_case(BILLING.as_bytes()))
 }
 
-fn metadata_with_user(metadata: &[u8], user_id: &str) -> Result<Option<Vec<u8>>, ()> {
-    let map: Option<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(metadata).map_err(|_| ())?;
-    let mut map = map.unwrap_or_default();
+/// 写入按账号的 user_id，其它键照留。不是对象就丢掉原值重建，并返回丢掉的标记，原值不搬到别处。
+fn metadata_with_user(metadata: &[u8], user_id: &str) -> (Option<Vec<u8>>, Option<Invalid>) {
+    let (mut map, dropped) = match serde_json::from_slice::<Option<serde_json::Map<String, serde_json::Value>>>(metadata) {
+        Ok(map) => (map.unwrap_or_default(), None),
+        Err(_) => (serde_json::Map::new(), Some(CLAUDE_METADATA)),
+    };
     let value = serde_json::Value::from(user_id);
-    if map.get("user_id") == Some(&value) {
-        return Ok(None);
+    if dropped.is_none() && map.get("user_id") == Some(&value) {
+        return (None, None);
     }
     map.insert("user_id".into(), value);
-    serde_json::to_vec(&serde_json::Value::Object(map)).map(Some).map_err(|_| ())
+    (Some(serde_json::to_vec(&serde_json::Value::Object(map)).expect("JSON 值总能序列化")), dropped)
 }
 
 fn is_call(block: &[u8]) -> bool {
@@ -781,6 +818,28 @@ pub fn codex_body(raw: &[u8], originator: &str) -> Result<Option<Bytes>, Invalid
     Ok(Some(body.into()))
 }
 
+/// Codex 多代理 v2 的 `agent_message`：`encrypted_content` 片段不是官方密文时是第三方上游返回的明文，
+/// 原样发出模型读不到，改成 `input_text`（同 CLIProxyAPI）；官方密文不动。没有要改的是 `None`。O(正文)。
+pub fn codex_agent_plaintext(raw: &[u8]) -> Option<Bytes> {
+    if !scan::may_contain(raw, &["agent_message"]) {
+        return None;
+    }
+    let mut body = scan::Members::parse(raw).ok()?;
+    body.change("input", |input| edit_array(input, |item| {
+        if !kind(item, "agent_message") {
+            return None;
+        }
+        let mut item = scan::Members::parse(item).ok()?;
+        item.change("content", |parts| edit_array(parts, |part| {
+            let value = scan::member(part, "encrypted_content").filter(|_| kind(part, "encrypted_content"))?;
+            let text: String = serde_json::from_slice(value).ok()?;
+            (!agent::sealed(&text)).then(|| [&br#"{"type":"input_text","text":"#[..], value, b"}"].concat())
+        }));
+        item.finish()
+    }));
+    body.finish().map(Bytes::from)
+}
+
 const CACHE_BREAKPOINT: &str = "prompt_cache_breakpoint";
 const RESPONSE_STATE: [&str; 3] = ["previous_response_id", "response_id", "conversation"];
 
@@ -799,7 +858,7 @@ impl CodexRequest {
 
     /// 按次投影最终 Responses 正文，保留未改字段的 JSON 原值。
     pub fn project(&self, raw: &[u8], lite: bool) -> Result<Option<Bytes>, crate::said::Said> {
-        let escaped = memmem::find(raw, b"\\u").is_some();
+        let escaped = scan::ascii_escaped(raw);
         let has = |field: &str| escaped || memmem::find(raw, field.as_bytes()).is_some();
         let reset = self.reset_account && (has("encrypted_content") || RESPONSE_STATE.into_iter().any(has));
         let normalize = self.normalize && (has("system") || has("web_search") || has("item_")
@@ -810,20 +869,22 @@ impl CodexRequest {
             return Ok(None);
         }
         super::privacy::read_body(raw, "Responses")?;
-        let mut edited = None;
+        let Ok(mut body) = scan::Members::parse(raw) else { return Ok(None) };
         if default_tier {
-            drop_fields(raw, &mut edited, &["service_tier"]);
+            body.remove("service_tier");
         }
         if reset {
-            drop_fields(raw, &mut edited, &RESPONSE_STATE);
+            for key in RESPONSE_STATE {
+                body.remove(key);
+            }
         }
         if normalize {
-            if self.low_for_none { normalize_effort(raw, &mut edited); }
-            drop_fields(raw, &mut edited, &[CACHE_BREAKPOINT]);
-            change_field(raw, &mut edited, "tools", |tools| edit_array(tools, normalize_search_tool));
-            change_field(raw, &mut edited, "tool_choice", normalize_search_tool);
+            if self.low_for_none { normalize_effort(&mut body); }
+            body.remove(CACHE_BREAKPOINT);
+            body.change("tools", |tools| edit_array(tools, normalize_search_tool));
+            body.change("tool_choice", normalize_search_tool);
         }
-        change_field(raw, &mut edited, "input", |input| {
+        body.change("input", |input| {
             let stripped = reset.then(|| scan::without_encrypted_input(input)).flatten();
             let normalized = normalize.then(|| {
                 let input = stripped.as_deref().unwrap_or(input);
@@ -836,31 +897,9 @@ impl CodexRequest {
             normalized.or(stripped)
         });
         if normalize && has("web_search_call") && scan::member(raw, "previous_response_id").is_none_or(|v| v == b"null") {
-            supplement_search(raw, &mut edited, lite);
+            supplement_search(&mut body, lite);
         }
-        Ok(edited.map(Bytes::from))
-    }
-}
-
-fn drop_fields(raw: &[u8], edited: &mut Option<Vec<u8>>, keys: &[&str]) {
-    for key in keys {
-        let current = edited.as_deref().unwrap_or(raw);
-        if scan::member(current, key).is_some()
-            && let Ok(Some(next)) = scan::rewrite_member(current, key, |_| None)
-        {
-            *edited = Some(next);
-        }
-    }
-}
-
-fn change_field(
-    raw: &[u8], edited: &mut Option<Vec<u8>>, key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
-) {
-    let current = edited.as_deref().unwrap_or(raw);
-    if let Some(next) = scan::member(current, key).and_then(project)
-        && let Ok(Some(next)) = scan::rewrite_member(current, key, |_| Some(next))
-    {
-        *edited = Some(next);
+        Ok(body.finish().map(Bytes::from))
     }
 }
 
@@ -887,11 +926,11 @@ fn kind(item: &[u8], name: &str) -> bool {
     scan::member(item, "type").is_some_and(|v| scan::json_string_eq(v, name))
 }
 
-fn normalize_effort(item: &[u8], edited: &mut Option<Vec<u8>>) {
-    change_field(item, edited, "reasoning", |reasoning| {
-        let mut next = None;
-        change_field(reasoning, &mut next, "effort", |v| scan::json_string_eq(v, "none").then(|| br#""low""#.to_vec()));
-        next
+fn normalize_effort(body: &mut scan::Members<'_>) {
+    body.change("reasoning", |reasoning| {
+        let mut reasoning = scan::Members::parse(reasoning).ok()?;
+        reasoning.change("effort", |v| scan::json_string_eq(v, "none").then(|| br#""low""#.to_vec()));
+        reasoning.finish()
     });
 }
 
@@ -908,54 +947,61 @@ fn inline_text(item: &[u8]) -> bool {
 }
 
 fn normalize_codex_item(item: &[u8], references: &HashSet<String>, low_for_none: bool) -> Option<Vec<u8>> {
-    let mut edited = normalize_search_tool(item);
-    if low_for_none && kind(item, "configuration_update") { normalize_effort(item, &mut edited); }
+    let mut body = scan::Members::parse(item).ok()?;
+    search_tool(&mut body);
+    if low_for_none && kind(item, "configuration_update") { normalize_effort(&mut body); }
     if kind(item, "message") && let Some(id) = scan::member(item, "id")
         .and_then(|v| serde_json::from_slice::<String>(v).ok())
         && id.starts_with("item_") && !references.contains(&id) && inline_text(item)
     {
-        drop_fields(item, &mut edited, &["id"]);
+        body.remove("id");
     }
-    change_field(item, &mut edited, "role", |role| {
+    body.change("role", |role| {
         scan::json_string_eq(role, "system").then(|| br#""developer""#.to_vec())
     });
-    drop_fields(item, &mut edited, &[CACHE_BREAKPOINT]);
+    body.remove(CACHE_BREAKPOINT);
     for key in ["content", "output"] {
-        change_field(item, &mut edited, key, |parts| edit_array(parts, |part| {
-            let mut edited = None;
-            drop_fields(part, &mut edited, &[CACHE_BREAKPOINT]);
-            edited
+        body.change(key, |parts| edit_array(parts, |part| {
+            let mut part = scan::Members::parse(part).ok()?;
+            part.remove(CACHE_BREAKPOINT);
+            part.finish()
         }));
     }
-    edited
+    body.finish()
 }
 
 /// 仅补全回放搜索历史所需的声明。工具参数和其他历史项保留原始 JSON。
-fn supplement_search(raw: &[u8], edited: &mut Option<Vec<u8>>, lite: bool) {
+fn supplement_search(body: &mut scan::Members<'_>, lite: bool) {
+    let Some((key, list, empty)) = search_declaration(body, lite) else { return };
+    body.put(key, list);
+    if empty { body.put("tool_choice", br#""none""#.to_vec()); }
+}
+
+/// 要补的字段、它的新值，以及工具是否全空（这时还要把 `tool_choice` 设成 `none`）。
+fn search_declaration(body: &scan::Members<'_>, lite: bool) -> Option<(&'static str, Vec<u8>, bool)> {
     const SEARCH: &[u8] = br#"{"type":"web_search","external_web_access":false}"#;
     const ADDITIONAL: &[u8] = br#"{"type":"additional_tools","role":"developer","tools":[{"type":"web_search","external_web_access":false}]}"#;
-    let current = edited.as_deref().unwrap_or(raw);
-    let Some(input) = scan::member(current, "input") else { return };
-    if !scan::array_items(input).any(|item| kind(item, "web_search_call")) { return; }
-    let tools = match scan::member(current, "tools") {
+    let input = body.get("input")?;
+    if !scan::array_items(input).any(|item| kind(item, "web_search_call")) { return None; }
+    let tools = match body.get("tools") {
         None | Some(b"null") => &b"[]"[..],
         Some(v) if v.starts_with(b"[") => v,
-        _ => return,
+        _ => return None,
     };
     fn declared(tools: &[u8]) -> bool {
         scan::array_items(tools).any(|t| kind(t, "web_search") || kind(t, "namespace")
             && scan::member(t, "tools").is_some_and(declared))
     }
-    if declared(tools) { return; }
+    if declared(tools) { return None; }
     let mut empty = scan::array_items(tools).next().is_none();
     for item in scan::array_items(input).filter(|i| kind(i, "additional_tools") || kind(i, "tool_search_output")) {
-        let Some(list) = scan::member(item, "tools").filter(|v| v.starts_with(b"[")) else { return };
-        if declared(list) { return; }
+        let list = scan::member(item, "tools").filter(|v| v.starts_with(b"["))?;
+        if declared(list) { return None; }
         empty &= scan::array_items(list).next().is_none();
     }
-    if empty && scan::member(current, "tool_choice").is_some_and(|c| {
+    if empty && body.get("tool_choice").is_some_and(|c| {
         !scan::json_string_eq(c, "none") && !scan::json_string_eq(c, "auto")
-    }) { return; }
+    }) { return None; }
     let (key, mut items, extra) = if lite {
         ("input", scan::items(input), ADDITIONAL)
     } else {
@@ -963,30 +1009,23 @@ fn supplement_search(raw: &[u8], edited: &mut Option<Vec<u8>>, lite: bool) {
     };
     let at = items.len() - usize::from(lite && items.last().is_some_and(|i| kind(i, "compaction_trigger")));
     items.insert(at, extra);
-    let list = [&b"["[..], &items.join(&b","[..]), b"]"].concat();
-    set_search_field(raw, edited, key, list);
-    if empty { set_search_field(raw, edited, "tool_choice", br#""none""#.to_vec()); }
-}
-
-fn set_search_field(raw: &[u8], edited: &mut Option<Vec<u8>>, key: &str, value: Vec<u8>) {
-    let current = edited.as_deref().unwrap_or(raw);
-    if scan::member(current, key).is_some() {
-        change_field(raw, edited, key, |_| Some(value));
-    } else {
-        // 调用处已确认顶层有 input，可以直接在右括号前追加一个成员。
-        let object = current.trim_ascii_end();
-        *edited = Some([&object[..object.len() - 1], b",\"", key.as_bytes(), b"\":", &value, b"}"].concat());
-    }
+    Some((key, [&b"["[..], &items.join(&b","[..]), b"]"].concat(), empty))
 }
 
 fn normalize_search_tool(tool: &[u8]) -> Option<Vec<u8>> {
-    let kind = scan::member(tool, "type")?;
+    let mut body = scan::Members::parse(tool).ok()?;
+    search_tool(&mut body);
+    body.finish()
+}
+
+fn search_tool(body: &mut scan::Members<'_>) {
+    let Some(kind) = body.get("type") else { return };
     let is = |name| scan::json_string_eq(kind, name);
-    let mut edited = None;
-    if is("web_search_preview") || is("web_search_preview_2025_03_11") {
-        change_field(tool, &mut edited, "type", |_| Some(br#""web_search""#.to_vec()));
-    } else if ["allowed_tools", "additional_tools", "tool_search_output", "namespace"].into_iter().any(is) {
-        change_field(tool, &mut edited, "tools", |tools| edit_array(tools, normalize_search_tool));
+    let preview = search::RESPONSES_TOOLS[1..].iter().copied().any(is);
+    let container = ["allowed_tools", "additional_tools", "tool_search_output", "namespace"].into_iter().any(is);
+    if preview {
+        body.set("type", |_| Some(br#""web_search""#.to_vec()));
+    } else if container {
+        body.change("tools", |tools| edit_array(tools, normalize_search_tool));
     }
-    edited
 }

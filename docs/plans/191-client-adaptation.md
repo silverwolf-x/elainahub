@@ -6,7 +6,7 @@
 
 设置在“插件 → Codex 客户端能力 → 设置”或 `config.toml` 的 `[feature.codex-fidelity]`。管理接口从 `GET /api/plugins` 读取状态和设置，`PATCH /api/config` 用 `/feature/codex-fidelity/<键>` 修改。旧 `[server]` 键不再读取，原先启用过的值可在新位置重新设置。原 Codex 识别插件改为 `codex-fidelity`，使用新插件 ID 启停。
 
-- `claude_adaptation` 和 `codex_adaptation` 控制对应登录账号的出站适配，默认关。
+- `claude_adaptation` 和 `codex_adaptation` 控制对应登录账号的出站适配，默认开（#311）。
 - `require_codex_client`、`min_codex_desktop_version`、`min_codex_cli_version` 控制入站版本门槛，默认关或留空。
 - 插件默认开启，控制 Codex 识别、模型目录、官方请求头顺序、归属头清理、Claude 计费行和正文兼容。关闭插件后仍执行基础出站隐私和账号隔离。复用内置与 DLL 共用的插件清单和设置校验；发送前改写、响应还原和账号标识派生由持有请求状态及密钥的网关执行。
 
@@ -14,7 +14,7 @@
 
 同时满足才适配：
 
-- 开关打开，且是生成接口（`/messages`、`/responses`）的生成请求，不是数 Token、压缩或其它接口。
+- 开关打开，且是生成接口（`/messages`、`/responses`）的生成请求，不是数 Token、原厂压缩或其它接口。Claude 的提示词压缩（客户端让模型写摘要）算生成请求，照样适配；Codex 的压缩请求不适配。
 - 账号是网关保存的登录账号（Claude 账号读 `AccountKind::Claude`，Codex 账号读 `AccountKind::Codex`）。客户端自带的登录（`ClientLogin`）和 API 密钥账号不改。
 - 目标地址是对应官方地址（与 `oauth::official` 相同）。第三方中转、站点导入渠道不改。
 - 客户端不是官方客户端：Claude Code 按 `user-agent: claude-cli/...` 识别，Codex 按 `originator`/`user-agent` 以 `codex` 开头识别（`src/server.rs` 的 `agent_of`，agent 插件可以改判）。官方客户端原样透传。
