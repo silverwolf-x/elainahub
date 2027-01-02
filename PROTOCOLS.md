@@ -44,7 +44,7 @@
 | `/v1/moderations` | 保留输入和输出数组顺序。缺省模型为 `omni-moderation-latest`。不计 Token 费用 | 源码核对 |
 | `/v1/rerank`、`/jina/v1/rerank` | 共用选路，保留文档和结果下标。上游仅报告输入 Token 时按输入量计费 | 源码核对 |
 | `/ai-sdk`、`/v1/ai-sdk` | 转换插件将 UI 消息发给 Chat API 密钥渠道，并返回 [AI SDK UI Message Stream v1](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)。请求体须提供 `model`。启用丢失记录时，记录转换省略的 `source-url`、`source-document`、`data-*` 部件。收到有效的 Chat `[DONE]`，或正常读完且已收到停止原因，都可以收尾。提前断流及错误只返回 `error` 事件。上游错误原因经凭据遮罩后放入 `errorText`，缺少原因时使用固定文案。`strict` 和 logprobs 的完整回复校验用于四协议转换 | 源码核对 |
-| `/alpha/search`、`/v1/alpha/search` | Chat 格式的 API 密钥账号和官方 Codex 登录账号都能接，按渠道顺序选，不跟对话的粘性，正文不转换格式。官方账号发往 `/backend-api/codex/alpha/search`，正文的 `id`（会话编号）换成按账号派生的编号，同一会话不变。`open`、`click`、`find` 用到 `turn0search0` 这类编号时先用给出它的账号，给过多次认最近的，用不了照常选；编号只记在内存的粘性表里，按容量淘汰。保留其余请求字段及上游 HTTP 错误的 `type`、`code`。成功按次计费，失败免费，所以发出后失败也换下一个渠道，每个渠道只问一遍，最后成功的那次计费，前面失败的不计。其余 4xx（R42）、2xx 但读不懂的回复和客户端取消不换。后面还有现在能用的渠道时，一个渠道最多等 10 秒收完回复，没有了等 60 秒，连排队带换渠道最多 120 秒，超时回 504 并写明是搜索接口超时。失败只停这个地址和模型的搜索，不停对话，连不上时仍停整个地址。单价先取费用插件手填的 `alpha_search_prices`（渠道，再 default），没填取价表里该模型的搜索价（LiteLLM `search_context_cost_per_query` 的 medium 档，是 OpenAI 官方联网搜索工具的价，`/alpha/search` 是否同价没有依据），都没有记未定价。发送开始后、结果明确前取消时记费用未知。确认未发送的取消免费 | 源码核对。时限依据：成功样本 6 次，最慢 27.7 秒。[Codex](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/codex-api/src/endpoint/search.rs) 对它不设总时限，遇到 5xx 和断连默认再发 4 次。官方账号能接参考 AxonHub、CLIProxyAPI、Magpie、sub2api、new-api，只读过源码和文档。逐个渠道换参考 [Magpie](https://github.com/yetone/magpie/blob/74cf6e77920ae8830dfd1eb01d990ccf852ec7c6/internal/gateway/codex_search.go) |
+| `/alpha/search`、`/v1/alpha/search` | Chat 格式的 API 密钥账号和官方 Codex 登录账号都能接，按渠道顺序选，不跟对话的粘性，正文不转换格式。官方账号发往 `/backend-api/codex/alpha/search`，正文的 `id`（会话编号）换成按账号派生的编号，同一会话不变。`open`、`click`、`find` 用到 `turn0search0` 这类编号时先用给出它的账号，给过多次认最近的，用不了照常选；编号只记在内存的粘性表里，按容量淘汰。保留其余请求字段及上游 HTTP 错误的 `type`、`code`。成功按次计费，失败免费，所以发出后失败也换下一个渠道，每个渠道只问一遍，最后成功的那次计费，前面失败的不计。其余 4xx（R42）、2xx 但读不懂的回复和客户端取消不换。后面还有现在能用的渠道时，一个渠道最多等 10 秒收完回复，没有了等 60 秒，连排队带换渠道最多 120 秒，超时回 504 并写明是搜索接口超时。失败只停这个地址和模型的搜索，不停对话，连不上时仍停整个地址。单价先取费用插件手填的 `alpha_search_prices`（渠道，再 default），没填取价表里该模型的搜索价（models.dev 的 `cost.web_search.price`，OpenAI 是每千次 $10，即官方联网搜索工具的价，`/alpha/search` 是否同价没有依据；换来源后没实测），都没有记未定价。发送开始后、结果明确前取消时记费用未知。确认未发送的取消免费 | 源码核对。时限依据：成功样本 6 次，最慢 27.7 秒。[Codex](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/codex-api/src/endpoint/search.rs) 对它不设总时限，遇到 5xx 和断连默认再发 4 次。官方账号能接参考 AxonHub、CLIProxyAPI、Magpie、sub2api、new-api，只读过源码和文档。逐个渠道换参考 [Magpie](https://github.com/yetone/magpie/blob/74cf6e77920ae8830dfd1eb01d990ccf852ec7c6/internal/gateway/codex_search.go) |
 | `/v1/decisions` | 要求 `input` 和非空 `questions` 数组，拒绝 `stream: true` | 源码核对 |
 | `/v1/systemone`、`/typesafe/v1/systemone` | JSON 请求使用 `state` 和非空 `questions` 对象。可在请求体或 URL 查询参数中指定模型，两处同时指定时须一致。保留答案的键 | 源码核对 |
 | `/v1/audio/speech` | 按块读写音频，保留内容类型。SSE 识别 `speech.audio.done` | 源码核对 |
@@ -93,7 +93,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 工具选择 | 必须用、指定某个、只许用几个都带过去；智谱见第 6 节 | 只读过代码 | chat.rs allowed |
 | 历史里的调用和结果 | 顺序或配对不对时重排，缺结果的补一句说明 | 只读过代码 | pairs.rs（正常顺序的两轮经 DeepSeek，251a238 通过；重排和补缺没测） |
 | 思考强度 | 优先用价表，其次用渠道档位，取最近的非关闭档。官方 Anthropic 的 Chat 请求转 Messages，中转站保留 Chat | 部分实测 | #159，lib.rs fit_effort、discover.rs prefixes。假上游验证 Haiku 4.5 改走 Messages；[官方 Chat 忽略 reasoning_effort](https://platform.claude.com/docs/en/api/openai-sdk) |
-| 关掉思考 | 完整档位表和明确的 false 优先。缺少标注时 DeepSeek Responses 写 none，其他未知型号不猜。无法关闭时降档或省略并记损失 | 部分实测 | #159，litellm.rs about、lib.rs fit_effort。假上游验证 Gemini 预算 0 转 [DeepSeek Responses](https://api-docs.deepseek.com/api/create-response/) 为 none |
+| 关掉思考 | 先看价表：档位里有 none 才写 none；没有开关、档位里也没有 none 的算关不掉。DeepSeek 有开关、档位里没有 none，它的 Responses 例外，仍写 none；其他未知型号不猜。无法关闭时降档或省略并记损失 | 部分实测，都在换成 models.dev 之前；换来源后没实测 | #159，models_dev.rs about（models.dev 的 `capabilities.reasoning`）、lib.rs fit_effort。换来源前用假上游验证 Gemini 预算 0 转 [DeepSeek Responses](https://api-docs.deepseek.com/api/create-response/) 为 none |
 | MiniMax 关闭思考 | 转到 MiniMax-M3 的 Chat 或 Messages 时用 `thinking.type: disabled`，价表声明强制思考时记有损。M4、M4-Highspeed 和 M3.1-Flash 要求思考，省略关闭字段并记有损。 | 源码核对 | [MiniMax Chat](https://platform.minimax.io/docs/api-reference/text-openai-api#thinking-control)、[MiniMax Messages](https://platform.minimax.io/docs/api-reference/text-anthropic-api#thinking-control) |
 | 输出上限 | Claude 手动思考不提高客户端上限。预算触顶时尽量给回答留 4096，思考至少 1024，上限 ≤1024 时关闭思考。压低或取消预算均记损失 | 部分实测 | #159，messages.rs write。Haiku 4.5 假上游验证未指定上限和 2000、1025、1024 三个边界值。[Claude 预算约束](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) |
 | 预算与档位 | 0 关闭，正预算依次按 ≤5000、≤15000、≤30000、更大转 low、medium、high、xhigh。反向 Claude 手动预算用 5000、15000、30000，Gemini 用 1024、8192、24576，更高档受上限约束 | 已实测（假上游） | #154，559b7eb 只测 5000、5001、15000、15001、30000、30001 到 Responses 的映射。其余只读代码。ir.rs Reasoning，AxonHub anthropic/thinking.go |
@@ -283,7 +283,8 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 功能 | 我们怎么做 | 状态 | 依据 |
 |---|---|---|---|
 | 开头的计费标记 | 别家（第三方渠道、API 密钥账号）照旧去掉，免得缓存失效；官方 Claude 登录渠道保留并在发出前封 cch，见第 2 节“Claude 计费行” | 只读过代码 | messages.rs、`forward/privacy.rs`、`forward/adapt.rs` |
-| 思考写法 | 优先看价表，未知时 Claude 4.6 起走 adaptive 加 output_config.effort，不发固定预算。旧款用 budget_tokens | 已实测（假上游） | #154，559b7eb 只测 Opus 4.8 的 high 档和无固定预算。27a37e7 另测 Sonnet 4.5 三档手动预算。其他型号只读代码。lib.rs adaptive，[Claude 自适应思考](https://platform.claude.com/docs/en/build-with-claude/adaptive-thinking) |
+| 思考写法 | 按 Claude 版本号判断，不看价表：4.6 起走 adaptive 加 output_config.effort，不发固定预算。旧款用 budget_tokens | 已实测（假上游），在去掉价表标注之前；去掉后没重测 | #154，559b7eb 只测 Opus 4.8 的 high 档和无固定预算。27a37e7 另测 Sonnet 4.5 三档手动预算。其他型号只读代码。lib.rs adaptive，[Claude 自适应思考](https://platform.claude.com/docs/en/build-with-claude/adaptive-thinking) |
+| 工具间思考 | 关思考时，`claude-sonnet-5-5` 写 `thinking.type: between_tools`，其他关不掉的型号退到最低档并记丢失。支持的型号按名字写死，没有读官方 Models API | 只读过代码 | models_dev.rs about、messages.rs write |
 | 私有请求头 | x-openai- 头不发给别的协议 | 只读过代码 | #145 |
 
 ## 7. 速度
@@ -365,6 +366,7 @@ DeepSeek 开启思考时给历史助手消息补 reasoning_content，我们照�
 - #191 的客户端特征适配没接真实 Claude、Codex 登录账号验证上游是否接受、缓存命中变化；用例 `tests/client_adaptation.rs` 没在本机跑过。
 - #183 的 Mistral 字段清理、思考块写回和错误形状只读过代码：用例在 `plugins/translate/tests/consistency.rs` 第 22 条，仓库里没有本机运行记录，也没打真实 Mistral 或 FastAPI 上游。
 - #259 的 Claude 计费行和伪造思考签名只读过代码：用例在 `tests/client_adaptation.rs` 和 `plugins/translate/tests/consistency.rs` 第 23 条，没在本机跑过，也没打真实 Claude 上游。真实 Claude Code 2.1.358 是否会发 `cch=00000` 占位、官方是否校验 `cch` 和思考签名都未验证；sub2api#3358 记录新版 CLI 已不发 cch，和 issue 里的抓包有出入。伪造签名没在真实 Claude 客户端上验证是否会让它接受思考块。
+- 价表来源换成 models.dev v2 后，搜索价、思考档位、关思考、自适应思考和工具间思考都没有重新实测。
 
 ## 10. 做法出处
 
