@@ -145,7 +145,14 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         Some(Choice::Required) => request.tools.is_empty(),
         _ => false,
     };
-    let Err(reason) = searchable(request, search, context, upstream, forced) else { return Ok(()) };
+    let Err(reason) = searchable(request, search, context, upstream, forced) else {
+        // 上游限不了次数时去掉上限照搜，sub2api、AxonHub、CLIProxyAPI、new-api、magpie 都这么做。
+        if search.max_uses.is_some() && !limits_uses(context, upstream) {
+            context.losses.add("tools[].max_uses");
+            request.search.as_mut().expect("search declared").max_uses = None;
+        }
+        return Ok(());
+    };
     if forced {
         return Err(reason.message());
     }
@@ -206,17 +213,18 @@ fn searchable(
         return Err(Blocked::OffNative);
     }
     let capability = context.quirks.get("web_search");
-    let flag = |key: &str| capability.and_then(|value| value.get(key)).and_then(Node::as_bool);
+    let supported = capability.and_then(|value| value.get("supported")).and_then(Node::as_bool);
     // 渠道没说就看价表的 `supports_web_search`。都没说时，必须搜索的照发，由上游决定。
-    if !flag("supported").unwrap_or(forced || context.about.can & (1 << 10) != 0) {
+    if !supported.unwrap_or(forced || context.about.can & (1 << 10) != 0) {
         let source = capability.and_then(|value| value.str("source")).unwrap_or_default();
         return Err(Blocked::Denied(source.to_owned()));
     }
-    // `max_uses` 是 Messages 的标准字段，别的上游要确认能限制次数。
-    if search.max_uses.is_some() && !flag("max_uses").unwrap_or(messages) {
-        return Err(Blocked::Limits);
-    }
     Ok(())
+}
+
+/// `max_uses` 是 Messages 的标准字段，别的上游要渠道确认能限制次数（目前只有 OpenAI 官方 API Key）。
+fn limits_uses(context: &Context<'_>, upstream: u8) -> bool {
+    context.quirks.at(&["web_search", "max_uses"]).and_then(Node::as_bool).unwrap_or(upstream == protocol::MESSAGES)
 }
 
 /// Claude 的参数增量按块收集，结果按 tool_use_id 配对。只提取公开字段。
