@@ -45,6 +45,11 @@ pub struct Token {
 }
 
 impl Token {
+    /// 没选分组。sub2api 给了分组编号却认不出名字的，是分组没了，不算。
+    pub fn ungrouped(&self) -> bool {
+        self.group.is_empty() && self.group_id.is_none()
+    }
+
     /// 打过码的只比看得见的头尾，至少要看得见 8 个字符才算。
     pub fn is(&self, key: &str) -> bool {
         let bare = |k: &str| k.strip_prefix("sk-").unwrap_or(k).to_owned();
@@ -378,6 +383,22 @@ impl Site {
         }
         let data = unwrap(self.kind, path, answer, false)?;
         take(&data).ok_or_else(|| Said::new("site.key_refused").with("path", path).with("status", status))
+    }
+
+    /// 这个登录能不能读明文。发空的编号名单：new-api 先过限流和权限，再查参数，不会回明文；占一次读明文的限流次数。
+    /// 403 是不让读；限流、旧版没有这个接口、网络错误是问不出来。sub2api 列出来的就是明文。
+    pub async fn can_reveal(&self) -> Result<bool, Said> {
+        if self.kind == SiteKind::Sub2api {
+            return Ok(true);
+        }
+        let path = "/api/token/batch/keys";
+        let answer = call(&self.client, &self.base, Method::POST, path, &self.headers, Some(json!({ "ids": [] }))).await?;
+        match answer.status {
+            403 => Ok(false),
+            429 => Err(Said::new("site.key_limited")),
+            200..300 if answer.json().is_some_and(|body| body["success"].is_boolean()) => Ok(true),
+            status => Err(Said::new("site.bad_answer").with("path", path).with("status", status)),
+        }
     }
 
     /// 一次取多把明文，最多 `PAGE` 把。new-api: controller/token.go:544。旧版没有这个接口。
