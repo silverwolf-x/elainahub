@@ -153,6 +153,8 @@ pub struct RequestView {
     pub time_ms: i64,
     pub protocol: Protocol,
     pub task_query: bool,
+    /// 独立搜索接口 `/alpha/search`。`protocol` 记的是 Chat（选账号用），界面另列。
+    pub search_api: bool,
     pub channel: String,
     pub model: String,
     pub reported_model: String,
@@ -1085,6 +1087,8 @@ pub struct RequestQuery {
     pub until: Option<i64>,
     /// 客户端用的接口。
     pub protocol: Option<Protocol>,
+    /// 按接口筛时同时给：true 只要独立搜索，false 不要它。
+    pub search_api: Option<bool>,
     pub transport: Option<TransportFilter>,
     /// 空串是客户端没有写强度的。
     pub effort: Option<String>,

@@ -17,7 +17,7 @@ const NAMES: Record<Kind, string> = { get model() { return t("common.model"); },
 const PICKS = ["channel", "model", "account", "result", "class", "protocol", "transport", "effort", "key", "client", "cost_state"] as const;
 const FIXED: Partial<Record<Kind, Option[]>> = {
   effort: [...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, text: value })), { value: "unset", get text() { return t("requests.unset"); } }],
-  protocol: PROTOCOLS.map((value) => ({ value, text: protocolPill(value).text })),
+  protocol: [...PROTOCOLS.map((value) => ({ value, text: protocolPill(value).text })), { value: "search", get text() { return t("requests.search_api"); } }],
   class: [
     { value: "compaction", get text() { return t("requests.compaction"); } },
     { value: "search", get text() { return t("requests.web_search"); } },
