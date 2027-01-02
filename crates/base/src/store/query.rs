@@ -28,6 +28,12 @@ macro_rules! succeeded {
         "(r.outcome = 0 AND r.status BETWEEN 1 AND 399)"
     };
 }
+/// 取消（3）和已关闭（5），口径和 `super::unrated` 相同。
+macro_rules! unrated {
+    () => {
+        "(r.outcome IN (3, 5))"
+    };
+}
 /// 接上算进输出速率的那次尝试，不算的 `gen_ms`、`gen_tokens` 是 NULL。口径和 `super::rate` 是同一个，改一处要改另一处。
 /// 0、2 是生成和压缩（`operation::token_priced`），3 是 `Protocol::Gemini`。子查询改列名，免得和 `request` 重名。
 macro_rules! rated_join {
@@ -106,6 +112,7 @@ pub(super) fn result_name(code: u8) -> &'static str {
         outcome::EMPTY => "empty",
         outcome::CANCELED => "canceled",
         outcome::INCOMPLETE => "incomplete",
+        outcome::OFF => "off",
         _ => "error",
     }
 }
@@ -389,8 +396,9 @@ fn words(filter: &mut Filter, q: &str) {
 
 /// 和小时汇总用的 `super::succeeded`、`super::failed` 是同一个口径。两列都不会是 NULL。
 const SUCCEEDED: &str = succeeded!();
-/// 含空响应和不完整，不含取消（3），口径和 `super::failed` 相同。每行 O(1)。
-const FAILED: &str = concat!("(r.outcome <> 3 AND NOT ", succeeded!(), ")");
+/// 含空响应和不完整，不含 `UNRATED`，口径和 `super::failed` 相同。每行 O(1)。
+const FAILED: &str = concat!("(NOT ", unrated!(), " AND NOT ", succeeded!(), ")");
+const UNRATED: &str = unrated!();
 /// 最后一次尝试走上游 WebSocket 的。条件要和 `writer::open` 里的部分索引一字不差，才用得上它。
 const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
 
@@ -429,7 +437,6 @@ fn conditions(q: &RequestQuery) -> Filter {
         None => {}
         Some(ResultFilter::Ok) => filter.and(SUCCEEDED, []),
         Some(ResultFilter::Error) => filter.and(FAILED, []),
-        Some(ResultFilter::Canceled) => filter.and("r.outcome = 3", []),
         Some(ResultFilter::Only(code)) => filter.and("r.outcome = ?", [Bound::Int(code.into())]),
     }
     match q.transport {
@@ -762,7 +769,7 @@ fn usage_rows(
     let (source, charges, which) = if by == UsageBy::Minute {
         // 主键的高位就是开始时间，只碰这段里开始的行。列名照小时汇总。
         let rows = format!(
-            "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err, r.outcome = 3 AS n_cancel,
+            "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err, {UNRATED} AS n_cancel,
               cost_nano IS NULL AS n_unpriced, {TOKENS},
               CASE WHEN {SUCCEEDED} THEN ttft_ms END AS ttft_sum_ms, ttft_ms IS NOT NULL AND {SUCCEEDED} AS ttft_n,
               g.gen_ms AS window_ms, g.gen_tokens AS generated_tokens, cost_nano
@@ -799,7 +806,7 @@ fn usage_rows(
             gen_ms: small(r, 13),
             gen_tokens: small(r, 14),
             cost: cost::real(r, 15) as i64,
-            canceled: small(r, 16),
+            unrated: small(r, 16),
             // 按渠道和账号分时，上游首字已经放在 ttft 里。
             ..Hour::default()
         };
@@ -837,7 +844,7 @@ fn usage_rows(
             name,
             requests: sums.n,
             errors: sums.errors,
-            rated: sums.n - sums.canceled,
+            rated: sums.n - sums.unrated,
             usage: sums.usage,
             ttft_sum_ms: sums.ttft_sum,
             ttft_n: sums.ttft_n,

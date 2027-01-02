@@ -117,6 +117,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     record(name,model,options,expected,scenario);
     checks.at(-1).special = true;
   }
+  record('已关闭','atlas-retired-ledger',{},r=>r.result==='off'&&r.status===404);
+  checks.at(-1).special = true;
   // 实测模型后缀和跨协议转换都未将 low 改写为 high，暂不登记该情况。
   record('费用关闭','atlas-billing-disabled',{},r=>r.cost_state==='off');
   checks.at(-1).special = true;
@@ -215,6 +217,7 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
     'model.harbor-partial-limit':{targets:[{upstream:partialLimit,model:'claude-sonnet-4-6'}]},
     'model.atlas-flex-billing':{targets:[{upstream:flex,model:'gpt-4.1'}]},
     'model.engineering-ledger-review':{targets:[{upstream:accounts.official,model:'gpt-5.4'}]},
+    'name.atlas-retired-ledger.enabled':false,
     'server.max_tries':4,'server.max_same_channel_retries':2
   });
 

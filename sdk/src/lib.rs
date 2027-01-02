@@ -428,6 +428,8 @@ pub mod outcome {
     pub const CANCELED: u8 = 3;
     /// 提交之后断流。
     pub const INCOMPLETE: u8 = 4;
+    /// 用户关掉了这个模型，或提供它的渠道全关着，网关在本地拒绝。
+    pub const OFF: u8 = 5;
 }
 
 #[repr(C)]
