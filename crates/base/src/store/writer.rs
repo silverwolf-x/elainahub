@@ -457,6 +457,7 @@ fn summary(p: &Parsed, cost: Cost) -> RequestView {
         time_ms: p.time_ms,
         protocol: p.protocol,
         task_query: p.operation == operation::TASK_QUERY,
+        search_api: p.operation == operation::ALPHA_SEARCH,
         channel: last.map(|t| t.channel.as_ref().to_owned()).unwrap_or_default(),
         model: p.model.clone(),
         reported_model: reported_model.to_owned(),
