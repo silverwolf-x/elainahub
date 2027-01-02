@@ -59,8 +59,8 @@ export const CONTROL = {
   gemini: ["M1", "M2", "D1", "D2", "G3", "C1"],
 };
 
-// 对照格子：换掉出问题的那一行。切换表换的是目标。
-export const controls = (cell) => CONTROL[CLIENTS[cell.down].format]
+// 对照格子：换掉出问题的那一行。切换表换的是目标。DSH 不管选哪种格式，搜索请求都走 Messages，对照也按它选。
+export const controls = (cell) => CONTROL[cell.column === "联网搜索" && CLIENTS[cell.down].client === "dsh" ? "messages" : CLIENTS[cell.down].format]
   .filter((row) => ROWS[row].family !== ROWS[cell.column === "切换" ? cell.to : cell.from].family)
   .map((row) => cell.column === "切换" ? { ...cell, id: cell.down + "-" + cell.from + "→" + row, to: row } : { ...cell, id: cell.down + "-" + row + "-" + cell.column, from: row, to: ROWS[row].family === "Claude" ? "G3" : "C1" });
 
