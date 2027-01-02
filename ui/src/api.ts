@@ -231,6 +231,8 @@ export interface Bill {
   pending?: boolean;
   /** 按次计费的搜索。 */
   search?: boolean;
+  /** 这次尝试里的搜索：次数、每次单价（null 是没有单价）、金额。 */
+  searches?: { count: number; per_call: number | null; usd: number | null };
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
 /** first_text_ms 是首段正文交给客户端的时间，没有正文和旧记录是 null。 */
@@ -451,9 +453,13 @@ export interface Target { upstream: number; model: string }
 export interface ModelsState { revision: number; auto_enable_models: boolean; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[] }
 /** 一档价格，美元每百万 token。 */
 export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
-export interface PriceEntry extends Rate { more?: Rate[]; kept?: string }
+/** 搜索单价是美元/次。没有 search 是没有单价，0 是不另收费；没有 alpha_search 就用 search。 */
+export interface SearchPrices { search?: number; alpha_search?: number }
+export interface PriceEntry extends Rate, SearchPrices { more?: Rate[]; kept?: string }
+/** 手填的价：只有 token 价是“输入/输出/…”字符串（0 可能存成数字），带搜索单价的是对象。 */
+export type OwnPrice = string | number | (Partial<Pick<Rate, "in" | "out" | "read" | "write" | "write_1h">> & SearchPrices);
 export interface Held { name: string; known: boolean; changes: { tier?: string; over?: number; week?: boolean; field: string; old: number | null; new: number | null }[] }
-export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; own: Record<string, string> | null; fetched_ms: number | null; error: Said | null }
+export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; own: Record<string, OwnPrice> | null; fetched_ms: number | null; error: Said | null }
 export const getModels = () => call<ModelsState>("GET", "state");
 export const getPrices = () => call<Prices>("GET", "prices");
 export const refreshPrices = () => call<Prices>("POST", "prices/refresh");

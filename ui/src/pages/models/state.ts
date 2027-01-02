@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { signal } from "nsh";
-import { type Ability, acceptPrices, configureServer, type Check, guard, Failure, getModels, getPrices, type ModelsState, type Official, pointer, type PriceEntry, type Prices, refreshPrices, type Target, why } from "../../api";
+import { type Ability, acceptPrices, configureServer, type Check, guard, Failure, getModels, getPrices, type ModelsState, type Official, type OwnPrice, pointer, type PriceEntry, type Prices, refreshPrices, type SearchPrices, type Target, why } from "../../api";
 import { toast } from "../../ui";
 
 export const data = signal<ModelsState | null>(null);
@@ -12,6 +12,8 @@ export const pulling = signal(false);
 /** 只看有这个能力的模型。 */
 export const canFilter = signal<Ability | "think" | null>(null);
 export const opened = signal<string | null>(null);
+/** 抽屉里直接展开填价表单的模型，从账单点“填价”进来时用。 */
+export const pricingFor = signal<string | null>(null);
 
 
 export async function reload() {
@@ -48,21 +50,45 @@ export async function accept(models: string[]) {
   }
 }
 
-export const ownPrice = (name: string) => prices()?.own?.[name] ?? "";
-/** 这个模型的价，自己定的优先。写法是“输入/输出/缓存读/缓存写/1 小时缓存写”，后三个可以没有。 */
-export function priceOf(name: string): PriceEntry | undefined {
-  if (!ownPrice(name)) return prices()?.models[name];
-  const [input, output, read, write, write_1h] = ownPrice(name).split("/").map(Number);
-  return { in: input, out: output, read, write, write_1h };
+/** 手填的 token 价，写回表单的样子。 */
+export function ownPrice(name: string): string {
+  const own = prices()?.own?.[name];
+  if (own === undefined || typeof own !== "object") return String(own ?? "");
+  if (own.in === undefined || own.out === undefined) return "";
+  const parts = [own.in, own.out, own.read, own.write, own.write_1h];
+  while (parts.at(-1) === undefined) parts.pop();
+  return parts.join("/");
 }
-/** 空的是删掉，用回价表的。 */
-export async function setPrice(name: string, value: string) {
-  const old = ownPrice(name);
-  const send = async (text: string, check?: Check) => { const done = await write({ [pointer("feature", "cost", "prices", name)]: text || null }, undefined, check); if (done) await loadPrices(); return done; };
+export function ownSearch(name: string): SearchPrices {
+  const own = prices()?.own?.[name];
+  return typeof own === "object" ? { search: own.search, alpha_search: own.alpha_search } : {};
+}
+/** 这个模型的价，自己定的优先。token 价的写法是“输入/输出/缓存读/缓存写/1 小时缓存写”，后三个可以没有。 */
+export function priceOf(name: string): PriceEntry | undefined {
+  const listed = prices()?.models[name];
+  const tokens = ownPrice(name);
+  let base = listed;
+  if (tokens) {
+    const [input, output = input, read, write, write_1h] = tokens.split("/").map(Number);
+    base = { in: input, out: output, read, write, write_1h };
+  }
+  if (!base) return undefined;
+  const own = ownSearch(name);
+  return { ...base, search: own.search ?? listed?.search, alpha_search: own.alpha_search ?? listed?.alpha_search };
+}
+/** 空的是删掉，用回价表的。搜索单价填了才写成对象。 */
+export async function setPrice(name: string, tokens: string, search: SearchPrices) {
+  const old = prices()?.own?.[name] ?? null;
+  let value: OwnPrice | null = tokens || null;
+  if (search.search !== undefined || search.alpha_search !== undefined) {
+    const [input, output, read, cacheWrite, write_1h] = tokens ? tokens.split("/").map(Number) : [];
+    value = { in: input, out: output, read, write: cacheWrite, write_1h, ...search };
+  }
+  const send = async (next: OwnPrice | null, check?: Check) => { const done = await write({ [pointer("feature", "cost", "prices", name)]: next }, undefined, check); if (done) await loadPrices(); return done; };
   const done = await send(value);
   if (!done) return;
-  const mine = guard(async () => (await getPrices()).own?.[name] ?? "");
-  toast({ text: t(value ? "models.price_saved" : "models.price_reset", { name }), undo: () => void send(old, mine) });
+  const mine = guard(async () => JSON.stringify((await getPrices()).own?.[name] ?? null));
+  toast({ text: t(value === null ? "models.price_reset" : "models.price_saved", { name }), undo: () => void send(old, mine) });
 }
 
 /** 一处名字改动。null 是删掉，回到默认。 */

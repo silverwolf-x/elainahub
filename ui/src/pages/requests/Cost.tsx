@@ -1,8 +1,8 @@
 import { t } from "nsh/i18n";
 import { View } from "nsh";
-import type { CostCounts, CostState } from "../../api";
+import type { Bill, CostCounts, CostState } from "../../api";
 import * as T from "../../text";
-import { Amount, FilterPill, Label, Pill } from "../../ui";
+import { Amount, FilterPill, Label, Mini, Pill } from "../../ui";
 
 export const COST_FILTERS = ["ok", "unpriced", "off", "pending"] as const;
 export type CostFilter = (typeof COST_FILTERS)[number];
@@ -42,5 +42,20 @@ export function CostValue(props: { amount: number | null; state: CostState; pend
       <Pill text={costName(filter()!)} tone={props.state === "unpriced" ? "yellow" : "default"} />
     </If>
     <If when={props.pending && props.state !== "pending"}><Label size="xs" tone="muted" text={costName("pending")} /></If>
+  </View>;
+}
+
+/** 账单里搜索单独一行：次数、单价、金额。列宽和 token 各行对齐。 */
+export function SearchLine(props: { searches: NonNullable<Bill["searches"]>; narrow: boolean }) {
+  return <View class={props.narrow ? "gap-1 border-b border-line py-1" : "min-h-8 flex-row items-center border-b border-line"}>
+    <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+      <Mini icon="search" tip={t("common.search")} text={t("common.search")} />
+      <If when={props.searches.per_call === null}><Pill text={t("requests.search_no_price")} tone="yellow" /></If>
+    </View>
+    <View class="flex-row items-center">
+      <View class={props.narrow ? "flex-1" : "w-16 items-end"}><Label size="xs" text={t("requests.search_times", { n: props.searches.count })} /></View>
+      <View class="w-20 items-end"><Label size="xs" tone="muted" text={props.searches.per_call === null ? "–" : `$${props.searches.per_call}`} /></View>
+      <View class="w-20 items-end"><Amount kind="money" digits={4} value={props.searches.per_call === null ? null : props.searches.usd} /></View>
+    </View>
   </View>;
 }

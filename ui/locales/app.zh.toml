@@ -487,6 +487,8 @@ streak = "连续 %{n} 天"
 peak = "单日峰值 %{value}（%{date}）"
 
 [requests]
+search_no_price = "搜索没有单价"
+search_times = "%{n} 次"
 compare_same = "和前一格相同：%{value}"
 compare_empty = "没有指定，或上游没有回报"
 compare_warning = "上游返回的和发送的不一样"
@@ -1111,6 +1113,12 @@ alias_covers = "%{n} 个渠道已有同名别名，将被覆盖。"
 batch_saved = "已更新 %{what}"
 
 [models]
+search_chat = "对话里搜索"
+search_alone = "Codex 单独搜索"
+search_note = "对话里搜索是模型回答时自己联网查；Codex 单独搜索是 Codex 另发的搜索请求。单位美元 / 次，0 表示不另收费，留空用价格表"
+search_free = "不另收费"
+search_invalid = "搜索单价要填 0 到 1000000 之间的数字"
+per_call = "%{price} / 次"
 auto_new = "新模型自动启用"
 auto_new_help = "关闭后，只对外提供这里打开的模型和自定义模型；上游以后新增的模型先停用"
 auto_on = "已开启新模型自动启用"
