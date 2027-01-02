@@ -6,7 +6,7 @@ import { route, setQuery } from "../shell/routes";
 import { RANGES } from "../span";
 import { Button, ColumnPicker, complain, DataTable, Empty, FilterTag, Icon, IconButton, Label, Mini, Offset, type Option, Pager, Popup, PressArea, PROTOCOLS, protocolPill, RangePicker, SearchField, Segmented, Select, Shown, StateMark, Switch, Tap, type Tone, transportPill } from "../ui";
 import { RING } from "../ui/tokens";
-import { Cached, card, columns, layout, RESULT, short } from "./requests/cells";
+import { Cached, card, columns, fewerColumns, layout, RESULT, short } from "./requests/cells";
 import { CostBreakdown, COST_FILTERS, costName } from "./requests/Cost";
 import { Detail } from "./requests/Detail";
 import { active, all, at, auto, busy, change, clear, custom, filtered, inside, type Kind, loadedPage, mark, merged, newest, open, opened, own, phase, pick, pickCustom, pickRange, problem, query, range, refresh, refreshCosts, reload, resize, rows, showNew, showOwn, size, SIZES, sort, sortBy, sum, toggle, topRevision, totals, totalsProblem, turnTo, waiting } from "./requests/state";
@@ -227,7 +227,7 @@ export function Requests() {
       <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
         {/* 指着行时不插新行，免得点到别的行。鼠标点行也会带来焦点，那时指针已经在里面，移开就放开。 */}
         <View class="min-h-0 flex-1" onMouseEnter={() => inside.set(true)} onMouseLeave={() => inside.set(false)} onFocusIn={() => inside.set(true)} onFocusOut={() => inside.set(false)}>
-        <DataTable align="center" fitPage={`${locale()} ${loadedPage()}`} label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={(y) => { if (front() && !restoring()) kept.save(y); }} jump={jump()} empty={<Blank />} />
+        <DataTable align="center" fitPage={`${locale()} ${loadedPage()} ${fewerColumns()}`} label={t("nav.requests")} twoLines rows={rows()} columns={columns} layout={layout} sort={sort()} onSort={sortBy} card={card} onRow={(row) => open(row.id)} onOffset={(y) => { if (front() && !restoring()) kept.save(y); }} jump={jump()} empty={<Blank />} />
         </View>
         <Foot />
       </View>

@@ -172,8 +172,11 @@ function ModelNotes(props: { row: Row }) {
   </View>;
 }
 const channelOf = (row: Row) => row.channel || t("requests.no_channel");
-/** 定宽用的文字最长 210（约 28 个字母），长名字不把别的列挤出去。格子里照写全文，拖宽能看全。 */
-const clip = (text: string) => { let width = 0; return [...text].filter((one) => (width += textWidth(one)) <= 210).join(""); };
+/** 放不下全部列的宽度。这时渠道和模型从窄的起步，再多分余下的宽度：数字列变宽时先占这份余量，不把表格撑出框。 */
+export const fewerColumns = () => pageWidth() < 1270;
+const nameShare = () => (fewerColumns() ? 4 : 1);
+/** 定宽用的文字最长多少，长名字不把别的列挤出去。格子里照写全文，拖宽能看全。 */
+const clip = (text: string) => { const most = fewerColumns() ? 100 : 210; let width = 0; return [...text].filter((one) => (width += textWidth(one)) <= most).join(""); };
 
 /** 接口药丸。走 WebSocket 的更深，悬停里写明；它只说网关到上游这一段，所以转换过的只看上游那个。 */
 const wire = (id: Row["protocol"], ws: boolean): PillSpec & { tip: string } => ({ ...protocolPill(id), tone: protocolTone(id, ws), tip: [protocolPill(id).tip, ws && t("ui.over_ws")].filter(Boolean).join("\n") });
@@ -229,15 +232,15 @@ export const columns: Column<Row>[] = [
       <View class="min-w-0 flex-row items-center gap-1"><Status row={row()} compact /><Tries row={row()} compact /></View>
     ) },
   session,
-  { key: "channel", fit: (r) => [clip(channelOf(r)), clip(`${r.account}    `)], fitPadding: 4, get title() { return t("common.channel"); }, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
+  { key: "channel", get share() { return nameShare(); }, fit: (r) => [clip(channelOf(r)), clip(`${r.account}    `)], fitPadding: 4, get title() { return t("common.channel"); }, text: channelOf, press: (row) => toggle("channel", String(row.channel_id)), hint: (row) => only("channel", String(row.channel_id), row.channel || t("requests.no_channel_ones")),
     second: (row) => <If when={row().account}><Tap label={only("account", String(row().account_id), row().account)} onPress={() => toggle("account", String(row().account_id))}><Icon name={row().account.includes("@") ? "account" : "key"} size="sm" tone="muted" /><Label size="xs" tone="muted" center text={row().account} /></Tap></If> },
-  { key: "model", fit: (r) => [clip(r.model), clip(modelText(r))], fitPadding: 24, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
+  { key: "model", get share() { return nameShare(); }, fit: (r) => [clip(r.model), clip(modelText(r))], fitPadding: 24, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong center text={row().model} tip={row().model} /></View>,
     second: (row) => <ModelNotes row={row()} /> },
   { key: "effort", hidden: true, fit: (r) => efforts(r).map((one) => one.text).concat("–"), fitPadding: 14, get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pill {...effortPill(sent())} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
-  { key: "protocol", get hidden() { return pageWidth() < 1270; }, fit: (r) => [direct(r).text, converted(r) ? `→ ${protocolPill(r.upstream_protocol!).text} →` : "", r.task_query ? t("requests.task_query") : ""], fitPadding: 14, get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, pills: (row) => [direct(row)],
+  { key: "protocol", get hidden() { return fewerColumns(); }, fit: (r) => [direct(r).text, converted(r) ? `→ ${protocolPill(r.upstream_protocol!).text} →` : "", r.task_query ? t("requests.task_query") : ""], fitPadding: 14, get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, pills: (row) => [direct(row)],
     press: (row) => toggle("protocol", row.protocol), hint: (row) => [only("protocol", row.protocol, protocolPill(row.protocol).tip), converted(row) ? conversionTip(row, row.upstream_protocol!) : row.upstream_ws && t("ui.over_ws")].filter(Boolean).join("\n"),
     second: (row) => (
       <>

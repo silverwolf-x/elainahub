@@ -174,7 +174,7 @@ export function DataTable<T extends { id: string | number }>(props: {
     const end = isEnd(one);
     const wide = untracked(() => props.layout?.width(one.key));
     return {
-      key: one.key, title: one.title, width: wide ?? one.width, minWidth: props.layout ? 48 : one.width, autoFit: props.fitPage != null && wide === undefined, fitPadding: 12 + (one.fitPadding ?? 0), grow: wide === undefined ? (props.fitPage != null ? 1 : shares().get(one.key)) : undefined, hidden: !isShown(one), align: center() ? "center" as const : end ? "end" as const : "start" as const,
+      key: one.key, title: one.title, width: wide ?? one.width, minWidth: props.layout ? 48 : one.width, autoFit: props.fitPage != null && wide === undefined, fitPadding: 12 + (one.fitPadding ?? 0), grow: wide === undefined ? (props.fitPage != null ? one.share ?? 1 : shares().get(one.key)) : undefined, hidden: !isShown(one), align: center() ? "center" as const : end ? "end" as const : "start" as const,
       renderCell: (cell: { row: number }) => {
         // 行数变少的那一刻，旧格子还会读一次，留住上一行。行没换就不往下传，只重画真变了的格子。
         const row = computed<T>((last: T | undefined) => view()[cell.row] ?? last!);
