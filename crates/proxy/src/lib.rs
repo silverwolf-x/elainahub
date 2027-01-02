@@ -1890,7 +1890,7 @@ impl Flow {
                 if let Err(step) = self.end(outcome::EMPTY, 0) {
                     return step;
                 }
-                if retry {
+                if retry && !self.log.this().events.iter().any(|event| tap::compaction_billed(event)) {
                     self.log.this().rule = classify(&Seen { lost: Some(Lost::Empty), ..self.seen() }).rule;
                     self.empty = Some(answer);
                     return Step::Next;

@@ -397,6 +397,13 @@ fn moderated(protocol: Protocol, data: &[u8]) -> bool {
     marks.iter().any(|mark| has(data, mark))
 }
 
+/// Claude 在这次请求里跑过压缩，那一轮已经计费。只说明尝试过，不说明写出了摘要：空回复仍记成空回复，只是不再重发。O(数据)。
+pub fn compaction_billed(data: &[u8]) -> bool {
+    member(data, "usage")
+        .and_then(|usage| member(usage, "iterations"))
+        .is_some_and(|rounds| array_items(rounds).any(|round| text_of(round, "type") == b"compaction"))
+}
+
 fn message_block(block: &[u8]) -> Output {
     match text_of(block, "type") {
         b"text" | b"text_delta" => {
@@ -411,6 +418,12 @@ fn message_block(block: &[u8]) -> Output {
             tool: any_filled(block, &[b"\"input\"", b"\"partial_json\""]),
             call: named(block, ["id", "name"]),
             bytes: args_len(block, "input") + args_len(block, "partial_json"),
+            ..Output::default()
+        },
+        // 原生压缩的摘要。按需压缩整块写在开始事件里，阈值压缩只发一段增量；没写成摘要时 `content` 是 null，不算内容。
+        b"compaction" | b"compaction_delta" => Output {
+            media: any_filled(block, &[b"\"content\""]),
+            bytes: content_len(block, "content"),
             ..Output::default()
         },
         _ => Output::default(),
