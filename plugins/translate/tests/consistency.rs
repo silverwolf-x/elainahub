@@ -1494,6 +1494,18 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": "2"}]});
     let error = kit.open((MESSAGES, RESPONSES), "m", false, &body.to_string()).err();
     same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
+    // 上游限不了次数时去掉上限照搜，记丢失；官方 API Key 能限就带上。
+    let mut paid = Kit::new(&json!({"paid_search": true}));
+    let body = json!({"messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}]});
+    for (limits, sent) in [(false, None), (true, Some(json!(8)))] {
+        paid.quirks = json!({"web_search": {"supported": true, "source": "config", "max_uses": limits}});
+        let turn = paid.open((MESSAGES, RESPONSES), "m", false, &body.to_string())?;
+        same!(turn.sent["tools"], json!([{"type": "web_search"}]));
+        same!(turn.sent.get("max_tool_calls").cloned(), sent);
+        holds!(!turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
+        same!(turn.losses.iter().any(|loss| loss == "tools[].max_uses"), !limits);
+    }
     let mut mixed = json!({
         "input": "hi",
         "tools": [{"type": "function", "name": "run", "parameters": {"type": "object"}}, {"type": "web_search"}],
