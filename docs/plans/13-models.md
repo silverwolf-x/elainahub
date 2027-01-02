@@ -62,6 +62,17 @@
 ## /v1/models
 列出模型名和各渠道模型的并集，去重，按客户端密钥的权限过滤。形状由 agent 插件改（卡 10）。
 
+默认列表每一行还带能力字段，数值直接取自价表（见“模型能力”），价表没写的字段整个不出现，不写 0、null 或空数组。插件给 Claude Code 和 Codex 的列表不带。
+
+| 字段 | 内容 | 叫法来自 |
+| --- | --- | --- |
+| `context_length`、`max_output_tokens` | 上下文、输出上限 | OpenRouter、AxonHub |
+| `max_input_tokens`、`max_tokens` | 同样两个数 | Anthropic ModelInfo |
+| `reasoning.supported_efforts`、`reasoning.default_effort` | 档位从强到弱；有默认档才写后者 | OpenRouter |
+| `supported_reasoning_levels` | `[{"effort": …}]`，从弱到强 | Codex、magpie |
+
+按列出的名字查价表（同“模型名归类”），归不到的名字（包括多数自定义模型）没有这些字段。每个模型查一次表，整个列表 O(模型数)。
+
 登录账号的渠道通常没有模型列表。这时名字取自预设文件里的 `login_names`，是从官方公开的列表抄来的，出处和日期写在文件里。它会过时，也不保证你的套餐都能用；没列出的官方模型照样能请求。存着的登录账号给任何客户端用，这些名字所有客户端都看得到；客户端自带登录的只在请求带着登录时列出。
 
 ## 场景（scene）
