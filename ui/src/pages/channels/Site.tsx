@@ -3,11 +3,11 @@ import { cleanup, computed, effect, type JSX, type Signal, signal, untracked, Vi
 import { importSite, lookSite, say, type Site, type SiteKey, type SiteListing, type SiteSource, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
-import { Amount, Brand, BrandLead, BrandRest, brandTitle, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, isBrand, Label, Mini, modelBrand, modelBrands, Pill, SearchField, Segmented, Tap, TextField } from "../../ui";
+import { Amount, Brand, BrandLead, BrandRest, brandTitle, Button, Card, Checkbox, type Column, complain, DataTable, Empty, Field, isBrand, Label, Mini, modelBrand, modelBrands, Pill, SearchField, Segmented, Tap, TextField, toast } from "../../ui";
 import { host, siteKind } from "./cells";
 import { importing, Progress, reload, watch } from "./Importing";
 import { withScheme } from "./paste";
-import { changed, few, filled, needsLogin, pick, SiteStep, takePaste, tell, TokenFields } from "./SiteLogin";
+import { changed, few, filled, needsLogin, pick, signIn, SiteStep, takePaste, tell, TokenFields } from "./SiteLogin";
 import { busy, load, place, run, sites } from "./state";
 
 const narrow = () => windowSize().width < 760;
@@ -28,11 +28,13 @@ function target({ from, base_url }: Listed) {
 }
 const groupCount = (id: number | undefined) => Object.keys(sites().find((one) => one.id === id)?.groups ?? {}).length;
 const added = (groups: number, keys: number) => (groups ? t("channels.site_groups_n", { n: groups }) : t("channels.site_keys_n", { n: keys }));
+const where = () => { const now = place(); return `${now.at} ${"id" in now ? now.id : ""} ${"preset" in now ? now.preset : ""}`; };
+/** 记下现在在哪一页；做完以后问还在不在，走开了就不把人拽走。 */
+const staying = () => { const started = where(); return () => where() === started; };
 /** 导入勾中的几把。还在发起它的那一页上才跳去站点页。 */
 const bring = ({ from, keys, base_url: url }: Listed, chosen: ReadonlySet<number>) => run("siteImport", async () => {
   const old = new Map(sites().map((one) => [one.id, groupCount(one.id)]));
-  const where = () => { const now = place(); return `${now.at} ${"id" in now ? now.id : ""} ${"preset" in now ? now.preset : ""}`; };
-  const started = where();
+  const still = staying();
   importing.set({ done: 0, total: chosen.size, failed: 0 });
   void watch();
   try {
@@ -41,7 +43,7 @@ const bring = ({ from, keys, base_url: url }: Listed, chosen: ReadonlySet<number
     const site = sites().find((one) => one.id === got.id);
     const was = site && old.get(site.id);
     const fresh = !!site && was === undefined;
-    if (site && (got.added || got.linked) && where() === started) go("channels", String(site.id));
+    if (site && (got.added || got.linked) && still()) go("channels", String(site.id));
     const said = !site || !(got.added || fresh) ? t("channels.site_imported", { n: got.added }) : !got.added ? t("channels.site_bare", { name: site.name }) : fresh ? t("channels.site_made", { name: site.name, n: groupCount(site.id) }) : t("channels.site_grew", { what: added(groupCount(site.id) - was!, got.added) });
     tell({ id: site?.id ?? 0, name: site?.name ?? host(url), url, logged: !!site?.can_sync }, got.linked ? [t("channels.site_signed", { name: site?.name ?? host(url) }), got.added && said, ...changed({ ...got, added: [] })].filter((one): one is string => !!one) : [said], got, got.added || got.linked ? "green" : "red", (name) => keys.find((one) => one.name === name)?.group ?? "");
   } finally {
@@ -324,6 +326,7 @@ function NoReveal(props: { listed: Listed; cancel: () => void }) {
   const save = () => run("siteImport", async () => {
     const { from } = props.listed;
     if ("keys" in from) return;
+    const still = staying();
     importing.set({ done: 0, total: waiting().length, failed: 0 });
     void watch();
     try {
@@ -331,7 +334,8 @@ function NoReveal(props: { listed: Listed; cancel: () => void }) {
       await load();
       const site = sites().find((one) => one.id === got.id);
       if (!site) throw new Error(got.skipped.map((one) => say(one.why))[0] ?? t("channels.site_read_failed"));
-      pick(site, true);
+      if (still()) pick(site, true);
+      else toast({ text: t("channels.site_bare", { name: site.name }), tone: "green" });
     } finally {
       await reload();
     }
@@ -380,7 +384,7 @@ export function SiteAdd(props: { site: Site }) {
     <If when={props.site.can_sync} else={<Empty icon="channels" title={t("channels.not_signed")}><Button text={t("channels.add_group")} icon="plus" variant="primary" onPress={() => pick(props.site)} /></Empty>}>
       <If when={listed()} else={
         <If when={fault()} else={<Empty icon="spin" title={t("channels.site_reading", { name: props.site.name })} text={t("channels.site_reading_note")}><Button text={t("common.cancel")} onPress={back} /></Empty>}>
-          <Empty icon="warn" title={t("channels.site_read_failed")} text={fault()}><View class="flex-row gap-2"><Button text={t("common.cancel")} onPress={back} /><If when={needsLogin(props.site)} else={<Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => void read()} />}><SiteStep site={props.site} /></If></View></Empty>
+          <Empty icon="warn" title={t("channels.site_read_failed")} text={needsLogin(props.site) ? say({ key: props.site.why.balance!, args: {} }) : fault()}><View class="flex-row gap-2"><Button text={t("common.cancel")} onPress={back} /><If when={needsLogin(props.site)} else={<Button text={t("common.retry")} icon="refresh" variant="primary" onPress={() => void read()} />}><Button text={t("channels.site_login")} variant="primary" onPress={() => signIn(props.site)} /></If></View></Empty>
         </If>
       }>
         {(now) => (
