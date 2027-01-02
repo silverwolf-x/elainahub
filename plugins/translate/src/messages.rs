@@ -32,6 +32,12 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     if body.take("compaction").is_some() {
         return Err(elaina_plugin::said!("compact_messages").to_string());
     }
+    if body.0.iter().any(|(key, value)| {
+        key.as_ref() == "context_management"
+            && value.list("edits").iter().any(|edit| edit.str("type").is_some_and(|kind| kind.starts_with("compact_")))
+    }) {
+        return Err(elaina_plugin::said!("compact_messages").to_string());
+    }
     // Anthropic 的快速模式是 `speed`，别家叫 `service_tier: "priority"`（CLIProxyAPI、sub2api、agentgateway 都这么换）。
     let tier = body.text("service_tier");
     let fast = body.text("speed").is_some_and(|speed| speed == "fast");
@@ -477,7 +483,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_) | Choice::Search))
         && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());
-    let too_small = request.max_tokens.is_some_and(|limit| limit <= MIN_BUDGET);
+    // 强度由模型定时旧款给最低预算，上限装不下它加回答就不开。
+    let least = if thinks.is_some_and(|r| r.auto()) { MIN_BUDGET + ANSWER } else { MIN_BUDGET + 1 };
+    let too_small = request.max_tokens.is_some_and(|limit| limit < least);
     if thinks.is_some() && !adaptive && (too_small || forced || !context.history.plain && bare_tools(request, context)) {
         // 旧款不许同时强制工具，也要求带工具的那一轮以自己签名的推理开头。
         thinks = None;
@@ -570,7 +578,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     .budget
                     .unwrap_or(match reasoning.effort {
                         Some(Effort::None | Effort::Minimal | Effort::Low) => 5000,
-                        Some(Effort::Medium) | None => 15_000,
+                        Some(Effort::Medium) => 15_000,
+                        // 强度由模型定，照 CLIProxyAPI 给最低预算。
+                        None => MIN_BUDGET,
                         Some(Effort::High | Effort::Xhigh | Effort::Max) => 30_000,
                     })
                     .max(MIN_BUDGET);
