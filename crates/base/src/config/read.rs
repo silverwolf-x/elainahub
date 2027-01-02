@@ -298,6 +298,7 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
         "name",
         "enabled",
         "channel",
+        "compact",
         "base_url",
         "endpoints",
         "models",
@@ -464,12 +465,16 @@ fn upstream(node: &Node<'_>, usual: &Config, cache: &Cache, secret: Lookup<'_>) 
     let own_first_timeout = timeout("first_timeout")?;
     let own_stream_timeout = timeout("stream_timeout")?;
     let own_enabled = node.flag("enabled")?.unwrap_or(true);
+    let compact = node.choice("compact", &["yes", "no", "unknown"])?
+        .or_else(|| discover::preset(&preset).map(|preset| preset.compact))
+        .unwrap_or_default();
     Ok(Channel {
         id,
         name: node.required("name")?,
         enabled: own_enabled,
         own_enabled,
         preset,
+        compact,
         strategy: own_strategy.unwrap_or(usual.strategy),
         sticky: own_sticky.unwrap_or(usual.sticky),
         websocket: node.flag("websocket")?.unwrap_or(false),

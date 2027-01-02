@@ -106,14 +106,14 @@ invalid_minimum_version = { zh = "%{field} 需要 SemVer 版本号（如 1.2.3�
 [[setting]]
 key = "claude_adaptation"
 type = "bool"
-default = false
+default = true
 label = { zh = "Claude Code 请求改写", en = "Claude Code request rewriting" }
-note = { zh = "其他客户端用官方 Claude 登录账号生成时，换成 Claude Code 的 User-Agent，补缺少的官方请求头、计费行和身份句，用户和会话标识换成按账号派生的值，工具名加 proxy_ 前缀并在回复中还原。正文格式不对时整项跳过，原因记在请求详情的“转换丢失字段”。关闭后不做这些改写。使用此功能可能违反厂商条款，导致封号。", en = "When another client generates with an official Claude login, use the Claude Code User-Agent, add missing official headers, the billing line and the identity sentence, replace user and session identifiers with account-derived values, and prefix tool names with proxy_, restoring them in replies. If the body is malformed, the whole rewrite is skipped and the reason is listed under Fields lost in conversion in the request details. When off, none of this is rewritten. Use may violate provider terms and lead to account suspension." }
+note = { zh = "其他客户端用官方 Claude 登录账号生成时，换成 Claude Code 的 User-Agent，补缺少的官方请求头、计费行和身份句，用户和会话标识换成按账号派生的值，工具名加 proxy_ 前缀并在回复中还原。正文不是合法 JSON 或 system 格式不对时直接回 400，不发给上游；metadata 不是对象时丢掉原值重建，原因记在请求详情的“转换丢失字段”。关闭后不做这些改写和检查。使用此功能可能违反厂商条款，导致封号。", en = "When another client generates with an official Claude login, use the Claude Code User-Agent, add missing official headers, the billing line and the identity sentence, replace user and session identifiers with account-derived values, and prefix tool names with proxy_, restoring them in replies. If the body is not valid JSON or system is malformed, the gateway answers 400 without contacting the provider. A metadata that is not an object is discarded and rebuilt, and the reason is listed under Fields lost in conversion in the request details. When off, none of this is rewritten or checked. Use may violate provider terms and lead to account suspension." }
 
 [[setting]]
 key = "codex_adaptation"
 type = "bool"
-default = false
+default = true
 label = { zh = "Codex 请求改写", en = "Codex request rewriting" }
 note = { zh = "其他客户端用官方 Codex 登录账号生成时，换成 Codex 的 User-Agent 和来源名，补缺少的桌面端请求头，会话、窗口、轮次和请求标识换成网关按账号派生的值。格式不对的 client_metadata 整块去掉，原因记在请求详情的“转换丢失字段”。关闭后不做这些改写。使用此功能可能违反厂商条款，导致封号。", en = "When another client generates with an official Codex login, use the Codex User-Agent and originator, add missing desktop headers, and replace session, window, turn and request identifiers with account-derived values. A malformed client_metadata is removed and the reason is listed under Fields lost in conversion in the request details. When off, none of this is rewritten. Use may violate provider terms and lead to account suspension." }
 

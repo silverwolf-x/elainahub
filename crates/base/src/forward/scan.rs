@@ -76,7 +76,7 @@ pub fn items(array: &[u8]) -> Vec<&[u8]> {
 /// 文字类字段最多看这么多字节。算会话和前缀都只用开头。
 const CAP: usize = 4096;
 /// 引用和隐私字段的键可能把每个字母都写成 \uNNNN。
-const LONGEST_KEY: usize = 6 * b"previous_response_id".len();
+const LONGEST_KEY: usize = 6 * b"x-codex-turn-metadata".len();
 const MAX_DEPTH: usize = 8;
 /// 看一个字符串是不是图片、文件或密文，只看开头这么多字节。
 const SNIFF: usize = 256;
@@ -95,7 +95,7 @@ const COMPACTING: [&[u8]; 16] = [
     // OpenCode
     b"You are a context summarization agent.",
     // Pi
-    b"You are a context summarization assistant.",
+    class::PI_SUMMARY.as_bytes(),
     // Gemini CLI
     b"You are a specialized system component responsible for distilling chat history",
     // Qwen Code
@@ -298,6 +298,10 @@ pub struct Scan {
     references: Vec<Reference>,
     codex_metadata: bool,
     pub tagged_seal: bool,
+    marked: bool,
+    /// 正在看的字符串的开头，跨块时才攒；`led` 是已经判断过。
+    lead: Vec<u8>,
+    led: bool,
     billing_candidate: bool,
     messages_user: bool,
     effort: Option<Box<str>>,
@@ -372,6 +376,21 @@ impl Scan {
         self.codex_metadata
     }
 
+    /// 有没有字符串以转换插件的标记开头，和对整份正文调用 `marked` 是同一个判断。正文扫完了才作数。
+    pub fn marked(&self) -> bool {
+        self.marked
+    }
+
+    /// 最外层的对象从头到尾扫完了。JSON 有毛病提前停下的不算，这时上面的结论不能当作没有。
+    pub fn done(&self) -> bool {
+        self.at == At::End && self.depth == 0
+    }
+
+    /// 正文里写的强度。
+    pub fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
+
     pub fn billing_candidate(&self) -> bool {
         self.billing_candidate
     }
@@ -409,6 +428,9 @@ impl Scan {
                 At::KeyText | At::Text => {
                     let close = self.close_quote(b, i);
                     let end = close.unwrap_or(b.len());
+                    if !self.marked {
+                        self.sniff(&b[i..end], close.is_some());
+                    }
                     if self.at == At::Text {
                         self.measure(&b[i..end], close.is_some());
                     }
@@ -478,6 +500,26 @@ impl Scan {
         }
         self.offset += b.len();
         Ok(())
+    }
+
+    /// 看一个字符串是不是以标记开头。每个字符串至多看开头 `LEAD` 字节。
+    fn sniff(&mut self, part: &[u8], closed: bool) {
+        if !self.led {
+            if self.lead.is_empty() && (closed || part.len() >= LEAD) {
+                self.marked = starts_marked(part, &mark::ALL);
+                self.led = true;
+            } else {
+                self.lead.extend_from_slice(&part[..part.len().min(LEAD - self.lead.len())]);
+                if closed || self.lead.len() == LEAD {
+                    self.marked = starts_marked(&self.lead, &mark::ALL);
+                    self.led = true;
+                }
+            }
+        }
+        if closed {
+            self.lead.clear();
+            self.led = false;
+        }
     }
 
     /// 累计一段字符串值的长度，照原文算，转义不解开。不关心的对象里分不清键和值，键也算进来。
@@ -818,67 +860,162 @@ pub(super) fn json_string_eq(raw: &[u8], text: &str) -> bool {
 pub fn rewrite_member(
     raw: &[u8], key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>, ()> {
-    let open = skip_ws(raw, 0);
-    if raw.get(open) != Some(&b'{') {
-        return Err(());
-    }
-    let mut at = skip_ws(raw, open + 1);
-    let mut found = None;
-    let mut duplicate = false;
-    let mut kept = Vec::new();
-    while raw.get(at) != Some(&b'}') {
-        if raw.get(at) != Some(&b'"') {
+    let mut members = Members::parse(raw)?;
+    members.set(key, project);
+    Ok(members.finish())
+}
+
+/// 对象顶层的成员表：一遍读出每个成员，改动只记在表上，`finish` 时拼一次正文。
+/// 改几个键都只复制一次全文，结果和逐键 `rewrite_member` 逐字节相同。时间 O(正文 + 成员数 × 改动数)。
+pub struct Members<'a> {
+    raw: &'a [u8],
+    open: usize,
+    close: usize,
+    list: Vec<Member<'a>>,
+    /// 有原有成员被改或删：这时按 `rewrite_member` 的格式重排全部成员。
+    edited: bool,
+    added: bool,
+}
+
+struct Member<'a> {
+    key: Cow<'a, str>,
+    /// 从键的左引号到值的起点。
+    prefix: Cow<'a, [u8]>,
+    /// 删掉的是 `None`。
+    value: Option<Cow<'a, [u8]>>,
+    added: bool,
+}
+
+impl<'a> Members<'a> {
+    pub fn parse(raw: &'a [u8]) -> Result<Self, ()> {
+        let open = skip_ws(raw, 0);
+        if raw.get(open) != Some(&b'{') {
             return Err(());
         }
-        let end = string_end(raw, at).ok_or(())?;
-        let name = &raw[at + 1..end];
-        let matches = if name.contains(&b'\\') {
-            serde_json::from_slice::<String>(&raw[at..=end]).map_err(|_| ())? == key
+        let mut at = skip_ws(raw, open + 1);
+        let mut list = Vec::new();
+        while raw.get(at) != Some(&b'}') {
+            if raw.get(at) != Some(&b'"') {
+                return Err(());
+            }
+            let end = string_end(raw, at).ok_or(())?;
+            let name = &raw[at + 1..end];
+            let key = if name.contains(&b'\\') {
+                Cow::Owned(serde_json::from_slice::<String>(&raw[at..=end]).map_err(|_| ())?)
+            } else {
+                String::from_utf8_lossy(name)
+            };
+            let colon = skip_ws(raw, end + 1);
+            if raw.get(colon) != Some(&b':') {
+                return Err(());
+            }
+            let start = skip_ws(raw, colon + 1);
+            let stop = value_end(raw, start).ok_or(())?;
+            let value = raw[start..stop].trim_ascii_end();
+            list.push(Member { key, prefix: Cow::Borrowed(&raw[at..start]), value: Some(Cow::Borrowed(value)), added: false });
+            at = skip_ws(raw, stop);
+            match raw.get(at) {
+                Some(b',') => at = skip_ws(raw, at + 1),
+                Some(b'}') => break,
+                _ => return Err(()),
+            }
+        }
+        Ok(Members { raw, open, close: at, list, edited: false, added: false })
+    }
+
+    /// 键的当前值；有重复键时取第一个。
+    pub fn get(&self, key: &str) -> Option<&[u8]> {
+        self.list.iter().filter(|member| member.key == key).find_map(|member| member.value.as_deref())
+    }
+
+    /// 同 `rewrite_member`：`project` 返回 `None` 就删除，重复键全部删除，值没变不算改。返回有没有改。
+    pub fn set(&mut self, key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> bool {
+        let mut found = self.list.iter().enumerate()
+            .filter(|(_, member)| member.value.is_some() && member.key == key)
+            .map(|(index, _)| index);
+        let Some(first) = found.next() else { return false };
+        let duplicates: Vec<usize> = found.collect();
+        let next = if duplicates.is_empty() { project(self.list[first].value.as_deref().unwrap_or_default()) } else { None };
+        if next.is_some() && next.as_deref() == self.list[first].value.as_deref() {
+            return false;
+        }
+        self.list[first].value = next.map(Cow::Owned);
+        for index in duplicates {
+            self.list[index].value = None;
+        }
+        self.edited = true;
+        true
+    }
+
+    /// 键存在时用 `project` 算新值再 `set`；键不存在或 `project` 返回 `None` 时不动。
+    pub fn change(&mut self, key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>) {
+        if let Some(next) = self.get(key).and_then(project) {
+            self.set(key, |_| Some(next));
+        }
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.set(key, |_| None);
+    }
+
+    /// 有这个键就改值，没有就追加在最后。
+    pub fn put(&mut self, key: &'static str, value: Vec<u8>) {
+        if self.get(key).is_some() {
+            self.set(key, |_| Some(value));
+            return;
+        }
+        let prefix = [&b"\""[..], key.as_bytes(), b"\":"].concat();
+        self.list.push(Member { key: Cow::Borrowed(key), prefix: Cow::Owned(prefix), value: Some(Cow::Owned(value)), added: true });
+        self.added = true;
+    }
+
+    /// 改过的正文；什么都没改是 `None`。
+    pub fn finish(self) -> Option<Vec<u8>> {
+        if !self.edited && !self.added {
+            return None;
+        }
+        let raw = self.raw;
+        let mut body = Vec::with_capacity(raw.len() + 64);
+        // 没改原有成员时原样保留它们，只在右括号前追加。
+        let mut first = self.edited;
+        body.extend_from_slice(if self.edited { &raw[..=self.open] } else { &raw[..self.close] });
+        for member in self.list.iter().filter(|member| self.edited || member.added) {
+            let Some(value) = member.value.as_deref() else { continue };
+            if !first {
+                body.push(b',');
+            }
+            first = false;
+            body.extend_from_slice(&member.prefix);
+            body.extend_from_slice(value);
+        }
+        if self.added {
+            body.push(b'}');
         } else {
-            name == key.as_bytes()
-        };
-        let colon = skip_ws(raw, end + 1);
-        if raw.get(colon) != Some(&b':') {
-            return Err(());
+            body.extend_from_slice(&raw[self.close..]);
         }
-        let start = skip_ws(raw, colon + 1);
-        let stop = value_end(raw, start).ok_or(())?;
-        let (prefix, value) = (&raw[at..start], raw[start..stop].trim_ascii_end());
-        if matches {
-            duplicate |= found.is_some();
-            found.get_or_insert((kept.len(), prefix, value));
-        } else {
-            kept.push((prefix, value));
-        }
-        at = skip_ws(raw, stop);
-        match raw.get(at) {
-            Some(b',') => at = skip_ws(raw, at + 1),
-            Some(b'}') => break,
-            _ => return Err(()),
-        }
+        Some(body)
     }
-    let Some((index, prefix, value)) = found else { return Ok(None) };
-    let replacement = if duplicate { None } else { project(value) };
-    if let Some(replacement) = replacement.as_deref() {
-        if replacement == value {
-            return Ok(None);
-        }
-        kept.insert(index, (prefix, replacement));
-    }
-    let mut body = Vec::with_capacity(raw.len());
-    body.extend_from_slice(&raw[..=open]);
-    for (index, (prefix, value)) in kept.into_iter().enumerate() {
-        if index != 0 {
-            body.push(b',');
-        }
-        body.extend_from_slice(prefix);
-        body.extend_from_slice(value);
-    }
-    body.extend_from_slice(&raw[at..]);
-    Ok(Some(body))
+}
+
+/// 正文里有没有解开后是 ASCII 字母、数字、`_` 或 `-` 的 `\u00xx` 转义：只有这种转义能把键名、字段名藏起来。
+/// 终端色彩码（`\u001b`）和中文转义不算。时间 O(正文)。
+pub fn ascii_escaped(raw: &[u8]) -> bool {
+    let hex = |at: usize| raw.get(at).and_then(|c| char::from(*c).to_digit(16));
+    memmem::find_iter(raw, b"\\u00").any(|at| {
+        let (Some(high), Some(low)) = (hex(at + 4), hex(at + 5)) else { return false };
+        let c = (high * 16 + low) as u8;
+        c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+    })
+}
+
+/// 解开转义后正文里可能出现这些名字之一。名字只能由 ASCII 字母、数字、`_` 和 `-` 组成。时间 O(正文 × 名字数)。
+pub fn may_contain(raw: &[u8], names: &[&str]) -> bool {
+    names.iter().any(|name| memmem::find(raw, name.as_bytes()).is_some()) || ascii_escaped(raw)
 }
 
 const LONGEST_MARK: usize = mark::MESSAGES_SEARCH.len();
+/// 标记可能把每个字都写成 \uNNNN。
+const LEAD: usize = 6 * LONGEST_MARK;
 
 /// JSON 字符串原文解开转义后是不是以某个标记开头。只解开头最多 `LONGEST_MARK` 个字：
 /// 标记只有 ASCII 字母、下划线和冒号，遇到别的字、闭引号或不完整的转义就停。时间和空间 O(1)。
@@ -913,23 +1050,14 @@ fn starts_marked(raw: &[u8], marks: &[&str]) -> bool {
 /// 原样的标记含 elaina:，转义的在开头必有 \u。时间 O(正文)，空间 O(1)。
 pub fn marked(body: &[u8]) -> bool {
     let seal = memmem::Finder::new(mark::SEAL);
-    let escape = |mut from: usize| -> Option<usize> {
-        loop {
-            let at = from + memchr(b'\\', body.get(from..)?)?;
-            if body.get(at + 1) == Some(&b'u') {
-                return Some(at);
-            }
-            from = at + 2;
-        }
-    };
-    first_marked(body, |from| seal.find(&body[from..]).map(|n| from + n)) || first_marked(body, escape)
+    // `\\u` 也会找到，随后的精确判断会排除它。
+    let escape = memmem::Finder::new(b"\\u");
+    [seal, escape].iter().any(|finder| first_marked(body, |from| finder.find(&body[from..]).map(|n| from + n)))
 }
 
 /// `next(from)` 给出 `from` 起下一个可能落在标记前缀里的位置。同一个字符串只看第一次出现，看完跳到下一个引号再找，
 /// 每个字节最多往回看一次。时间 O(正文)，空间 O(1)。
 fn first_marked(body: &[u8], mut next: impl FnMut(usize) -> Option<usize>) -> bool {
-    // 前缀可能把每个字都写成 \uNNNN。
-    const LEAD: usize = 6 * LONGEST_MARK;
     let (mut from, mut seen) = (0, 0);
     while let Some(at) = next(from) {
         let start = at.saturating_sub(LEAD).max(seen);
@@ -1029,72 +1157,6 @@ pub fn with_drop_block(body: &[u8]) -> Option<Vec<u8>> {
     }
     let new = [&old[..old.len() - 1], br#","block_binding":{"prefix_mismatch_behavior":"drop_block"}}"#].concat();
     Some(replaced(body, old, &new))
-}
-
-/// 给 Messages 请求里没带 thinking 块的历史回复开头补一个空的，DeepSeek 的思考模式要求每条都带；其余字节不动。
-/// 没有可补的返回 `None`。时间 O(正文)。
-pub fn with_thinking(body: &[u8]) -> Option<Vec<u8>> {
-    const EMPTY: &[u8] = br#"{"type":"thinking","thinking":""}"#;
-    let messages = member(body, "messages")?;
-    let mut changed = false;
-    let is = |block: &[u8], kind: &[u8]| member(block, "type").is_some_and(|found| found == kind);
-    let kept: Vec<Vec<u8>> = items(messages)
-        .into_iter()
-        .map(|message| {
-            let reply = member(message, "role").is_some_and(|role| role == b"\"assistant\"");
-            let content = member(message, "content").filter(|_| reply);
-            let added = content.and_then(|content| {
-                let new = match content.first()? {
-                    b'"' if content == b"\"\"" => [b"[", EMPTY, b"]"].concat(),
-                    b'"' => [b"[", EMPTY, br#",{"type":"text","text":"#, content, b"}]"].concat(),
-                    b'[' => {
-                        let blocks = items(content);
-                        if blocks.iter().any(|b| is(b, b"\"thinking\"") || is(b, b"\"redacted_thinking\"")) {
-                            return None;
-                        }
-                        let comma: &[u8] = if blocks.is_empty() { b"" } else { b"," };
-                        [b"[", EMPTY, comma, &content[1..]].concat()
-                    }
-                    _ => return None,
-                };
-                Some(replaced(message, content, &new))
-            });
-            changed |= added.is_some();
-            added.unwrap_or_else(|| message.to_vec())
-        })
-        .collect();
-    changed.then(|| replaced(body, messages, &[&b"["[..], &kept.join(&b","[..]), b"]"].concat()))
-}
-
-/// 给 Chat 请求里没带 reasoning_content 的历史回复补一个空的，DeepSeek 的思考模式要求带工具时每条都带；
-/// 其余字节不动。没有可补的返回 `None`。时间 O(正文)。
-pub fn with_reasoning_content(body: &[u8]) -> Option<Vec<u8>> {
-    const EMPTY: &[u8] = br#""reasoning_content":"""#;
-    let messages = member(body, "messages")?;
-    let mut changed = false;
-    let kept: Vec<Vec<u8>> = items(messages)
-        .into_iter()
-        .map(|message| {
-            let reply = member(message, "role").is_some_and(|role| role == b"\"assistant\"");
-            let added = if !reply {
-                None
-            } else {
-                match member(message, "reasoning_content") {
-                    Some(value) if value == &b"null"[..] => Some(replaced(message, value, b"\"\"")),
-                    Some(_) => None,
-                    None => {
-                        let head = skip_ws(message, 0);
-                        let inside = &message[head + 1..message.len().saturating_sub(1)];
-                        let comma: &[u8] = if inside.iter().all(|b| b.is_ascii_whitespace()) { b"" } else { b"," };
-                        Some([&message[..=head], EMPTY, comma, &message[head + 1..]].concat())
-                    }
-                }
-            };
-            changed |= added.is_some();
-            added.unwrap_or_else(|| message.to_vec())
-        })
-        .collect();
-    changed.then(|| replaced(body, messages, &[&b"["[..], &kept.join(&b","[..]), b"]"].concat()))
 }
 
 /// 把 `outer` 里的一段 `old`（必须是它的切片）换成 `new`。

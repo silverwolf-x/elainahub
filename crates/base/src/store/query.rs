@@ -223,6 +223,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         time_ms: row.int(0) >> 10,
         protocol: protocol(row, 1).unwrap_or(Protocol::Chat),
         task_query: row.int(46) == i64::from(operation::TASK_QUERY),
+        search_api: row.int(46) == i64::from(operation::ALPHA_SEARCH),
         channel: row.text(2),
         model,
         reported_model: row.text(4),
@@ -390,6 +391,7 @@ fn conditions(q: &RequestQuery) -> Filter {
     // 边答边压的是主对话，按压缩筛时也要有它。
     let kind = if q.class == Some(class::COMPACTION) { "r.compact IS NOT NULL AND ? >= 0" } else { "r.class = ?" };
     let searched = "(r.operation = ? OR r.id IN (SELECT request_id FROM request_search))";
+    let is_search = format!("(r.operation = {}) = ?", operation::ALPHA_SEARCH);
     let number = |v: Option<i64>| v.map(Bound::Int);
     let text = |v: &Option<String>| v.clone().map(Bound::Text);
     let time = |ms: i64| id_at(ms.min(i64::MAX >> 10));
@@ -401,6 +403,7 @@ fn conditions(q: &RequestQuery) -> Filter {
         ("r.account_id = ?", number(q.account.map(i64::from))),
         ("r.client = ?", text(&q.client)),
         ("r.protocol = ?", number(q.protocol.map(|p| p as i64))),
+        (is_search.as_str(), q.search_api.map(|v| Bound::Int(v.into()))),
         ("r.status = ?", number(q.status.map(i64::from))),
         ("r.effort = ?", text(&q.effort)),
         (kind, number(q.class.map(i64::from))),
@@ -1008,6 +1011,7 @@ impl Store {
                         tx.run("DELETE FROM attempt_timing", &[])?;
                         tx.run("DELETE FROM attempt_result", &[])?;
                         tx.run("DELETE FROM request_search", &[])?;
+                        tx.run("DELETE FROM attempt_search", &[])?;
                         tx.run("DELETE FROM attempt", &[])?;
                         tx.run("DELETE FROM request_timing", &[])?;
                         tx.run("DELETE FROM request_info", &[])?;

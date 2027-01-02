@@ -13,4 +13,4 @@ repo = "https://github.com/router-for-me/CLIProxyAPI"
 commit = "41c5a700726273757b3b754fea054f6ebc31e68d"
 path = "internal/api/server_routes.go"
 license = "MIT"
-how = { zh = "参考思路：对带 anthropic-version 头或 claude-cli 前缀的请求返回 Anthropic 格式模型列表", en = "Idea: give the Anthropic-shaped model list to requests with an anthropic-version header or a claude-cli prefix" }
+how = { zh = "参考思路：按请求头认出 Claude Code，返回它要的模型列表", en = "Idea: recognise Claude Code from request headers and give it the model list it expects" }

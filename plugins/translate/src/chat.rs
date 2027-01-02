@@ -179,6 +179,7 @@ pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<Stri
         Vec::new()
     };
     let history = changed.iter().any(Option::is_some);
+    context.padded = history && !mistral;
     let rename = body.get("model").and_then(Node::text).is_some_and(|model| model != context.model);
     if !off && !mistral && !history && !rename {
         return None;
@@ -284,8 +285,12 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     let mut google = google.unwrap_or_default();
     let mut thinking = google.fields("thinking_config").unwrap_or_default();
     let level = thinking.text("thinking_level");
-    let budget = thinking.take("thinking_budget").and_then(|n| n.as_u64());
-    request.hide_thoughts = thinking.take("include_thoughts").and_then(|n| n.as_bool()) == Some(false);
+    let budget = thinking.take("thinking_budget");
+    // 负数是让模型自己定。
+    let dynamic = budget.as_ref().and_then(Node::as_f64).is_some_and(|n| n < 0.0);
+    let budget = budget.and_then(|n| n.as_u64());
+    let shown = thinking.take("include_thoughts").and_then(|n| n.as_bool());
+    request.hide_thoughts = shown == Some(false);
     context.losses.rest("extra_body.google.thinking_config.", thinking);
     context.losses.rest("extra_body.google.", google);
     context.losses.rest("extra_body.", extra.unwrap_or_default());
@@ -298,7 +303,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         known
     });
     let budget = budget.or_else(|| nested.take("max_tokens").and_then(|n| n.as_u64()));
-    request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
+    request.reasoning = Reasoning::read(effort, budget, dynamic || shown == Some(true));
     if let Some(mut format) = body.fields("response_format") {
         let kind = format.text("type").unwrap_or_default();
         request.format = match &*kind {
@@ -354,13 +359,13 @@ pub fn read_format(mut format: Fields<'_>) -> Option<Format<'_>> {
 /// `allowed_tools` 是“这几个里选”：只发名单内的工具，模式照旧。时间 O(工具数 × 名单长度)。
 pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Result<Option<Choice<'a>>, String> {
     match node.str("type") {
-        Some(kind) if crate::search::responses_kind(kind) => return Ok(Some(Choice::Search)),
+        Some(kind) if elaina_plugin::search::responses_tool(kind) => return Ok(Some(Choice::Search)),
         Some("allowed_tools") => {}
         _ => return Ok(choice_of(node)),
     }
     let list = node.get("allowed_tools").unwrap_or(&node);
     let allowed = list.list("tools");
-    if allowed.iter().any(|t| t.str("type").is_some_and(crate::search::responses_kind)) {
+    if allowed.iter().any(|t| t.str("type").is_some_and(elaina_plugin::search::responses_tool)) {
         if request.search.is_none() {
             return Err(elaina_plugin::said!("search_not_declared").to_string());
         }
@@ -639,7 +644,9 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, google: Option<bo
     if details.is_none() && context.history.plain {
         let text = carry::restored(&message.parts, &mut context.losses, path);
         // Mistral 没有 reasoning_content，只有真有一段推理才写 thinking 块。
-        reasoning = (context.history.pad(has_calls) || !text.is_empty()).then_some(text);
+        let pad = context.history.pad(has_calls);
+        context.padded |= pad && text.is_empty();
+        reasoning = (pad || !text.is_empty()).then_some(text);
     } else if details.is_none() && message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
         context.losses.add(path);
     }
@@ -1029,7 +1036,7 @@ fn stop_of(reason: &str) -> Stop {
 
 fn stop_text(stop: Stop) -> &'static str {
     match stop {
-        Stop::End | Stop::Sequence => "stop",
+        Stop::End | Stop::Sequence | Stop::Pause => "stop",
         Stop::MaxTokens => "length",
         Stop::ToolUse => "tool_calls",
         Stop::Refusal => "content_filter",

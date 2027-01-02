@@ -5,7 +5,7 @@ use hyper::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
-use super::scan::{Scan, rewrite_member};
+use super::scan::{self, Members, Scan, rewrite_member};
 use crate::accounts::oauth;
 use crate::said::Said;
 use crate::types::{AccountKind, Protocol};
@@ -29,6 +29,7 @@ pub(super) const PRIVATE_HEADERS: &[&str] = &[
 ];
 const TURN_KEYS: [&str; 3] = ["turnMetadata", "turn_metadata", TURN_METADATA];
 const CLIENT_METADATA: &str = "client_metadata";
+const PROJECTED: [&str; 6] = [CLIENT_METADATA, "request_country", "access_programs", TURN_KEYS[0], TURN_KEYS[1], TURN_KEYS[2]];
 /// 计费行的行首标记，和 adapt.rs 共用。
 pub(super) const BILLING: &str = "x-anthropic-billing-header:";
 
@@ -187,18 +188,17 @@ fn client_metadata(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
     serde_json::to_vec(&kept).map(Some).map_err(|_| ())
 }
 
+/// 顶层可能有要投影的键。键名只有 ASCII 字母、数字、`_` 和 `-`，藏进转义时必有解开成这些字的 `\u00xx`。
 pub fn may_have_client_metadata(raw: &[u8]) -> bool {
-    raw.trim_ascii_start().first() == Some(&b'{')
-        && (memchr::memmem::find(raw, CLIENT_METADATA.as_bytes()).is_some()
-            || ["request_country", "access_programs"].iter().any(|key| memchr::memmem::find(raw, key.as_bytes()).is_some())
-            || TURN_KEYS.iter().any(|key| memchr::memmem::find(raw, key.as_bytes()).is_some())
-            || memchr::memmem::find(raw, b"\\u").is_some())
+    raw.trim_ascii_start().first() == Some(&b'{') && scan::may_contain(raw, &PROJECTED)
 }
 
+/// 一遍读顶层成员，按键改写，只复制一次正文。
 pub fn project_body(raw: &[u8]) -> Result<Option<(Bytes, &'static str)>, Said> {
-    let value = read_body(raw, CLIENT_METADATA)?;
+    read_body(raw, CLIENT_METADATA)?;
+    let mut body = Members::parse(raw).map_err(|()| bad(CLIENT_METADATA))?;
     let mut loss = "client_metadata.invalid";
-    let edit = rewrite_member(value.get().as_bytes(), CLIENT_METADATA, |metadata| {
+    let mut edited = body.set(CLIENT_METADATA, |metadata| {
         match client_metadata(metadata) {
             Ok(projected) => {
                 loss = CLIENT_METADATA;
@@ -206,21 +206,18 @@ pub fn project_body(raw: &[u8]) -> Result<Option<(Bytes, &'static str)>, Said> {
             }
             Err(()) => None,
         }
-    }).map_err(|_| bad(CLIENT_METADATA))?;
-    if edit.is_some() && loss != CLIENT_METADATA {
+    });
+    if edited && loss != CLIENT_METADATA {
         log::debug!("丢弃无效的 {CLIENT_METADATA}");
     }
-    let mut edit = edit;
     for key in ["request_country", "access_programs"] {
-        let current = edit.as_deref().unwrap_or(raw);
-        if let Some(next) = rewrite_member(current, key, |_| None).map_err(|_| bad(key))? {
+        if body.set(key, |_| None) {
             loss = key;
-            edit = Some(next);
+            edited = true;
         }
     }
     for key in TURN_KEYS {
-        let current = edit.as_deref().unwrap_or(raw);
-        if let Some(next) = rewrite_member(current, key, |value| {
+        let changed = body.set(key, |value| {
             let projected = if value.first() == Some(&b'"') {
                 let text = serde_json::from_slice::<String>(value).ok()?;
                 serde_json::to_vec(turn_metadata(text.as_bytes()).ok()??).ok()?
@@ -228,14 +225,13 @@ pub fn project_body(raw: &[u8]) -> Result<Option<(Bytes, &'static str)>, Said> {
                 turn_metadata(value).ok()??.as_bytes().to_vec()
             };
             Some(projected)
-        }).map_err(|_| bad(key))? {
-            if edit.is_none() {
-                loss = key;
-            }
-            edit = Some(next);
+        });
+        if changed && !edited {
+            loss = key;
         }
+        edited |= changed;
     }
-    Ok(edit.map(|body| (body.into(), loss)))
+    Ok(body.finish().map(|body| (body.into(), loss)))
 }
 
 pub fn read_body<'a>(raw: &'a [u8], field: &str) -> Result<&'a RawValue, Said> {
