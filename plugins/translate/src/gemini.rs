@@ -61,11 +61,14 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     };
     if let Some(mut thinking) = config.fields("thinkingConfig") {
         let effort = thinking.text("thinkingLevel").and_then(|e| Effort::parse(&e));
+        let budget = thinking.take("thinkingBudget");
         // 负数是让模型自己定。
-        let budget = thinking.take("thinkingBudget").and_then(|n| n.as_u64());
-        request.hide_thoughts = thinking.take("includeThoughts").and_then(|n| n.as_bool()) == Some(false);
+        let dynamic = budget.as_ref().and_then(Node::as_f64).is_some_and(|n| n < 0.0);
+        let budget = budget.and_then(|n| n.as_u64());
+        let shown = thinking.take("includeThoughts").and_then(|n| n.as_bool());
+        request.hide_thoughts = shown == Some(false);
         context.losses.rest("generationConfig.thinkingConfig.", thinking);
-        request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
+        request.reasoning = Reasoning::read(effort, budget, dynamic || shown == Some(true));
     }
     let schema = config.take("responseJsonSchema").map(|n| Text::Borrowed(n.raw));
     let schema = schema.or_else(|| config.take("responseSchema").map(|n| lowered(&n).into()));
@@ -538,6 +541,10 @@ fn write_config(o: &mut Object<'_>, request: &Request<'_>, context: &mut Context
         let off = reasoning.off();
         o.object("thinkingConfig", |o| {
             o.put("includeThoughts", !off && !request.hide_thoughts);
+            // 强度由模型定时只要思考文字，预算和档位都不写。
+            if reasoning.auto() {
+                return;
+            }
             if context.gemini_budget() {
                 let forced = context.about.thinks == about::ALWAYS_THINKING || context.model_lower.contains("pro");
                 let least = if off && !forced { 0 } else { MIN_BUDGET };

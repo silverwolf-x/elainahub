@@ -495,7 +495,7 @@ fn lost_reasoning_is_empty(kit: &Kit) -> Check {
     Ok(())
 }
 
-/// 4. 推理的三种字段名都读得懂。同一段给了几遍时只取一遍。
+/// 4. 推理的三种字段名都读得懂。同一段给了几遍时只取一遍。只要求显示思考时开着、强度由模型定，没写不开。
 fn reasoning_names(kit: &Kit) -> Check {
     for delta in [
         json!({"reasoning_content": "想"}),
@@ -520,6 +520,37 @@ fn reasoning_names(kit: &Kit) -> Check {
                 "强制思考的型号不能发送关闭字段"
             );
         }
+    }
+    let gemini = |config: Value| json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": config});
+    let shown = [
+        (GEMINI, gemini(json!({"thinkingConfig": {"includeThoughts": true}}))),
+        (GEMINI, gemini(json!({"thinkingConfig": {"thinkingBudget": -1}}))),
+        (RESPONSES, json!({"model": "a", "input": "hi", "reasoning": {"summary": "auto"}})),
+        (CHAT, json!({"model": "a", "messages": [{"role": "user", "content": "hi"}],
+            "extra_body": {"google": {"thinking_config": {"include_thoughts": true}}}})),
+    ];
+    for (client, body) in &shown {
+        let body = body.to_string();
+        let turn = kit.open((*client, MESSAGES), "claude-haiku-5-5", false, &body)?;
+        same!(turn.sent["thinking"]["type"], json!("adaptive"));
+        holds!(turn.sent.get("output_config").is_none(), "强度该由模型定：{}", turn.raw);
+        let turn = kit.open((*client, MESSAGES), "claude-sonnet-4-5", false, &body)?;
+        same!(turn.sent["thinking"], json!({"type": "enabled", "budget_tokens": 1024}));
+        let (target, path, want) = match *client {
+            RESPONSES => (GEMINI, "/generationConfig/thinkingConfig", json!({"includeThoughts": true})),
+            _ => (RESPONSES, "/reasoning", json!({"summary": "auto"})),
+        };
+        let turn = kit.open((*client, target), "gemini-3-pro", false, &body)?;
+        same!(turn.sent.pointer(path), Some(&want));
+    }
+    let small = gemini(json!({"maxOutputTokens": 4000, "thinkingConfig": {"includeThoughts": true}})).to_string();
+    let turn = kit.open((GEMINI, MESSAGES), "claude-sonnet-4-5", false, &small)?;
+    holds!(turn.sent.get("thinking").is_none(), "旧款上限小于 5120 不该开：{}", turn.raw);
+    same!(turn.losses.iter().any(|l| l == "generationConfig.thinkingConfig"), kit.settings.get("loss_report").is_none());
+    let hidden = gemini(json!({"thinkingConfig": {"includeThoughts": false}})).to_string();
+    for (client, body) in [(CHAT, ask(CHAT)), (RESPONSES, ask(RESPONSES)), (GEMINI, ask(GEMINI)), (GEMINI, hidden)] {
+        let turn = kit.open((client, MESSAGES), "claude-haiku-5-5", false, &body)?;
+        holds!(turn.sent.get("thinking").is_none(), "没要思考不该开：{}", turn.raw);
     }
     Ok(())
 }
@@ -1909,7 +1940,7 @@ const CASES: [Case; 23] = [
     ("1 签名逐字节归还", seal_returns, "signature"),
     ("2 Gemini 签名回到原处", gemini_seal_returns, "signature"),
     ("3 推理丢了给空串", lost_reasoning_is_empty, "reasoning_carry"),
-    ("4 推理的字段名", reasoning_names, ""),
+    ("4 推理的字段名和只要求显示思考", reasoning_names, ""),
     ("5 不攒着", nothing_held_back, ""),
     ("6 块的次序", order_is_kept, ""),
     ("7 调用和结果配对", calls_are_answered, ""),

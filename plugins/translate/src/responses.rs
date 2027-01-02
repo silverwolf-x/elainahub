@@ -62,9 +62,10 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
             }
             known
         });
-        reasoning.skip(&["summary", "generate_summary"]);
+        // 只要了摘要也是要看思考。
+        let shown = ["summary", "generate_summary"].map(|key| reasoning.text(key).is_some_and(|s| s != "none")).contains(&true);
         context.losses.rest("reasoning.", reasoning);
-        request.reasoning = effort.map(|e| Reasoning { effort: Some(e), budget: None });
+        request.reasoning = Reasoning::read(effort, None, shown);
     }
     if let Some(mut text) = body.fields("text") {
         request.verbosity = text.text("verbosity");
@@ -548,16 +549,16 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
             context.lose(Field::Stop);
         }
         let mut sealed = false;
-        match request.reasoning.and_then(|r| r.effort()) {
+        match request.reasoning.map(|r| r.effort()) {
             Some(_) if plain => context.lose(Field::Reasoning),
             // 型号收 `none` 就照写；不收的关不掉，用最低一档。
-            Some(Effort::None) => {
+            Some(Some(Effort::None)) => {
                 o.object("reasoning", |o| o.str("effort", context.send(context.word(context.floor))));
                 if context.floor != Effort::None {
                     context.lose(Field::Reasoning);
                 }
             }
-            Some(effort) => {
+            Some(Some(effort)) => {
                 o.object("reasoning", |o| {
                     o.str("effort", context.send(context.word(effort)));
                     if !request.hide_thoughts {
@@ -566,7 +567,12 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 });
                 sealed = context.settings.signature;
             }
-            None => {}
+            // 强度由模型定：只要摘要。
+            Some(None) if !request.hide_thoughts => {
+                o.object("reasoning", |o| o.str("summary", "auto"));
+                sealed = context.settings.signature;
+            }
+            _ => {}
         }
         // 搜索结果的链接需要显式请求。
         let sources = request.search.is_some();
