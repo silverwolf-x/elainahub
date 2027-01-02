@@ -132,9 +132,9 @@ async function searched(run, chat, text = searchFor(chat)) {
   // Codex 的独立搜索是单独一条请求（operation 4），成不成只看它。网关自己拒的没过，上游的问题说明不了网关。
   const apart = await standalone(run, turn);
   if (apart && apart.result !== "ok") {
-    const why = "搜索请求 " + apart.id + " 状态码 " + (apart.status || "无（到截断时还没返回）") + (apart.error ? "：" + apart.error : "");
+    const why = "搜索请求 " + apart.id + " 状态码 " + (apart.status || "无（到截断时还没返回）") + (apart.error ? "：" + JSON.stringify(apart.error) : "");
     if (apart.channel_id) throw new Upstream("上游没搜成，" + why);
-    throw new Failed("网关拒了搜索，" + why);
+    throw Object.assign(new Failed("网关拒了搜索，" + why), { refused: true });
   }
   if (cut) throw cut;
   if (turn.records.some((r) => r.search?.count > 0 && !r.search.failed)) return turn;
@@ -272,8 +272,17 @@ export const FLOWS = {
     },
     async (run) => {
       const again = run.records.filter((r) => r.status === 200 && r.attempts > 1 && !r.aborted);
-      if (!again.length) throw new NotTested("这次运行没遇到限流或中途断开");
-      return "请求 " + again[0].id + " 试了 " + again[0].attempts + " 次后成功";
+      if (!again.length) throw new NotTested("这次运行前面各项没遇到限流或中途断开");
+      // 换渠道也可能是别的原因，第一次真是限流、5xx、连不上或断流才算。
+      const lost = /^attempt\.(connect_failed|no_reply|silent|unfinished|reply_(closed|stalled)|stream_(broken|error)|read_(timeout|failed))$/;
+      const seen = [];
+      for (const r of again) {
+        const { tries } = await run.hub.admin("GET", "/api/requests/" + r.id);
+        const basis = "请求 " + r.id + " 试了 " + tries.length + " 次：" + tries.map((t) => (t.status || "没有状态码") + (t.error ? " " + (t.error.args?.detail ?? t.error.key).slice(0, 80) : "")).join("，");
+        if (tries[0].status === 429 || tries[0].status >= 500 || lost.test(tries[0].error?.key)) return basis + "，最后成功";
+        seen.push(basis);
+      }
+      throw new NotTested("重试的原因不是限流或断开，" + seen.join("；"));
     },
     async (run) => {
       const [record] = passed(await say(await openChat(run), "不要调用工具。只回复 OK。"));

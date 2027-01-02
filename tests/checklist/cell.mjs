@@ -78,7 +78,8 @@ async function runItem(base, cell, spec, item) {
     }
   } catch (error) {
     let cause = error;
-    if (cause instanceof Failed) try { proven(run, run.records.slice(from)); } catch (missing) { cause = missing; }
+    // 网关自己拒的搜索还没选渠道，不用核对走没走指定渠道。
+    if (cause instanceof Failed && !cause.refused) try { proven(run, run.records.slice(from)); } catch (missing) { cause = missing; }
     result = cause instanceof Failed ? "没过" : cause instanceof NotTested ? "没测到" : "框架出错";
     basis = cause instanceof Failed || cause instanceof NotTested || cause instanceof Broken ? cause.message : "脚本异常：" + (cause.stack ?? cause).split("\n").slice(0, 2).join(" ");
   } finally { await run.chat?.close(); }
