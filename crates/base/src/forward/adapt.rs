@@ -821,23 +821,23 @@ pub fn codex_body(raw: &[u8], originator: &str) -> Result<Option<Bytes>, Invalid
 /// Codex 多代理 v2 的 `agent_message`：`encrypted_content` 片段不是官方密文时是第三方上游返回的明文，
 /// 原样发出模型读不到，改成 `input_text`（同 CLIProxyAPI）；官方密文不动。没有要改的是 `None`。O(正文)。
 pub fn codex_agent_plaintext(raw: &[u8]) -> Option<Bytes> {
-    if memmem::find(raw, b"agent_message").is_none() && memmem::find(raw, b"\\u").is_none() {
+    if !scan::may_contain(raw, &["agent_message"]) {
         return None;
     }
-    let mut edited = None;
-    change_field(raw, &mut edited, "input", |input| edit_array(input, |item| {
+    let mut body = scan::Members::parse(raw).ok()?;
+    body.change("input", |input| edit_array(input, |item| {
         if !kind(item, "agent_message") {
             return None;
         }
-        let mut edited = None;
-        change_field(item, &mut edited, "content", |parts| edit_array(parts, |part| {
+        let mut item = scan::Members::parse(item).ok()?;
+        item.change("content", |parts| edit_array(parts, |part| {
             let value = scan::member(part, "encrypted_content").filter(|_| kind(part, "encrypted_content"))?;
             let text: String = serde_json::from_slice(value).ok()?;
             (!agent::sealed(&text)).then(|| [&br#"{"type":"input_text","text":"#[..], value, b"}"].concat())
         }));
-        edited
+        item.finish()
     }));
-    edited.map(Bytes::from)
+    body.finish().map(Bytes::from)
 }
 
 const CACHE_BREAKPOINT: &str = "prompt_cache_breakpoint";
@@ -858,7 +858,7 @@ impl CodexRequest {
 
     /// 按次投影最终 Responses 正文，保留未改字段的 JSON 原值。
     pub fn project(&self, raw: &[u8], lite: bool) -> Result<Option<Bytes>, crate::said::Said> {
-        let escaped = memmem::find(raw, b"\\u").is_some();
+        let escaped = scan::ascii_escaped(raw);
         let has = |field: &str| escaped || memmem::find(raw, field.as_bytes()).is_some();
         let reset = self.reset_account && (has("encrypted_content") || RESPONSE_STATE.into_iter().any(has));
         let normalize = self.normalize && (has("system") || has("web_search") || has("item_")
@@ -869,20 +869,22 @@ impl CodexRequest {
             return Ok(None);
         }
         super::privacy::read_body(raw, "Responses")?;
-        let mut edited = None;
+        let Ok(mut body) = scan::Members::parse(raw) else { return Ok(None) };
         if default_tier {
-            drop_fields(raw, &mut edited, &["service_tier"]);
+            body.remove("service_tier");
         }
         if reset {
-            drop_fields(raw, &mut edited, &RESPONSE_STATE);
+            for key in RESPONSE_STATE {
+                body.remove(key);
+            }
         }
         if normalize {
-            if self.low_for_none { normalize_effort(raw, &mut edited); }
-            drop_fields(raw, &mut edited, &[CACHE_BREAKPOINT]);
-            change_field(raw, &mut edited, "tools", |tools| edit_array(tools, normalize_search_tool));
-            change_field(raw, &mut edited, "tool_choice", normalize_search_tool);
+            if self.low_for_none { normalize_effort(&mut body); }
+            body.remove(CACHE_BREAKPOINT);
+            body.change("tools", |tools| edit_array(tools, normalize_search_tool));
+            body.change("tool_choice", normalize_search_tool);
         }
-        change_field(raw, &mut edited, "input", |input| {
+        body.change("input", |input| {
             let stripped = reset.then(|| scan::without_encrypted_input(input)).flatten();
             let normalized = normalize.then(|| {
                 let input = stripped.as_deref().unwrap_or(input);
@@ -895,31 +897,9 @@ impl CodexRequest {
             normalized.or(stripped)
         });
         if normalize && has("web_search_call") && scan::member(raw, "previous_response_id").is_none_or(|v| v == b"null") {
-            supplement_search(raw, &mut edited, lite);
+            supplement_search(&mut body, lite);
         }
-        Ok(edited.map(Bytes::from))
-    }
-}
-
-fn drop_fields(raw: &[u8], edited: &mut Option<Vec<u8>>, keys: &[&str]) {
-    for key in keys {
-        let current = edited.as_deref().unwrap_or(raw);
-        if scan::member(current, key).is_some()
-            && let Ok(Some(next)) = scan::rewrite_member(current, key, |_| None)
-        {
-            *edited = Some(next);
-        }
-    }
-}
-
-fn change_field(
-    raw: &[u8], edited: &mut Option<Vec<u8>>, key: &str, project: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
-) {
-    let current = edited.as_deref().unwrap_or(raw);
-    if let Some(next) = scan::member(current, key).and_then(project)
-        && let Ok(Some(next)) = scan::rewrite_member(current, key, |_| Some(next))
-    {
-        *edited = Some(next);
+        Ok(body.finish().map(Bytes::from))
     }
 }
 
@@ -946,11 +926,11 @@ fn kind(item: &[u8], name: &str) -> bool {
     scan::member(item, "type").is_some_and(|v| scan::json_string_eq(v, name))
 }
 
-fn normalize_effort(item: &[u8], edited: &mut Option<Vec<u8>>) {
-    change_field(item, edited, "reasoning", |reasoning| {
-        let mut next = None;
-        change_field(reasoning, &mut next, "effort", |v| scan::json_string_eq(v, "none").then(|| br#""low""#.to_vec()));
-        next
+fn normalize_effort(body: &mut scan::Members<'_>) {
+    body.change("reasoning", |reasoning| {
+        let mut reasoning = scan::Members::parse(reasoning).ok()?;
+        reasoning.change("effort", |v| scan::json_string_eq(v, "none").then(|| br#""low""#.to_vec()));
+        reasoning.finish()
     });
 }
 
@@ -967,54 +947,61 @@ fn inline_text(item: &[u8]) -> bool {
 }
 
 fn normalize_codex_item(item: &[u8], references: &HashSet<String>, low_for_none: bool) -> Option<Vec<u8>> {
-    let mut edited = normalize_search_tool(item);
-    if low_for_none && kind(item, "configuration_update") { normalize_effort(item, &mut edited); }
+    let mut body = scan::Members::parse(item).ok()?;
+    search_tool(&mut body);
+    if low_for_none && kind(item, "configuration_update") { normalize_effort(&mut body); }
     if kind(item, "message") && let Some(id) = scan::member(item, "id")
         .and_then(|v| serde_json::from_slice::<String>(v).ok())
         && id.starts_with("item_") && !references.contains(&id) && inline_text(item)
     {
-        drop_fields(item, &mut edited, &["id"]);
+        body.remove("id");
     }
-    change_field(item, &mut edited, "role", |role| {
+    body.change("role", |role| {
         scan::json_string_eq(role, "system").then(|| br#""developer""#.to_vec())
     });
-    drop_fields(item, &mut edited, &[CACHE_BREAKPOINT]);
+    body.remove(CACHE_BREAKPOINT);
     for key in ["content", "output"] {
-        change_field(item, &mut edited, key, |parts| edit_array(parts, |part| {
-            let mut edited = None;
-            drop_fields(part, &mut edited, &[CACHE_BREAKPOINT]);
-            edited
+        body.change(key, |parts| edit_array(parts, |part| {
+            let mut part = scan::Members::parse(part).ok()?;
+            part.remove(CACHE_BREAKPOINT);
+            part.finish()
         }));
     }
-    edited
+    body.finish()
 }
 
 /// 仅补全回放搜索历史所需的声明。工具参数和其他历史项保留原始 JSON。
-fn supplement_search(raw: &[u8], edited: &mut Option<Vec<u8>>, lite: bool) {
+fn supplement_search(body: &mut scan::Members<'_>, lite: bool) {
+    let Some((key, list, empty)) = search_declaration(body, lite) else { return };
+    body.put(key, list);
+    if empty { body.put("tool_choice", br#""none""#.to_vec()); }
+}
+
+/// 要补的字段、它的新值，以及工具是否全空（这时还要把 `tool_choice` 设成 `none`）。
+fn search_declaration(body: &scan::Members<'_>, lite: bool) -> Option<(&'static str, Vec<u8>, bool)> {
     const SEARCH: &[u8] = br#"{"type":"web_search","external_web_access":false}"#;
     const ADDITIONAL: &[u8] = br#"{"type":"additional_tools","role":"developer","tools":[{"type":"web_search","external_web_access":false}]}"#;
-    let current = edited.as_deref().unwrap_or(raw);
-    let Some(input) = scan::member(current, "input") else { return };
-    if !scan::array_items(input).any(|item| kind(item, "web_search_call")) { return; }
-    let tools = match scan::member(current, "tools") {
+    let input = body.get("input")?;
+    if !scan::array_items(input).any(|item| kind(item, "web_search_call")) { return None; }
+    let tools = match body.get("tools") {
         None | Some(b"null") => &b"[]"[..],
         Some(v) if v.starts_with(b"[") => v,
-        _ => return,
+        _ => return None,
     };
     fn declared(tools: &[u8]) -> bool {
         scan::array_items(tools).any(|t| kind(t, "web_search") || kind(t, "namespace")
             && scan::member(t, "tools").is_some_and(declared))
     }
-    if declared(tools) { return; }
+    if declared(tools) { return None; }
     let mut empty = scan::array_items(tools).next().is_none();
     for item in scan::array_items(input).filter(|i| kind(i, "additional_tools") || kind(i, "tool_search_output")) {
-        let Some(list) = scan::member(item, "tools").filter(|v| v.starts_with(b"[")) else { return };
-        if declared(list) { return; }
+        let list = scan::member(item, "tools").filter(|v| v.starts_with(b"["))?;
+        if declared(list) { return None; }
         empty &= scan::array_items(list).next().is_none();
     }
-    if empty && scan::member(current, "tool_choice").is_some_and(|c| {
+    if empty && body.get("tool_choice").is_some_and(|c| {
         !scan::json_string_eq(c, "none") && !scan::json_string_eq(c, "auto")
-    }) { return; }
+    }) { return None; }
     let (key, mut items, extra) = if lite {
         ("input", scan::items(input), ADDITIONAL)
     } else {
@@ -1022,30 +1009,23 @@ fn supplement_search(raw: &[u8], edited: &mut Option<Vec<u8>>, lite: bool) {
     };
     let at = items.len() - usize::from(lite && items.last().is_some_and(|i| kind(i, "compaction_trigger")));
     items.insert(at, extra);
-    let list = [&b"["[..], &items.join(&b","[..]), b"]"].concat();
-    set_search_field(raw, edited, key, list);
-    if empty { set_search_field(raw, edited, "tool_choice", br#""none""#.to_vec()); }
-}
-
-fn set_search_field(raw: &[u8], edited: &mut Option<Vec<u8>>, key: &str, value: Vec<u8>) {
-    let current = edited.as_deref().unwrap_or(raw);
-    if scan::member(current, key).is_some() {
-        change_field(raw, edited, key, |_| Some(value));
-    } else {
-        // 调用处已确认顶层有 input，可以直接在右括号前追加一个成员。
-        let object = current.trim_ascii_end();
-        *edited = Some([&object[..object.len() - 1], b",\"", key.as_bytes(), b"\":", &value, b"}"].concat());
-    }
+    Some((key, [&b"["[..], &items.join(&b","[..]), b"]"].concat(), empty))
 }
 
 fn normalize_search_tool(tool: &[u8]) -> Option<Vec<u8>> {
-    let kind = scan::member(tool, "type")?;
+    let mut body = scan::Members::parse(tool).ok()?;
+    search_tool(&mut body);
+    body.finish()
+}
+
+fn search_tool(body: &mut scan::Members<'_>) {
+    let Some(kind) = body.get("type") else { return };
     let is = |name| scan::json_string_eq(kind, name);
-    let mut edited = None;
-    if search::RESPONSES_TOOLS[1..].iter().copied().any(is) {
-        change_field(tool, &mut edited, "type", |_| Some(br#""web_search""#.to_vec()));
-    } else if ["allowed_tools", "additional_tools", "tool_search_output", "namespace"].into_iter().any(is) {
-        change_field(tool, &mut edited, "tools", |tools| edit_array(tools, normalize_search_tool));
+    let preview = search::RESPONSES_TOOLS[1..].iter().copied().any(is);
+    let container = ["allowed_tools", "additional_tools", "tool_search_output", "namespace"].into_iter().any(is);
+    if preview {
+        body.set("type", |_| Some(br#""web_search""#.to_vec()));
+    } else if container {
+        body.change("tools", |tools| edit_array(tools, normalize_search_tool));
     }
-    edited
 }

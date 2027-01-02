@@ -1,6 +1,8 @@
 //! Anthropic Messages，Claude Code 用的协议。
 //! 移植自 pansy `proto/anthropic.rs`（MIT，提交 2c32011）。补了缓存断点、结构化输出、文件和丢失报告；
 //! 新款 Claude 改用 adaptive 推理。
+use std::collections::HashSet;
+
 use elaina_plugin::{about, protocol};
 
 use crate::custom_tools::Form;
@@ -821,7 +823,7 @@ pub struct Upstream {
     searches: search::Claude,
     paused: bool,
     /// 流里的块编号就是工具调用的编号，只有它是工具时才有结束。
-    tools: Vec<u64>,
+    tools: HashSet<u64>,
     /// 签名可能分几段到，块结束时一起封。
     signature: String,
 }
@@ -840,7 +842,7 @@ impl Upstream {
             "server_tool_use" if block.str("name") == Some("web_search") => self.searches.start(index, block, flow),
             "web_search_tool_result" => self.searches.result(block, flow),
             "tool_use" => {
-                self.tools.push(index);
+                self.tools.insert(index);
                 flow.call(index, block.str("id").unwrap_or_default(), block.str("name").unwrap_or_default());
             }
             "thinking" => {
