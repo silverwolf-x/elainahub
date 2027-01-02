@@ -761,12 +761,12 @@ fn responses_inbound_websocket() {
                     id
                 }
             };
-            let first = refused(http("drain")).await;
+            let first = refused(http("resend")).await;
             for account in &accounts {
                 assert_eq!(answer(reset(account)).await.0, 200);
             }
-            // 同一会话 15 秒内原样重发，旧记录并进新的这一行。
-            let resent = refused(http("drain")).await;
+            // 同一会话 15 秒内原样重发，旧记录并进新的这一行。正文和下面 WebSocket 那轮不同，免得它也被当成重发接到这条链上。
+            let resent = refused(http("resend")).await;
             for account in &accounts {
                 assert_eq!(answer(reset(account)).await.0, 200);
             }
@@ -859,7 +859,7 @@ fn responses_inbound_websocket() {
         assert_eq!(body["messages"].as_array().map(Vec::len), Some(1), "{}", call.body);
         assert_eq!(body["messages"][0]["role"], "user", "{}", call.body);
         assert!(body["messages"][0]["content"][0]["text"].as_str()
-            .is_some_and(|text| text == "drain" || text == "fine"), "{}", call.body);
+            .is_some_and(|text| ["drain", "fine", "resend"].contains(&text)), "{}", call.body);
         assert!(!call.body.contains("web_search"), "{}", call.body);
         assert!(!call.body.contains("Web search is unavailable"), "{}", call.body);
     }
