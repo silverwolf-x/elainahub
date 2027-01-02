@@ -263,6 +263,13 @@ pub mod agent {
     pub const OTHER: u8 = 0;
     pub const CLAUDE_CODE: u8 = 1;
     pub const CODEX: u8 = 2;
+
+    /// Codex 多代理 v2 `agent_message` 里的 `encrypted_content` 是不是 OpenAI 官方密文（Fernet 令牌，判别同 magpie）。
+    /// 第三方上游在这里放的是明文。O(长度)。
+    pub fn sealed(text: &str) -> bool {
+        let body = text.strip_suffix("==").or_else(|| text.strip_suffix('=')).unwrap_or(text);
+        body.len() > 6 && body.starts_with("gAAAAA") && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
 }
 
 /// 请求类别。
