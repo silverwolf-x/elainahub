@@ -230,7 +230,7 @@ impl Writer for Client {
         self.text_boundary(out);
         self.seal(None, out);
         let reason = match stop {
-            Stop::End | Stop::Sequence => "stop",
+            Stop::End | Stop::Sequence | Stop::Pause => "stop",
             Stop::MaxTokens => "length",
             Stop::ToolUse => "tool-calls",
             Stop::Refusal => "content-filter",
