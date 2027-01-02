@@ -1,4 +1,4 @@
-// 起进程、停进程、干净的环境变量。只停自己启动的，按进程号连同子进程一起停。
+// 只停自己启动的进程，按进程号连子进程一起停。
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
@@ -46,19 +46,28 @@ export function stop(child) {
 
 export const stopAll = () => [...owned].forEach(stop);
 
+// 按行切。没遇到换行只攒块，很长的一行（带图、长历史）也只拼一次。
+export function splitter(onLine) {
+  let held = [];
+  return (chunk) => {
+    const parts = String(chunk).split("\n"), rest = parts.pop();
+    if (parts.length) {
+      parts[0] = held.join("") + parts[0];
+      held = [];
+      parts.forEach(onLine);
+    }
+    held.push(rest);
+  };
+}
+
 // 一行一个 JSON 的客户端。返回发送函数。
 export function lines(child, onMessage) {
-  let rest = "";
   child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    const parts = (rest + chunk).split("\n");
-    rest = parts.pop();
-    for (const part of parts) {
-      let message;
-      try { message = JSON.parse(part); } catch { continue; } // 客户端混在里面的提示文字不是协议内容。
-      onMessage(message);
-    }
-  });
+  child.stdout.on("data", splitter((part) => {
+    let message;
+    try { message = JSON.parse(part); } catch { return; } // 客户端混在里面的提示文字不是协议内容。
+    onMessage(message);
+  }));
   return (message) => child.stdin.write(JSON.stringify(message) + "\n");
 }
 

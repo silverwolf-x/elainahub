@@ -2,16 +2,14 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cleanEnv, lines, start } from "../process.mjs";
-
-const API = { messages: ["anthropic-messages", ""], responses: ["openai-responses", "/v1"], chat: ["openai-completions", "/v1"], gemini: ["google-generative-ai", "/v1beta"] };
-const WINDOW = 200_000;
+import { API, modelEntry, pictures, plain, requests, turns, WINDOW } from "./common.mjs";
 
 export default {
   command: "pi",
   noSearch: () => "命令行版 Pi 没有联网搜索工具",
   async open({ hub, format, command, home, work, models, model, childModel, needs, auto }) {
     const [api, suffix] = API[format];
-    const entry = (id) => ({ id, reasoning: true, input: ["text", "image"], contextWindow: WINDOW, maxTokens: 8192, ...(format === "messages" && id.startsWith("claude") && { compat: { forceAdaptiveThinking: true } }) });
+    const entry = (id) => modelEntry(format, id, { reasoning: true });
     writeFileSync(join(home, "models.json"), JSON.stringify({ providers: { checklist: { baseUrl: hub.base + suffix, api, apiKey: hub.key, models: models.map(entry) } } }));
     // 保留得很少，短对话也能压缩；自动压缩的触发线是 2 万 token。
     writeFileSync(join(home, "settings.json"), JSON.stringify({ compaction: { enabled: Boolean(auto), keepRecentTokens: 50, reserveTokens: auto ? WINDOW - 20_000 : 2000 } }));
@@ -25,26 +23,25 @@ export default {
     }
     const child = start(command[0], [...command.slice(1), "--mode", "rpc", "--agent-dir", home, "--provider", "checklist", "--model", model, "--thinking", "medium", ...extension,
       "--tools", "read" + (needs.includes("shell") ? ",bash" : "") + (childModel ? ",subagent" : ""), "--no-extensions", "--no-skills", "--no-context-files", "--no-session"], { cwd: work, env: cleanEnv(home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: home }) });
-    let on, done, final, error;
-    const replies = new Map();
+    const now = turns(), replies = requests((m) => send(m), "Pi");
     const send = lines(child, (e) => {
-      if (e.type === "response") { replies.get(e.command)?.(e); replies.delete(e.command); if (e.command === "prompt" && !e.success) done({ error: e.error }); return; }
+      if (e.type === "response") { replies.answer(e.command, e); if (e.command === "prompt" && !e.success) now.done({ error: e.error }); return; }
+      const { on } = now;
       if (!on) return;
       const delta = e.assistantMessageEvent;
       if (delta?.type === "text_delta") on.text(delta.delta);
       if (delta?.type === "thinking_delta") on.thought(delta.delta);
       if (e.type === "tool_execution_start") on.tool(e.toolCallId, e.toolName === "subagent" ? "agent" : "tool", e.toolName);
-      if (e.type === "tool_execution_end") on.toolEnd(e.toolCallId, (e.result?.content ?? []).map((c) => c.text ?? "[" + c.type + "]").join(""), e.isError);
-      if (e.type === "message_end" && e.message.role === "assistant") { final += e.message.content.filter((c) => c.type === "text").map((c) => c.text).join(""); error = e.message.errorMessage; }
+      if (e.type === "tool_execution_end") on.toolEnd(e.toolCallId, plain(e.result?.content ?? []), e.isError);
+      if (e.type === "message_end" && e.message.role === "assistant") { now.final += e.message.content.filter((c) => c.type === "text").map((c) => c.text).join(""); now.error = e.message.errorMessage; }
       if (e.type === "compaction_end") on.compacted({ auto: e.reason !== "manual", error: e.result ? undefined : e.errorMessage ?? "没有压缩结果" });
-      if (e.type === "agent_settled") done({ final, error });
+      if (e.type === "agent_settled") now.done({ final: now.final, error: now.error });
     });
-    const call = (message) => new Promise((resolve) => { replies.set(message.type, resolve); send(message); });
+    const call = (message) => replies.ask(message.type, message);
     return {
       child, sleepCommand: "sleep 20",
-      prompt: (events, message, images) => new Promise((resolve) => {
-        on = events; done = resolve; final = ""; error = undefined;
-        send({ type: "prompt", message, ...(images.length && { images: images.map((i) => ({ type: "image", mimeType: "image/png", data: i.data.toString("base64") })) }) });
+      prompt: (events, message, images) => now.begin(events, () => {
+        send({ type: "prompt", message, ...(images.length && { images: pictures(images) }) });
       }),
       cancel: () => send({ type: "abort" }),
       async setModel(modelId) {

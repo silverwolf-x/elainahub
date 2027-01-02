@@ -1,4 +1,6 @@
 // 装进 DSH 进程的小插件。SDK 接口不逐字转出，也不能按停和换模型，这里补上，调用的是桌面版用的同一组内部接口。
+import { splitter } from "../process.mjs";
+
 export const name = "checklist";
 export const inject = ["agents", "llm"];
 
@@ -26,13 +28,8 @@ export function apply(ctx, { command }) {
       say("model", {});
     },
   };
-  let rest = "";
-  process.stdin.on("data", (chunk) => {
-    const parts = (rest + chunk).split("\n");
-    rest = parts.pop();
-    for (const part of parts) {
-      const [, action] = part.match(/^\{"method":"checklist\/(\w+)"/) ?? [];
-      if (action) Promise.resolve().then(() => act[action](JSON.parse(part).params)).catch((error) => say("failed", { action, message: error.message }));
-    }
-  });
+  process.stdin.on("data", splitter((part) => {
+    const [, action] = part.match(/^\{"method":"checklist\/(\w+)"/) ?? [];
+    if (action) Promise.resolve().then(() => act[action](JSON.parse(part).params)).catch((error) => say("failed", { action, message: error.message }));
+  }));
 }
