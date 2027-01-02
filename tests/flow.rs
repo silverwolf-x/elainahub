@@ -1245,7 +1245,7 @@ fn failover_stream_usage_and_restart() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        // 只认 Claude Code 的凭据：R36。
+        // 只认 Claude Code 的凭据：R36。Claude 请求改写默认开，官方地址带 ?beta=true。
         let before = seen.lock().expect("lock").len();
         let (status, body) = api.send("POST", &messages, &talk, ask(model, "scope-deny"));
         let shown = String::from_utf8_lossy(&body).into_owned();
@@ -1254,7 +1254,7 @@ fn failover_stream_usage_and_restart() {
         {
             let seen = seen.lock().expect("lock");
             let paths: Vec<_> = seen[before..].iter().map(|s| s.path.as_str()).collect();
-            assert_eq!(paths, ["/claude/v1/messages"], "一次尝试，不刷新也不换号");
+            assert_eq!(paths, ["/claude/v1/messages?beta=true"], "一次尝试，不刷新也不换号");
         }
         let first = detail(model, 1);
         assert_eq!(first["attempts"], 1, "{first}");
@@ -1271,7 +1271,7 @@ fn failover_stream_usage_and_restart() {
         {
             let seen = seen.lock().expect("lock");
             let paths: Vec<_> = seen[before..].iter().map(|s| s.path.as_str()).collect();
-            assert_eq!(paths, ["/claude/v1/messages"], "一次尝试，不刷新也不换号");
+            assert_eq!(paths, ["/claude/v1/messages?beta=true"], "一次尝试，不刷新也不换号");
         }
         let second = detail(model, 2);
         assert_eq!(second["attempts"], 1, "{second}");
@@ -1298,7 +1298,7 @@ fn failover_stream_usage_and_restart() {
         {
             let seen = seen.lock().expect("lock");
             let paths: Vec<_> = seen[before..].iter().map(|s| s.path.as_str()).collect();
-            assert_eq!(paths, ["/claude/v1/messages"]);
+            assert_eq!(paths, ["/claude/v1/messages?beta=true"]);
         }
         let fourth = detail(model, 4);
         assert_eq!(fourth["tries"][0]["account_id"].as_u64(), Some(claude), "{fourth}");
