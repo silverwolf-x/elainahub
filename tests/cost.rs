@@ -846,7 +846,9 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         let first = r.tries.remove(0);
         for (at, events) in (0..).zip(tries) {
             let mut tap = Tap::new(protocol);
-            events.iter().for_each(|event| tap.feed(&Bytes::from(format!("data: {event}\n\n"))));
+            for event in *events {
+                tap.feed(&Bytes::from(format!("data: {event}\n\n")));
+            }
             let (rule, searches) = (if tap.failed().is_some() { 20 } else { 0 }, tap.searches());
             r.tries.push(Try { seq: at + 1, protocol, rule, searches, ttft_ms: None, events: tap.into_events().0, ..first.clone() });
         }
