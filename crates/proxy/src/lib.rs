@@ -2628,7 +2628,7 @@ impl Flow {
             let seq = self.log.this().seq;
             self.log.record().efforts.push((seq, effort));
             let pipe = Pipe::Convert(Box::new(Convert::new(conversion, None)));
-            let body = self.send_body(Some(body), None, billing, headers)?;
+            let body = self.send_body(Some(body), true, None, billing, headers)?;
             return Ok((native_path(target, model, true), body, pipe));
         }
         let converter = plugins.converter(self.protocol, target);
@@ -2650,7 +2650,7 @@ impl Flow {
         {
             let range = range.clone();
             let field = format!(r#""model":{},"#, serde_json::Value::from(model));
-            let body = self.send_body(adapted, Some((&range, field.into())), billing, headers)?;
+            let body = self.send_body(adapted, false, Some((&range, field.into())), billing, headers)?;
             return Ok((self.log.record().req.path.clone(), body, Pipe::Direct));
         }
         let mut path = self.log.record().req.path.clone();
@@ -2730,7 +2730,7 @@ impl Flow {
                                 let seq = self.log.this().seq;
                                 self.log.record().efforts.push((seq, Some(effort)));
                             }
-                            return Ok((path, self.send_body(Some(body), None, billing, headers)?, Pipe::Direct));
+                            return Ok((path, self.send_body(Some(body), true, None, billing, headers)?, Pipe::Direct));
                         }
                         self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
                         self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same
@@ -2787,7 +2787,7 @@ impl Flow {
                         } else {
                             body
                         };
-                        let body = self.send_body(Some(body), None, billing, headers)?;
+                        let body = self.send_body(Some(body), true, None, billing, headers)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
                     Err(why) if !same || chat_request || pi_summary => return Err(Unsendable::Convert(why.into())),
@@ -2803,7 +2803,7 @@ impl Flow {
             }
         }
         if self.protocol == Protocol::Gemini {
-            let body = self.send_body(adapted, None, billing, headers)?;
+            let body = self.send_body(adapted, false, None, billing, headers)?;
             return Ok((path, body, Pipe::Direct));
         }
         let edited = if self.rewritten {
@@ -2865,7 +2865,7 @@ impl Flow {
             edited
         };
         let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
-        let body = self.send_body(edited, rename, billing, headers)?;
+        let body = self.send_body(edited, false, rename, billing, headers)?;
         Ok((path, body, Pipe::Direct))
     }
 
@@ -2928,8 +2928,9 @@ impl Flow {
         }
     }
 
+    /// `projected`：`edited` 由已投影过元数据的正文经插件转换得来，后面各步都不加元数据键，不用再投影一遍。
     fn send_body(
-        &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>, billing: bool,
+        &mut self, edited: Option<Bytes>, projected: bool, rename: Option<(&Range<usize>, Bytes)>, billing: bool,
         headers: &mut HeaderMap,
     ) -> Result<SendBody, Unsendable> {
         let edited = if self.codex_request.active() {
@@ -2961,7 +2962,9 @@ impl Flow {
             }
             edited
         };
-        let projected = if let Some(body) = &edited {
+        let projected = if projected {
+            None
+        } else if let Some(body) = &edited {
             self.project_client_metadata(body)?
         } else if self.upload.scan.codex_metadata() {
             let body = self.latest();
