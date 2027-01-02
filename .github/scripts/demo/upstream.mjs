@@ -12,7 +12,8 @@ const groups = Array.from({length:24}, (_, i) =>
 const extra = ['lagoon-production','lagoon-research','harbor-overflow'];
 const pool = Array.from({length:646}, (_, i) => 'pool-' + String(i+1).padStart(3,'0'));
 function siteTokens(name, list) {
-  const token = (group, i, more) => ({group, id:i+1, name:(group || 'ungrouped')+' service', status:1, ...more});
+  // 站点只给打过码的密钥；网关靠它认出粘贴来的是哪一把。
+  const token = (group, i, more) => ({group, id:i+1, key:'demo-'+name+'-serv**********ice-'+(i+1), name:(group || 'ungrouped')+' service', status:1, ...more});
   const own = name==='trellis' ? [...list, ...extra] : name==='meridian' ? groups.slice(0,3) : list;
   const odd = name==='trellis' || name==='meridian' ? [['archive-retired',{status:2}], ['',{}]] : [];
   return [...own.map((group,i)=>token(group,i)), ...odd.map(([group,more],i)=>token(group,own.length+i,more))];

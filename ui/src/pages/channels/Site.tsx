@@ -7,7 +7,7 @@ import { Amount, Brand, BrandLead, BrandRest, brandTitle, Button, Card, Checkbox
 import { host, siteKind } from "./cells";
 import { importing, Progress, reload, watch } from "./Importing";
 import { withScheme } from "./paste";
-import { changed, filled, needsLogin, pick, SiteStep, tell, TokenFields } from "./SiteLogin";
+import { changed, filled, needsLogin, pick, SiteStep, takePaste, tell, TokenFields } from "./SiteLogin";
 import { busy, load, place, run, sites } from "./state";
 
 const narrow = () => windowSize().width < 760;
@@ -223,7 +223,7 @@ function SiteKeys(props: { listed: Listed; cancel: () => void; reload?: () => vo
       <Frame>
         <View class="shrink-0 gap-2 border-b border-line px-4 py-3">
           <Head listed={props.listed}>
-            <SearchField class={narrow() ? "w-full" : "w-60"} placeholder={t("channels.site_search")} value={query()} onChange={query.set} />
+            <SearchField class={narrow() ? "w-full" : "w-60"} placeholder={t(none() ? "channels.site_search_group" : "channels.site_search")} value={query()} onChange={query.set} />
             <Segmented label={t("common.status")} value={tab()} onChange={tab.set} options={tabs()} />
             <If when={props.reload}><Button size="sm" icon="refresh" text={t("channels.site_reload")} onPress={() => props.reload!()} /></If>
           </Head>
@@ -233,11 +233,13 @@ function SiteKeys(props: { listed: Listed; cancel: () => void; reload?: () => vo
           <DataTable twoLines label={t("channels.site_tile")} rows={shown()} columns={columns()} sort={{ key: "", asc: true }} onRow={flip} card={(row) => card(row, box(row))} empty={<Empty title={t(keys().length ? "common.no_match" : "channels.site_no_keys")} />} />
         </If>
         <View class="shrink-0 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-line px-4 py-3">
-          <If when={narrow() && plan()}><View class="w-full"><Label size="xs" tone="muted" wrap text={plan()} /></View></If>
-          <Checkbox label={t("common.select_every")} text={t("common.select_every")} disabled={none() || !selectable().length} on={every()} some={!every() && selectable().some((one) => picked().has(one.id))} onChange={all} />
-          <View class="min-w-0 flex-1"><If when={!narrow()}><Label size="xs" tone="muted" wrap text={plan()} /></If></View>
-          <Button text={t("common.cancel")} onPress={props.cancel} />
-          <Button text={t("channels.site_import")} icon="import" variant="primary" busy={busy().siteImport} disabled={!picked().size} onPress={() => void bring(props.listed, picked())} />
+          <If when={!none()} else={<><View class="flex-1" /><Button text={t("common.cancel")} onPress={props.cancel} /></>}>
+            <If when={narrow() && plan()}><View class="w-full"><Label size="xs" tone="muted" wrap text={plan()} /></View></If>
+            <Checkbox label={t("common.select_every")} text={t("common.select_every")} disabled={!selectable().length} on={every()} some={!every() && selectable().some((one) => picked().has(one.id))} onChange={all} />
+            <View class="min-w-0 flex-1"><If when={!narrow()}><Label size="xs" tone="muted" wrap text={plan()} /></If></View>
+            <Button text={t("common.cancel")} onPress={props.cancel} />
+            <Button text={t("channels.site_import")} icon="import" variant="primary" busy={busy().siteImport} disabled={!picked().size} onPress={() => void bring(props.listed, picked())} />
+          </If>
         </View>
       </Frame>
     </If>
@@ -295,9 +297,9 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
         </View>
         </If>
         <View class="shrink-0 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-line px-4 py-3">
-          <View class="min-w-0 flex-1"><Label size="xs" tone={fault() ? "red" : "muted"} wrap text={status()} /></View>
+          <View class="min-w-0 flex-1"><If when={view() === "paste"}><Label size="xs" tone={fault() ? "red" : "muted"} wrap text={status()} /></If></View>
           <Button text={t("common.cancel")} onPress={props.cancel} />
-          <Button text={t("channels.site_import")} icon="import" variant="primary" busy={busy().siteImport} disabled={!ready().size} onPress={() => void bring(matched()!, ready())} />
+          <If when={view() === "paste"}><Button text={t("channels.site_import")} icon="import" variant="primary" busy={busy().siteImport} disabled={!ready().size} onPress={() => void bring(matched()!, ready())} /></If>
         </View>
       </Frame>
     </If>
@@ -308,6 +310,7 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
 export function SiteAdd(props: { site: Site }) {
   const listed = signal<Listed | null>(null);
   const fault = signal("");
+  const paste = takePaste(untracked(() => props.site.id));
   let round = 0;
   cleanup(() => { round++; });
   const back = () => go("channels", String(props.site.id));
@@ -327,7 +330,7 @@ export function SiteAdd(props: { site: Site }) {
         </If>
       }>
         {(now) => (
-          <If when={now().reveal === false} else={<SiteKeys listed={now()} cancel={back} reload={() => void read()} />}>
+          <If when={paste || now().reveal === false} else={<SiteKeys listed={now()} cancel={back} reload={() => void read()} />}>
             <PasteKeys listed={now()} cancel={back} reload={() => void read()} />
           </If>
         )}

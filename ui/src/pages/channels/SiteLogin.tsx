@@ -11,8 +11,12 @@ import { accountById, busy, load, run } from "./state";
 // ---- 添加分组的入口
 /** 先填好的地址。 */
 export const filled = signal("");
+/** 刚才读这个站点的完整密钥没读到：它的添加页直接给粘贴框。 */
+let toPaste = 0;
+export const takePaste = (id: number) => { const yes = toPaste === id; if (yes) toPaste = 0; return yes; };
 /** 给一个站点添加分组，全站只走这里：登录过的去它的添加页，粘贴来的去粘贴。返回和取消都要回站点页，所以先到站点页。 */
-export function pick(site: Pick<Site, "id" | "base_url" | "can_sync">) {
+export function pick(site: Pick<Site, "id" | "base_url" | "can_sync">, paste = false) {
+  toPaste = paste ? site.id : 0;
   if (!site.can_sync) {
     filled.set(site.base_url);
     return go("channels", "new", "site");
@@ -33,6 +37,9 @@ export function tell(site: Told["site"], lines: string[], got: { need_paste?: To
   if (paste.length || left.length || unpicked.length) told.set({ site, lines, paste, unpicked, left, open: true });
   else toast({ text: lines.join("\n"), tone });
 }
+/** 对话框和提示条里的名单只写前几个和总数：站点上的分组和密钥能有几百个。 */
+const FEW = 5;
+const few = (names: string[]) => (names.length > FEW ? t("channels.site_few", { names: T.list(names.slice(0, FEW)), n: names.length }) : T.list(names));
 /** 过一会儿再同步就能好的。 */
 const LATER = ["site.key_limited", "site.key_refused", "site.key_unread"];
 /** 原因一样的合成一条。O(条数)。 */
@@ -45,7 +52,7 @@ function Outcome() {
   const now = () => told();
   const close = () => told.update((one) => one && { ...one, open: false });
   const site = () => now()?.site;
-  const add = () => { const { id, url, logged } = site()!; close(); pick({ id, base_url: url, can_sync: logged }); };
+  const add = () => { const { id, url, logged } = site()!; close(); pick({ id, base_url: url, can_sync: logged }, !!told()?.paste.length); };
   return (
     <Dialog open={!!now()?.open} onClose={close} title={t(now()?.paste.length || now()?.left.length ? "channels.site_unfinished" : "channels.site_result")} note={site()?.name} footer={<Button text={t("channels.got_it")} onPress={close} />}>
       <Each of={now()?.lines ?? []} key={(_, at) => at}>{(line) => <Label wrap text={line()} />}</Each>
@@ -55,7 +62,8 @@ function Outcome() {
             <View class="flex-row items-center gap-3"><Label strong grow text={t("channels.site_need_paste", { n: n() })} /><Button variant="primary" icon="plus" text={t("channels.add_group")} onPress={add} /></View>
             <Label size="xs" tone="muted" wrap text={t("channels.site_need_paste_note")} />
             <View class="overflow-hidden rounded-lg border border-border">
-              <Each of={now()!.paste} key={(_, at) => at}>{(one) => <View class="flex-row items-center gap-3 border-b border-line px-3 py-1.5"><View class="min-w-0 flex-1"><Label text={one().name} tip={one().name} /></View><View class="min-w-0 max-w-1/2"><Label size="xs" tone="muted" text={one().group} tip={one().group} /></View></View>}</Each>
+              <Each of={now()!.paste.slice(0, FEW)} key={(_, at) => at}>{(one) => <View class="flex-row items-center gap-3 border-b border-line px-3 py-1.5"><View class="min-w-0 flex-1"><Label text={one().name} tip={one().name} /></View><View class="min-w-0 max-w-1/2"><Label size="xs" tone="muted" text={one().group} tip={one().group} /></View></View>}</Each>
+              <If when={now()!.paste.length > FEW}><View class="px-3 py-1.5"><Label size="xs" tone="muted" text={t("channels.site_more", { n: now()!.paste.length - FEW })} /></View></If>
             </View>
           </View>
         )}
@@ -64,7 +72,7 @@ function Outcome() {
         {(n) => (
           <View class="gap-1">
             <View class="flex-row items-center gap-3"><Label wrap grow text={t("channels.site_unpicked", { n: n() })} /><Button size="sm" icon="plus" text={t("channels.add_group")} onPress={add} /></View>
-            <Label size="xs" tone="muted" wrap text={T.list(now()!.unpicked.map((one) => `${one.group} · ${one.name}`))} />
+            <Label size="xs" tone="muted" wrap text={few(now()!.unpicked.map((one) => `${one.group} · ${one.name}`))} />
           </View>
         )}
       </If>
@@ -72,7 +80,7 @@ function Outcome() {
         {(one) => (
           <View class="gap-1">
             <View class="flex-row items-center gap-3"><Label wrap grow tone="red" text={one().text} /><If when={one().later && site()?.logged}><Button size="sm" icon="refresh" text={t("channels.site_sync")} onPress={() => { const { id, name, url } = site()!; close(); void sync({ id, name, base_url: url }); }} /></If></View>
-            <Label size="xs" tone="muted" wrap text={T.list(one().names)} />
+            <Label size="xs" tone="muted" wrap text={few(one().names)} />
           </View>
         )}
       </Each>
@@ -84,17 +92,17 @@ function Outcome() {
 export function changed(got: Omit<Synced, "need_paste" | "skipped">) {
   const account = (one: { id: number; label: string }) => T.accountName(accountById().get(one.id)?.account ?? one);
   return [
-    got.linked.length && t("channels.site_linked", { n: got.linked.length, names: T.list(got.linked.map((one) => `${one.group} · ${account(one)}`)) }),
-    got.added.length && t("channels.site_added", { names: T.list(got.added.map((one) => `${one.group} · ${one.name}`)) }),
-    got.moved.length && t("channels.site_moved", { list: T.list(got.moved.map((one) => `${account(one)} ${one.from} → ${one.to}`)) }),
-    got.restored_groups.length && t("channels.site_groups_on", { names: T.list(got.restored_groups) }),
-    got.restored.length && t("channels.site_keys_on", { names: T.list(got.restored.map((one) => `${one.channel} · ${account(one)}`)) }),
-    got.removed.length && t("channels.site_removed", { names: T.list(got.removed) }),
-    got.ratios.length && t("channels.site_ratios", { list: T.list(got.ratios.map((one) => `${one.group} ${ratioText(one.from)} → ${ratioText(one.to)}`)) }),
-    got.groups.length && t("channels.site_groups_off", { names: T.list(got.groups) }),
-    got.accounts.length && t("channels.site_keys_off", { names: T.list(got.accounts.map((one) => `${one.channel} · ${account(one)}`)) }),
-    got.kept.length && t("channels.site_kept", { names: T.list(got.kept) }),
-    got.keyless.length && t("channels.site_keyless_named", { names: T.list(got.keyless) }),
+    got.linked.length && t("channels.site_linked", { n: got.linked.length, names: few(got.linked.map((one) => `${one.group} · ${account(one)}`)) }),
+    got.added.length && t("channels.site_added", { names: few(got.added.map((one) => `${one.group} · ${one.name}`)) }),
+    got.moved.length && t("channels.site_moved", { list: few(got.moved.map((one) => `${account(one)} ${one.from} → ${one.to}`)) }),
+    got.restored_groups.length && t("channels.site_groups_on", { names: few(got.restored_groups) }),
+    got.restored.length && t("channels.site_keys_on", { names: few(got.restored.map((one) => `${one.channel} · ${account(one)}`)) }),
+    got.removed.length && t("channels.site_removed", { names: few(got.removed) }),
+    got.ratios.length && t("channels.site_ratios", { list: few(got.ratios.map((one) => `${one.group} ${ratioText(one.from)} → ${ratioText(one.to)}`)) }),
+    got.groups.length && t("channels.site_groups_off", { names: few(got.groups) }),
+    got.accounts.length && t("channels.site_keys_off", { names: few(got.accounts.map((one) => `${one.channel} · ${account(one)}`)) }),
+    got.kept.length && t("channels.site_kept", { names: few(got.kept) }),
+    got.keyless.length && t("channels.site_keyless_named", { names: few(got.keyless) }),
   ].filter((one): one is string => !!one);
 }
 export const sync = (site: Pick<Site, "id" | "name" | "base_url">) => run(`site${site.id}`, async () => {
