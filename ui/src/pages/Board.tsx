@@ -99,8 +99,8 @@ export function Board() {
   const fresh = paced(load, 2000);
   const stop = listen((event, data) => {
     follow(event, data);
-    if (event === "costs" || event === "config") forget(); // 以前没价格的刚算出来，或成功率的算法改了
-    if (["open", "request", "costs", "totals", "config"].includes(event)) fresh.later();
+    if (event === "costs") forget(); // 以前没价格的刚算出来
+    if (["open", "request", "costs", "totals"].includes(event)) fresh.later();
   });
   cleanup(() => { stop(); fresh.stop(); });
   return (

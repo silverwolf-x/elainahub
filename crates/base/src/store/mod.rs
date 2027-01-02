@@ -86,8 +86,6 @@ struct Hour {
     errors: u64,
     /// 取消的条数，和 `errors` 不重叠。
     canceled: u64,
-    /// 分不出取消的条数，见 `UsageRow::unknown`。
-    unknown: u64,
     /// 没算出价钱的条数。
     without_cost: u64,
     usage: Usage,
@@ -109,7 +107,6 @@ impl Hour {
         self.n += o.n;
         self.errors += o.errors;
         self.canceled += o.canceled;
-        self.unknown += o.unknown;
         self.without_cost += o.without_cost;
         add_usage(&mut self.usage, &o.usage);
         self.ttft_sum += o.ttft_sum;

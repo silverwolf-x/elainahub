@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use elaina_plugin::{operation, outcome};
 
 use super::clean::Cleaner;
-use super::query::{FAILED, RATED, result_name, said};
+use super::query::{RATED, result_name, said};
 use super::{FoldedCost, HOUR_MS, Hour, HourKey, Hours, Item, Job, LostHours, Settings, Shared, failed, fold_hour, lock, next_id, owed, rate, request_hour, succeeded};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
@@ -64,11 +64,10 @@ const RATE: &str = "CREATE TABLE IF NOT EXISTS usage_rate_hourly (
   window_ms INTEGER NOT NULL, generated_tokens INTEGER NOT NULL,
   PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)) WITHOUT ROWID";
 /// 取消的条数，见 `super::Hour`。主键同 `usage_hourly`，只有取消过的格子才有行。
-/// `unknown` 是第一次建表时明细已对不上汇总、分不出取消的条数，见 `fill_cancels`。
 const CANCEL: &str = "CREATE TABLE IF NOT EXISTS usage_cancel_hourly (
   hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
   model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
-  n_cancel INTEGER NOT NULL, unknown INTEGER NOT NULL,
+  n_cancel INTEGER NOT NULL,
   PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)) WITHOUT ROWID";
 
 /// 一个请求两行：`request` 是筛选、排序和合计要用的，行小，全表扫一遍也快；`request_info` 是显示时才读的。
@@ -221,9 +220,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
     db.exec(TIMING)?;
     db.exec(DELIVERY)?;
     db.exec(RATE)?;
-    if db.int("SELECT count(*) FROM sqlite_master WHERE name = 'usage_cancel_hourly'", &[])? == 0 {
-        db.transaction(fill_cancels)?;
-    }
+    db.exec(CANCEL)?;
     // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
     db.exec(
         "CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1;
@@ -322,35 +319,6 @@ fn migrate(tx: &Tx<'_>) -> Result<(), DbError> {
     tx.exec("DROP TABLE IF EXISTS usage_timing_hourly")?;
     mark_resends(tx)?;
     tx.exec(&format!("PRAGMA user_version = {VERSION}"))
-}
-
-/// 第一次建 `usage_cancel_hourly` 时按明细补。一格的明细条数和汇总的 `n` 相同，就按现在的口径重算失败数和取消数，
-/// 改正 `n_err`：以前取消全部或部分算失败，也没记取消数。条数不同的（明细过了保留期、删了或丢了）
-/// 原样留着，整格记进 `unknown`，成功率显示为估计。格子的键和 `hour_of` 一样。O(请求数 + 汇总行数)，只跑一次。
-fn fill_cancels(tx: &Tx<'_>) -> Result<(), DbError> {
-    // 拿到写锁后再看一次，别的进程可能刚补完。
-    if tx.int("SELECT count(*) FROM sqlite_master WHERE name = 'usage_cancel_hourly'", &[])? > 0 {
-        return Ok(());
-    }
-    tx.exec(CANCEL)?;
-    let same = |h: &str| {
-        format!("c.hour = {h}.hour AND c.channel_id = {h}.channel_id AND c.account_id = {h}.account_id AND c.model = {h}.model
-            AND c.key = {h}.key AND c.protocol = {h}.protocol AND c.own = {h}.own")
-    };
-    let (cell, row) = (same("h"), same("usage_hourly"));
-    tx.exec(&format!(
-        "CREATE TEMP TABLE cell AS SELECT (r.id >> 10) / {HOUR_MS} AS hour, r.channel_id, r.account_id,
-            coalesce(r.sent, r.model) AS model, r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test') AS own,
-            count(*) AS n, sum({FAILED}) AS n_err, sum(r.outcome = 3) AS n_cancel
-         FROM request r GROUP BY 1, 2, 3, 4, 5, 6, 7;
-         CREATE UNIQUE INDEX temp.cell_key ON cell (hour, channel_id, account_id, model, key, protocol, own);
-         INSERT INTO usage_cancel_hourly SELECT h.hour, h.channel_id, h.account_id, h.model, h.key, h.protocol, h.own,
-            CASE WHEN c.n = h.n THEN c.n_cancel ELSE 0 END, CASE WHEN c.n = h.n THEN 0 ELSE h.n END
-         FROM usage_hourly h LEFT JOIN cell c ON {cell} WHERE c.n IS NOT h.n OR c.n_cancel > 0;
-         UPDATE usage_hourly SET n_err = (SELECT c.n_err FROM cell c WHERE {row})
-         WHERE n = (SELECT c.n FROM cell c WHERE {row});
-         DROP TABLE temp.cell"
-    ))
 }
 
 /// 头字典和名字，和表里的内容一致。事务失败后整个丢掉重读。
@@ -850,7 +818,7 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
          ON CONFLICT DO UPDATE SET upstream_sum_ms = upstream_sum_ms + ?8, upstream_n = upstream_n + ?9",
     )?;
     let mut cancel = tx.cached(
-        "INSERT INTO usage_cancel_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0) ON CONFLICT DO UPDATE SET n_cancel = n_cancel + ?8",
+        "INSERT INTO usage_cancel_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT DO UPDATE SET n_cancel = n_cancel + ?8",
     )?;
     for (key, h) in hours {
         let [a, b, c, d, e, f] = tokens(&h.usage);

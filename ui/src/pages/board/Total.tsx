@@ -29,13 +29,11 @@ const facts = computed(() => {
   };
   const rate = (value: number) => (value * 100).toFixed(1);
   const cache = cacheOf(totals()), first = firstOf(totals());
-  // 升级时明细已清理的小时分不出取消，成功率只是估计，不写成精确的。
-  const rough = (one: Fact, now: Sum, old: Sum | null): Fact => ({ ...one, text: now.unknown && one.text !== "–" ? "≈" + one.text : one.text, before: old?.unknown && one.before ? "≈" + one.before : one.before, hint: now.unknown ? t("board.success_rough", { n: T.count(now.unknown) }) + "\n" + one.hint : one.hint });
   return {
     tokens: fact(t("board.total_tokens"), tokensOf, T.count),
     cost: fact(t("common.cost"), (sum) => sum.cost_known ? sum.cost : null, T.money, { hint: `${t("common.cost_note")}\n${t("common.see_costly")}`, sort: "cost" }),
     count: fact(t("nav.requests"), (sum) => sum.requests, T.count),
-    ok: rough(fact(t("board.success"), okRate, rate, { unit: "%", hint: t("board.success_note") + "\n" + t("common.see_requests") }), totals(), previous()),
+    ok: fact(t("board.success"), okRate, rate, { unit: "%", hint: t("board.success_note") + "\n" + t("common.see_requests") }),
     first: fact(t("common.ttft"), firstOf, (ms) => (ms / 1000).toFixed(1), { unit: " s", tone: calm(T.level.first(first)), hint: t("common.see_slow"), sort: "ttft" }),
     cache: fact(t("common.cache_rate"), cacheOf, rate, { unit: "%", tone: calm(T.level.cache(cache)) }),
   };

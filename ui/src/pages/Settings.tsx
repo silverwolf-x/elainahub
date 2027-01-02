@@ -96,7 +96,6 @@ const Program = () => (
   <Card flush>
     <Row title={t("settings.language")}><Select class="w-32" label={t("settings.language")} value={state()!.language} options={availableLocales().map((code) => ({ value: code, text: t("language.name", { locale: code }) }))} onChange={(next) => void pickLanguage(next)} /></Row>
     <Flag path="/window/close_to_tray" value={state()!.close_to_tray} title={t("settings.tray")} note={t("settings.tray_note")} />
-    <Flag path="/server/ignore_canceled" value={state()!.ignore_canceled} title={t("settings.ignore_canceled")} note={t("settings.ignore_canceled_note")} />
   </Card>
 );
 

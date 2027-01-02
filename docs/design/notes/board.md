@@ -22,7 +22,7 @@ CCH 榜单页全路径：CCH/app/[locale]/dashboard/leaderboard/_components/lead
 | 请求页定时刷新（只核对了一家） | AX/hooks/use-auto-refresh-interval.ts:3；AX/features/requests/index.tsx:236-242（只刷第一页） | 自动刷新 5/10/30/60 秒 | SSE 实时推 admin/live.rs:130-135 | 否：推送比轮询好 |
 | 进行中状态（只核对了一家） | AX/features/requests/data/schema.ts:8；requests-columns.tsx:209-212（图标脉动）,732（耗时显示 -） | pending/processing/completed/failed/canceled | 没有 | 要 |
 
-指标定义（我们的）：缓存命中率 = cache_read /（input+cache_read+cache_write）（ui/src/pages/Board.tsx 的 taken）；成功率 = 1 - errors/rated，按请求的最终结果算（取消的不算 errors，中间尝试的失败只在 `/api/compare` 里算；`ignore_canceled` 默认开，取消不进 rated，全是取消时没有样本显示 –，关掉后 rated = requests；`/api/compare` 按尝试算，口径相同）；首字 = 平均毫秒；速度 = 首字之后每秒输出 token（types.rs:877-880）；花费 = 官方价美元，算不出显示“—”不显示 0。
+指标定义（我们的）：缓存命中率 = cache_read /（input+cache_read+cache_write）（ui/src/pages/Board.tsx 的 taken）；成功率 = 1 - errors/rated，按请求的最终结果算（取消的不算 errors，中间尝试的失败只在 `/api/compare` 里算；取消不进 rated，全是取消时没有样本显示 –；`/api/compare` 按尝试算，口径相同）；首字 = 平均毫秒；速度 = 首字之后每秒输出 token（types.rs:877-880）；花费 = 官方价美元，算不出显示“—”不显示 0。
 
 ## 建议的界面：看板（1440x900 首屏到排行表前几行，往下滚）
 顺序如下。

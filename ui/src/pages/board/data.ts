@@ -17,8 +17,8 @@ export const metric = signal<Metric>("cost");
 export const dim = signal<Dim>("model");
 
 /** 都是总和，几段加起来还是准的；首字和速度由 api 的 firstOf、paceOf 去除。 */
-export interface Sum { requests: number; errors: number; rated: number; unknown: number; input: number; cacheRead: number; cacheWrite: number; output: number; cost: number; cost_known: boolean; cost_counts: CostCounts; cost_listed: CostCounts; ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number }
-export const zero = (): Sum => ({ requests: 0, errors: 0, rated: 0, unknown: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, cost_known: false, cost_counts: {}, cost_listed: {}, ttft_sum_ms: 0, ttft_n: 0, gen_ms: 0, gen_tokens: 0 });
+export interface Sum { requests: number; errors: number; rated: number; input: number; cacheRead: number; cacheWrite: number; output: number; cost: number; cost_known: boolean; cost_counts: CostCounts; cost_listed: CostCounts; ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number }
+export const zero = (): Sum => ({ requests: 0, errors: 0, rated: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, cost_known: false, cost_counts: {}, cost_listed: {}, ttft_sum_ms: 0, ttft_n: 0, gen_ms: 0, gen_tokens: 0 });
 function addCosts(into: CostCounts, from: CostCounts) {
   for (const state of Object.keys(from) as CostState[]) into[state] = (into[state] ?? 0) + (from[state] ?? 0);
 }
@@ -26,7 +26,6 @@ function add(into: Sum, row: UsageRow) {
   into.requests += row.requests;
   into.errors += row.errors;
   into.rated += row.rated;
-  into.unknown += row.unknown;
   into.input += inputOf(row.usage);
   into.cacheRead += row.usage.cache_read;
   into.cacheWrite += row.usage.cache_write;
@@ -42,7 +41,7 @@ function add(into: Sum, row: UsageRow) {
 }
 export const tokensOf = (sum: Sum) => sum.input + sum.output;
 export const cacheOf = (sum: Sum) => (sum.input ? sum.cacheRead / sum.input : null);
-/** 分母由后端按“成功率不计取消”给出，全是取消时没有样本。 */
+/** 分母由后端给出，不含取消；全是取消时没有样本。 */
 export const okRate = (sum: Sum) => (sum.rated ? 1 - sum.errors / sum.rated : null);
 export { firstOf };
 /** 仪表盘上红黄只说有问题，好的几档不上色。 */

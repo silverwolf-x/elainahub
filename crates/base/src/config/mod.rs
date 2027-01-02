@@ -302,8 +302,6 @@ pub struct Config {
     pub retry_empty: bool,
     /// 带联网搜索工具的跨协议请求失败后也重试和换渠道，可能多收一次搜索费。
     pub retry_search: bool,
-    /// 成功率不计取消的请求，全是取消时没有样本。只改怎么算，取消数照常记。
-    pub ignore_canceled: bool,
     pub max_body_mb: u32,
     pub max_total_body_mb: u32,
     pub wait_timeout: u32,
@@ -353,7 +351,6 @@ impl Default for Config {
             quota_percent: 95,
             retry_empty: false,
             retry_search: true,
-            ignore_canceled: true,
             max_body_mb: 0,
             max_total_body_mb: 0,
             wait_timeout: 0,

@@ -588,7 +588,7 @@ export type UsageBy = "minute" | "hour" | "day" | "model" | "hour_model" | "upst
 export interface UsageRow {
   /** 分钟或小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
-  requests: number; errors: number; rated: number; unknown: number; usage: Usage;
+  requests: number; errors: number; rated: number; usage: Usage;
   /** 按渠道和账号分时是上游首字，其余是请求首字。 */
   ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number; cost_usd: number | null;
   cost_counts: CostCounts; cost_listed: CostCounts;
@@ -619,7 +619,7 @@ export interface PluginList { items: Plugin[]; paused: Said | null; events: Plug
 export interface ClientKey { id: string; codex_profile?: string; models: string[]; enabled: boolean; role: "inference" | "detector"; key_tail: string; usable: boolean }
 export interface SettingsState {
   version: string; revision: number; language: string; listen: string; address: string; allowed_hosts: string[]; proxy: string; close_to_tray: boolean;
-  sticky_minutes: number; quota_percent: number; retry_empty: boolean; retry_search: boolean; ignore_canceled: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
+  sticky_minutes: number; quota_percent: number; retry_empty: boolean; retry_search: boolean; strategy: Strategy; sticky: boolean; wait_timeout: number; max_body_mb: number; max_total_body_mb: number; max_tries: number; max_same_channel_retries: number; retry_delay_ms: number; stream_timeout: number; first_timeout: number;
   stream_header_after: number; stream_keepalive: number; stream_preamble_idle: number; stream_progress_timeout: number;
   image_base_url: string;
   storage: { detail_days: number; finding_days: number; max_mb: number; image_days: number; image_max_mb: number }; data_dir: string; clients: ClientKey[];
