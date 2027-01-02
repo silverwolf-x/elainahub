@@ -544,10 +544,12 @@ pub mod task {
     pub const REPLY: u8 = 1;
     /// 清单写了 `tick = true` 才调用。表建好后马上一次，之后每分钟一次；头两次可能隔不到一分钟。
     pub const TICK: u8 = 2;
-    /// 清单里 `[[feed]]` 的内容，启动后和每次更新后各一次。`name` 是它的名字，`data` 是正文。
+    /// 清单里 `[[feed]]` 的内容，启动后和每次更新后各一次。`name` 是它的名字，
+    /// `data` 刚下载时是 `{"份名": 内容}`，`parts` 里每份一项；上次存盘的是插件自己交的。
+    /// 多久下载一次由 `hours` 点名的那个整数设置决定，主程序自己读，插件不用管。
     /// `status` 是 200 表示刚下载的，0 表示上次存盘的。用 [`super::op::RESULT`] 回话：
     /// 不收就交 `{"zh": 原因, "en": 原因}` 或一个字符串，主程序继续用旧的；
-    /// 收下但要存别的内容就交 `{"save": 正文}`；照原样存就不用交。
+    /// 收下刚下载的就交 `{"save": 要存盘的正文}`；存盘的那份不用改就不用交。
     pub const FEED: u8 = 3;
 }
 
@@ -608,16 +610,11 @@ pub fn rejected(code: &str, message: &str) -> Option<&'static str> {
 pub mod about {
     /// 不收 temperature 这类采样参数。
     pub const NO_SAMPLING: u8 = 1;
-    /// Claude 收、不收 adaptive 写法。
-    pub const ADAPTIVE: u8 = 2;
-    pub const NOT_ADAPTIVE: u8 = 4;
     /// 关思考写成 `between_tools`。
     pub const BETWEEN_TOOLS: u8 = 8;
     /// Gemini 写档位、写预算。
     pub const LEVEL: u8 = 16;
     pub const BUDGET: u8 = 32;
-    /// 明确不收 effort=none，缺少标注不置位。
-    pub const NO_NONE: u8 = 64;
     pub const CAN: [&str; 13] = [
         "vision", "pdf", "audio_in", "audio_out", "video_in", "image_out", "tools", "parallel_tools", "tool_choice",
         "schema", "web_search", "cache", "computer",
@@ -689,6 +686,7 @@ pub mod op {
     /// record、task：查询的一行，由 [`Host::query`] 送回，b 是 [`Value`] 数组，n 是个数。
     pub const QUERY_ROW: u32 = 17;
     /// task：[`Plugin::models`](super::Plugin::models) 的结果变了，请主程序重新取一次。
+    /// 算花费的插件用 n 说有没有原来缺价、现在有价的写法：不是 0 就重算缺价的请求。
     pub const MODELS: u32 = 19;
     /// convert：a 是写进上游请求的推理强度。协议不同的转换写了就要报，主程序不再从正文里找。
     pub const EFFORT: u32 = 20;

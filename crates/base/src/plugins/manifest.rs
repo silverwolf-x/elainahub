@@ -124,14 +124,22 @@ enum Group {
     Client,
 }
 
-/// 主程序定时下载、交给插件的文件。
+/// 主程序定时下载的几份文件，拼成 `{"名字": 内容}` 交给插件。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Feed {
     pub name: String,
-    /// 只许 https。
+    /// 只许 https。`{}` 换成 `parts` 里的名字就是那一份的地址。
     pub url: String,
-    pub hours: u32,
+    pub parts: Vec<String>,
+    /// 几小时下载一次，写的是本插件一个整数设置的键，用户能改。
+    pub hours: String,
+}
+
+impl Feed {
+    pub fn at(&self, part: &str) -> String {
+        self.url.replace("{}", part)
+    }
 }
 
 #[derive(Deserialize)]
@@ -289,8 +297,12 @@ impl Manifest {
         }
         once("setting", self.settings.iter().map(|s| s.key.as_str()))?;
         for feed in &self.feeds {
-            let https = feed.url.parse::<hyper::Uri>().is_ok_and(|u| u.scheme_str() == Some("https"));
-            if !is_name(&feed.name) || !https || !(1..=720).contains(&feed.hours) {
+            let https = |part: &String| {
+                is_name(part) && feed.at(part).parse::<hyper::Uri>().is_ok_and(|u| u.scheme_str() == Some("https"))
+            };
+            let parts = feed.url.contains("{}") && !feed.parts.is_empty() && feed.parts.iter().all(https);
+            let hours = |s: &Setting| s.key == feed.hours && s.kind == Kind::Int && s.min.is_some_and(|min| min >= 1.0);
+            if !is_name(&feed.name) || !parts || !self.settings.iter().any(hours) {
                 return Err(coded(Said::new("error.plugin.bad_feed").with("name", feed.name.as_str())));
             }
         }
