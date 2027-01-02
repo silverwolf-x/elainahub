@@ -13,10 +13,28 @@ converts = [
     "responses>chat", "responses>messages", "responses>gemini",
     "messages>chat", "messages>responses", "messages>gemini",
     "gemini>chat", "gemini>responses", "gemini>messages",
-    "chat>chat", # 只改写需要适配的厂商 Chat 请求。
-    # 同协议：只去掉我们写进历史的签名标记。
-    "messages>messages", "responses>responses", "gemini>gemini",
+    "chat>chat", "messages>messages", "responses>responses", "gemini>gemini",
 ]
+
+# 同协议请求只在下面几种情况经过本插件，其余直通。
+[[same]] # 百炼和 Mistral 的 Chat 要改写厂商专有字段。
+protocols = ["chat"]
+vendors = ["bailian", "mistral"]
+strict = true
+
+[[same]] # 要求回传历史思考的厂商，缺思考字段的助手消息要补占位。
+protocols = ["chat", "messages", "responses"]
+replay = true
+
+[[same]] # Pi 摘要收到工具调用就报错，要去掉工具。
+protocols = ["responses"]
+class = "compaction"
+mentions = "You are a context summarization assistant."
+strict = true
+
+[[same]] # 去掉我们写进历史的签名标记。
+protocols = ["messages", "responses", "gemini"]
+marked = true
 
 [text]
 aisdk_field = { zh = "AI SDK 请求中的 %{field} 无效或无法转换", en = "The AI SDK request has an invalid or unsupported %{field} field" }

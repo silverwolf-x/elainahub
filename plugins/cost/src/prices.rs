@@ -7,7 +7,7 @@ use elaina_plugin::{Tokens, clock};
 use serde_json::Value as Json;
 
 use crate::names::key;
-use crate::table::{Model, Rates, Row, Table, Tier};
+use crate::table::{Model, Rates, Row, Table, Tier, date};
 
 const WEEK: i64 = 7 * 1440;
 /// 1970-01-01 是星期四。周一零点算 0。
@@ -154,12 +154,6 @@ pub struct Price {
     pub source: Arc<str>,
     pub note: String,
     pub over: Option<u64>,
-}
-
-/// Unix 毫秒 → `2026-12-28`。
-pub fn date(ms: i64) -> String {
-    let date = clock::date(ms);
-    format!("{}-{:02}-{:02}", date / 10_000, date / 100 % 100, date % 100)
 }
 
 /// 本机日期。
