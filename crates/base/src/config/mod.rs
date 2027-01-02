@@ -311,6 +311,8 @@ pub struct Config {
     pub max_same_channel_retries: u32,
     /// 暂态失败后再次发送前的等待毫秒数，实际至少 1 毫秒。
     pub retry_delay_ms: u32,
+    /// 凭据连续被上游拒绝（R31）几次就停用账号。0 不停用，只按 R31 冷却。
+    pub auto_disable_times: u32,
     /// 渠道没写时的流中断超时（秒）。
     pub stream_timeout: u32,
     /// 渠道没写时等上游响应头的超时（秒）。
@@ -357,6 +359,7 @@ impl Default for Config {
             max_tries: 0,
             max_same_channel_retries: 2,
             retry_delay_ms: 1000,
+            auto_disable_times: 3,
             stream_timeout: 180,
             first_timeout: 600,
             stream_header_after: 60,

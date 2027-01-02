@@ -1237,6 +1237,9 @@ pub struct UsageRow {
     pub requests: u64,
     /// 失败的次数，口径同 `RequestTotals::failed`。
     pub errors: u64,
+    /// 算成功率的条数，不含取消。0 是没有样本。
+    /// 成功率 = 1 − `errors` ÷ `rated`，按请求的最终结果算。
+    pub rated: u64,
     pub usage: Usage,
     /// 首字毫秒数的和、有首字的次数，只算成功的。按渠道和账号分时是上游首字，从发送算；其余是请求首字。
     /// 给和、次数，几行才能合成一个平均。
@@ -1261,6 +1264,8 @@ pub struct CompareRow {
     pub model: String,
     pub tries: u64,
     pub errors: u64,
+    /// 算成功率的尝试数，口径同 `UsageRow::rated`，但按每次尝试算：没收到回复又没命中失败规则的是取消。
+    pub rated: u64,
     /// 首字中位数。没有数据时为空。
     pub ttft_ms: Option<u32>,
     pub usage: Usage,

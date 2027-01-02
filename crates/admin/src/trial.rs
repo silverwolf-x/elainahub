@@ -120,10 +120,10 @@ pub(super) async fn ask(
     let apply = |protocol, headers: &mut hyper::HeaderMap| auth.apply(protocol, headers);
     let to = (protocol, prefix.trim_end_matches('/'), model);
     let off = quiet.then(|| reasoning_off(protocol, model)).flatten();
-    let started_ms = now_ms();
+    let sent = account.sent(now_ms());
     let asked = discover::ask(&payer, &client, to, say, off, forced, &apply).await;
     if let Ok(reply) = &asked.sent {
-        app.pool.tested(&account, to.1, model, reply, started_ms);
+        app.pool.tested(&account, to.1, model, reply, sent);
     }
     Ok((protocol, asked))
 }

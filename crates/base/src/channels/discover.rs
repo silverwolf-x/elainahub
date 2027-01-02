@@ -1086,8 +1086,8 @@ pub async fn discover(
         return Err(Broken::fixed(Fault::Key, Said::new("login.key_chars")));
     }
 
-    let started_ms = now_ms();
-    let record = |result| payer.app.pool.probed(payer, base_url, key, result, started_ms);
+    let sent = payer.app.pool.sent(payer.account.0);
+    let record = |result| payer.app.pool.probed(payer, base_url, key, result, sent);
     let list = list_models(client, &base, key).await?;
     let models = &list.models;
     let price = |model: &str| payer.price(model);
