@@ -61,6 +61,8 @@ function SignIn(props: { listed: Signal<Listed | null> }) {
   // 别处点了“添加分组”（没登录的站点靠粘贴），可能已经在这一页。
   effect(() => { const to = filled(); if (to) untracked(() => { url.set(to); by.set("keys"); secret.set(""); filled.set(""); }); });
   const paste = () => by() === "keys";
+  /** 填的地址上已经登录着站点：粘贴的密钥照样有余额和倍率。 */
+  const signedIn = () => !!url().trim() && sites().some((one) => one.can_sync && host(one.base_url) === host(withScheme(url())));
   const ready = () => !!url().trim() && !!secret().trim() && (by() !== "password" || !!user().trim());
   const look = () => {
     if (!ready()) return;
@@ -75,7 +77,7 @@ function SignIn(props: { listed: Signal<Listed | null> }) {
       </View>
       <Field label={t("channels.url")}><TextField mono clearable label={t("channels.url")} placeholder="api.example.com" value={url()} onChange={url.set} onSubmit={look} /></Field>
       <Segmented label={t("channels.way")} value={by()} options={[{ value: "password", text: t("channels.site_password") }, { value: "token", text: t("channels.site_token") }, { value: "keys", text: t("channels.site_paste") }]} onChange={(value) => { by.set(value); secret.set(""); }} />
-      <If when={!paste()} else={<><Label size="xs" tone="muted" wrap text={t("channels.site_paste_note")} /><Field label={t("common.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("common.key")} placeholder="sk-…" value={secret()} onChange={secret.set} /></Field></>}>
+      <If when={!paste()} else={<><If when={!signedIn()}><Label size="xs" tone="muted" wrap text={t("channels.site_paste_note")} /></If><Field label={t("common.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("common.key")} placeholder="sk-…" value={secret()} onChange={secret.set} /></Field></>}>
         <If when={!token()} else={<TokenFields kind={null} userId={userId()} onUserId={userId.set} secret={secret()} onSecret={secret.set} onSubmit={look} />}>
           <Field label={t("channels.site_user")}><TextField label={t("channels.site_user")} value={user()} onChange={user.set} onSubmit={look} /></Field>
           <Field label={t("channels.site_password")}><TextField secret label={t("channels.site_password")} value={secret()} onChange={secret.set} onSubmit={look} /></Field>
@@ -177,6 +179,9 @@ const keylessCard = (row: () => Keyless) => (
     <If when={row().ratio != null}><Amount kind="ratio" value={row().ratio} /></If>
   </View>
 );
+const KeylessList = (props: { rows: Keyless[] }) => <DataTable label={t("channels.site_keyless")} rows={props.rows} columns={KEYLESS} sort={{ key: "", asc: true }} card={keylessCard} empty={<Empty title={t("common.no_match")} />} />;
+/** 按名字找没有密钥的分组。O(分组数)。 */
+const keylessOf = (listed: Listed, query: string) => { const text = query.trim().toLowerCase(); return listed.keyless.filter((one) => !text || one.group.toLowerCase().includes(text)).map((one) => ({ ...one, id: one.group })); };
 const Frame = (props: { children?: JSX.Element }) => <View class="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">{props.children}</View>;
 const Head = (props: { listed: Listed; children?: JSX.Element }) => (
   <View class="flex-row flex-wrap items-center gap-2">
@@ -195,7 +200,7 @@ function SiteKeys(props: { listed: Listed; cancel: () => void; reload?: () => vo
   const keys = computed(() => props.listed.keys.map(rowOf));
   const needle = () => query().trim().toLowerCase();
   const matching = computed(() => { const text = needle(); return keys().filter((one) => !text || [one.title, one.group, one.from, ...one.models].some((word) => word.toLowerCase().includes(text))); });
-  const keyless = computed(() => { const text = needle(); return props.listed.keyless.filter((one) => !text || one.group.toLowerCase().includes(text)).map((one) => ({ ...one, id: one.group })); });
+  const keyless = computed(() => keylessOf(props.listed, query()));
   const shown = computed(() => matching().filter((one) => tab() === "all" || (tab() === "free" ? free(one) : picked().has(one.id))));
   const selectable = computed(() => shown().filter(free));
   const flip = (one: SiteKey) => { if (free(one)) picked.update((all) => { const next = new Set(all); if (!next.delete(one.id)) next.add(one.id); return next; }); };
@@ -224,7 +229,7 @@ function SiteKeys(props: { listed: Listed; cancel: () => void; reload?: () => vo
           </Head>
           <If when={none()}><Label size="xs" tone="muted" wrap text={t("channels.site_keyless_note")} /></If>
         </View>
-        <If when={!none()} else={<DataTable label={t("channels.site_keyless")} rows={keyless()} columns={KEYLESS} sort={{ key: "", asc: true }} card={keylessCard} empty={<Empty title={t("common.no_match")} />} />}>
+        <If when={!none()} else={<KeylessList rows={keyless()} />}>
           <DataTable twoLines label={t("channels.site_tile")} rows={shown()} columns={columns()} sort={{ key: "", asc: true }} onRow={flip} card={(row) => card(row, box(row))} empty={<Empty title={t(keys().length ? "common.no_match" : "channels.site_no_keys")} />} />
         </If>
         <View class="shrink-0 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-line px-4 py-3">
@@ -245,6 +250,9 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
   const matched = signal<Listed | null>(null);
   const fault = signal("");
   const matching = signal(false);
+  const view = signal<"paste" | "keyless">("paste");
+  const query = signal("");
+  const keyless = computed(() => keylessOf(props.listed, query()));
   let round = 0, later = 0;
   cleanup(() => { round++; clearTimeout(later); });
   const type = (value: string) => {
@@ -269,9 +277,14 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
     <If when={!importing()} else={<Running />}>
       <Frame>
         <View class="shrink-0 gap-2 border-b border-line px-4 py-3">
-          <Head listed={props.listed}><Button size="sm" icon="refresh" text={t("channels.site_reload")} onPress={props.reload} /></Head>
-          <Label size="xs" tone="muted" wrap text={t("channels.site_no_reveal")} />
+          <Head listed={props.listed}>
+            <If when={view() === "keyless"}><SearchField class={narrow() ? "w-full" : "w-60"} placeholder={t("channels.site_search_group")} value={query()} onChange={query.set} /></If>
+            <If when={props.listed.keyless.length}><Segmented label={t("common.status")} value={view()} onChange={view.set} options={[{ value: "paste", text: `${t("channels.site_to_paste")} ${T.count(waiting().length)}` }, { value: "keyless", text: `${t("channels.site_keyless")} ${T.count(props.listed.keyless.length)}` }]} /></If>
+            <Button size="sm" icon="refresh" text={t("channels.site_reload")} onPress={props.reload} />
+          </Head>
+          <Label size="xs" tone="muted" wrap text={t(view() === "paste" ? "channels.site_no_reveal" : "channels.site_keyless_note")} />
         </View>
+        <If when={view() === "paste"} else={<KeylessList rows={keyless()} />}>
         <View class={`min-h-0 flex-1 ${narrow() ? "" : "flex-row"}`}>
           <View class={`shrink-0 gap-2 p-4 ${narrow() ? "border-b border-line" : "w-80 border-r border-line"}`}>
             <Field label={t("common.key")} help={t("channels.keys_help")}><TextField mono multiline label={t("common.key")} placeholder="sk-…" value={text()} onChange={type} /></Field>
@@ -280,6 +293,7 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
             <DataTable twoLines label={t("channels.site_waiting_list")} rows={rows()} columns={columnsOf(props.listed.kind)} sort={{ key: "", asc: true }} card={(row) => card(row)} empty={<Empty title={t("channels.site_none_waiting")} />} />
           </View>
         </View>
+        </If>
         <View class="shrink-0 flex-row flex-wrap items-center gap-x-4 gap-y-2 border-t border-line px-4 py-3">
           <View class="min-w-0 flex-1"><Label size="xs" tone={fault() ? "red" : "muted"} wrap text={status()} /></View>
           <Button text={t("common.cancel")} onPress={props.cancel} />
