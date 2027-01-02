@@ -15,7 +15,7 @@ const share = (row: Group) => (totals().cost ? row.cost / totals().cost : null);
 const change = (row: Group) => (row.before ? (row.cost - row.before) / row.before : null);
 /** 账号大多没起名，带上渠道才分得清。 */
 function title(row: Group) {
-  if (dim() === "protocol") return protocolPill(row.id as Protocol).text;
+  if (dim() === "protocol") return row.id === "search" ? t("requests.search_api") : protocolPill(row.id as Protocol).text;
   const found = dim() === "account" ? accountById().get(Number(row.id)) : undefined;
   if (found) return `${T.accountName(found.account)} · ${found.channel.name}`;
   if (row.name) return row.name;
