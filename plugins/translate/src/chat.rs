@@ -1033,7 +1033,7 @@ fn stop_of(reason: &str) -> Stop {
 
 fn stop_text(stop: Stop) -> &'static str {
     match stop {
-        Stop::End | Stop::Sequence => "stop",
+        Stop::End | Stop::Sequence | Stop::Pause => "stop",
         Stop::MaxTokens => "length",
         Stop::ToolUse => "tool_calls",
         Stop::Refusal => "content_filter",

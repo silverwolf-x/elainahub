@@ -475,6 +475,7 @@ pub enum Stop {
     ToolUse,
     Sequence,
     Refusal,
+    Pause,
 }
 
 /// `input` 含缓存读写，`output` 含推理。
