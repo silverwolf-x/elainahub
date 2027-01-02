@@ -85,7 +85,7 @@ export async function openChat(run, options) {
     if (end.expired) throw new NotTested("超过 --timeout 的 " + timeout / 1000 + " 秒，被脚本截断，已收到 " + turn.text.length + " 字");
     if (stopOn && !turn.stopped) throw new NotTested("没在" + NAMES[stopOn] + "时按到停" + (turn.error ? "：" + turn.error : stopOn === "thought" ? "，客户端没收到思考" : ""));
     if (!turn.records.length) throw new Broken("读请求记录", "这一轮在网关里没有记录，状态码 " + (hub.sent.at(-1)?.status ?? "无") + "：" + (end.error ?? "客户端没报错"));
-    if (turn.declined) throw new Broken("放行规则", "拒了客户端的命令 " + turn.declined.slice(0, 200));
+    if (turn.declined) throw new Broken("放行规则", "客户端的动作被拒 " + turn.declined.slice(0, 200));
     const last = turn.records.at(-1);
     if (turn.error && last && !last.compact && (last.status === 429 || last.status >= 500 || [401, 402, 403].includes(last.status) || ACCOUNT.test(JSON.stringify(last.error) + turn.error)))
       throw new NotTested("上游拒绝，状态码 " + last.status + "：" + turn.error.slice(0, 200));
@@ -98,14 +98,15 @@ export async function openChat(run, options) {
     log("  " + JSON.stringify({ 压缩: end.error ?? "完成", 请求: records.map((r) => r.status + " " + r.result + (r.compact ? " compact" : "")) }));
     if (end.crashed) throw new Broken("压缩", "客户端自己退出，" + end.crashed);
     if (end.unmet) throw new NotTested("客户端没有压缩：" + end.unmet);
-    if (end.expired) throw new NotTested("压缩超过 --timeout 的 " + timeout / 1000 + " 秒，被脚本截断");
+    if (end.broken || end.expired) throw new Broken("压缩", end.broken ?? "超过 --timeout 的 " + timeout / 1000 + " 秒，没看到完成");
     if (!records.length) throw new NotTested("客户端没有发出压缩请求：" + (end.error ?? "没有报错"));
-    return { error: end.error };
+    return { error: end.error, records };
   };
   chat.setModel = async (model) => {
     const { error, crashed, expired } = await finish(session.setModel(model).then(() => ({})));
     if (error || crashed || expired) throw new Broken("切模型", error ?? crashed ?? "超时");
   };
+  chat.searchTool = session.searchTool;
   chat.delegate = session.delegate;
   chat.sleepCommand = session.sleepCommand;
   chat.close = async () => { session.child.stdin?.end(); stop(session.child); await Promise.race([session.child.gone, sleep(3000)]); };

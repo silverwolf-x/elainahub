@@ -3,16 +3,15 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanEnv, lines, start } from "../process.mjs";
 
-// 只放行工作目录里的只读命令、echo 和等待：不许串命令，不许写绝对路径和上级目录。
-const READS = /^(Get-Content|Get-ChildItem|Get-Item|Test-Path|Select-String|Start-Sleep|cat|type|ls|dir|echo|sleep)\b/i, RISKY = /[;&|<>$`{}]|\.\.|~|\b[a-z]:/i;
-
 export default {
   command: "codex",
   cannot: {},
   async open({ hub, command, home, work, model, childModel, needs, auto }) {
     writeFileSync(join(home, "config.toml"), [
       'model_provider = "checklist"', "project_doc_max_bytes = 0", 'model_reasoning_effort = "medium"', 'model_reasoning_summary = "detailed"', "model_supports_reasoning_summaries = true",
-      "[model_providers.checklist]", 'name = "checklist"', 'base_url = "' + hub.base + '/v1"', 'wire_api = "responses"', 'env_key = "CHECKLIST_GATEWAY"', "[analytics]", "enabled = false", ""].join("\n"));
+      "[model_providers.checklist]", 'name = "checklist"', 'base_url = "' + hub.base + '/v1"', 'wire_api = "responses"', 'env_key = "CHECKLIST_GATEWAY"', "[analytics]", "enabled = false",
+      // 不列举命令，交给 Codex 的只读沙箱挡写入和联网。Windows 上不写这一项，read-only 什么都不挡。
+      "[windows]", 'sandbox = "unelevated"', ""].join("\n"));
     const child = start(command[0], [...command.slice(1), "app-server"], { cwd: work, env: cleanEnv(home, { CODEX_HOME: home, CHECKLIST_GATEWAY: hub.key }) });
     const waiting = new Map(), children = new Map();
     let on, done, final, errors, thread, turn, next = 0, switched;
@@ -24,10 +23,9 @@ export default {
     const kind = { commandExecution: "tool", imageView: "tool", webSearch: "search", collabAgentToolCall: "agent" };
     const send = lines(child, (m) => {
       if (m.id !== undefined && m.method) {
-        const command = String(m.params?.command ?? "").replace(/^.*?-Command\s+/, "").replaceAll("\\\\", "\\").replaceAll(work, ".").replace(/^['"]+/, "");
-        const allow = m.method === "item/commandExecution/requestApproval" && READS.test(command) && !RISKY.test(command);
-        if (!allow) on?.declined(command || m.method);
-        return send({ id: m.id, result: { decision: allow ? "accept" : "decline" } });
+        // 设了不询问，还来问就是意料之外的动作，拒绝并报成框架出错。
+        on?.declined(m.method);
+        return send({ id: m.id, result: { decision: "decline" } });
       }
       if (m.id !== undefined) { waiting.get(m.id)?.(m); return waiting.delete(m.id); }
       const p = m.params ?? {};
@@ -47,10 +45,10 @@ export default {
     const begin = (events, call) => new Promise((resolve, reject) => { on = events; done = resolve; final = ""; errors = []; turn = undefined; call().catch(reject); });
     await rpc("initialize", { clientInfo: { name: "checklist", version: "1" } });
     send({ method: "initialized" });
-    thread = (await rpc("thread/start", { model, modelProvider: "checklist", cwd: work, approvalPolicy: "untrusted", sandbox: "read-only",
+    thread = (await rpc("thread/start", { model, modelProvider: "checklist", cwd: work, approvalPolicy: "never", sandbox: "read-only",
       config: { ...(needs.includes("search") && { web_search: "live" }), ...(auto && { model_auto_compact_token_limit: 5000 }) } })).thread.id;
     return {
-      child, sleepCommand: process.platform === "win32" ? "Start-Sleep -Seconds 20" : "sleep 20",
+      child, searchTool: "web_search", sleepCommand: process.platform === "win32" ? "Start-Sleep -Seconds 20" : "sleep 20",
       prompt: (events, text, images) => begin(events, async () => {
         turn = (await rpc("turn/start", { threadId: thread, ...(switched && { model: switched }), input: [{ type: "text", text }, ...images.map((i) => ({ type: "localImage", path: i.path }))] })).turn.id;
       }),
@@ -60,7 +58,7 @@ export default {
       async compact() {
         let compacted = false;
         const end = await begin({ text() {}, thought() {}, tool() {}, toolEnd() {}, declined() {}, compacted() { compacted = true; } }, () => rpc("thread/compact/start", { threadId: thread }));
-        return { error: end.error ?? (compacted ? undefined : "客户端没报告压缩完成") };
+        return { error: end.error, broken: compacted || end.error ? undefined : "客户端没报告压缩完成" };
       },
       delegate: (tasks) => "用 spawn_agent 工具同时启动 " + tasks.length + " 个子代理" + (childModel === model ? "" : "，model 参数填 " + childModel + "，不带历史") + "，等它们都完成：\n" + tasks.map((t, i) => i + 1 + ". " + t).join("\n"),
     };

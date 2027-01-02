@@ -5,7 +5,8 @@ export default {
   command: "claude",
   cannot: {},
   async open({ hub, command, home, work, model, childModel, needs, auto }) {
-    const tools = ["Read", "Bash", ...(needs.includes("search") ? ["WebSearch"] : []), ...(childModel ? ["Agent"] : [])];
+    // 只给用得到的工具。命令行只在测“工具运行时按停”时给，也只用来等待。
+    const tools = ["Read", ...(needs.includes("shell") ? ["Bash"] : []), ...(needs.includes("search") ? ["WebSearch"] : []), ...(childModel ? ["Agent"] : [])];
     const env = cleanEnv(home, {
       CLAUDE_CONFIG_DIR: home, ANTHROPIC_BASE_URL: hub.base, ANTHROPIC_AUTH_TOKEN: hub.key,
       ANTHROPIC_SMALL_FAST_MODEL: model, ANTHROPIC_DEFAULT_HAIKU_MODEL: model, ANTHROPIC_DEFAULT_SONNET_MODEL: model, ANTHROPIC_DEFAULT_OPUS_MODEL: model,
@@ -31,6 +32,7 @@ export default {
       if (e.type === "user" && Array.isArray(e.message.content)) for (const c of e.message.content) if (c.type === "tool_result") on.toolEnd(c.tool_use_id, text(c.content), c.is_error);
       if (e.type === "system" && e.subtype === "compact_boundary") on.compacted({ auto: e.compact_metadata?.trigger === "auto" });
       if (e.type === "system" && e.compact_error) compactError = String(e.compact_error);
+      if (e.type === "result" && e.permission_denials?.length) on.declined(JSON.stringify(e.permission_denials[0]));
       if (e.type === "result") done({ final, error: e.is_error ? String(e.result ?? e.errors ?? e.subtype).slice(0, 300) : undefined });
     });
     const control = (request) => send({ type: "control_request", request_id: String(Math.random()), request });
@@ -39,14 +41,14 @@ export default {
       send({ type: "user", message: { role: "user", content: [...images.map((i) => ({ type: "image", source: { type: "base64", media_type: "image/png", data: i.data.toString("base64") } })), { type: "text", text: message }] } });
     });
     return {
-      child, prompt, sleepCommand: "sleep 20",
+      child, prompt, searchTool: "WebSearch", sleepCommand: "sleep 20",
       cancel: () => control({ subtype: "interrupt" }),
       setModel: async (next) => control({ subtype: "set_model", model: next }),
       async compact() {
         let boundary = false;
         compactError = undefined;
-        const end = await prompt({ text() {}, thought() {}, tool() {}, toolEnd() {}, compacted() { boundary = true; } }, "/compact", []);
-        return { error: compactError ?? end.error ?? (boundary ? undefined : "客户端没报告压缩完成") };
+        const end = await prompt({ text() {}, thought() {}, tool() {}, toolEnd() {}, declined() {}, compacted() { boundary = true; } }, "/compact", []);
+        return { error: compactError ?? end.error, broken: boundary || compactError || end.error ? undefined : "客户端没报告压缩完成" };
       },
       delegate: (tasks) => "用 Agent 工具在同一次回复里启动 " + tasks.length + " 个子代理，subagent_type 都是 worker：\n" + tasks.map((t, i) => i + 1 + ". " + t).join("\n"),
     };

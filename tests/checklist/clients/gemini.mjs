@@ -1,5 +1,5 @@
 // Gemini CLI：ACP 接口。手动压缩只有交互界面有，用它自带的伪终端跑，不开窗口。
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { cleanEnv, lines, own, sleep, start, stop } from "../process.mjs";
@@ -35,6 +35,7 @@ export default {
       if (m.method === "session/request_permission") {
         const title = (m.params.toolCall.title ?? "").replace(/ \[.*$| \(.*$/, "");
         const allow = /^(echo \w+|sleep \d+|Start-Sleep -Seconds \d+)$/.test(title) || /agent|generalist|delegat/i.test(title);
+        if (!allow) on?.declined(title);
         return send({ jsonrpc: "2.0", id: m.id, result: { outcome: { outcome: "selected", optionId: m.params.options.find((o) => o.kind === (allow ? "allow_once" : "reject_once")).optionId } } });
       }
       if (m.method === "session/update") {
@@ -66,6 +67,7 @@ export default {
       await Promise.race([ready, api.child.gone.then((why) => { throw new Error("Gemini CLI 没起来，" + why + "：" + api.child.tail()); })]);
     };
     const api = {
+      searchTool: "google_web_search",
       sleepCommand: process.platform === "win32" ? "Start-Sleep -Seconds 20" : "sleep 20",
       async prompt(events, text, images) {
         on = events; final = undefined;
@@ -85,35 +87,40 @@ export default {
         stop(acp);
         await acp.gone;
         const terminal = own(createRequire(command.at(-1))("@lydell/node-pty").spawn(command[0], [...command.slice(1), "-r", session, "-m", current, ...flags], { cols: 200, rows: 50, cwd: work, env }), "Gemini CLI 交互界面");
-        let screen = "", closed = false, result = {};
+        let screen = "", closed = false, result = { broken: "60 秒内没看到压缩完成" };
         terminal.gone = new Promise((done) => terminal.onExit(({ exitCode }) => { closed = true; done("退出码 " + exitCode); }));
         terminal.tail = () => screen;
         api.child = terminal;
         terminal.onData((d) => (screen += d.replace(/\x1b\][^\x07]*\x07|\x1b\[[0-9;?<>]*[ -/]*[@-~]|\x1b[=>()][A-Z0-9]?/g, "")));
         const calls = hub.sent.length, snapshots = () => hub.sent.slice(calls).filter((c) => c.snapshot && c.status);
+        const chats = join(config, "tmp"), compressed = () => readdirSync(chats, { recursive: true }).some((f) => /chats[\\/].*\.jsonl?$/.test(f) && readFileSync(join(chats, f), "utf8").includes("state_snapshot"));
         try {
-          for (let n = 0; n < 40 && !closed && !/Type your message/i.test(screen); n++) await sleep(500);
-          terminal.write("/compress");
-          await sleep(600);
-          terminal.write("\r");
+          // 斜杠命令载入前输入的 /compress 会被当成聊天发出去，看到它的说明弹出来才回车。
+          let offered = false;
+          for (let n = 0; n < 30 && !closed && !offered; n++) {
+            await sleep(1000);
+            if (!/Type your message/i.test(screen)) continue;
+            const typed = screen.length;
+            terminal.write("\x15/compress");
+            await sleep(1000);
+            offered = /compress(es)? the context/i.test(screen.slice(typed));
+          }
+          if (!offered) return { broken: "交互界面没认出 /compress，停在 " + JSON.stringify(screen.slice(-200)) };
           const from = screen.length;
-          let error = "60 秒内没压缩完";
-          const tail = () => "，界面停在 " + JSON.stringify(screen.slice(from).replace(/\s+/g, " ").slice(-200));
+          terminal.write("\r");
+          // 以压缩请求成功、会话文件里换成了摘要为准，不靠界面提示。
           for (let n = 0; n < 120 && !closed && !hub.tripped; n++) {
             await sleep(500);
-            const text = screen.slice(from);
-            if (/compressed from/i.test(text)) { error = undefined; break; }
-            const unmet = text.match(/compression was not beneficial|compression did not reduce size|nothing to compress/i)?.[0];
-            if (unmet) { error = undefined; result = { unmet }; break; }
-            const bad = text.match(/[^\r\n]*(could not compress|failed to compress|error compressing|compression failed|API Error)[^\r\n]*/i)?.[0];
-            if (bad) { error = bad.trim().slice(0, 200); break; }
+            const unmet = screen.slice(from).match(/compression was not beneficial|compression did not reduce size|nothing to compress/i)?.[0];
+            if (unmet) { result = { unmet }; break; }
+            if (snapshots().some((c) => c.status === 200) && compressed()) { result = {}; break; }
+            const failed = screen.slice(from).match(/[^\r\n]*(failed to compress|error compressing|compression failed|API Error)[^\r\n]*/i)?.[0];
+            if (failed && snapshots().at(-1)?.status >= 400) { result = { error: failed.trim().slice(0, 200) }; break; }
           }
-          if (closed) error = "Gemini CLI 交互界面退出：" + screen.slice(-200);
-          const failed = snapshots().find((c) => c.status !== 200);
-          if (error === "60 秒内没压缩完") error += tail();
-          if (error && failed) error += "（压缩请求状态码 " + failed.status + "）";
-          await sleep(500);
-          if (error) return { error };
+          if (result.broken) result.broken += "，压缩请求状态码 " + (snapshots().map((c) => c.status).join("、") || "无") + "，界面停在 " + JSON.stringify(screen.slice(from).replace(/\s+/g, " ").slice(-200));
+          if (closed) result = { broken: "交互界面退出，停在 " + JSON.stringify(screen.slice(-200)) };
+          await sleep(1000);
+          if (result.error || result.broken) return result;
         } finally { api.child = between; stop(terminal); }
         await connect(api);
         return result;

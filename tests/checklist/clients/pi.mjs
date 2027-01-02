@@ -9,7 +9,7 @@ const WINDOW = 200_000;
 export default {
   command: "pi",
   cannot: { search: "命令行版 Pi 没有联网搜索工具" },
-  async open({ hub, format, command, home, work, models, model, childModel, auto }) {
+  async open({ hub, format, command, home, work, models, model, childModel, needs, auto }) {
     const [api, suffix] = API[format];
     const entry = (id) => ({ id, reasoning: true, input: ["text", "image"], contextWindow: WINDOW, maxTokens: 8192, ...(format === "messages" && id.startsWith("claude") && { compat: { forceAdaptiveThinking: true } }) });
     writeFileSync(join(home, "models.json"), JSON.stringify({ providers: { checklist: { baseUrl: hub.base + suffix, api, apiKey: hub.key, models: models.map(entry) } } }));
@@ -24,7 +24,7 @@ export default {
       writeFileSync(join(home, "agents", "worker.md"), "---\nname: worker\ndescription: reads files\ntools: read\nmodel: checklist/" + childModel + "\n---\nDo the task and answer briefly.\n");
     }
     const child = start(command[0], [...command.slice(1), "--mode", "rpc", "--agent-dir", home, "--provider", "checklist", "--model", model, "--thinking", "medium", ...extension,
-      "--tools", "read,bash" + (childModel ? ",subagent" : ""), "--no-extensions", "--no-skills", "--no-context-files", "--no-session"], { cwd: work, env: cleanEnv(home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: home }) });
+      "--tools", "read" + (needs.includes("shell") ? ",bash" : "") + (childModel ? ",subagent" : ""), "--no-extensions", "--no-skills", "--no-context-files", "--no-session"], { cwd: work, env: cleanEnv(home, { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: home }) });
     let on, done, final, error;
     const replies = new Map();
     const send = lines(child, (e) => {

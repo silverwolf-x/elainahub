@@ -4,9 +4,10 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { CLIENTS, COLUMNS, controls, ROWS } from "./cells.mjs";
 import { FLOWS, needsSearch } from "./flows.mjs";
-import { Broken, CONFIG_FILES, Failed, gateway, NotTested } from "./gateway.mjs";
+import { Broken, CONFIG_FILES, Failed, gateway, NotTested, Untriggered } from "./gateway.mjs";
 import { cleanEnv, locate } from "./process.mjs";
 
+const TRIES = 3; // 模型没照做时，最多开几次新会话。
 export const RESULTS = ["通过", "没过", "没测到", "框架出错"];
 
 // 找客户端并问版本。问得出版本才算能用。
@@ -57,7 +58,12 @@ async function runItem(base, cell, spec, item) {
     if (needsSearch(cell.column, item) && run.client.cannot.search) throw new NotTested(run.client.cannot.search);
     run.models = [run.from.model, ...(run.to ? [run.to.model] : [])];
     await run.hub.use([run.from]);
-    basis = await FLOWS[cell.column][item - 1](run);
+    for (let n = 1; ; n++) {
+      try { basis = await FLOWS[cell.column][item - 1](run); break; } catch (error) {
+        if (!(error instanceof Untriggered) || n === TRIES) throw error;
+        run.log("    第 " + n + " 次没触发，开新会话再试：" + error.message);
+      }
+    }
   } catch (error) {
     let cause = error;
     if (cause instanceof Failed) try { proven(run, run.records.slice(from)); } catch (missing) { cause = missing; }
@@ -65,6 +71,15 @@ async function runItem(base, cell, spec, item) {
     basis = cause instanceof Failed || cause instanceof NotTested || cause instanceof Broken ? cause.message : "脚本异常：" + (cause.stack ?? cause).split("\n").slice(0, 2).join(" ");
   } finally { await run.chat?.close(); }
   return { result, basis, requests: run.records.slice(from).map(brief) };
+}
+
+// 同一格重跑一次，两次都没过才算数，免得把模型偶尔没照做当成网关的问题。
+async function confirm(run, cell, spec, item, first) {
+  run.log("  同一格重跑一次");
+  const second = await runItem(run, cell, spec, item);
+  run.log("    " + second.result + "：" + second.basis);
+  if (second.result === "没过") return control(run, cell, spec, item, { ...first, again: second });
+  return { ...first, result: "没测到", basis: "两次结果不一致。第一次没过：" + first.basis + "；第二次" + second.result + "：" + second.basis, again: second };
 }
 
 // 对照：同一个客户端、同一段流程，换一个上游。没测到或框架出错说明不了什么，换下一行。
@@ -108,7 +123,7 @@ export async function runCell(cell, spec, dir, onHub) {
       const run = { hub, ...found, format: CLIENTS[cell.down].format, dir, work, timeout: spec.timeout, records, log };
       check = await runItem(run, cell, spec, item);
       log("  " + check.result + "：" + check.basis);
-      if (check.result === "没过") check = await control(run, cell, spec, item, check);
+      if (check.result === "没过") check = await confirm(run, cell, spec, item, check);
     } catch (error) {
       check = { result: "框架出错", basis: error instanceof Broken ? error.message : "脚本异常：" + (error.stack ?? error).split("\n").slice(0, 2).join(" "), requests: [] };
       log("  " + check.result + "：" + check.basis);

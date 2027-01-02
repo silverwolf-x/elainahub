@@ -11,6 +11,7 @@ export const CONFIG_FILES = ["config.toml", "secrets.dat", "discovery.json"];
 
 // 没测到：没触发到要测的情况。没过：有正面证据说明不符合标准。框架出错：本框架、客户端或网关进程的问题，与检查项无关。
 export class NotTested extends Error {}
+export class Untriggered extends NotTested {} // 模型没照做，开新会话再试可能就触发了。
 export class Failed extends Error {}
 export class Broken extends Error {
   constructor(step, message) { super(step + "：" + message); }

@@ -25,9 +25,9 @@ export const ROWS = {
   G1: { family: "GPT", label: "官方账号登录（ChatGPT）", model: "gpt-6.2-sol", blocked: ROTATES },
   G2: { family: "GPT", label: "官方 API key", model: "gpt-6.2-sol", host: at(/(^|\.)openai\.com$/), account: key },
   G3: { family: "GPT", label: "中转站", model: "gpt-6.2-sol", host: relay, account: key },
-  M1: { family: "Gemini", label: "官方 API key", model: "gemini-3-flash-preview", host: at(/^generativelanguage\.googleapis\.com$/), account: key },
-  M2: { family: "Gemini", label: "中转站", model: "gemini-3-flash-preview", host: relay, account: key },
-  M3: { family: "Gemini", label: "云平台（Vertex）", model: "gemini-3-flash-preview", host: at(/aiplatform\.googleapis\.com$/), account: () => true },
+  M1: { family: "Gemini", label: "官方 API key", model: "gemini-4-hydrogen", host: at(/^generativelanguage\.googleapis\.com$/), account: key },
+  M2: { family: "Gemini", label: "中转站", model: "gemini-4-hydrogen", host: relay, account: key },
+  M3: { family: "Gemini", label: "云平台（Vertex）", model: "gemini-4-hydrogen", host: at(/aiplatform\.googleapis\.com$/), account: () => true },
   D1: { family: "DeepSeek", label: "官方 API key", model: "deepseek-flash", host: at(/(^|\.)deepseek\.com$/), account: key },
   D2: { family: "DeepSeek", label: "中转站", model: "deepseek-v4.1-flash", host: relay, account: key },
 };

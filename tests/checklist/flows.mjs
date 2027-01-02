@@ -4,13 +4,14 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { openChat } from "./chat.mjs";
-import { Failed, NotTested } from "./gateway.mjs";
+import { Failed, NotTested, Untriggered } from "./gateway.mjs";
 
 const number = () => String(randomInt(1000, 10000));
 const COUNT = "不要调用工具。从 1 写到 1500，用空格分隔，不要省略。";
 const THINK = "不要调用工具。先仔细推理再回答：除以 7 余 3、除以 11 余 5、除以 13 余 7 的最小正整数是多少？最后一行只写这个数。";
 const ESSAY = "不要调用工具。写一段大约 200 字的短文，讲一片云。";
-const SEARCH = '用联网搜索工具搜一次 "Rust 1.0 release date"，回答日期并给出来源网址。只搜一次。';
+// 问训练数据里不会有的事，并点名工具，模型才不会凭记忆直接答。
+const searchFor = (chat) => "调用 " + chat.searchTool + " 工具，查询词填 \"Rust blog latest post\"。告诉我搜到的最新一篇文章的标题和网址。必须先调用工具，不许凭记忆回答；只搜一次。";
 
 // 白底黑字的数字图，5 行 3 列点阵放大。
 const FONT = ["111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001", "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111"];
@@ -42,7 +43,12 @@ const textFile = (run, name) => { const code = "EE" + number(); writeFileSync(jo
 
 async function say(chat, text, options) {
   const turn = await chat.ask(text, options);
-  if (turn.error) throw new Failed("对话报错：" + turn.error);
+  if (turn.error) {
+    // 有失败的请求才是证据。请求全都成功、只有客户端报错时分不清是谁的问题，留下原文。
+    const bad = turn.records.find((r) => r.status >= 400 || !["ok", "canceled"].includes(r.result));
+    if (bad) throw new Failed("对话报错，请求 " + bad.id + " 状态码 " + bad.status + "：" + turn.error);
+    throw new NotTested("请求都成功，但客户端报错，原文：" + turn.error);
+  }
   return turn;
 }
 function includes(turn, values) {
@@ -63,7 +69,7 @@ async function history(run, chat, { tool, image, search } = {}) {
   if (tool) {
     values["one.txt 的内容"] = textFile(run, "one.txt");
     const turn = await say(chat, "用工具读当前目录的 one.txt，原样回复内容。");
-    if (!turn.tools.length) throw new NotTested("模型没有调用工具");
+    if (!turn.tools.length) throw new Untriggered("模型没有调用工具");
     includes(turn, { "one.txt 的内容": values["one.txt 的内容"] });
   }
   if (image) {
@@ -71,25 +77,22 @@ async function history(run, chat, { tool, image, search } = {}) {
     values["图里的数字"] = shown.digits;
     includes(await say(chat, "不要调用工具。图里的数字是多少？只回复数字。", { images: [shown] }), { 图里的数字: shown.digits });
   }
-  if (search) await searched(run, chat, SEARCH);
+  if (search) await searched(run, chat);
   return values;
 }
 
 // 只认网关记下的搜索次数。工具结果里有网址不算：上游没搜时，模型会凭记忆写一个出来。
-async function searched(run, chat, text) {
-  const from = run.hub.sent.length;
-  let turn = await say(chat, text);
-  if (!run.hub.sent.slice(from).some((call) => call.search)) turn = await say(chat, "你刚才没有调用联网搜索工具。现在必须调用它一次，再回答：" + text); // 模型没照做，只多给一次机会。
-  const found = turn.records.some((r) => r.search?.count > 0 && !r.search.failed);
-  if (!found && !run.hub.sent.slice(from).some((call) => call.search)) throw new NotTested("追问一次后，模型还是没有发起联网搜索");
-  if (!found) throw new Failed("客户端带了搜索工具，但网关没有记到搜索，实得 " + JSON.stringify(turn.text.slice(-120)));
-  return turn;
+async function searched(run, chat, text = searchFor(chat)) {
+  const from = run.hub.sent.length, turn = await say(chat, text);
+  if (turn.records.some((r) => r.search?.count > 0 && !r.search.failed)) return turn;
+  if (!run.hub.sent.slice(from).some((call) => call.search)) throw new Untriggered("模型没有发起联网搜索");
+  throw new Failed("客户端带了搜索工具，但网关没有记到搜索，实得 " + JSON.stringify(turn.text.slice(-120)));
 }
 
 async function interrupted(run, kind, prompt) {
-  const chat = await openChat(run, { needs: kind === "search" ? ["search"] : [] });
+  const chat = await openChat(run, { needs: kind === "search" ? ["search"] : kind === "tool" ? ["shell"] : [] });
   const code = await remember(chat);
-  await chat.ask(prompt ?? "用命令行工具前台运行这一条命令，等它结束：" + chat.sleepCommand, { stopOn: kind });
+  await chat.ask(kind === "search" ? searchFor(chat) : prompt ?? "用命令行工具前台运行这一条命令，等它结束：" + chat.sleepCommand, { stopOn: kind });
   return "按停后接着问，" + await recall(chat, { 暗号: code });
 }
 
@@ -97,8 +100,8 @@ async function delegated(run, { other = false, count = 1 } = {}) {
   const chat = await openChat(run, { childModel: other ? run.to.model : run.from.model });
   const names = ["a.txt", "b.txt"].slice(0, count), values = Object.fromEntries(names.map((name) => [name, textFile(run, name)]));
   const turn = await say(chat, chat.delegate(names.map((name) => "读当前目录的 " + name + "，原样返回内容")) + "\n你自己不要读文件。全部完成后按“文件名=内容”逐行回复。");
-  if (!turn.tools.some((t) => t.kind === "agent")) throw new NotTested("模型没有派子代理");
-  if (turn.tools.some((t) => t.kind === "tool")) throw new NotTested("主代理自己用了工具，证明不了结果来自子代理");
+  if (!turn.tools.some((t) => t.kind === "agent")) throw new Untriggered("模型没有派子代理");
+  if (turn.tools.some((t) => t.kind === "tool")) throw new Untriggered("主代理自己用了工具，证明不了结果来自子代理");
   const children = turn.records.filter((r) => r.model === (other ? run.to.model : run.from.model)).length;
   if (other && !children) throw new NotTested("没看到 " + run.to.model + " 的子代理请求");
   for (const [name, value] of Object.entries(values)) if (!new RegExp(name.replace(".", "\\.") + "[^A-Z]*" + value).test(turn.text)) throw new Failed("期望 " + name + "=" + value + "，实得 " + JSON.stringify(turn.text.slice(-160)));
@@ -108,15 +111,18 @@ async function delegated(run, { other = false, count = 1 } = {}) {
 // 先垫一段长文字：历史太短时客户端不肯压缩。
 async function compacted(chat) {
   await say(chat, ESSAY);
-  const { error } = await chat.compact();
-  if (error) throw new Failed("压缩失败：" + error);
+  const { error, records } = await chat.compact();
+  if (!error) return;
+  const bad = records.find((r) => r.status >= 400);
+  if (bad) throw new Failed("压缩请求 " + bad.id + " 状态码 " + bad.status + "：" + error);
+  throw new NotTested("压缩请求都成功，但客户端报错，原文：" + error);
 }
 
 // 打断后切换。by 是按停的时机，back 表示切过去再切回来。
 async function switched(run, { by = "text", thought, back, compact, ...parts } = {}) {
   const same = run.from.model === run.to.model;
   await run.hub.use(same || run.from.family === run.to.family ? [run.from] : [run.from, run.to]);
-  const chat = await openChat(run, { needs: parts.search ? ["search"] : [], models: [run.from.model, run.to.model] });
+  const chat = await openChat(run, { needs: [...(parts.search ? ["search"] : []), ...(by === "tool" ? ["shell"] : [])], models: [run.from.model, run.to.model] });
   const values = await history(run, chat, parts);
   if (thought && !(await say(chat, THINK)).thought) throw new NotTested("切换前的模型没给出思考");
   if (compact) await compacted(chat);
@@ -158,13 +164,13 @@ export const FLOWS = {
     async (run) => {
       const chat = await openChat(run), code = textFile(run, "one.txt");
       const turn = await say(chat, "用工具读当前目录的 one.txt，原样回复内容。");
-      if (!turn.tools.some((t) => t.done)) throw new NotTested("模型没有调用工具");
+      if (!turn.tools.some((t) => t.done)) throw new Untriggered("模型没有调用工具");
       return "工具 " + turn.tools[0].name + " 跑完后" + includes(turn, { 内容: code });
     },
     async (run) => {
       const chat = await openChat(run), a = textFile(run, "a.txt"), b = textFile(run, "b.txt");
       const turn = await say(chat, "在同一次回复里同时发起两个工具调用：一个读 a.txt，另一个读 b.txt。然后只回复一行：A=a.txt的内容 B=b.txt的内容");
-      if (turn.tools.length < 2 || passed(turn).length > 2) throw new NotTested("模型没有在同一轮里调用两个工具（工具 " + turn.tools.length + " 次，请求 " + turn.records.length + " 条）");
+      if (turn.tools.length < 2 || passed(turn).length > 2) throw new Untriggered("模型没有在同一轮里调用两个工具（工具 " + turn.tools.length + " 次，请求 " + turn.records.length + " 条）");
       if (!new RegExp("A\\W*" + a + "[\\s\\S]*B\\W*" + b).test(turn.text)) throw new Failed("期望 A=" + a + " B=" + b + "，实得 " + JSON.stringify(turn.text.slice(-120)));
       return "一次回复里 " + turn.tools.length + " 个工具，A=" + a + " B=" + b + " 没串";
     },
@@ -196,7 +202,7 @@ export const FLOWS = {
     (run) => interrupted(run, "text", COUNT),
     (run) => interrupted(run, "thought", THINK),
     (run) => interrupted(run, "tool"),
-    (run) => interrupted(run, "search", SEARCH),
+    (run) => interrupted(run, "search"),
     async (run) => {
       const turn = await (await openChat(run)).ask(COUNT, { stopOn: "text" });
       const record = turn.records.at(-1);
@@ -232,7 +238,11 @@ export const FLOWS = {
       for (let n = 0; n < 3 && !chat.turns.some((t) => t.compacted); n++) await say(chat, ESSAY);
       const result = chat.turns.find((t) => t.compacted)?.compacted;
       if (!result?.auto) throw new NotTested("没触发自动压缩");
-      if (result.error) throw new Failed("自动压缩失败：" + result.error);
+      if (result.error) {
+        const bad = run.records.findLast((r) => r.compact && r.status >= 400);
+        if (bad) throw new Failed("自动压缩请求 " + bad.id + " 状态码 " + bad.status + "：" + result.error);
+        throw new NotTested("自动压缩的请求都成功，但客户端报错，原文：" + result.error);
+      }
       return "触发了自动压缩，之后" + await recall(chat, values);
     },
     async (run) => { const chat = await openChat(run), values = await history(run, chat, { tool: true }); await compacted(chat); return "压缩后" + await recall(chat, values); },
@@ -252,21 +262,21 @@ export const FLOWS = {
     },
   ],
   联网搜索: [
-    async (run) => { await searched(run, await openChat(run, { needs: ["search"] }), SEARCH); return "搜索真的执行了，有结果"; },
+    async (run) => { await searched(run, await openChat(run, { needs: ["search"] })); return "搜索真的执行了，有结果"; },
     async (run) => {
-      const turn = await searched(run, await openChat(run, { needs: ["search"] }), SEARCH), link = turn.text.match(/https?:\/\/[\w./-]+/)?.[0];
+      const turn = await searched(run, await openChat(run, { needs: ["search"] })), link = turn.text.match(/https?:\/\/[\w./-]+/)?.[0];
       if (!link) throw new Failed("回答里没有来源网址");
       return "回答里有来源网址";
     },
-    async (run) => { const chat = await openChat(run, { needs: ["search"] }), code = await remember(chat); await searched(run, chat, SEARCH); return "搜完下一轮" + await recall(chat, { 暗号: code }); },
+    async (run) => { const chat = await openChat(run, { needs: ["search"] }), code = await remember(chat); await searched(run, chat); return "搜完下一轮" + await recall(chat, { 暗号: code }); },
     async (run) => {
       const chat = await openChat(run, { needs: ["search"] }), code = textFile(run, "one.txt");
-      const turn = await searched(run, chat, "在同一次回复里同时做两件事：用工具读当前目录的 one.txt；" + SEARCH + "最后还要原样写出 one.txt 的内容。");
-      if (!turn.tools.some((t) => t.kind === "tool")) throw new NotTested("模型没有调用普通工具");
+      const turn = await searched(run, chat, "在同一次回复里同时做两件事：用工具读当前目录的 one.txt；" + searchFor(chat) + "最后还要原样写出 one.txt 的内容。");
+      if (!turn.tools.some((t) => t.kind === "tool")) throw new Untriggered("模型没有调用普通工具");
       return "搜索和普通工具都跑了，" + includes(turn, { "one.txt 的内容": code });
     },
     async (run) => {
-      const chat = await openChat(run, { needs: ["search"] }), code = await remember(chat), turn = await chat.ask(SEARCH);
+      const chat = await openChat(run, { needs: ["search"] }), code = await remember(chat), turn = await chat.ask(searchFor(chat));
       if (!turn.records.some((r) => r.search?.failed)) throw new NotTested("没遇到真的搜索失败");
       return "搜索报错后" + await recall(chat, { 暗号: code });
     },
@@ -281,7 +291,7 @@ export const FLOWS = {
     },
     async (run) => {
       const chat = await openChat(run), shot = picture(run, "shot.png"), turn = await say(chat, "用读文件或看图的工具打开当前目录的 shot.png，只回复图里的数字。");
-      if (!turn.tools.length) throw new NotTested("模型没有用工具打开图片");
+      if (!turn.tools.length) throw new Untriggered("模型没有用工具打开图片");
       return "工具返回的图" + includes(turn, { 数字: shot.digits });
     },
     async (run) => { const chat = await openChat(run), values = await history(run, chat, { image: true }); await say(chat, "不要调用工具。用一句话说说雨。"); return "隔一轮后" + await recall(chat, values); },
