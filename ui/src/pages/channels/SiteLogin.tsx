@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { signal, View } from "nsh";
-import { Failure, loginSite, say, type Site, type Skipped, type Synced, syncSite, why } from "../../api";
+import { Failure, loginSite, say, type Site, type SiteListing, type Skipped, type Synced, syncSite, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, complain, Dialog, Field, Label, Segmented, TextField, toast } from "../../ui";
@@ -11,12 +11,12 @@ import { accountById, busy, load, run } from "./state";
 // ---- 添加分组的入口
 /** 先填好的地址。 */
 export const filled = signal("");
-/** 刚才读这个站点的完整密钥没读到：它的添加页直接给粘贴框。 */
-let toPaste = 0;
-export const takePaste = (id: number) => { const yes = toPaste === id; if (yes) toPaste = 0; return yes; };
+/** 交给一个站点添加页的东西，取走就没了：刚才没读到完整密钥，直接给粘贴框；刚列过的那份带过去，不用再读。里面没有填过的密码和密钥。 */
+let handed: { id: number; listed?: SiteListing } | null = null;
+export const take = (id: number) => { const got = handed?.id === id ? handed : null; if (got) handed = null; return got; };
 /** 给一个站点添加分组，全站只走这里：登录过的去它的添加页，粘贴来的去粘贴。返回和取消都要回站点页，所以先到站点页。 */
-export function pick(site: Pick<Site, "id" | "base_url" | "can_sync">, paste = false) {
-  toPaste = paste ? site.id : 0;
+export function pick(site: Pick<Site, "id" | "base_url" | "can_sync">, paste = false, listed?: SiteListing) {
+  handed = paste ? { id: site.id, listed } : null;
   if (!site.can_sync) {
     filled.set(site.base_url);
     return go("channels", "new", "site");
