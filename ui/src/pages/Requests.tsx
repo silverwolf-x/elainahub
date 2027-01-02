@@ -195,8 +195,8 @@ export function Requests() {
     untracked(() => batch(() => { restoring.set(true); void reload(); }));
   });
   effect(() => { if (!front()) return; filtered(); untracked(() => void sum()); });
-  // 换语言会重建表格，建好后滚回原处。
-  effect(() => { locale(); untracked(() => restoring.set(true)); });
+  // 换语言、窗口换档都会重建表格，建好后滚回原处。
+  effect(() => { locale(); fewerColumns(); untracked(() => restoring.set(true)); });
   let lastTop = untracked(topRevision);
   effect(() => {
     const next = topRevision();

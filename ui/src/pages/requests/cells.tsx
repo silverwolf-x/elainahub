@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { View } from "nsh";
+import { computed, View } from "nsh";
 import { inputOf, paceOf, rateOf, type Row, type Said, say } from "../../api";
 import type { TableColumn as Column } from "../../ui/DataTable";
 import * as T from "../../text";
@@ -173,7 +173,7 @@ function ModelNotes(props: { row: Row }) {
 }
 const channelOf = (row: Row) => row.channel || t("requests.no_channel");
 /** 放不下全部列的宽度。这时渠道和模型从窄的起步，再多分余下的宽度：数字列变宽时先占这份余量，不把表格撑出框。 */
-export const fewerColumns = () => pageWidth() < 1270;
+export const fewerColumns = computed(() => pageWidth() < 1270);
 const nameShare = () => (fewerColumns() ? 4 : 1);
 /** 定宽用的文字最长多少，长名字不把别的列挤出去。格子里照写全文，拖宽能看全。 */
 const clip = (text: string) => { const most = fewerColumns() ? 100 : 210; let width = 0; return [...text].filter((one) => (width += textWidth(one)) <= most).join(""); };
