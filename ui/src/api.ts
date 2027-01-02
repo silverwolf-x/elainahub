@@ -590,7 +590,7 @@ export type UsageBy = "minute" | "hour" | "day" | "model" | "hour_model" | "upst
 export interface UsageRow {
   /** 分钟或小时起点的毫秒、模型名、渠道或账号编号、密钥编号、接口名。hour_model 的 name 是模型。 */
   key: string; name: string;
-  requests: number; errors: number; usage: Usage;
+  requests: number; errors: number; rated: number; usage: Usage;
   /** 按渠道和账号分时是上游首字，其余是请求首字。 */
   ttft_sum_ms: number; ttft_n: number; gen_ms: number; gen_tokens: number; cost_usd: number | null;
   cost_counts: CostCounts; cost_listed: CostCounts;

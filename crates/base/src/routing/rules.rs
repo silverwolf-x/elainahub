@@ -161,15 +161,6 @@ pub static RULES: &[Rule] = rules! {
     99 None         Route       None, |_| true;
 };
 
-/// 命中了也不算败在上游的规则：0 是取消，1 和 14 是网关这边的，其余是刷新登录或改写后原样再试的。加规则时在这里取舍。
-/// `has` 看一个编号在不在里面，`sql` 展开成 `IN` 括号里的字面量。
-macro_rules! not_upstream {
-    ($way:ident $($rule:ident)?) => { $crate::routing::rules::not_upstream!(@$way ($($rule)?) 0 1 14 35 41 45 47 48) };
-    (@has ($rule:ident) $($id:literal)*) => { matches!($rule, $($id)|*) };
-    (@sql () $first:literal $($id:literal)*) => { concat!($first $(, ", ", $id)*) };
-}
-pub(crate) use not_upstream;
-
 const REGION: &[&str] = &[
     "unsupported_country",
     "country, region, or territory not supported",
