@@ -19,6 +19,7 @@ pub use file::{Backup, ConfigFile};
 pub(crate) use read::{check_listen, is_reference};
 
 use crate::now_ms;
+use crate::routing::rules::Codes;
 use crate::said::Said;
 use crate::secrets::hex;
 use crate::store::redact::HeaderRules;
@@ -168,6 +169,8 @@ pub struct Channel {
     /// 每次尝试等待响应头和首块数据的时限，0 不限。
     pub first_timeout: u32,
     pub own_first_timeout: Option<u32>,
+    /// 上游回这些状态码时原地重试，次数用完换下一个候选。空的只用内置规则。
+    pub retry_codes: Codes,
     /// 渠道自己写的值；空的是跟全局，上面两个字段已经填好生效值。
     pub own_strategy: Option<Strategy>,
     pub own_sticky: Option<bool>,

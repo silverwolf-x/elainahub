@@ -255,6 +255,9 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         response.headers_mut().insert("location", "http://other.invalid/v1".parse().expect("header"));
                     } else if path.starts_with("/down/") {
                         *response.status_mut() = hyper::StatusCode::BAD_GATEWAY;
+                    } else if path.starts_with("/conflict/") {
+                        *response.status_mut() = hyper::StatusCode::CONFLICT;
+                        *response.body_mut() = Full::new(Bytes::from_static(br#"{"error":{"message":"conflict"}}"#));
                     } else if path == "/refusal/v1/messages" {
                         let reply = SSE.replace(r#""stop_reason":"end_turn""#, r#""stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"synthetic refusal"}"#);
                         *response.body_mut() = Full::new(reply.into());
@@ -649,7 +652,7 @@ fn responses_inbound_websocket() {
     let url = gateway.url();
     let (base, token) = url.split_once("/#t=").expect("url");
     let address = base.trim_start_matches("http://");
-    api.rt.block_on(async {
+    let (first, resent) = api.rt.block_on(async {
         timeout(Duration::from_secs(10), async {
             let (denied, _) = connect(address, "invalid").await;
             assert!(denied.starts_with("HTTP/1.1 401 "), "{denied}");
@@ -749,7 +752,22 @@ fn responses_inbound_websocket() {
                 .header("x-elaina-admin", token)
                 .body(Bytes::new().into()).unwrap();
             // 限流过会儿能好，不能被最后一个账号的欠费 400 盖住，否则客户端不会重试。
-            assert_eq!(answer(http("drain")).await.0, 429);
+            let refused = |request: Request<_>| {
+                let pending = api.client.request(request);
+                async {
+                    let response = pending.await.unwrap();
+                    assert_eq!(response.status(), 429);
+                    let id = response.headers()["x-elaina-request-id"].to_str().unwrap().to_owned();
+                    response.into_body().collect().await.unwrap();
+                    id
+                }
+            };
+            let first = refused(http("drain")).await;
+            for account in &accounts {
+                assert_eq!(answer(reset(account)).await.0, 200);
+            }
+            // 同一会话 15 秒内原样重发，旧记录并进新的这一行。
+            let resent = refused(http("drain")).await;
             for account in &accounts {
                 assert_eq!(answer(reset(account)).await.0, 200);
             }
@@ -781,7 +799,8 @@ fn responses_inbound_websocket() {
             assert_eq!(summary, "synthetic summary");
             socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
             assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
-        }).await.expect("Responses WebSocket timed out");
+            (first, resent)
+        }).await.expect("Responses WebSocket timed out")
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -795,6 +814,23 @@ fn responses_inbound_websocket() {
         assert!(Instant::now() < deadline, "Pi 摘要请求没有入账：{items:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // WebSocket 那一轮的 drain 转出的正文和 HTTP 的逐字节相同，也算原样重发：链是 HTTP 两次加这一轮。
+    // 按并进去的两个旧编号都搜到看得见的那一行，合计按整条链的原始请求算。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let found: Vec<_> = [&first, &resent].iter().map(|id| {
+            let rows = api.admin(&gateway, "GET", &format!("/api/requests?q={id}"), json!(null))["items"]
+                .as_array().expect("rows").clone();
+            let totals = api.admin(&gateway, "GET", &format!("/api/requests/totals?q={id}"), json!(null));
+            (rows, [totals["count"].clone(), totals["failed"].clone(), totals["rows"].clone()])
+        }).collect();
+        if found.iter().all(|(rows, totals)| rows.len() == 1 && *totals == [json!(3), json!(3), json!(1)]) {
+            assert_eq!(found[0].0[0]["id"], found[1].0[0]["id"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{found:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let seen = seen.lock().expect("seen");
     let requests: Vec<Value> = seen.iter().filter(|call| call.path == "/early-answer/v1/responses")
         .map(|call| {
@@ -802,9 +838,9 @@ fn responses_inbound_websocket() {
             serde_json::from_str(&call.body).expect("upstream body")
         }).collect();
     assert_eq!(requests.len(), 5);
-    // 两轮各是三次失败加一次恢复后的成功，全部从 Responses 转到 Claude Messages。
+    // HTTP 两次、WebSocket 一次各是三次失败，HTTP 和 WebSocket 各有一次恢复后的成功，全部从 Responses 转到 Claude Messages。
     let summaries: Vec<_> = seen.iter().filter(|call| call.path == "/drain/v1/messages").collect();
-    assert_eq!(summaries.len(), 8);
+    assert_eq!(summaries.len(), 11);
     assert_eq!(seen.iter().filter(|call| call.path == "/drain/v1/responses").count(), 0);
     for call in summaries {
         let body: Value = serde_json::from_str(&call.body).expect("Claude Messages body");
@@ -1564,6 +1600,36 @@ fn failover_stream_usage_and_restart() {
     // 第二把密钥的上一轮仍在 limited，这次首选 spare，没有请求内重试可帮它删头。
     send_limit(isolation_bearer.as_str(), "next-request", LIMITED_STATE, &[("spare", false)]);
     send_limit(isolation_bearer.as_str(), "replay-after-switch", LIMITED_STATE, &[("spare", false)]);
+    // 渠道自己定的重试状态码：409 内置直接停下，填了先在原账号共发三次，用完换下一个渠道。写错的存不进去。
+    let steer: Vec<Value> = ["conflict", "spare"]
+        .into_iter()
+        .map(|name| {
+            let mut one = channel(format!("{mock}/{name}/v1"));
+            one["key"] = json!(format!("sk-{name}-steer"));
+            one["discovery"]["models"] = json!(["steer-model"]);
+            one["discovery"]["endpoints"][0]["protocol"] = json!("responses");
+            api.admin(&gateway, "POST", "/api/upstreams", one)
+        })
+        .collect();
+    let retry_path = format!("/upstream/{}/retry_codes", steer[0]["id"]);
+    api.set(&gateway, &retry_path, &json!("409"));
+    let state = api.admin(&gateway, "GET", "/api/state", json!(null));
+    let channels = state["channels"].as_array().expect("channels");
+    let shown = channels.iter().find(|c| c["id"] == steer[0]["id"]).expect("channel");
+    assert_eq!(shown["retry_codes"], json!("409"));
+    let url = gateway.url();
+    let (root, token) = url.split_once("/#t=").expect("url");
+    let wrong = json!({"revision": state["revision"], "set": {retry_path: "99"}});
+    let admin = [("host", root.trim_start_matches("http://")), ("x-elaina-admin", token)];
+    let (status, body) = api.send("PATCH", &format!("{root}/api/config"), &admin, wrong.to_string());
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    let before = seen.lock().expect("lock").len();
+    let ask = json!({"model": "steer-model", "input": "rate-limit", "stream": true});
+    let (status, _) = api.send("POST", &responses, &[("authorization", bearer.as_str())], ask.to_string());
+    assert_eq!(status, 200);
+    let paths: Vec<String> = seen.lock().expect("lock")[before..].iter().map(|s| s.path.clone()).collect();
+    let conflict = "/conflict/v1/responses";
+    assert_eq!(paths, [conflict, conflict, conflict, "/spare/v1/responses"]);
     // 官方渠道没有模型列表时什么名字都接，别家的除外。
     let mut official = channel(format!("{mock}/official/v1"));
     official["channel"] = json!("anthropic");

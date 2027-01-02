@@ -63,6 +63,12 @@ const RATE: &str = "CREATE TABLE IF NOT EXISTS usage_rate_hourly (
   model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
   window_ms INTEGER NOT NULL, generated_tokens INTEGER NOT NULL,
   PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)) WITHOUT ROWID";
+/// 取消的条数，见 `super::Hour`。主键同 `usage_hourly`，只有取消过的格子才有行。
+const CANCEL: &str = "CREATE TABLE IF NOT EXISTS usage_cancel_hourly (
+  hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+  model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
+  n_cancel INTEGER NOT NULL,
+  PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own)) WITHOUT ROWID";
 
 /// 一个请求两行：`request` 是筛选、排序和合计要用的，行小，全表扫一遍也快；`request_info` 是显示时才读的。
 /// `request_info` 里渠道和账号的名字是当时的。`key` 是访问密钥，`client` 是客户端程序。
@@ -214,6 +220,7 @@ fn open(path: &Path) -> Result<Db, DbError> {
     db.exec(TIMING)?;
     db.exec(DELIVERY)?;
     db.exec(RATE)?;
+    db.exec(CANCEL)?;
     // 同一版本的旧库也要有，所以不放进 `SCHEMA`。第一次要扫一遍 `request_info`，之后是空操作。
     db.exec(
         "CREATE INDEX IF NOT EXISTS request_ws ON request_info (upstream_ws) WHERE upstream_ws = 1;
@@ -516,7 +523,8 @@ fn hour_of(p: &Parsed) -> (HourKey, Hour) {
     };
     let hour = Hour {
         n: 1,
-        errors: u64::from(failed(p.status, p.outcome, p.ttft_ms, p.tries.iter().map(|t| t.rule))),
+        errors: u64::from(failed(p.status, p.outcome)),
+        canceled: u64::from(p.outcome == outcome::CANCELED),
         usage: p.usage,
         ttft_sum: ttft.unwrap_or(0).into(),
         ttft_n: u64::from(ttft.is_some()),
@@ -809,6 +817,9 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
         "INSERT INTO usage_upstream_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT DO UPDATE SET upstream_sum_ms = upstream_sum_ms + ?8, upstream_n = upstream_n + ?9",
     )?;
+    let mut cancel = tx.cached(
+        "INSERT INTO usage_cancel_hourly VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT DO UPDATE SET n_cancel = n_cancel + ?8",
+    )?;
     for (key, h) in hours {
         let [a, b, c, d, e, f] = tokens(&h.usage);
         upsert.run(&[
@@ -837,6 +848,13 @@ fn add_hours(tx: &Tx<'_>, hours: &Hours) -> Result<(), DbError> {
                 Value::Int(key.hour), Value::Int(key.channel.into()), Value::Int(key.account.into()),
                 Value::Text(&key.model), Value::Text(&key.client), Value::Int(key.protocol as i64),
                 Value::Int(key.origin.is_own().into()), int(h.gen_ms), int(h.gen_tokens),
+            ])?;
+        }
+        if h.canceled != 0 {
+            cancel.run(&[
+                Value::Int(key.hour), Value::Int(key.channel.into()), Value::Int(key.account.into()),
+                Value::Text(&key.model), Value::Text(&key.client), Value::Int(key.protocol as i64),
+                Value::Int(key.origin.is_own().into()), int(h.canceled),
             ])?;
         }
         if h.upstream_n != 0 {
