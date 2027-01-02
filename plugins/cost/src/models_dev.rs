@@ -37,7 +37,8 @@ const NOT_TEXT: [&str; 10] =
 /// <https://api-docs.deepseek.com/quick_start/pricing>
 const FLASH: &str = "deepseek-flash";
 const FLASH_NAMES: [&str; 3] = ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash"];
-/// 来源没写、官网写明的搜索价，单位纳美元：Codex 的 Alpha Search 每千次 0.75 美元，只支持这两个型号。来源写了就用来源的。
+/// 来源没写、官网写明的独立搜索价，单位纳美元：Codex 的 Alpha Search 每千次 0.75 美元，只支持这两个型号。
+/// 它们在对话里触发的搜索不按次收，只收 Token。
 /// <https://api-docs.deepseek.com/guides/search>、<https://api-docs.deepseek.com/guides/responses_api>
 const SEARCH: u64 = 750_000;
 const SEARCH_NAMES: [&str; 2] = [FLASH, "deepseek-v4-pro"];
@@ -330,9 +331,10 @@ fn pick(path: &str, vendor: &str, raw: &Json, today: &str) -> Option<Model> {
     // 来源写的是每千次搜索多少美元。
     let search = raw["cost"]["web_search"]["price"].as_f64().filter(|usd| *usd > 0.0);
     let search = search.map(|usd| (usd * 1e3).round() as u64 * 1000);
-    let search = search.or_else(|| SEARCH_NAMES.contains(&name.as_str()).then_some(SEARCH));
+    let (search, alpha_search) =
+        if SEARCH_NAMES.contains(&name.as_str()) { (Some(0), Some(SEARCH)) } else { (search, None) };
     let about = Some(details(&name, vendor, raw));
-    Some(Model { name, vendor: vendor.to_owned(), same: Vec::new(), rows, search, about, kept: None })
+    Some(Model { name, vendor: vendor.to_owned(), same: Vec::new(), rows, search, alpha_search, about, kept: None })
 }
 
 /// 去掉末尾的 `-latest` 和日期：`-2026-04-23`、`-20260205`、`-0309`。
@@ -366,7 +368,7 @@ pub fn convert(text: &str, today: &str) -> Result<Vec<Arc<Model>>, Why> {
     // 带日期的写法和主名字价格完全一样才并，有一档不同就各留一条。能力不同不妨碍。
     let dated = |(id, (_, one)): (&String, &(bool, Model))| {
         let twin = |base: &&str| {
-            all.get(*base).is_some_and(|(_, m)| m.vendor == one.vendor && m.rows == one.rows && m.search == one.search)
+            all.get(*base).is_some_and(|(_, m)| m.vendor == one.vendor && m.rows == one.rows && m.search == one.search && m.alpha_search == one.alpha_search)
         };
         let mut main = id.as_str();
         while let Some(base) = undated(main).filter(twin) {

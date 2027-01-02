@@ -32,12 +32,12 @@
     "daybreak-red-latest": {"vendor":"openai","in":12.5,"read":1.25,"write":15.625,"out":75,"more":[{"over":272000,"in":25,"read":2.5,"write":31.25,"out":112.5}],"about":[272000,128000,8131,0,2,0,0,false,null]},
     "deepseek-chat": {"vendor":"deepseek","in":0.28,"read":0.028,"out":0.42,"about":[131072,8192,3008,0,0,0,0,true,null]},
     "deepseek-coder": {"vendor":"deepseek","in":0.14,"read":0.014,"out":0.28,"about":[128000,4096,2368,0,0,0,0,false,null]},
-    "deepseek-flash": {"vendor":"deepseek","search":0.00075,"same":["deepseek-v4-flash","deepseek-v4-flash-vision-exp","deepseek-v4.1-flash"],"in":0.3,"read":0.006,"out":1.2,"more":[{"week":[[0,60],[240,360],[600,1500],[1680,1800],[2040,2940],[3120,3240],[3480,4380],[4560,4680],[4920,5820],[6000,6120],[6360,10080]],"in":0.15,"read":0.003,"out":0.6}],"about":[1048576,393216,2881,84,4,5,0,false,"2026-12-14"]},
+    "deepseek-flash": {"vendor":"deepseek","search":0,"alpha_search":0.00075,"same":["deepseek-v4-flash","deepseek-v4-flash-vision-exp","deepseek-v4.1-flash"],"in":0.3,"read":0.006,"out":1.2,"more":[{"week":[[0,60],[240,360],[600,1500],[1680,1800],[2040,2940],[3120,3240],[3480,4380],[4560,4680],[4920,5820],[6000,6120],[6360,10080]],"in":0.15,"read":0.003,"out":0.6}],"about":[1048576,393216,2881,84,4,5,0,false,"2026-12-14"]},
     "deepseek-r1": {"vendor":"deepseek","in":0.55,"read":0.14,"out":2.19,"about":[65536,8192,2368,0,2,0,0,false,null]},
     "deepseek-reasoner": {"vendor":"deepseek","in":0.28,"read":0.028,"out":0.42,"about":[131072,65536,2560,0,2,0,0,true,null]},
     "deepseek-v3": {"vendor":"deepseek","in":0.27,"read":0.07,"write":0,"out":1.1,"about":[65536,8192,2368,0,0,0,0,false,null]},
     "deepseek-v3.2": {"vendor":"deepseek","in":0.28,"read":0.028,"out":0.4,"about":[163840,163840,2368,0,2,0,0,false,null]},
-    "deepseek-v4-pro": {"vendor":"deepseek","search":0.00075,"in":1.32,"read":0.044,"out":3.96,"more":[{"week":[[0,60],[240,360],[600,1500],[1680,1800],[2040,2940],[3120,3240],[3480,4380],[4560,4680],[4920,5820],[6000,6120],[6360,10080]],"in":0.66,"read":0.022,"out":1.98}],"about":[1048576,393216,2880,84,4,5,0,false,"2026-08-13"]},
+    "deepseek-v4-pro": {"vendor":"deepseek","search":0,"alpha_search":0.00075,"in":1.32,"read":0.044,"out":3.96,"more":[{"week":[[0,60],[240,360],[600,1500],[1680,1800],[2040,2940],[3120,3240],[3480,4380],[4560,4680],[4920,5820],[6000,6120],[6360,10080]],"in":0.66,"read":0.022,"out":1.98}],"about":[1048576,393216,2880,84,4,5,0,false,"2026-08-13"]},
     "devstral-latest": {"vendor":"mistral","in":0.4,"read":0.04,"out":2,"about":[256000,256000,832,17,2,0,0,true,null]},
     "devstral-medium-latest": {"vendor":"mistral","in":0.4,"read":0.04,"out":2,"about":[256000,256000,832,17,2,0,0,true,null]},
     "devstral-small-latest": {"vendor":"mistral","in":0.1,"read":0.01,"out":0.3,"about":[256000,256000,832,17,2,0,0,true,null]},
@@ -345,3 +345,4 @@
     "voxtral-small-latest": {"vendor":"mistral","in":0.1,"read":0.01,"out":0.3,"about":[32768,32000,2886,0,1,0,0,false,"2025-07-15"]}
   }
 }
+

@@ -177,8 +177,34 @@ impl Cost {
         Ok(id)
     }
 
-    /// 单价先用手填的（渠道，再 default），没有才用价表里该型号的。
-    fn search(&self, (manual, table): (&Manual, &Table), view: &RecordView<'_>, out: &Out) -> Result<(), String> {
+    /// 搜 `count` 次要多少纳美元，和单价的编号。单价先用手填的，没有才用价表里该型号的：认名字和按词元计价一样，
+    /// 先官方名，没有价再看发出去的写法。都没有是 `None`。`alone` 是独立搜索接口。
+    fn per_call(
+        &self, (manual, table): (&Manual, &Table), view: &RecordView<'_>,
+        (channel, official, sent, count): (u32, Option<&str>, Option<&str>, u32), alone: bool, out: &Out,
+    ) -> Result<Option<(u128, i64)>, String> {
+        let own = manual.search(channel, [sent, official], alone).map(|rate| (rate, None));
+        let listed = || [official, sent].into_iter().flatten().find_map(|name| search_listed(table, name, alone));
+        let Some((rate, listed)) = own.or_else(|| listed().map(|rate| (rate, Some(table.updated.clone())))) else {
+            return Ok(None);
+        };
+        let kind = if alone { "/alpha/search" } else { "web_search" };
+        let note = match &listed {
+            _ if !view.late() => String::new(),
+            Some(date) => format!("late {date}"),
+            None => format!("late own {}", today()),
+        };
+        let rates = Rates { input: rate, output: 0, read: None, write: None, write_1h: None };
+        let source = listed.unwrap_or_else(|| "manual".into());
+        let snap = Price { rates, source, note, over: None };
+        let id = self.store_price(fingerprint(kind, &snap), view.time_ms, kind, &snap.source, out, || {
+            json!({ "per_call": rate as f64 / 1e9, "note": snap.note })
+        })?;
+        Ok(Some((u128::from(rate) * u128::from(count), id)))
+    }
+
+    /// 独立搜索接口：一次请求收一次，没有用量。
+    fn search(&self, prices: (&Manual, &Table), view: &RecordView<'_>, out: &Out) -> Result<(), String> {
         let (seq, channel, official, sent, count, uncertain) = if view.detail_lost > 0 {
             let sent = view.request.model.text();
             (0, view.channel, None, sent, view.detail_lost, view.outcome == outcome::CANCELED)
@@ -190,38 +216,18 @@ impl Cost {
         } else {
             return Ok(());
         };
-        // 认名字和按词元计价一样：先官方名，没有价再看发出去的写法。
-        let listed = || [official, sent].into_iter().flatten().find_map(|name| search_listed(table, name));
-        let rate = if uncertain {
-            None
-        } else {
-            let own = manual.search(channel).map(|rate| (rate, None));
-            own.or_else(|| listed().map(|rate| (rate, Some(table.updated.clone()))))
-        };
-        let (amount, price, state) = match rate {
+        let found = if uncertain { None } else { self.per_call(prices, view, (channel, official, sent, count), true, out)? };
+        let (amount, price, state) = match found {
             None if uncertain => (None, None, State::Unknown),
             None => (None, None, State::Unpriced),
-            Some((rate, listed)) => {
-                let total = u128::from(rate) * u128::from(count);
+            Some((total, price)) => {
                 let amount = i64::try_from(total).ok();
                 let state = if amount.is_some() { State::Exact } else { State::Capped };
-                let kind = "/alpha/search";
-                let note = match &listed {
-                    _ if !view.late() => String::new(),
-                    Some(date) => format!("late {date}"),
-                    None => format!("late own {}", today()),
-                };
-                let rates = Rates { input: rate, output: 0, read: None, write: None, write_1h: None };
-                let source = listed.unwrap_or_else(|| "manual".into());
-                let snap = Price { rates, source, note, over: None };
-                let price = self.store_price(fingerprint(kind, &snap), view.time_ms, kind, &snap.source, out, || {
-                    json!({ "per_call": rate as f64 / 1e9, "note": snap.note })
-                })?;
                 (Some(amount.unwrap_or(i64::MAX)), Some(price), state)
             }
         };
         let id = view.request.id;
-        out.row("", &[(id >> 10).into(), id.into(), seq.into(), amount.into(), price.into(), (state as u8).into()]);
+        out.row("", &[(id >> 10).into(), id.into(), seq.into(), amount.into(), price.into(), (state as u8).into(), 0u32.into(), None::<i64>.into()]);
         Ok(())
     }
 
@@ -233,6 +239,8 @@ impl Cost {
         (seq, channel, model): (u32, u32, &str),
         tokens: &Tokens,
         terms: Terms,
+        // 搜了几次，和这次尝试的官方名、发出去的名字。
+        (searches, official, sent): (u32, Option<&str>, Option<&str>),
         out: &Out,
     ) -> Result<(), String> {
         let price = if tokens.state == MISSING { None } else { find(prices.0, prices.1, channel, model, terms, tokens) };
@@ -253,8 +261,26 @@ impl Cost {
                 (Some(cost), Some(self.price_id(model, &price, terms.time_ms, out)?), state)
             }
         };
+        // 搜索按次另加。没有单价时 Token 费照记，编号留空，算作金额不全，填了价再补算。
+        // Token 没算出来时先记搜索费，`state` 仍写缺什么。不另收费的不让缺的变成 0。
+        let found = if searches == 0 {
+            None
+        } else {
+            self.per_call(prices, view, (channel, official, sent, searches), false, out)?
+        };
+        let (cost, state) = match (cost, found) {
+            (Some(_), None) if searches > 0 && state == State::Exact => (cost, State::Partial),
+            (_, Some((extra, _))) if extra > 0 => {
+                let sum = i64::try_from(extra).ok().and_then(|extra| cost.unwrap_or(0).checked_add(extra));
+                (Some(sum.unwrap_or(i64::MAX)), if sum.is_none() { State::Capped } else { state })
+            }
+            _ => (cost, state),
+        };
         let id = view.request.id;
-        out.row("", &[(id >> 10).into(), id.into(), seq.into(), cost.into(), price.into(), (state as u8).into()]);
+        out.row("", &[
+            (id >> 10).into(), id.into(), seq.into(), cost.into(), price.into(), (state as u8).into(),
+            searches.into(), found.map(|(_, id)| id).into(),
+        ]);
         Ok(())
     }
 
@@ -276,7 +302,8 @@ impl Cost {
         let all = n.input.saturating_add(n.cache_read).saturating_add(n.cache_write);
         let context = view.try_context(at).unwrap_or(all);
         let terms = Terms { tier, context, time_ms: view.time_ms, late: view.late() };
-        self.bill(prices, view, (t.seq, t.channel, model), n, terms, out)
+        let searched = (t.searches, view.try_official(at), t.model_sent.text());
+        self.bill(prices, view, (t.seq, t.channel, model), n, terms, searched, out)
     }
 }
 
@@ -339,7 +366,7 @@ impl Plugin for Cost {
             let model = view.request.model.text().unwrap_or_default();
             // 合起来的用量超过长上下文的门槛，不说明单个请求超过。档位也不知道。都按标准价。
             let terms = Terms { tier: Tier::Standard, context: 0, time_ms: view.time_ms, late: view.late() };
-            return self.bill(prices, view, (0, view.channel, model), &view.tokens, terms, out);
+            return self.bill(prices, view, (0, view.channel, model), &view.tokens, terms, (0, None, None), out);
         }
         view.tries.items().iter().enumerate().try_for_each(|(at, t)| {
             // 按官方名计价。用户给中转的写法单独定过价就照他的；官方名没有价（用户自己起的名字）就看原来的写法。

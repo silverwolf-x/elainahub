@@ -604,6 +604,8 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     // DeepSeek 搜索按次收，不看用量：每千次 0.75 美元，一次 0.75 ÷ 1000 = 0.00075 美元。
     let mut search = record(12, "deepseek-flash", &[], &plugins);
     search.req.operation = operation::ALPHA_SEARCH;
+    // 就算回复里也数出了搜索，也只按独立搜索收一次。
+    search.tries[0].searches = 1;
     save(&parse(search, &secrets));
     assert_eq!(db.int(last, &[]).expect("search"), 750_000);
 
@@ -809,6 +811,70 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         assert_eq!(hours.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum::<i64>(),
             after.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum::<i64>());
         assert_eq!(hours.iter().map(|r| classified(&r.cost_counts, "unpriced")).sum::<u64>(), 0);
+    }
+
+    // 对话里的搜索按次另收，同一次出现在几个事件里只算一遍，每次尝试各算各的。Claude 以用量里报的次数为准。
+    let claude = [
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"web_search_tool_result","tool_use_id":"s1","content":[{"type":"web_search_result","url":"u"}]}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":1000,"output_tokens":50,"server_tool_use":{"web_search_requests":2}}}"#,
+    ];
+    const DONE: &str = r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws1","status":"completed","action":{"type":"search"}}}"#;
+    let openai = [
+        DONE,
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws1","status":"completed","action":{"type":"search"}}],"usage":{"input_tokens":1000,"output_tokens":10}}}"#,
+    ];
+    let failed = [DONE, r#"{"type":"response.failed","response":{"status":"failed"}}"#];
+    let gemini = [r#"{"candidates":[{"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["a","b"]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":10}}"#];
+    use Protocol::{Gemini, Messages, Responses};
+    let mut waiting = 0;
+    for (n, model, protocol, tries, state, want, per_call, count) in [
+        // 1000×3 + 50×15 = 3750，加 2×0.01
+        (600, "claude-sonnet-4-6", Messages, &[&claude[..]][..], CostState::Ok, 23_750_000, json!(0.01), 2),
+        // 1000×2.5 + 10×15 = 2650，加 1×0.01
+        (601, "gpt-5.4", Responses, &[&openai[..]][..], CostState::Ok, 12_650_000, json!(0.01), 1),
+        // 1000×1.5 + 10×7.5 = 1575，加 2×0.014
+        (602, "gemini-2.5-pro", Gemini, &[&gemini[..]][..], CostState::Ok, 29_575_000, json!(0.014), 2),
+        // 高峰 1000×0.3 + 10×1.2 = 312，搜索含在里面
+        (603, "deepseek-flash", Responses, &[&openai[..]][..], CostState::Ok, 312_000, json!(0.0), 1),
+        // 第一次搜完就失败、没给用量，只收搜索费；第二次照常
+        (604, "gpt-5.4", Responses, &[&failed[..], &openai[..]][..], CostState::Partial, 22_650_000, json!(0.01), 1),
+        // 搜索没有单价：Token 费照算
+        (605, "by-hand", Messages, &[&claude[..]][..], CostState::Partial, 3_750_000, Value::Null, 2),
+    ] {
+        let mut r = record(n, model, &[], &plugins);
+        r.req.protocol = protocol;
+        let first = r.tries.remove(0);
+        for (at, events) in (0..).zip(tries) {
+            let mut tap = Tap::new(protocol);
+            for event in *events {
+                tap.feed(&Bytes::from(format!("data: {event}\n\n")));
+            }
+            let (rule, searches) = (if tap.failed().is_some() { 20 } else { 0 }, tap.searches());
+            r.tries.push(Try { seq: at + 1, protocol, rule, searches, ttft_ms: None, events: tap.into_events().0, ..first.clone() });
+        }
+        waiting = r.req.id;
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, waiting)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, Some(want)), "{n}");
+        let bill = store.read(|db| cost::bill(db, &plugins, waiting)).expect("bill");
+        let usd = |one: &Value| {
+            let lines = one["lines"].as_array().expect("lines").iter();
+            lines.chain([&one["searches"]]).map(|line| nano(line["usd"].as_f64().expect("usd"))).sum::<i64>()
+        };
+        assert_eq!(bill.iter().map(usd).sum::<i64>(), want, "{bill:?}");
+        for one in &bill {
+            assert_eq!((&one["searches"]["per_call"], &one["searches"]["count"]), (&per_call, &json!(count)), "{bill:?}");
+        }
+    }
+    // 填上搜索单价后补算：3750 加 2×0.02。
+    let mut priced = feature.clone();
+    priced.settings["prices"]["by-hand"] = json!({"in": 3, "out": 15, "read": 0.3, "write": 3.75, "write_1h": 6, "search": 0.02});
+    store.configure(StorageConfig::default(), Default::default(), load(&priced));
+    let started = Instant::now();
+    while store.read(|db| cost::of(db, waiting)).expect("of").expect("cost").nano != Some(43_750_000) {
+        assert!(started.elapsed() < Duration::from_secs(10), "search not repriced");
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     // WebSocket 建连成功，流里报错。第一字即使在 0 ms 到达，也不能把随后断掉的尝试当成免费。

@@ -87,8 +87,10 @@ pub struct Model {
     pub same: Vec<String>,
     /// 标准价在最前，至少有它。
     pub rows: Vec<Row>,
-    /// 每次搜索多少纳美元。
+    /// 对话里每次搜索另收多少纳美元。0 是不另收，`None` 是不知道。
     pub search: Option<u64>,
+    /// 独立搜索接口每次多少纳美元。没写就同 `search`。分开是因为 DeepSeek 对话里的搜索只收 Token，独立搜索按次收。
+    pub alpha_search: Option<u64>,
     /// 能力、来源有没有标弃用、发布日期。没写的是 `None`。
     pub about: Option<Details>,
     /// 价表里没了，沿用的是最后的价。写的是哪天没的。
@@ -126,10 +128,17 @@ pub struct Table {
     index: HashMap<String, usize>,
 }
 
-fn pico(row: &Json, field: &str) -> Result<Option<u64>, String> {
+pub fn pico(row: &Json, field: &str) -> Result<Option<u64>, String> {
     let Some(value) = row.get(field) else { return Ok(None) };
     let dollars = value.as_f64().filter(|v| (0.0..=1e6).contains(v));
     dollars.map(|v| Some((v * 1e6).round() as u64)).ok_or_else(|| format!("{field} = {value}"))
+}
+
+/// 每次多少美元，换成纳美元。
+pub fn nano(row: &Json, field: &str) -> Result<Option<u64>, String> {
+    let Some(value) = row.get(field) else { return Ok(None) };
+    let dollars = value.as_f64().filter(|v| (0.0..=1e6).contains(v));
+    dollars.map(|v| Some((v * 1e9).round() as u64)).ok_or_else(|| format!("{field} = {value}"))
 }
 
 /// 从 `shape` 那样的文字里取一段数字。只收数字，`+1` 这种不收。
@@ -271,7 +280,8 @@ impl Model {
             vendor: text(&entry["vendor"]).ok_or("vendor")?,
             same: same.ok_or("same")?,
             rows: once(entry).chain(more).map(row).collect::<Result<_, _>>()?,
-            search: pico(entry, "search")?.map(|micro| micro * 1000),
+            search: nano(entry, "search")?,
+            alpha_search: nano(entry, "alpha_search")?,
             about: entry.get("about").map(|value| about(value).ok_or("about")).transpose()?,
             kept: entry["kept"].as_str().map(Into::into),
         })
@@ -291,6 +301,7 @@ impl Model {
         put(&mut all, "vendor", Some(self.vendor.as_str().into()));
         put(&mut all, "same", (!self.same.is_empty()).then(|| json!(self.same)));
         put(&mut all, "search", self.search.map(|nano| (nano as f64 / 1e9).into()));
+        put(&mut all, "alpha_search", self.alpha_search.map(|nano| (nano as f64 / 1e9).into()));
         put(&mut all, "about", self.details());
         put(&mut all, "kept", self.kept.as_deref().map(Json::from));
         all.into()

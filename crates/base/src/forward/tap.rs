@@ -711,13 +711,16 @@ pub fn body_bytes(protocol: Protocol, interaction: bool, body: &[u8]) -> u64 {
 struct Searches {
     /// 同一次搜索会出现在几个事件里，按编号只记一遍。
     ids: HashSet<Box<[u8]>>,
-    /// 用量里报的次数，或只看得出搜过时的 1。和编号数取大的。
+    /// 没有编号时看得出的次数，或只看得出搜过时的 1。和编号数取大的。
     told: usize,
+    /// 上游用量里报的收费次数，累计值，后到的算。报了就以它为准；0 多是中转补的默认值，不算。
+    reported: usize,
 }
 
 impl Searches {
     fn count(&self) -> u32 {
-        u32::try_from(self.told.max(self.ids.len())).unwrap_or(u32::MAX)
+        let n = if self.reported > 0 { self.reported } else { self.told.max(self.ids.len()) };
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 
     fn event(&mut self, protocol: Protocol, kind: &[u8], data: &[u8]) {
@@ -745,7 +748,7 @@ impl Searches {
                 let told = member(body, "usage")
                     .and_then(|usage| member(member(usage, "server_tool_use")?, "web_search_requests"))
                     .and_then(|n| std::str::from_utf8(n).ok()?.parse::<usize>().ok());
-                self.told = self.told.max(told.unwrap_or(0));
+                self.reported = told.filter(|&n| n > 0).unwrap_or(self.reported);
             }
             // 引用只说明搜过，看不出几次。
             Protocol::Chat if self.told == 0 && has(body, "\"url_citation\"") => {

@@ -62,6 +62,15 @@
 `ft_cost_price` 的 `note` 已经写明用了哪一档、长上下文价、空闲时段价格，账单直接用它。账单各行先按皮美元累加再取整，加起来正好等于入账的纳美元；对不上时不给算式，写明原因。
 单价每次都按主键查有没有存过。以前记在内存里，日志库损坏换新以后，用过的单价就再也不会写进去。
 
+## 搜索费（#328）
+- 一次尝试的钱 = Token 费 + 搜索次数 × 单价。`ft_cost` 存合计，另存 `searches` 和搜索单价的编号 `search_id`；搜过而编号为空就是搜索没有单价，请求记部分，填价后只重算这次尝试（它的 Token 费也按现价重算）。
+- 价表两个字段，单位美元/次：`search` 是对话里触发的，0 是不另收；`alpha_search` 是独立搜索接口，没写就同 `search`。分两个是因为 DeepSeek 对话里的搜索只收 Token，`/alpha/search` 每千次 $0.75。
+- 手写价 `prices` 的值可以是对象 `{in, out, read?, write?, write_1h?, search?, alpha_search?}`，只写搜索价时 Token 价照用价表。`/alpha/search` 依次看 `alpha_search_prices`、`prices`、价表。
+- 缺用量或缺 Token 价但搜索有价时，先记搜索费，请求记部分。
+- 账单每次尝试带 `searches: {count, per_call, usd}`，没有单价时 `per_call` 为 null。
+- 每次尝试的次数另存核心表 `attempt_search`，补算用。升级前的请求没有这份次数，不补。
+- 搜索价变化十倍以上也直接收下，不像 Token 价那样先扣下。
+
 ## 热路径开销
 零。
 

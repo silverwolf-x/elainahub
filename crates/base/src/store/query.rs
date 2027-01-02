@@ -1011,6 +1011,7 @@ impl Store {
                         tx.run("DELETE FROM attempt_timing", &[])?;
                         tx.run("DELETE FROM attempt_result", &[])?;
                         tx.run("DELETE FROM request_search", &[])?;
+                        tx.run("DELETE FROM attempt_search", &[])?;
                         tx.run("DELETE FROM attempt", &[])?;
                         tx.run("DELETE FROM request_timing", &[])?;
                         tx.run("DELETE FROM request_info", &[])?;

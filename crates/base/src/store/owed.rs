@@ -38,6 +38,8 @@ struct Owed {
     usage: Usage,
     state: UsageState,
     context: u64,
+    #[serde(default)]
+    searches: u32,
     /// 丢了明细的，是合起来的几个请求。有明细的是 0。
     lost: u32,
     #[serde(default)]
@@ -68,6 +70,7 @@ pub fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError> {
             usage: p.usage,
             state: p.usage_state,
             context: 0,
+            searches: 0,
             lost: p.detail_lost,
             classified: true,
             multiple: false,
@@ -91,6 +94,7 @@ pub fn put(tx: &Tx<'_>, p: &Parsed, key: &HourKey) -> Result<(), DbError> {
             usage: t.usage,
             state: t.usage_state,
             context: t.context,
+            searches: t.searches,
             lost: 0,
             classified: true,
             multiple,
@@ -154,7 +158,7 @@ fn attempt(owed: &Owed) -> ParsedTry {
         usage: owed.usage,
         usage_state: owed.state,
         compacted: None,
-        searches: 0,
+        searches: owed.searches,
         context: owed.context,
         received: 0,
         req_headers: HeaderList::new(),
@@ -182,14 +186,16 @@ pub fn reprice(
     let Some(before) = cost::of(tx, request as u64)? else { return Ok(None) };
     // 只在插件的表建好以后才能引用它。
     let only = if unpriced_only {
-        "AND a.seq IN (SELECT seq FROM ft_cost WHERE time_ms = ?2 >> 10 AND request_id = ?2 AND state = 2)"
+        let missing = cost::missing_price(tx)?;
+        format!("AND a.seq IN (SELECT f.seq FROM ft_cost f WHERE f.time_ms = ?2 >> 10 AND f.request_id = ?2 AND {missing})")
     } else {
-        ""
+        String::new()
     };
     let sql = format!("SELECT a.seq, a.channel_id, a.account_id, a.status, a.model_sent, a.official, a.tier_sent, a.tier_reported,
         a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens, a.out_reasoning, a.usage_state,
         i.context, r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test'), i.time_ms,
-        {MULTIPLE_TRIES}, r.operation, r.outcome
+        {MULTIPLE_TRIES}, r.operation, r.outcome,
+        (SELECT n FROM attempt_search s WHERE s.request_id = i.request_id AND s.seq = i.seq)
         FROM attempt_cost_input i JOIN attempt a USING (request_id, seq) JOIN request r ON r.id = i.request_id
         WHERE i.request_id = ?2 AND a.why <> ?1 {only} ORDER BY i.seq");
     let rollback = rollback_why();
@@ -210,6 +216,7 @@ pub fn reprice(
             usage: usage(r, 8),
             state: usage_state(r.int(14)),
             context: r.int(15) as u64,
+            searches: r.int(26) as u32,
             lost: 0,
             classified: true,
             multiple: r.int(23) != 0,
@@ -297,12 +304,16 @@ pub fn recost(db: &Db, plugins: &Arc<Plugins>, (state, after): Cursor, all: &mut
     if !cost::made(db)? {
         return Ok(None);
     }
-    let found = db.rows(
+    let missing = cost::missing_price(db)?;
+    let sql = format!(
         "SELECT c.request_id, c.pending = 0 AND (c.state = ?3 OR EXISTS
-           (SELECT 1 FROM ft_cost f WHERE f.time_ms = c.request_id >> 10 AND f.request_id = c.request_id AND f.state = ?3)),
+           (SELECT 1 FROM ft_cost f WHERE f.time_ms = c.request_id >> 10 AND f.request_id = c.request_id AND {missing})),
            r.channel_id, r.account_id, coalesce(r.sent, r.model), r.key, r.protocol, r.origin IN ('probe', 'hidden', 'test')
          FROM request_cost c JOIN request r ON r.id = c.request_id
-         WHERE c.state = ?1 AND c.request_id > ?2 ORDER BY c.request_id LIMIT ?4",
+         WHERE c.state = ?1 AND c.request_id > ?2 ORDER BY c.request_id LIMIT ?4"
+    );
+    let found = db.rows(
+        &sql,
         &[
             Value::Int(state as i64), Value::Int(after), Value::Int(CostState::Unpriced as i64), Value::Int(CHUNK as i64),
         ],
