@@ -9,7 +9,7 @@ const DENY = ["run_shell_command", "write_file", "replace", "web_fetch", "google
 
 export default {
   command: "gemini",
-  // 搜索请求的模型写死在客户端里，别的上游没有渠道提供，只会一直 404。
+  // 搜索请求的模型写死在客户端里，别的上游没有渠道提供，网关只会回 400。
   noSearch: (family) => family === "Gemini" ? undefined : "Gemini CLI 的联网搜索固定用 Gemini 模型，" + family + " 渠道提供不了",
   async open({ hub, command, home, work, model, childModel, needs, auto }) {
     const config = join(home, ".gemini"), policy = join(home, "policy.toml");

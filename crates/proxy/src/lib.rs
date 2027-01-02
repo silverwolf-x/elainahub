@@ -604,6 +604,14 @@ fn only_off(snapshot: &Snapshot, model: &str) -> bool {
     holders.peek().is_some() && holders.all(|c| !c.enabled)
 }
 
+/// 交给客户端的失败状态码。Gemini CLI 的工具模型收到 404 会不加延时地一直重发，收到 400 就停。
+fn shown_status(protocol: Protocol, status: StatusCode) -> StatusCode {
+    match (protocol, status) {
+        (Protocol::Gemini, StatusCode::NOT_FOUND) => StatusCode::BAD_REQUEST,
+        _ => status,
+    }
+}
+
 pub(crate) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot, detailed: bool) -> Response<Body> {
     let model = log.record().req.model.as_str();
     let detail = if snapshot.routes.is_off(model) {
@@ -617,7 +625,8 @@ pub(crate) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot,
     let skip_record = detail.is_none() && !model.is_empty();
     let reason = detail.filter(|_| detailed).unwrap_or_else(|| Said::new("error.model_unserved").with("model", model));
     log.skip_record = skip_record;
-    let mut response = reject(log, StatusCode::NOT_FOUND, reason);
+    let status = shown_status(log.record().req.protocol, StatusCode::NOT_FOUND);
+    let mut response = reject(log, status, reason);
     if skip_record {
         response.extensions_mut().insert(Unrecorded);
     }
@@ -3092,8 +3101,9 @@ impl Flow {
             self.log.record().error_body = answer.error;
             return reject(self.log, status, reason);
         }
-        if failed && matches!(answer.pipe, Pipe::Convert(_)) {
-            // 上游的错误是另一种协议的形状，客户端读不懂，换成它自己的。
+        let changed = shown_status(self.protocol, answer.head.status) != answer.head.status;
+        if failed && (changed || matches!(answer.pipe, Pipe::Convert(_))) {
+            // 上游的错误是另一种协议的形状，客户端读不懂，换成它自己的。换了状态码的，正文里的也要跟着换。
             let status = match answer.head.status.is_success() {
                 true => StatusCode::from_u16(rules::normalize(&answer.error)).unwrap_or(StatusCode::BAD_GATEWAY),
                 false => answer.head.status,
@@ -3113,6 +3123,7 @@ impl Flow {
                 Some("prompt_too_long") => Some("context_length_exceeded".to_owned()),
                 _ => code,
             };
+            let status = shown_status(self.protocol, status);
             return refused(self.log, status, message, code, marker, answer.head.headers.remove(RETRY_AFTER));
         }
         if failed {
