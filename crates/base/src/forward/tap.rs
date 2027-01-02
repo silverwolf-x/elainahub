@@ -5,6 +5,7 @@ use std::mem;
 use std::ops::Range;
 
 use bytes::Bytes;
+use elaina_plugin::search;
 use hyper::HeaderMap;
 use hyper::header::{HeaderName, HeaderValue};
 use memchr::{memchr, memmem};
@@ -768,14 +769,12 @@ impl Searches {
 
     fn item(&mut self, item: &[u8]) {
         let (searched, id) = match text_of(item, "type") {
-            // 打开网页和页内查找也是这个类型，只数搜完的搜索。
             b"web_search_call" => (
-                text_of(item, "status") == b"completed"
-                    && matches!(text_of(member(item, "action").unwrap_or_default(), "type"), b"" | b"search"),
+                search::finished(text_of(item, "status"))
+                    && search::searching(text_of(member(item, "action").unwrap_or_default(), "type")),
                 "id",
             ),
-            // 只数拿到结果列表的：pause_turn 时挂起没执行的 server_tool_use 和出错的搜索，Claude 都不计次。
-            b"web_search_tool_result" => (member(item, "content").is_some_and(|content| content.starts_with(b"[")), "tool_use_id"),
+            b"web_search_tool_result" => (member(item, "content").is_some_and(search::returned), "tool_use_id"),
             _ => return,
         };
         if searched {

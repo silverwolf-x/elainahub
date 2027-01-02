@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY, PADDED};
 use elaina_plugin::{agent, class, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -2511,25 +2511,20 @@ impl Flow {
         pick
     }
 
-    /// R47 补空历史思考：Messages 补 thinking 块，Chat 补 reasoning_content，跨协议时等转成目标协议再补。
+    /// R47 补空历史思考：记下账号，重试时由转换插件给发往 Messages、Chat 的每条历史回复补空思考。
     /// R41 剥掉加密推理和 thinking。时间、空间 O(正文长度)。
     fn strip(&mut self, rule: u8, pick: &Pick) -> bool {
-        if rule == 47 && self.protocol != pick.protocol {
+        if rule == 47 {
+            if self.protocol == pick.protocol {
+                self.sealed = scan::member(&self.latest(), "input").is_some_and(tap::compacted);
+            }
             self.padded_for = matches!(pick.protocol, Protocol::Messages | Protocol::Chat).then_some(pick.account.id);
             return self.padded_for.is_some();
         }
         let body = self.latest();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
-        let stripped = match rule {
-            47 => match self.protocol {
-                Protocol::Messages => scan::with_thinking(&body),
-                Protocol::Chat => scan::with_reasoning_content(&body),
-                _ => None,
-            },
-            _ => scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body)),
-        };
-        self.stripped = stripped.map(Bytes::from);
-        self.padded_for = (rule == 47 && self.stripped.is_some()).then_some(pick.account.id);
+        self.stripped = scan::without_encrypted_reasoning(&body).or_else(|| scan::without_thinking(&body)).map(Bytes::from);
+        self.padded_for = None;
         self.stripped.is_some()
     }
 
@@ -2628,7 +2623,7 @@ impl Flow {
             let seq = self.log.this().seq;
             self.log.record().efforts.push((seq, effort));
             let pipe = Pipe::Convert(Box::new(Convert::new(conversion, None)));
-            let body = self.send_body(Some(body), None, billing, headers)?;
+            let body = self.send_body(Some(body), None, target, billing, headers)?;
             return Ok((native_path(target, model, true), body, pipe));
         }
         let converter = plugins.converter(self.protocol, target);
@@ -2650,7 +2645,7 @@ impl Flow {
         {
             let range = range.clone();
             let field = format!(r#""model":{},"#, serde_json::Value::from(model));
-            let body = self.send_body(adapted, Some((&range, field.into())), billing, headers)?;
+            let body = self.send_body(adapted, Some((&range, field.into())), target, billing, headers)?;
             return Ok((self.log.record().req.path.clone(), body, Pipe::Direct));
         }
         let mut path = self.log.record().req.path.clone();
@@ -2682,12 +2677,15 @@ impl Flow {
         let chat_adapter = same && target == Protocol::Chat && converter.as_ref().is_some_and(|c| c.id() == "translate");
         let chat_request = chat_adapter && op == operation::GENERATE && matches!(provider_id(channel), "bailian" | "mistral");
         let replay = discover::replay(provider_id(channel), model);
+        // 上游报过缺思考（R47）的账号，这次每条历史回复都要补空思考，补不了就不发。
+        let padding = matches!(target, Protocol::Messages | Protocol::Chat)
+            && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id));
         // 同协议直通也要过插件：要求回传历史思考的厂商，缺思考字段的助手消息要补占位。
         let carry_request = same && matches!(target, Protocol::Chat | Protocol::Messages | Protocol::Responses)
             && converter.as_ref().is_some_and(|c| c.id() == "translate")
             && forced.is_none()
             && op == operation::GENERATE
-            && replay.is_some();
+            && (replay.is_some() || padding);
         // 曾经跨协议的对话可能在路由调整后只剩同协议目标，不能把本地标记发给它。
         let tagged = same && matches!(target, Protocol::Messages | Protocol::Responses) && self.upload.scan.tagged_seal;
         // Pi 摘要收到工具调用就报错，Responses 直通时也要过插件去掉工具。
@@ -2715,7 +2713,7 @@ impl Flow {
                 let limit = [self.snapshot.config.max_body_mb, self.snapshot.config.max_total_body_mb]
                     .into_iter().filter(|&n| n != 0).min().map_or(u64::MAX, |n| u64::from(n) << 20);
                 let budget = limit.saturating_sub(body.len() as u64).min(32 << 20) as usize;
-                let quirks = quirks(channel, prefix, replay, !self.uncached, forced.is_some(), web_search, budget);
+                let quirks = quirks(channel, prefix, replay, padding, !self.uncached, forced.is_some(), web_search, budget);
                 let about = self.snapshot.routes.index.about(model);
                 let opening =
                     Opening { from: self.protocol, to: target, stream, req, quirks: &quirks, model, body, about };
@@ -2725,27 +2723,19 @@ impl Flow {
                             return Err(Unsendable::Reject(StatusCode::PAYLOAD_TOO_LARGE,
                                 Said::new("attempt.body_too_large").with("mib", limit >> 20)));
                         }
+                        if padding && conversion.request_flags & PADDED == 0 {
+                            return Err(Unsendable::NoThinkingChange);
+                        }
                         if chat_request || chat_adapter && carry_request {
                             if let Some(effort) = conversion.effort.take() {
                                 let seq = self.log.this().seq;
                                 self.log.record().efforts.push((seq, Some(effort)));
                             }
-                            return Ok((path, self.send_body(Some(body), None, billing, headers)?, Pipe::Direct));
+                            return Ok((path, self.send_body(Some(body), None, target, billing, headers)?, Pipe::Direct));
                         }
                         self.auto_cache = conversion.request_flags & AUTO_CACHE != 0 && !same && target == Protocol::Messages;
                         self.no_replay = conversion.request_flags & NO_REPLAY != 0 && !same
                             && !self.snapshot.config.retry_search;
-                        if !same
-                            && matches!(target, Protocol::Messages | Protocol::Chat)
-                            && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id))
-                        {
-                            let padded = if target == Protocol::Messages {
-                                scan::with_thinking(&body)
-                            } else {
-                                scan::with_reasoning_content(&body)
-                            };
-                            body = padded.ok_or(Unsendable::NoThinkingChange)?.into();
-                        }
                         // 转换时历史很难和原来逐字相同，客户端中途也会改工具。只对官方地址写：中转站不一定认。
                         // beta 头在下面补 Claude Code 特征之前加，适配时并进同一行 anthropic-beta。
                         if !same && binds_thinking(target, prefix, model) && let Some(fixed) = scan::with_drop_block(&body) {
@@ -2787,7 +2777,7 @@ impl Flow {
                         } else {
                             body
                         };
-                        let body = self.send_body(Some(body), None, billing, headers)?;
+                        let body = self.send_body(Some(body), None, target, billing, headers)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
                     Err(why) if !same || chat_request || pi_summary => return Err(Unsendable::Convert(why.into())),
@@ -2802,8 +2792,12 @@ impl Flow {
                 }
             }
         }
+        // 没经过转换插件就补不了思考。
+        if padding {
+            return Err(Unsendable::NoThinkingChange);
+        }
         if self.protocol == Protocol::Gemini {
-            let body = self.send_body(adapted, None, billing, headers)?;
+            let body = self.send_body(adapted, None, target, billing, headers)?;
             return Ok((path, body, Pipe::Direct));
         }
         let edited = if self.rewritten {
@@ -2865,7 +2859,7 @@ impl Flow {
             edited
         };
         let rename = renamed.as_ref().map(|(_, range)| (range, escaped(model)));
-        let body = self.send_body(edited, rename, billing, headers)?;
+        let body = self.send_body(edited, rename, target, billing, headers)?;
         Ok((path, body, Pipe::Direct))
     }
 
@@ -2929,7 +2923,7 @@ impl Flow {
     }
 
     fn send_body(
-        &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>, billing: bool,
+        &mut self, edited: Option<Bytes>, rename: Option<(&Range<usize>, Bytes)>, target: Protocol, billing: bool,
         headers: &mut HeaderMap,
     ) -> Result<SendBody, Unsendable> {
         let edited = if self.codex_request.active() {
@@ -2939,8 +2933,8 @@ impl Flow {
         } else {
             edited
         };
-        // Codex 客户端的正文都带 client_metadata；只有它会发 agent_message。
-        let edited = if edited.is_some() || self.upload.scan.codex_metadata() {
+        // Codex 客户端的正文都带 client_metadata；只有它会发 agent_message。转给别的协议时插件已经拼成用户消息。
+        let edited = if target == Protocol::Responses && (edited.is_some() || self.upload.scan.codex_metadata()) {
             let raw = edited.clone().unwrap_or_else(|| self.latest());
             adapt::codex_agent_plaintext(&raw).or(edited)
         } else {

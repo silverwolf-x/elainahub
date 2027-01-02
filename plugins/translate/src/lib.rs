@@ -5,7 +5,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, class, event, hook, plugin, protocol};
-use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY, PADDED};
 
 mod aisdk;
 mod cache_marks;
@@ -94,6 +94,8 @@ struct Context<'c> {
     floor: Effort,
     /// 写进上游请求的强度，报给主程序记录。
     sent: Option<&'static str>,
+    /// 给历史回复补了空思考，报给主程序。
+    padded: bool,
 }
 
 impl Context<'_> {
@@ -750,19 +752,23 @@ impl Plugin for Translate {
             exact: false,
             floor: Effort::Low,
             sent: None,
+            padded: false,
         };
         if client == upstream {
             if client == protocol::CHAT {
                 let clean = chat::native_request(&body, &mut context);
-                out.bytes(clean.as_deref().map_or(input, str::as_bytes));
+                let flags = if context.padded { PADDED } else { 0 };
+                out.put(elaina_plugin::op::BYTES, flags, elaina_plugin::Str::new(clean.as_deref().map_or(input, str::as_bytes)), elaina_plugin::Str::NONE);
                 if let Some(word) = context.sent {
                     out.effort(word);
                 }
                 return Ok(Convert::Same(client));
             }
             let Context { model, vendor, history, mut losses, .. } = context;
-            let clean = signature::scrub(body.raw, &body, client, model, &vendor, history, &mut losses);
-            out.bytes(clean.as_bytes());
+            let mut padded = false;
+            let clean = signature::scrub(body.raw, &body, client, model, &vendor, history, &mut padded, &mut losses);
+            let flags = if padded { PADDED } else { 0 };
+            out.put(elaina_plugin::op::BYTES, flags, clean.as_str().into(), elaina_plugin::Str::NONE);
             report(&mut losses, settings.loss_report, out);
             return Ok(Convert::Same(client));
         }
@@ -784,7 +790,7 @@ impl Plugin for Translate {
             protocol::GEMINI => gemini::read(body, &mut context),
             _ => chat::read(body, &mut context),
         }?;
-        if request.reasoning.is_some_and(|r| r.off()) {
+        if request.reasoning.is_some_and(|r| r.off()) && context.quirk("reasoning_retry") != Some(true) {
             context.history = Default::default();
         }
         if request.logprobs.is_some() && (context.stream || !logprobs::supported(client, upstream)) {
@@ -838,7 +844,8 @@ impl Plugin for Translate {
         }
         let cache = if auto { AUTO_CACHE } else { 0 };
         let search = if request.search.is_some() { NO_REPLAY } else { 0 };
-        out.put(elaina_plugin::op::BYTES, cache | search, text.as_str().into(), elaina_plugin::Str::NONE);
+        let padded = if context.padded { PADDED } else { 0 };
+        out.put(elaina_plugin::op::BYTES, cache | search | padded, text.as_str().into(), elaina_plugin::Str::NONE);
         let Context { model, vendor, mut losses, sent, .. } = context;
         if let Some(word) = sent {
             out.effort(word);

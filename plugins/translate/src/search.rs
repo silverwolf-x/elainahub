@@ -2,6 +2,7 @@
 //! 客户端回传的合成搜索结果转成历史文字。时间和空间 O(来源总长)。
 use std::collections::HashMap;
 
+use elaina_plugin::search::{CLAUDE_TOOLS, finished, returned, searching};
 use elaina_plugin::{class, mark, protocol};
 
 use crate::flow::{Flow, SearchStatus, Searched};
@@ -9,14 +10,9 @@ use crate::ir::{Block, Choice, Losses, Request, Text};
 use crate::json::{self, Fields, Kind, List, Node, Object};
 use crate::Context;
 
-/// 只认这两版 Claude 的搜索工具，别的版本按原厂专属工具处理。
-pub const CLAUDE: [&str; 2] = ["web_search_20250305", "web_search_20260209"];
 /// 去掉可选的搜索时加在系统提示词最后。
 const NOTE: &str = "Web search is unavailable for this request. Do not claim or imply that you searched the web; \
                     if the answer needs a search, say that you could not search.";
-pub fn responses_kind(kind: &str) -> bool {
-    matches!(kind, "web_search" | "web_search_2025_08_26" | "web_search_preview" | "web_search_preview_2025_03_11")
-}
 
 /// 客户端声明的联网搜索。域名列表保留 JSON 原文。
 pub struct Search<'a> {
@@ -92,7 +88,7 @@ impl<'a> Search<'a> {
 
     pub fn write_claude(&self, list: &mut List<'_>) {
         list.object(|o| {
-            o.str("type", CLAUDE[0]);
+            o.str("type", CLAUDE_TOOLS[0]);
             o.str("name", "web_search");
             if let Some(limit) = self.max_uses {
                 o.put("max_uses", limit);
@@ -290,8 +286,8 @@ impl Claude {
         }
         let mut sources = Sources::default();
         let status = match block.get("content") {
-            Some(Node { kind: Kind::List(results), .. }) => {
-                for result in results {
+            Some(content) if returned(content.raw.as_bytes()) => {
+                for result in block.list("content") {
                     if !sources.add(result) {
                         flow.losses.add("response.web_search_tool_result.content[].url");
                     }
@@ -455,7 +451,7 @@ impl Found {
             status.clone_into(&mut call.status);
         }
         let Some(action) = item.get("action") else { return };
-        if action.str("type").is_some_and(|kind| kind != "search") {
+        if !searching(action.str("type").unwrap_or_default().as_bytes()) {
             call.skip = true;
             return flow.losses.add("response.web_search_call.action.type");
         }
@@ -481,7 +477,7 @@ impl Found {
             .filter(|c| !c.1.is_empty()).map(|(url, title)| (bare_url(url), title.as_str())).collect();
         for call in self.calls.drain(..).filter(|c| !c.skip) {
             let status = match call.status.as_str() {
-                "" | "completed" => SearchStatus::Completed,
+                status if finished(status.as_bytes()) => SearchStatus::Completed,
                 "failed" => SearchStatus::Failed,
                 "in_progress" | "searching" | "interpreting" | "calling" => SearchStatus::InProgress,
                 _ => SearchStatus::Incomplete,
