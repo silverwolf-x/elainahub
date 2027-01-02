@@ -1284,7 +1284,9 @@ fn failover_stream_usage_and_restart() {
     translated["discovery"]["models"] = json!(["translated-summary"]);
     api.admin(&gateway, "POST", "/api/upstreams", translated);
     let before = seen.lock().expect("lock").len();
-    let translated_compact = json!({"model": "translated-summary", "input": "summarize this",
+    // 历史以助手消息结尾：摘要要求要作为最后一条用户消息发出，不能让助手消息留在末尾被当成预填。
+    let translated_compact = json!({"model": "translated-summary",
+        "input": [{"role": "user", "content": "summarize this"}, {"role": "assistant", "content": "OK"}],
         "reasoning": {"effort": "low"}});
     let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, translated_compact.to_string());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
@@ -1298,6 +1300,12 @@ fn failover_stream_usage_and_restart() {
         assert!(requests[0].body.contains("\"thinking\""), "{}", requests[0].body);
         assert!(requests[0].body.contains("context checkpoint compaction"), "{}", requests[0].body);
         assert!(!requests[0].body.contains("compaction_trigger"), "{}", requests[0].body);
+        let sent: Value = serde_json::from_str(&requests[0].body).expect("json");
+        let messages = sent["messages"].as_array().expect("messages");
+        let [.., answer, ask] = messages.as_slice() else { panic!("{}", requests[0].body) };
+        assert_eq!(answer["role"], "assistant", "{}", requests[0].body);
+        assert_eq!(ask["role"], "user", "{}", requests[0].body);
+        assert!(ask.to_string().contains("context checkpoint compaction"), "{}", requests[0].body);
     }
     // 渠道明确写 yes 时盖过 deepseek 预设的 no，保留旧接口失败后的原厂新式 fallback。
     let mut native = channel(format!("{mock}/native/v1"));
