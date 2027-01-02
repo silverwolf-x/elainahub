@@ -14,7 +14,7 @@ export default {
       "[windows]", 'sandbox = "unelevated"', ""].join("\n"));
     const child = start(command[0], [...command.slice(1), "app-server"], { cwd: work, env: cleanEnv(home, { CODEX_HOME: home, CHECKLIST_GATEWAY: hub.key }) });
     const waiting = new Map(), children = new Map();
-    let on, done, final, errors, thread, turn, next = 0, switched;
+    let on, done, final, errors, blocked, thread, turn, next = 0, switched;
     const rpc = (method, params) => new Promise((resolve, reject) => {
       const id = ++next, timer = setTimeout(() => reject(new Error("Codex " + method + " 30 秒没回应：" + child.tail())), 30_000);
       waiting.set(id, (m) => { clearTimeout(timer); m.error ? reject(new Error("Codex " + method + "：" + JSON.stringify(m.error))) : resolve(m.result); });
@@ -37,12 +37,14 @@ export default {
       else if (m.method === "item/started" && kind[p.item.type]) on.tool(p.item.id, kind[p.item.type], p.item.tool ?? p.item.type);
       else if (m.method === "item/completed") {
         if (p.item.type === "agentMessage") final += p.item.text;
+        // 沙箱挡下的命令只表现为失败，没有专门的标记，按系统的拒绝访问文字认。后面有命令成功就不算。
+        if (p.item.type === "commandExecution") blocked = p.item.exitCode === 0 ? undefined : /denied|PermissionDenied|拒绝访问|sandbox/i.test(p.item.aggregatedOutput ?? "") ? p.item.command : blocked;
         if (p.item.type === "contextCompaction") on.compacted({ auto: true });
         if (kind[p.item.type]) { on.tool(p.item.id, kind[p.item.type], p.item.tool ?? p.item.type); on.toolEnd(p.item.id, p.item.aggregatedOutput ?? "", p.item.status === "failed"); }
       } else if (m.method === "error") errors.push(JSON.stringify(p).slice(0, 300));
-      else if (m.method === "turn/completed") done({ final, error: p.turn.status === "completed" ? undefined : p.turn.status + " " + (errors.at(-1) ?? JSON.stringify(p.turn.error)) });
+      else if (m.method === "turn/completed") { if (blocked) on.declined(blocked); done({ final, error: p.turn.status === "completed" ? undefined : p.turn.status + " " + (errors.at(-1) ?? JSON.stringify(p.turn.error)) }); }
     });
-    const begin = (events, call) => new Promise((resolve, reject) => { on = events; done = resolve; final = ""; errors = []; turn = undefined; call().catch(reject); });
+    const begin = (events, call) => new Promise((resolve, reject) => { on = events; done = resolve; final = ""; errors = []; blocked = undefined; turn = undefined; call().catch(reject); });
     await rpc("initialize", { clientInfo: { name: "checklist", version: "1" } });
     send({ method: "initialized" });
     thread = (await rpc("thread/start", { model, modelProvider: "checklist", cwd: work, approvalPolicy: "never", sandbox: "read-only",

@@ -120,13 +120,16 @@ async function compacted(chat) {
 }
 
 // 打断后切换。by 是按停的时机，back 表示切过去再切回来。
+// 会话必须从“从”那一类模型开始：同样是 Codex 切到 Claude，从 GPT 开始报 400，从 Claude 开始绕一圈回来却正常，起点不同测的就不是这一格。
 async function switched(run, { by = "text", thought, back, compact, ...parts } = {}) {
   const same = run.from.model === run.to.model;
   await run.hub.use(same || run.from.family === run.to.family ? [run.from] : [run.from, run.to]);
-  const chat = await openChat(run, { needs: [...(parts.search ? ["search"] : []), ...(by === "tool" ? ["shell"] : [])], models: [run.from.model, run.to.model] });
+  const start = run.records.length, chat = await openChat(run, { needs: [...(parts.search ? ["search"] : []), ...(by === "tool" ? ["shell"] : [])], models: [run.from.model, run.to.model] });
   const values = await history(run, chat, parts);
   if (thought && !(await say(chat, THINK)).thought) throw new NotTested("切换前的模型没给出思考");
   if (compact) await compacted(chat);
+  const astray = run.records.slice(start).find((r) => r.channel_id !== run.from.id);
+  if (astray) throw new Broken("切换起点", "请求 " + astray.id + " 没从 " + run.from.model + " 开始");
   const move = async (target) => {
     await chat.ask(by === "tool" ? "用命令行工具前台运行这一条命令，等它结束：" + chat.sleepCommand : COUNT, { stopOn: by });
     if (run.from.family === run.to.family) await run.hub.use([target]);

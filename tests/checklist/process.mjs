@@ -29,7 +29,7 @@ export function start(command, args, options) {
   return child;
 }
 
-function alive(pid) {
+export function alive(pid) {
   try { return process.kill(pid, 0); } catch (error) { return error.code !== "ESRCH"; }
 }
 

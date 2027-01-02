@@ -1,5 +1,5 @@
 // 主动跑协议转换清单里的格子。只打真实上游，会花钱。用法见 --help。
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { downloadBuild, root } from "../../.github/scripts/build.mjs";
@@ -7,7 +7,7 @@ import { veil } from "../../.github/scripts/live.mjs";
 import { findClient, pickChannels, RESULTS, runCell } from "./cell.mjs";
 import { allCells, CLIENTS, COLUMNS, FAMILIES, parseCell, ROWS } from "./cells.mjs";
 import { gateway, privateWords } from "./gateway.mjs";
-import { stopAll } from "./process.mjs";
+import { alive, stopAll } from "./process.mjs";
 
 const HELP = `用真实客户端和真实上游跑协议转换清单里的格子。只在手动运行时才跑。
 
@@ -37,7 +37,7 @@ const HELP = `用真实客户端和真实上游跑协议转换清单里的格子
 
 结果：通过；没过，有证据且对照通过；没测到，没触发到或分不清；框架出错，与检查项无关。
 退出码：0 全部通过，1 有没过的，2 有没测到的，3 参数或文件写错，4 有框架出错。同时有几种时取 4、1、2 里靠前的。
-可以同时开几个，互不影响。强行结束 node 进程时来不及清理，手动删 tmp/checklist/run-*。`;
+可以同时开几个，互不影响。强行结束 node 进程时来不及清理，下次启动会自动删掉它留下的目录。`;
 
 const quit = (message) => { console.error(message); process.exit(3); };
 // 文件里的键和命令行选项一一对应。
@@ -101,6 +101,12 @@ if (given.client && new Set(cells.map((cell) => CLIENTS[cell.down].client)).size
 const top = join(root, "tmp", "checklist"), dir = join(top, "run-" + process.pid);
 mkdirSync(dir, { recursive: true });
 const gone = { recursive: true, force: true, maxRetries: 20, retryDelay: 200 };
+// 上次被强行结束的运行来不及清理，里面有凭据。目录名里的进程不在了就删。
+for (const old of readdirSync(top)) {
+  const pid = old.match(/^run-(\d+)$/)?.[1];
+  if (!pid || alive(Number(pid))) continue;
+  try { rmSync(join(top, old), gone); console.log("清掉上次没删的 " + old); } catch (error) { console.error("旧目录 " + old + " 删不掉，里面有凭据，可能还有它启动的进程在用：" + error.message); }
+}
 // 一格跑完就删。要保留现场时只留工作目录和请求记录。
 const clean = (path) => {
   if (!given.keep) return rmSync(path, gone);
@@ -114,7 +120,9 @@ process.on("exit", () => {
   if (!given.keep) return rmSync(dir, gone);
   rmSync(join(dir, "app"), gone);
   readdirSync(dir).forEach((path) => clean(join(dir, path)));
-  console.log("现场留在 " + dir);
+  const kept = join(top, "keep-" + process.pid); // 改名，免得下次启动当成没清理的删掉。
+  renameSync(dir, kept);
+  console.log("现场留在 " + kept);
 });
 for (const signal of ["SIGINT", "SIGTERM", "SIGBREAK"]) process.on(signal, () => process.exit(130));
 
