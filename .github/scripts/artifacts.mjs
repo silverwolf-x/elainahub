@@ -83,15 +83,15 @@ function output(name, value) {
 }
 
 /** NSH 最新正式版的标签。地址会转到 …/releases/tag/<标签>。 */
-async function latestNsh() {
-  const { ok, status, url } = await fetch("https://github.com/longbridge/nsh/releases/latest", { method: "HEAD", signal: AbortSignal.timeout(30_000) });
-  const tag = url.match(/\/releases\/tag\/(v[\d.]+)$/)?.[1];
-  if (!ok || !tag) throw new Error(`查不到 NSH 最新版：HTTP ${status}，${url}`);
+function latestNsh() {
+  const reply = command("curl", "-fsSI", "--retry", "3", "https://github.com/longbridge/nsh/releases/latest");
+  const tag = reply.match(/^location: .*\/releases\/tag\/(v[\d.]+)\s*$/im)?.[1];
+  if (!tag) throw new Error(`查不到 NSH 最新版，GitHub 回的是：${reply}`);
   return tag;
 }
 
-async function plan() {
-  const nsh = await latestNsh();
+function plan() {
+  const nsh = latestNsh();
   const checkout = snapshot("HEAD", nsh);
   let base = null;
   let head = null;
