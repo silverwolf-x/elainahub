@@ -84,7 +84,7 @@ multipart 的文件和选路字段可以按任意顺序提交。网关按 64 KiB
 | 严格工具到 Gemini | 校验方式写 VALIDATED | 已实测（假上游） | #144 |
 | 只能在客户端执行的特殊工具 | apply_patch、shell、编辑器等换成普通函数，回复时变回原样 | 只读过代码 | custom_tools.rs |
 | 只有原厂能执行的工具 | 默认去掉并记丢失，可改成换渠道。联网搜索另见下表 | 只读过代码 | lib.rs Context::hosted |
-| MCP 工具名 | 拼接成一个名字；撞名时回错误 | 只读过代码 | #144，names.rs |
+| MCP 工具名 | 拼接成一个名字。`functions` 组等于没分组，查重和拼名用同一套规则：Codex 切模型后同一个工具在 `tools` 和历史 `additional_tools` 各声明一次时只发一份，先声明的（顶层）留下，同 CLIProxyAPI、sub2api。不同工具拼出同名时回错误 | 断言见 consistency.rs 第 20 例；真实 Codex 0.180.0 复测见 #331 的 PR | #144、#331，names.rs、responses.rs |
 | Chat 转 Responses 的工具名和调用编号 | 声明、指定工具和历史调用共用一次转换的别名表，避开已占用的合法名称，回复恢复原名。超过 64 个字符的调用编号在调用和结果中使用同一短编号 | 源码核对 | #259，names.rs、consistency.rs |
 | Codex 原生 Responses 的思考档位 | 仅当所选账号目录的目标 slug 明确支持 low 且排除 none 时，顶层 reasoning 和 input 中 configuration_update 的显式 none 改为 low | 源码核对 | #259，proxy/src/lib.rs、forward/adapt.rs |
 | Codex 原生 Responses 的历史项目 | 仅对普通角色的显式 message，在内容为完整文本、无 encrypted_content 且编号未被引用时省略 item_ 编号。保留工具、引用和多模态项目的编号 | 源码核对 | #259，forward/adapt.rs |
