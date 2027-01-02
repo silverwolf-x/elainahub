@@ -242,7 +242,8 @@ fn claude_adaptation() {
         body["system"] = json!([{"type": "text", "text": BILLING}]);
         body
     };
-    // 默认关：非官方客户端原样发送，不补身份句、不改地址、不改工具名。
+    // 关掉（默认开）：非官方客户端原样发送，不补身份句、不改地址、不改工具名。
+    api.set(&gateway, "/feature/codex-fidelity/claude_adaptation", &json!(false));
     let mut off_headers = vec![("authorization", auth.as_str()), ("user-agent", "third-party/1.0"), ("anthropic-beta", "custom-beta")];
     off_headers.extend(ATTRIBUTION);
     off_headers.push(("x-custom", "keep"));
@@ -568,6 +569,29 @@ fn claude_adaptation() {
     assert_eq!(body["system"][1]["text"], SENTENCE);
     assert_eq!(body["system"][2]["text"], "keep");
     assert_eq!(body["system"].as_array().map(Vec::len), Some(3));
+
+    // #311 Pi 的提示词压缩也是生成请求：照样补计费行、身份句和工具名前缀，原来的摘要要求一字不动。
+    let summary = json!({"model": "claude-sonnet-5-6", "max_tokens": 16,
+        "system": [{"type": "text", "text": "You are a context summarization assistant. Summarize the conversation so far."}],
+        "messages": [{"role": "user", "content": "<conversation>hi</conversation>\n\nCreate a structured context checkpoint summary."}],
+        "tools": [{"name": "Read", "input_schema": {"type": "object"}}]});
+    let (status, reply) = api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "pi/1.0")], summary.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let sent = last(&seen);
+    assert_eq!(sent.path, "/claude/v1/messages?beta=true");
+    assert!(sent.headers.contains("user-agent=claude-cli/2.1.358 (external, cli)"), "{}", sent.headers);
+    let body: Value = serde_json::from_str(&sent.body).expect("json");
+    assert!(body["system"][0]["text"].as_str().expect("billing").starts_with("x-anthropic-billing-header: cc_version=2.1.358."), "{}", sent.body);
+    assert_eq!(body["system"][1]["text"], SENTENCE);
+    assert_eq!(body["system"][2], summary["system"][0]);
+    assert_eq!(body["system"].as_array().map(Vec::len), Some(3));
+    assert_eq!(body["messages"], summary["messages"]);
+    assert_eq!(body["tools"][0]["name"], "proxy_Read");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while api.admin(&gateway, "GET", "/api/requests", json!(null))["items"][0]["compact"]["kind"] != "prompt" {
+        assert!(std::time::Instant::now() < deadline, "这次要记成提示词压缩");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 
     // 关掉开关不校验：system 和 metadata 类型不对也原样发给上游。
     api.set(&gateway, "/feature/codex-fidelity/claude_adaptation", &json!(false));
@@ -913,6 +937,8 @@ fn codex_adaptation() {
     std::fs::create_dir_all(&dir).expect("dir");
     let gateway = Gateway::start(dir, Some("127.0.0.1:0".into())).expect("start");
     api.set(&gateway, "/server/retry_delay_ms", &json!(1));
+    // 默认开，先关掉看原样转发。
+    api.set(&gateway, "/feature/codex-fidelity/codex_adaptation", &json!(false));
     let (first, first_id) = codex_channel(&api, &gateway, "codex-access-one");
     let (second, second_id) = codex_channel(&api, &gateway, "codex-access-two");
     assert_ne!(first_id, second_id);
@@ -1511,6 +1537,7 @@ fn codex_client_version_gate() {
     assert_eq!(defaults["enabled"], true);
     let defaults = &defaults["settings"];
     assert_eq!(defaults["account_request_fields"], false);
+    assert_eq!((&defaults["claude_adaptation"], &defaults["codex_adaptation"]), (&json!(true), &json!(true)));
     assert_eq!(defaults["catalog_refresh_seconds"], 1800);
     assert_eq!(defaults["quota_warmup_seconds"], 900);
     assert_eq!(defaults["require_codex_client"], false);
