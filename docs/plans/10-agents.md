@@ -5,7 +5,7 @@
 
 ## 别人怎么做，弱在哪
 - axonhub `internal/server/middleware/trace.go:185-213`（Apache-2.0）：从 `metadata.user_id` 取会话。
-- CLIProxyAPI `internal/api/server_routes.go:675-715`（MIT）：按 `client_version` 参数、`anthropic-version` 头或 `claude-cli` 前缀决定模型列表形状。照做。
+- CLIProxyAPI `internal/api/server_routes.go:675-715`（MIT）：按 `client_version` 参数、`anthropic-version` 头或 `claude-cli` 前缀决定模型列表形状。不同：默认列表本来就兼容 Anthropic 形状，插件只接 Claude Code，不按 `anthropic-version` 认。
 - 9router `src/sse/handlers/chat.js:39-50`（MIT）：读 `x-claude-code-request-class`。
 - sub2api `openai_codex_models_handler.go:18-130`（LGPL）：把 Codex 模型目录做成完整代理，太重。
 - v0.1 只有一种合并形状的列表，也不认类别。
@@ -17,8 +17,8 @@
 | 认出 | `user-agent` 以 `claude-cli` 开头，或有 `x-claude-code-session-id` | `user-agent` 或 `originator` 以 `codex` 开头，或有 `x-codex-turn-metadata` |
 | 会话 | `x-claude-code-session-id` 加 `x-claude-code-agent-id` | `session_id`、`thread_id` 或元数据里的同名字段 |
 | 类别（主程序认，见 94） | `x-claude-code-request-class`；没有时，有 agent-id 算子代理 | 元数据里的任务类型；`x-openai-subagent` 算子代理 |
-| 模型列表 | Anthropic 形状。ID 不含 `claude` 或 `anthropic` 的显示为 `claude-via-名字` | `{"models": [...]}` |
-其他客户端用核心默认的 OpenAI 形状。
+| 模型列表 | Anthropic 形状。ID 不含 `claude` 或 `anthropic` 的显示为 `claude-via-名字`。只给 Claude Code：拉列表时它的 `user-agent` 是 `claude-code/版本`（2.1.358 实测），也认上面两样 | `{"models": [...]}` |
+其他客户端用核心默认列表（兼容 OpenAI 和 Anthropic 两种形状，带能力字段，见 13）。
 
 `claude-via-名字` 是核心里的一条隐藏别名，请求回来能找到原模型。Codex 的模型目录只列网关已有的模型；走登录直通时，核心先向官方取目录，再把网关别名追加进去（计划 11.3），取不到就只返回网关自己的名单，并留一条横幅。
 

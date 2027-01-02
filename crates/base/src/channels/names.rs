@@ -74,20 +74,27 @@ impl Rule {
     /// `/api/state` 里的 `about`，价表没有就是 null。
     pub fn card(&self) -> Value {
         let Some((context, output, can, efforts, thinks, effort, _, retires)) = &self.about else { return Value::Null };
-        let named = |all: &[&'static str], bits: u16| -> Vec<&'static str> {
-            all.iter().enumerate().filter(|(at, _)| bits & 1 << at != 0).map(|(_, name)| *name).collect()
-        };
-        let at = |all: &[&'static str], n: u8| usize::from(n).checked_sub(1).and_then(|at| all.get(at).copied());
+        let list = |all: &[&'static str], bits: u16| named(all, bits).collect::<Vec<_>>();
         json!({
             "context": (*context > 0).then_some(context),
             "output": (*output > 0).then_some(output),
-            "can": named(&about::CAN, *can),
-            "efforts": named(&about::EFFORTS, u16::from(*efforts)),
+            "can": list(&about::CAN, *can),
+            "efforts": list(&about::EFFORTS, u16::from(*efforts)),
             "thinks": at(&about::THINKS, *thinks),
             "effort": at(&about::EFFORTS, *effort),
             "retires": retires,
         })
     }
+}
+
+/// 位集里置位的名字，顺序同 `all`（见 `elaina_plugin::about`）。
+pub fn named(all: &[&'static str], bits: u16) -> impl DoubleEndedIterator<Item = &'static str> {
+    all.iter().enumerate().filter(move |(at, _)| bits & 1 << at != 0).map(|(_, name)| *name)
+}
+
+/// `n` 是 `all` 的下标加一，0 是没写。
+pub fn at(all: &[&'static str], n: u8) -> Option<&'static str> {
+    usize::from(n).checked_sub(1).and_then(|at| all.get(at).copied())
 }
 
 /// 整个匹配干净的名字，不用自己写 `^` 和 `$`。
