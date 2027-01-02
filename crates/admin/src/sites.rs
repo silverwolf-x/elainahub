@@ -498,8 +498,11 @@ async fn match_lines(app: &App, sites: &[u32], lines: &[Line]) -> Result<(Vec<Li
         }
         let login = saved(app, id)?;
         let (site, (groups, tokens, _)) = listed(app, &login, false).await?;
-        for (at, line) in lines.iter().enumerate().filter(|(at, _)| !settled[*at]) {
+        for (at, line) in lines.iter().enumerate() {
             let Ok(key) = &line.key else { continue };
+            if settled[at] {
+                continue;
+            }
             let mut matched = tokens.iter().enumerate().filter(|(_, t)| t.is(key));
             let (Some((found, token)), None) = (matched.next(), matched.next()) else { continue };
             let fine = unusable(token, &groups).is_none();
