@@ -12,13 +12,13 @@ const shell = read('src/shell/Shell.tsx'), board = read('src/pages/Board.tsx'), 
 /** 界面代码里的一格是 4px。 */
 const px = (text, what) => find(text, what).slice(1).map((n) => n * 4 + 'px');
 
-const [side, sideX] = px(shell, /class="w-(\d+) gap-0\.5 px-(\d+) pb-3"/);
-const [top, logoX] = px(shell, /class="h-(\d+) flex-row items-center gap-2\.5 px-(\d+)"/);
+const [side, sideX] = px(shell, /"w-(\d+) px-(\d+)"/), [rail, railX] = px(shell, /`w-(\d+) \$\{tablet\(\) \? "px-([\d.]+)"/);
+const [top, logoX] = px(shell, /`h-(\d+) flex-row items-center \$\{compact\(\) \? "justify-center" : "gap-2\.5 px-(\d+)"\}/);
 const [logo] = px(shell, /class="size-(\d+) items-center/);
-const [item, itemX] = px(shell, /"h-([\d.]+) flex-row items-center gap-2\.5 px-([\d.]+)"/);
+const [railItem, item, itemX] = px(shell, /tablet\(\) \? "h-([\d.]+)" : "h-([\d.]+)"\} items-center \$\{compact\(\) \? "justify-center" : "flex-row gap-2\.5 px-([\d.]+)"/);
 const [thinX, thinTop, wideX, wideBottom, wideTop] = px(shell, /"p-(\d+) pt-(\d+)" : "px-(\d+) pb-(\d+) pt-(\d+)"/);
 const [first, , second, , third] = px(board, /block\("h-(\d+)"\)\} right=\{block\("h-(\d+)"\)\} \/><Pair left=\{block\("h-(\d+)"\)\} right=\{block\("h-(\d+)"\)\} \/>\{block\("h-(\d+)"\)/);
-const [, narrow] = find(shell, /width < (\d+)/), [, stacked] = find(board, /stacked = .*< (\d+)/);
+const [, narrow] = find(shell, /width < (\d+)/), [, tablet] = find(shell, /tablet = .*width < (\d+)/), [, stacked] = find(board, /stacked = .*< (\d+)/);
 const pages = read('src/shell/routes.ts').match(/\{ id: "\w+", icon:/g).length;
 
 const colors = (mode) => ['background', 'card', 'border', 'muted', 'primary'].map((name) => `--${name}:${theme[mode][name]}`).join(';');
@@ -28,13 +28,19 @@ const css = `
 /* 应用画出第一个控件，或者加载失败，框架就让开。 */
 body:not(:has(#app [role], #status.failed)) #frame { display: flex; }
 #frame * { box-sizing: border-box; }
-#frame nav { width: ${side}; padding: 0 ${sideX}; }
+#frame nav { display: flex; flex-direction: column; width: ${side}; padding: 0 ${sideX}; }
 #frame b { display: block; width: ${logo}; height: ${logo}; margin: calc((${top} - ${logo}) / 2) ${logoX}; border-radius: ${theme.theme.radius}; background: var(--primary); }
 #frame i { display: block; height: ${item}; margin-top: 2px; padding: ${itemX}; background: var(--muted) content-box; }
 #frame main { flex: 1; display: grid; grid: ${first} ${second} ${third} / 3fr 2fr; gap: 12px; padding: calc(${top} + ${wideTop}) ${wideX} ${wideBottom}; position: relative; }
 #frame main::before { content: ""; position: absolute; left: ${wideX}; top: calc((${top} - 20px) / 2); width: 60px; height: 20px; background: var(--muted); }
 #frame div { border: 1px solid var(--border); border-radius: ${theme.theme['radius-lg']}; background: var(--card); }
 #frame main :last-child { grid-column: 1 / -1; }
+/* 平板宽度默认收成图标栏。 */
+@media (max-width: ${tablet - 0.02}px) {
+  #frame nav { width: ${rail}; padding: 0 ${railX}; }
+  #frame b { margin-inline: auto; }
+  #frame i { height: ${railItem}; }
+}
 @media (max-width: ${stacked - 0.02}px) { #frame main { grid: ${first} ${first} ${second} ${second} ${third} / 1fr; } }
 @media (max-width: ${narrow - 0.02}px) {
   #frame nav { display: none; }

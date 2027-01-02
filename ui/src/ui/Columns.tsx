@@ -1,7 +1,7 @@
 import { t } from "nsh/i18n";
 import { batch, signal, Storage, View } from "nsh";
 import { Button } from "./Button";
-import type { Column } from "./DataTable";
+import type { TableColumn as Column } from "./DataTable";
 import { Checkbox } from "./Field";
 import { Popup } from "./Popup";
 import { complain } from "./Toast";
@@ -14,14 +14,16 @@ export function createLayout(name: string) {
   const key = `columns:${name}`;
   const order = signal<string[]>([]);
   const shown = signal<Record<string, boolean>>({});
-  // 不是信号：拖边时每一步都报，表格自己已经是新的宽度了，不用再告诉它。
+  // 拖边时每一步都报，表格自己已经是新的宽度，这里只记下来存盘。
   let widths: Record<string, number> = {};
   /** 变了就整张表重建：表格记着用户拖过的宽度，只能这样忘掉。 */
   const epoch = signal(0);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const save = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => void Storage.setItem(key, JSON.stringify({ order: order(), shown: shown(), widths } satisfies Saved)).catch(complain), 300);
+    timer = setTimeout(() => {
+      void Storage.setItem(key, JSON.stringify({ order: order(), shown: shown(), widths } satisfies Saved)).catch(complain);
+    }, 300);
   };
   const apply = (saved: Saved) => batch(() => { widths = saved.widths; order.set(saved.order); shown.set(saved.shown); epoch.update((n) => n + 1); });
   Storage.getItem(key).then((text) => { if (text) apply(JSON.parse(text)); }).catch(complain);

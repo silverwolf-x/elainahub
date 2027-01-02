@@ -26,11 +26,12 @@ impl Protocol {
 }
 
 /// 一个协议端点的发现结果。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Availability {
     Yes,
     No,
+    #[default]
     Unknown,
 }
 
@@ -250,6 +251,8 @@ pub struct ChannelView {
     pub base_url: String,
     /// 预设名。空串表示没有用预设。
     pub preset: String,
+    /// 生效的原生 Responses 压缩能力，渠道声明优先于预设。
+    pub compact: Availability,
     pub allow_private: bool,
     /// 隐藏提示词的检测记录，带结论文字和今日影响。
     pub hidden: Vec<Value>,

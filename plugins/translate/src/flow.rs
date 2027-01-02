@@ -78,6 +78,7 @@ pub enum SearchStatus {
     Completed,
     Failed,
     Incomplete,
+    InProgress,
 }
 
 /// 按客户端的协议写。每个方法都把字节追加到 `out`。块一个一个来，不会交错。
@@ -704,6 +705,9 @@ impl Flow {
             Stop::End if self.called => Stop::ToolUse,
             stop => stop,
         };
+        if stop == Stop::Pause && !matches!(self.client, protocol::MESSAGES | protocol::RESPONSES) {
+            self.losses.add("response.stop_reason.pause_turn");
+        }
         if self.refused && stop != Stop::Refusal && matches!(self.client, protocol::MESSAGES | protocol::GEMINI) {
             self.losses.add("response.refusal.finish_reason");
         }

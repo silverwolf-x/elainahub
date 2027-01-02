@@ -12,6 +12,7 @@ base_url = "https://api.deepseek.com"
 hosts = ["deepseek.com"]
 models = ["deepseek"]
 auth_header = "bearer"
+compact = "no"
 
 [endpoints]
 chat = "https://api.deepseek.com"
