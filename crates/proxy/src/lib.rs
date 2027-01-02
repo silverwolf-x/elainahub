@@ -499,7 +499,6 @@ async fn forward_turn(
         uncached: false,
         auto_cache: false,
         no_replay: false,
-        drops_thoughts: false,
         claude_adapted: false,
         restore_tools: None,
         padded_for: None,
@@ -847,8 +846,6 @@ struct Flow {
     auto_cache: bool,
     /// 本次转换可能发出按次计费的操作，而且设置里关了联网搜索故障转移。
     no_replay: bool,
-    /// 本次正文请官方 Claude 丢掉对不上的思考块，要配一个 beta 头。
-    drops_thoughts: bool,
     /// 本次正文按 Claude Code 适配好了，地址要配 `?beta=true`。
     claude_adapted: bool,
     /// 本次尝试给非官方客户端的工具名加了前缀，回给客户端时要还原。
@@ -1071,7 +1068,6 @@ impl Flow {
     async fn attempt(&mut self, pick: Pick, why: &'static str, retry_by: Option<Instant>) -> Step {
         self.auto_cache = false;
         self.no_replay = false;
-        self.drops_thoughts = false;
         self.claude_adapted = false;
         self.restore_tools = None;
         self.summary = None;
@@ -1407,9 +1403,6 @@ impl Flow {
         {
             self.log.end(outcome::ERROR, 1);
             return Step::MissingReference(bound.kind);
-        }
-        if self.drops_thoughts {
-            headers.append("anthropic-beta", HeaderValue::from_static(THINKING_BINDING_BETA));
         }
         if target == self.protocol && !self.query.is_empty() {
             path.push('?');
@@ -2227,12 +2220,14 @@ impl Flow {
         let (events, partial) = tap::keep_body(&mut answer.ready);
         let body = events.first().cloned().unwrap_or_default();
         self.log.keep((events, partial));
+        // 截断后写线程只拿到头尾，数不出搜索（20 次搜索的 Messages 回复约 400 KiB），趁整段还在这里数。O(正文)。
+        let full = partial.then(|| Bytes::from(answer.ready.make_contiguous().concat()));
+        if let Some(full) = &full {
+            let protocol = self.log.this().protocol;
+            self.log.this().searches = apart(full.len(), || tap::body_searches(protocol, full));
+        }
         if self.api == Some(Api::AlphaSearch) {
-            let full = if partial {
-                Bytes::from(answer.ready.make_contiguous().concat())
-            } else {
-                body
-            };
+            let full = full.unwrap_or(body);
             let reply = apart(full.len(), || SearchReply::read(&full));
             return match reply {
                 Ok(SearchReply { error: None }) => {
@@ -2752,9 +2747,10 @@ impl Flow {
                             body = padded.ok_or(Unsendable::NoThinkingChange)?.into();
                         }
                         // 转换时历史很难和原来逐字相同，客户端中途也会改工具。只对官方地址写：中转站不一定认。
+                        // beta 头在下面补 Claude Code 特征之前加，适配时并进同一行 anthropic-beta。
                         if !same && binds_thinking(target, prefix, model) && let Some(fixed) = scan::with_drop_block(&body) {
                             body = fixed.into();
-                            self.drops_thoughts = true;
+                            headers.append("anthropic-beta", HeaderValue::from_static(THINKING_BINDING_BETA));
                         }
                         let mut reread = same;
                         if let Some(forced) = forced {

@@ -24,7 +24,7 @@ const NONCE: usize = 12;
 const TAG: usize = 16;
 const MAX_SUMMARY: usize = 1024 * 1024;
 const MAX_CAPSULE: usize = CAPSULE_PREFIX.len() + (MAX_SUMMARY + NONCE + TAG) * 4 / 3 + 3;
-const SUMMARY_INSTRUCTION: &str = "You are performing a context checkpoint compaction. Summarize the conversation history in input so work can continue without losing context. Preserve user requirements and constraints, decisions, important facts, completed work, current state, pending tasks, errors, commands, file paths, and relevant tool results in chronological order. Do not call tools. Return only the summary text.";
+const SUMMARY_INSTRUCTION: &str = "You are performing a context checkpoint compaction. Summarize the conversation above so work can continue without losing context. Preserve user requirements and constraints, decisions, important facts, completed work, current state, pending tasks, errors, commands, file paths, and relevant tool results in chronological order. Do not call tools. Return only the summary text.";
 const MAX_SUMMARY_REPLY: usize = 16 * MAX_SUMMARY;
 
 fn invalid_capsule() -> Said {
@@ -299,26 +299,28 @@ pub fn reply(text: &[u8], original: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 把一次原生压缩请求改成无工具的普通 Responses 摘要请求，历史项除工具声明和触发项外保持原有顺序。
+/// 把一次原生压缩请求改成无工具的普通 Responses 摘要请求：历史项除工具声明和触发项外保持原有顺序，
+/// 末尾追加一条用户消息写明摘要要求，客户端的 `instructions` 原样保留（Claude Code、ccLoad、CLIProxyAPI 都这样放）。
+/// 历史以助手消息结尾时，转成 Messages 后不会被当成续写开头，也不会被当成预填删掉。O(正文)。
 pub fn summary_request(body: &[u8], stream: bool) -> Option<Vec<u8>> {
     let mut body: Value = serde_json::from_slice(body).ok()?;
     let object = body.as_object_mut()?;
-    match object.get_mut("input")? {
-        Value::Array(items) => {
-            items.retain(|item| {
-                let kind = item.get("type").and_then(Value::as_str);
-                !matches!(
-                    kind,
-                    Some("compaction_trigger" | "additional_tools" | "tool_search_call" | "tool_search_output" | "namespace")
-                )
-            });
-            if items.is_empty() {
-                return None;
-            }
-        }
-        Value::String(text) if !text.trim().is_empty() => {}
-        _ => return None,
+    let user = |text: &str| json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]});
+    let input = object.get_mut("input")?;
+    if let Value::String(text) = input
+        && !text.trim().is_empty()
+    {
+        *input = Value::Array(vec![user(text)]);
     }
+    let Value::Array(items) = input else { return None };
+    items.retain(|item| {
+        let kind = item.get("type").and_then(Value::as_str);
+        !matches!(kind, Some("compaction_trigger" | "additional_tools" | "tool_search_call" | "tool_search_output" | "namespace"))
+    });
+    if items.is_empty() {
+        return None;
+    }
+    items.push(user(SUMMARY_INSTRUCTION));
     for key in [
         "tools",
         "tool_choice",
@@ -331,13 +333,6 @@ pub fn summary_request(body: &[u8], stream: bool) -> Option<Vec<u8>> {
     ] {
         object.remove(key);
     }
-    let instructions = match object.remove("instructions") {
-        None | Some(Value::Null) => SUMMARY_INSTRUCTION.to_owned(),
-        Some(Value::String(text)) if text.trim().is_empty() => SUMMARY_INSTRUCTION.to_owned(),
-        Some(Value::String(text)) => format!("{text}\n\n{SUMMARY_INSTRUCTION}"),
-        Some(_) => return None,
-    };
-    object.insert("instructions".into(), Value::String(instructions));
     object.insert("stream".into(), Value::Bool(stream));
     object.insert("store".into(), Value::Bool(false));
     serde_json::to_vec(&body).ok()
