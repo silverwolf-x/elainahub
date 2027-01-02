@@ -190,7 +190,21 @@ fn state_of(code: i64) -> CostState {
     }
 }
 
-pub(super) const TABLES: &str = "
+/// 明细行落在小时汇总的哪个接口编号上。独立搜索（操作 4）记在 4；升级前的小时没有这一格，仍是原接口。O(log 汇总行数)。
+macro_rules! hour_protocol_sql {
+    ($r:literal) => {
+        concat!(
+            "(CASE WHEN ", $r, ".operation = 4 AND EXISTS (SELECT 1 FROM usage_hourly h WHERE h.hour = (", $r,
+            ".id >> 10) / 3600000 AND h.channel_id = ", $r, ".channel_id AND h.account_id = ", $r,
+            ".account_id AND h.model = coalesce(", $r, ".sent, ", $r, ".model) AND h.key = ", $r,
+            ".key AND h.protocol = 4 AND h.own = (", $r, ".origin IN ('probe', 'hidden', 'test'))) THEN 4 ELSE ", $r,
+            ".protocol END)"
+        )
+    };
+}
+pub(super) use hour_protocol_sql;
+
+pub(super) const TABLES: &str = concat!("
 CREATE TABLE IF NOT EXISTS request_cost (
   request_id INTEGER PRIMARY KEY, state INTEGER NOT NULL, pending INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS request_cost_state ON request_cost (state, request_id);
@@ -202,15 +216,16 @@ CREATE TABLE IF NOT EXISTS usage_cost_hourly (
   model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
   state INTEGER NOT NULL, n INTEGER NOT NULL, listed INTEGER NOT NULL,
   PRIMARY KEY (hour, channel_id, account_id, model, key, protocol, own, state)) WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS request_cost_delete BEFORE DELETE ON request BEGIN
+DROP TRIGGER IF EXISTS request_cost_delete;
+CREATE TRIGGER request_cost_delete BEFORE DELETE ON request BEGIN
   UPDATE usage_cost_hourly SET listed = listed - 1
    WHERE hour = (OLD.id >> 10) / 3600000 AND channel_id = OLD.channel_id AND account_id = OLD.account_id
-     AND model = coalesce(OLD.sent, OLD.model) AND key = OLD.key AND protocol = OLD.protocol
+     AND model = coalesce(OLD.sent, OLD.model) AND key = OLD.key AND protocol = ", hour_protocol_sql!("OLD"), "
      AND own = (OLD.origin IN ('probe', 'hidden', 'test'))
      AND state = (SELECT state FROM request_cost WHERE request_id = OLD.id);
   DELETE FROM request_cost WHERE request_id = OLD.id;
   DELETE FROM attempt_cost_input WHERE request_id = OLD.id;
-END;";
+END;");
 
 pub fn open(tx: &Tx<'_>) -> Result<(), DbError> {
     tx.exec(TABLES)
@@ -230,7 +245,7 @@ impl From<&HourKey> for Cell {
     fn from(key: &HourKey) -> Self {
         Self {
             channel: key.channel, account: key.account, model: key.model.clone(), key: key.client.to_string(),
-            protocol: key.protocol as u8, own: key.origin.is_own(),
+            protocol: key.protocol, own: key.origin.is_own(),
         }
     }
 }

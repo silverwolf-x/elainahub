@@ -76,8 +76,15 @@ pub struct HourKey {
     client: Arc<str>,
     /// 表里只分是不是网关自己发的（见 `Origin::is_own`）。
     origin: Origin,
-    /// 客户端用的接口。
-    protocol: Protocol,
+    /// 客户端用的接口，见 `hour_protocol`。
+    protocol: u8,
+}
+
+/// 小时汇总里独立搜索单独记的接口编号，接在 `Protocol` 后面。SQL 里写的也是 4。
+const SEARCH_PROTOCOL: u8 = 4;
+
+fn hour_protocol(protocol: Protocol, op: u8) -> u8 {
+    if op == operation::ALPHA_SEARCH { SEARCH_PROTOCOL } else { protocol as u8 }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -335,7 +342,7 @@ impl Queue {
             model: last.map(|t| &t.model_sent).filter(|name| !name.is_empty()).unwrap_or(&r.req.model).clone(),
             client: r.req.client.clone(),
             origin: r.origin.clone(),
-            protocol: r.req.protocol,
+            protocol: hour_protocol(r.req.protocol, op),
         };
         let canceled = r.outcome == outcome::CANCELED;
         let one = Hour { n: 1, errors: u64::from(failed(r.status, r.outcome)), canceled: u64::from(canceled), usage, ..Hour::default() };
