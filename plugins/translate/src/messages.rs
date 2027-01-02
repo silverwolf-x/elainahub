@@ -79,7 +79,12 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         }
         _ => {}
     }
-    for message in body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list() {
+    let mut messages = body.take("messages").ok_or(elaina_plugin::said!("no_messages").to_string())?.into_list();
+    let mut summary = last_summary(&messages).map(|(at, block)| {
+        messages.drain(..at);
+        block
+    });
+    for message in messages {
         let Some(mut message) = message.into_fields() else {
             context.losses.add("messages[]");
             continue;
@@ -96,7 +101,13 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         };
         let parts = match message.take("content").map(|n| n.kind) {
             Some(Kind::Text(text)) if !text.is_empty() => vec![Part::Text(Block::new(text))],
-            Some(Kind::List(blocks)) => {
+            Some(Kind::List(mut blocks)) => {
+                if let Some(at) = summary.take() {
+                    let rest = blocks.split_off(at + 1);
+                    let block = parts_of(blocks.split_off(at), "messages[].content[]", context)?;
+                    push(&mut request.messages, Role::User, block);
+                    blocks = rest;
+                }
                 parts_of(blocks, "messages[].content[]", context)?
             }
             Some(Kind::Text(_)) => Vec::new(),
@@ -183,6 +194,17 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     Ok(request)
 }
 
+/// 最后一个有摘要的压缩块在第几条消息的第几块。官方接口会丢掉它之前的内容，转给别家时也照做，
+/// 否则摘要和旧历史会一起发出去。`content` 是 null 的没压成，官方忽略它。从后往前找，时间 O(块数)。
+fn last_summary(messages: &[Node<'_>]) -> Option<(usize, usize)> {
+    messages.iter().enumerate().rev().find_map(|(at, message)| {
+        let block = message.list("content").iter().rposition(|block| {
+            block.str("type") == Some("compaction") && block.str("content").is_some_and(|text| !text.is_empty())
+        })?;
+        Some((at, block))
+    })
+}
+
 fn read_tool<'a>(tool: Node<'a>, context: &mut Context<'_>) -> Result<Option<Tool<'a>>, String> {
     let Some(mut fields) = tool.into_fields() else { return Ok(None) };
     let name = fields.text("name").unwrap_or_default();
@@ -245,9 +267,13 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             }
             Part::Text(Block { seal: None, text, cache })
         }
-        // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。
+        // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。开头加一句，让模型知道这是之前对话的摘要。
         "compaction" => match fields.text("content").filter(|text| !text.is_empty()) {
-            Some(text) => Part::Text(Block { seal: None, text, cache }),
+            Some(text) => Part::Text(Block {
+                seal: None,
+                text: format!("Context summary from earlier in this conversation:\n{text}").into(),
+                cache,
+            }),
             None => {
                 context.losses.add(&format!("{prefix}.compaction"));
                 return Ok(None);

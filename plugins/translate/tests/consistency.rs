@@ -1062,6 +1062,22 @@ fn losses_are_told(kit: &Kit) -> Check {
     });
     same!(kit.open((MESSAGES, CHAT), "m", false, &compact.to_string()).err(),
         Some(elaina_plugin::said!("compact_messages").to_string()));
+    // 摘要替下它之前的历史，那里面转不了的附件也不再让请求失败。没写成摘要的块不算。
+    let talk = json!({"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "旧问题"}, {"type": "image"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "旧回答"},
+            {"type": "compaction", "content": "摘要", "signature": "sealed"}, {"type": "text", "text": "接着说"}]},
+        {"role": "user", "content": "新问题"},
+        {"role": "assistant", "content": [{"type": "compaction", "content": null}]},
+    ]});
+    let mut turn = kit.open((MESSAGES, CHAT), "m", false, &talk.to_string())?;
+    turn.losses.sort();
+    same!(turn.losses, ["messages[].content[].compaction", "messages[].content[].signature"]);
+    same!(turn.sent["messages"], json!([
+        {"role": "user", "content": "Context summary from earlier in this conversation:\n摘要"},
+        {"role": "assistant", "content": "接着说"},
+        {"role": "user", "content": "新问题"},
+    ]));
     let mut compact = json!({"input": "hi", "context_management": [{"type": "compaction", "compact_threshold": 1000}]});
     same!(kit.open((RESPONSES, CHAT), "m", false, &compact.to_string()).err(),
         Some(elaina_plugin::said!("compact_responses").to_string()));
