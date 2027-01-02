@@ -250,6 +250,35 @@ pub mod mark {
     pub const ALL: [&str; 3] = [SEAL, MESSAGES_SEARCH, RESPONSES_SEARCH];
 }
 
+/// 联网搜索：各协议的搜索工具类型，和什么算一次搜完的搜索。主程序计次、转换插件转写都只认这一份。
+pub mod search {
+    /// 只认这两版 Claude 的搜索工具，别的版本按原厂专属工具处理。第一个是写给上游的版本。
+    pub const CLAUDE_TOOLS: [&str; 2] = ["web_search_20250305", "web_search_20260209"];
+    /// Responses 的搜索工具类型。第一个是标准写法，其余是它的别名。
+    pub const RESPONSES_TOOLS: [&str; 4] = ["web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11"];
+
+    pub fn responses_tool(kind: &str) -> bool {
+        RESPONSES_TOOLS.contains(&kind)
+    }
+
+    /// Responses `web_search_call` 的 `status` 是不是搜完了。没写的按搜完算（有的中转站不写）。
+    /// 一次搜完的搜索要这条和 [`searching`] 都成立。参数是 JSON 字符串里的文字。
+    pub fn finished(status: &[u8]) -> bool {
+        matches!(status, b"" | b"completed")
+    }
+
+    /// `web_search_call` 的 `action.type` 是不是搜索。打开网页、页内查找也是这个类型，不算；没写按搜索。
+    pub fn searching(action: &[u8]) -> bool {
+        matches!(action, b"" | b"search")
+    }
+
+    /// Messages `web_search_tool_result` 的 `content` 原文是结果列表才算搜到。出错块、`pause_turn` 时挂起没执行的都不算，
+    /// 和 Claude 计费一致。
+    pub fn returned(content: &[u8]) -> bool {
+        content.trim_ascii_start().starts_with(b"[")
+    }
+}
+
 /// 请求要做什么。
 pub mod operation {
     pub const GENERATE: u8 = 0;
@@ -715,6 +744,8 @@ pub mod convert_flags {
     pub const NO_REPLAY: u64 = 2;
     /// 同协议时只改了请求，回复不经插件原样转发。
     pub const REQUEST_ONLY: u64 = 4;
+    /// 插件给发往 Chat、Messages 的历史回复补了空思考。主程序在上游要求补思考（R47）后重试时靠它判断改没改。
+    pub const PADDED: u64 = 8;
 }
 
 #[repr(C)]

@@ -179,6 +179,7 @@ pub fn native_request(body: &Node<'_>, context: &mut Context<'_>) -> Option<Stri
         Vec::new()
     };
     let history = changed.iter().any(Option::is_some);
+    context.padded = history && !mistral;
     let rename = body.get("model").and_then(Node::text).is_some_and(|model| model != context.model);
     if !off && !mistral && !history && !rename {
         return None;
@@ -358,13 +359,13 @@ pub fn read_format(mut format: Fields<'_>) -> Option<Format<'_>> {
 /// `allowed_tools` 是“这几个里选”：只发名单内的工具，模式照旧。时间 O(工具数 × 名单长度)。
 pub fn allowed<'a>(node: Node<'a>, request: &mut Request<'a>) -> Result<Option<Choice<'a>>, String> {
     match node.str("type") {
-        Some(kind) if crate::search::responses_kind(kind) => return Ok(Some(Choice::Search)),
+        Some(kind) if elaina_plugin::search::responses_tool(kind) => return Ok(Some(Choice::Search)),
         Some("allowed_tools") => {}
         _ => return Ok(choice_of(node)),
     }
     let list = node.get("allowed_tools").unwrap_or(&node);
     let allowed = list.list("tools");
-    if allowed.iter().any(|t| t.str("type").is_some_and(crate::search::responses_kind)) {
+    if allowed.iter().any(|t| t.str("type").is_some_and(elaina_plugin::search::responses_tool)) {
         if request.search.is_none() {
             return Err(elaina_plugin::said!("search_not_declared").to_string());
         }
@@ -643,7 +644,9 @@ fn write_assistant(list: &mut List<'_>, message: &Message<'_>, google: Option<bo
     if details.is_none() && context.history.plain {
         let text = carry::restored(&message.parts, &mut context.losses, path);
         // Mistral 没有 reasoning_content，只有真有一段推理才写 thinking 块。
-        reasoning = (context.history.pad(has_calls) || !text.is_empty()).then_some(text);
+        let pad = context.history.pad(has_calls);
+        context.padded |= pad && text.is_empty();
+        reasoning = (pad || !text.is_empty()).then_some(text);
     } else if details.is_none() && message.parts.iter().any(|p| matches!(p, Part::Thinking(_))) {
         context.losses.add(path);
     }

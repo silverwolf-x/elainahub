@@ -123,7 +123,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     }
     for tool in body.list("tools") {
         match tool.str("type") {
-            Some(kind) if search::CLAUDE.contains(&kind) => {
+            Some(kind) if elaina_plugin::search::CLAUDE_TOOLS.contains(&kind) => {
                 let Some(mut fields) = tool.into_fields() else { continue };
                 fields.skip(&["type"]);
                 Search::read(&mut request, fields, &mut context.losses)?;
@@ -578,6 +578,7 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                 let pad = context.history.pad(message.parts.iter().any(|p| matches!(p, Part::Call(_))));
                 if pad && message.role == Role::Assistant && blocks != "[]" && !message.parts.iter().any(thought) {
                     blocks.insert_str(1, r#"{"type":"thinking","thinking":""},"#);
+                    context.padded = true;
                 }
                 if blocks != "[]" {
                     l.object(|o| {

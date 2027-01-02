@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use bytes::Bytes;
-use elaina_plugin::{agent, operation};
+use elaina_plugin::{agent, operation, search};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use memchr::memmem;
 use serde::{Deserialize, Deserializer};
@@ -1021,7 +1021,7 @@ fn normalize_search_tool(tool: &[u8]) -> Option<Vec<u8>> {
 fn search_tool(body: &mut scan::Members<'_>) {
     let Some(kind) = body.get("type") else { return };
     let is = |name| scan::json_string_eq(kind, name);
-    let preview = is("web_search_preview") || is("web_search_preview_2025_03_11");
+    let preview = search::RESPONSES_TOOLS[1..].iter().copied().any(is);
     let container = ["allowed_tools", "additional_tools", "tool_search_output", "namespace"].into_iter().any(is);
     if preview {
         body.set("type", |_| Some(br#""web_search""#.to_vec()));

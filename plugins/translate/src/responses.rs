@@ -134,7 +134,7 @@ fn read_tool<'a>(
             context.losses.add(&format!("{path}[].{kind}"));
             return Ok(());
         }
-        if search::responses_kind(&kind) {
+        if elaina_plugin::search::responses_tool(&kind) {
             return Search::read(request, tool, &mut context.losses);
         }
         return Err(elaina_plugin::said!("search_version", kind = kind.as_ref()).to_string());
