@@ -6,6 +6,10 @@ export const CLIENTS = {
   PR: { client: "pi", format: "responses", label: "Pi Agent · Responses" },
   PC: { client: "pi", format: "chat", label: "Pi Agent · Chat" },
   PG: { client: "pi", format: "gemini", label: "Pi Agent · Gemini" },
+  DM: { client: "dsh", format: "messages", label: "DeepSeek Harness · Messages" },
+  DR: { client: "dsh", format: "responses", label: "DeepSeek Harness · Responses" },
+  DC: { client: "dsh", format: "chat", label: "DeepSeek Harness · Chat" },
+  DG: { client: "dsh", format: "gemini", label: "DeepSeek Harness · Gemini" },
   GC: { client: "gemini", format: "gemini", label: "Gemini CLI · Gemini" },
 };
 
