@@ -156,7 +156,7 @@ const KNOWN: Partial<Record<string, (row: Row, value: string) => boolean>> = {
   account: (row, value) => value === String(row.account_id),
   // 归一规则在后端：`model_names` 是这一行归到的官方名。
   model: (row, value) => value === row.model || value === row.upstream_model || !!row.model_names?.includes(value),
-  protocol: (row, value) => value === row.protocol,
+  protocol: (row, value) => value === (row.search_api ? "search" : row.protocol),
   client: (row, value) => value === row.client,
   key: (row, value) => value === row.key,
   effort: (row, value) => row.effort === (value === "unset" ? "" : value),

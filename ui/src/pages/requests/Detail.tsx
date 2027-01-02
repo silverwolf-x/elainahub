@@ -6,7 +6,7 @@ import { Amount, Brand, Button, Client, complain, CopyButton, Drawer, effortPill
 import { RequestPluginRows, usePluginViews, type ViewGot } from "../plugins/Views";
 import { word } from "../plugins/data";
 import { approximate } from "./Cost";
-import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole, compactLine, compactSize, searchText } from "./cells";
+import { CostNotes, errorText, guardTip, ProtocolConversion, RESULT, short, speedOf, speedTone, Status, TaskQuery, tierOf, transportOf, whole, compactLine, compactSize, searchText, apiOf, apiPill } from "./cells";
 import { all, change, flying, type Kind, merged, open, opened, type Part, RECORD_GRACE_MS, reload, rows, sum } from "./state";
 import { showUnpriced } from "../Models";
 import { showPlugin } from "../Plugins";
@@ -500,7 +500,7 @@ export function Detail() {
           <If when={row().error}><Label text={errorText(row().error)} tone="red" wrap /></If>
           <If when={!bare()}>
             <View class="flex-row flex-wrap items-center gap-1.5">
-              <View class="shrink-0 flex-row items-center gap-1"><See kind="protocol" value={row().protocol} name={protocolPill(row().protocol).tip}><Pill {...protocolPill(row().protocol)} /></See><ProtocolConversion row={row()} /></View>
+              <View class="shrink-0 flex-row items-center gap-1"><See kind="protocol" value={apiOf(row())} name={apiPill(row()).text}><Pill {...apiPill(row())} /></See><ProtocolConversion row={row()} /></View>
               <TaskQuery row={row()} />
               <If when={row().effort}>{(effort) => <See kind="effort" value={effort()} name={effort()}><Pill {...effortPill(effort())} /></See>}</If>
               <If when={guardTip(row())}>{(hint) => <Pill text={t("channels.guard_badge")} tip={hint()} tone="yellow" />}</If>
@@ -528,7 +528,7 @@ export function Detail() {
           <Comparison full={detail()} attempt={detail().tries.at(-1)!} evidence={pluginRows().evidence} />
           <RequestPluginRows list={pluginRows().views} />
           <If when={detail().compact}>{() => <Mini icon="reasoning" tip={compactLine(detail())} text={detail().compact!.failed ? compactSize(detail()) : `${t("requests.compaction")} ${compactSize(detail())}`} />}</If>
-          <If when={detail().search}>{() => <Mini icon="log" tip={searchText(detail())} text={searchText(detail())} />}</If>
+          <If when={detail().search && (!detail().search_api || detail().search!.failed)}>{() => <Mini icon="log" tip={searchText(detail())} text={searchText(detail())} />}</If>
           <If when={detail().cost_peak || detail().cost_over || !detail().bill.length || detail().bill.some((bill) => bill.usd !== 0)}><View class="gap-1" ref={(view: ViewRef) => (places.cost = view)}><Costs full={detail()} /></View></If>
           <If when={blocks().length}><View class="gap-3" style={{ minHeight: Math.max(0, windowSize().height - 150) }} ref={(view: ViewRef) => (places.head = view)}>
             <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">

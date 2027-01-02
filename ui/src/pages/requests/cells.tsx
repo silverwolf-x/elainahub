@@ -138,11 +138,18 @@ export const guardTip = (row: Row) => {
     found?.includes("safety") && t("channels.guard_safety"),
   ].filter(Boolean).join("\n");
 };
-const marks = (row: Row) => [guardTip(row), tierOf(row)?.tip, row.compact && compactLine(row), searchText(row), renamed(row) && t("common.pair", { name: t("requests.upstream_name"), value: renamed(row) })].filter(Boolean);
-const marked = (row: Row, inline: boolean) => (inline && efforts(row).length) || guardTip(row) || tierOf(row) || row.compact || row.search;
+/** 接口一栏按哪个值筛：独立搜索单独一项。 */
+export const apiOf = (row: Row) => (row.search_api ? "search" : row.protocol);
+export const apiPill = (row: Row): PillSpec & { tip: string } => (row.search_api ? { text: t("requests.search_api"), tip: t("requests.search_api_tip") } : protocolPill(row.protocol));
+const protocolHidden = () => !layout.isShown({ key: "protocol", hidden: fewerColumns() });
+/** 接口药丸已经写了“搜索”时不再标联网搜索；失败仍标。 */
+const searchMark = (row: Row, faced = !protocolHidden()) => (row.search_api && faced && !row.search?.failed ? "" : searchText(row));
+
+const marks = (row: Row) => [guardTip(row), tierOf(row)?.tip, row.compact && compactLine(row), searchMark(row), renamed(row) && t("common.pair", { name: t("requests.upstream_name"), value: renamed(row) })].filter(Boolean);
+const marked = (row: Row, inline: boolean) => (inline && efforts(row).length) || guardTip(row) || tierOf(row) || row.compact || searchMark(row);
 const compactPill = (row: Row) => t(row.compact?.failed ? "requests.compaction_failed" : "requests.compaction");
 const compactOut = (row: Row) => (row.compact && !row.compact.failed ? `→ ${t("requests.summary", { n: T.tokens(row.compact.out) })}` : "");
-function Marks(props: { row: Row; inline: boolean }) {
+function Marks(props: { row: Row; inline: boolean; faced?: boolean }) {
   return <>
     <If when={props.inline}><Efforts row={props.row} /></If>
     <If when={guardTip(props.row)}>{(hint) => <View class="shrink-0"><Tap label={`${t("channels.guard_badge")}\n${hint()}`} onPress={() => open(props.row.id)}><Pill text={t("channels.guard_badge")} tone="yellow" /></Tap></View>}</If>
@@ -151,7 +158,7 @@ function Marks(props: { row: Row; inline: boolean }) {
       <View class="shrink-0"><Tap label={`${query().class === "compaction" ? t("requests.undo_compaction") : t("requests.only_compaction")}\n${compactSize(props.row)}`} onPress={() => toggle("class", "compaction")}><Pill text={compactPill(props.row)} /></Tap></View>
     </If>
     <If when={compactOut(props.row)}>{(out) => <View class="shrink-0"><Label size="xs" tone="muted" text={out()} tip={compactLine(props.row)} /></View>}</If>
-    <If when={props.row.search}>
+    <If when={searchMark(props.row, props.faced)}>
       <View class="shrink-0"><Tap label={`${query().class === "search" ? t("requests.undo_search") : t("requests.only_search")}\n${searchText(props.row)}`} onPress={() => toggle("class", "search")}><Pill text={searchText(props.row)} /></Tap></View>
     </If>
   </>;
@@ -180,7 +187,7 @@ const clip = (text: string) => { const most = fewerColumns() ? 100 : 210; let wi
 
 /** 接口药丸。走 WebSocket 的更深，悬停里写明；它只说网关到上游这一段，所以转换过的只看上游那个。 */
 const wire = (id: Row["protocol"], ws: boolean): PillSpec & { tip: string } => ({ ...protocolPill(id), tone: protocolTone(id, ws), tip: [protocolPill(id).tip, ws && t("ui.over_ws")].filter(Boolean).join("\n") });
-const direct = (row: Row) => wire(row.protocol, row.upstream_ws && !converted(row));
+const direct = (row: Row) => (row.search_api ? apiPill(row) : wire(row.protocol, row.upstream_ws && !converted(row)));
 
 function conversionTip(row: Row, upstream: Row["protocol"]) {
   const text = t("requests.protocol_conversion", { client: protocolPill(row.protocol).tip, upstream: protocolPill(upstream).tip });
@@ -213,7 +220,7 @@ const subagentText = (r: Row) => (r.class === "subagent" ? t("requests.subagent"
 /** 有数才写，没有就不占宽。 */
 const some = (n: number, write: (n: number) => string) => (n ? write(n) : "");
 const modelText = (r: Row) => [
-  ...(separate("effort") ? [] : efforts(r).map((one) => one.text)), guardTip(r) && t("channels.guard_badge"), tierOf(r)?.text, r.compact && compactPill(r), compactOut(r), searchText(r),
+  ...(separate("effort") ? [] : efforts(r).map((one) => one.text)), guardTip(r) && t("channels.guard_badge"), tierOf(r)?.text, r.compact && compactPill(r), compactOut(r), searchMark(r),
   r.error ? errorText(r.error) : renamed(r),
 ].filter(Boolean).join("   ");
 const costText = (r: Row) => (r.flying ? "" : r.cost_usd === null ? (filterOf(r.cost_state) ? costName(filterOf(r.cost_state)!) : "–") : T.joined(T.parts("money", r.cost_usd, 4)));
@@ -241,7 +248,7 @@ export const columns: Column<Row>[] = [
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
     second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pill {...effortPill(sent())} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
   { key: "protocol", get hidden() { return fewerColumns(); }, fit: (r) => [direct(r).text, converted(r) ? `→ ${protocolPill(r.upstream_protocol!).text} →` : "", r.task_query ? t("requests.task_query") : ""], fitPadding: 14, get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, pills: (row) => [direct(row)],
-    press: (row) => toggle("protocol", row.protocol), hint: (row) => [only("protocol", row.protocol, protocolPill(row.protocol).tip), converted(row) ? conversionTip(row, row.upstream_protocol!) : row.upstream_ws && t("ui.over_ws")].filter(Boolean).join("\n"),
+    press: (row) => toggle("protocol", apiOf(row)), hint: (row) => [only("protocol", apiOf(row), apiPill(row).text), row.search_api && apiPill(row).tip, converted(row) ? conversionTip(row, row.upstream_protocol!) : row.upstream_ws && t("ui.over_ws")].filter(Boolean).join("\n"),
     second: (row) => (
       <>
         <ProtocolConversion row={row()} />
@@ -273,7 +280,7 @@ export const columns: Column<Row>[] = [
     second: (row) => <If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={speedTone(row(), speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If> },
 ];
 
-const hasPills = (r: Row) => marked(r, true) || r.task_query || r.cost_peak || r.cost_over || whole(r) || converted(r) || r.class === "subagent";
+const hasPills = (r: Row) => marked(r, true) || r.search_api || r.task_query || r.cost_peak || r.cost_over || whole(r) || converted(r) || r.class === "subagent";
 /** 窄屏一条一张卡。药丸都在同一行。 */
 export function card(row: () => Row) {
   return (
@@ -284,9 +291,9 @@ export function card(row: () => Row) {
       <View class="min-h-5 flex-row flex-wrap items-center gap-1.5"><Label text={when(row().time_ms)} size="xs" tone="muted" /><Status row={row()} compact /><Tries row={row()} compact /><Amount kind="time" digits={2} value={row().duration_ms} />
         <If when={!row().error && used(row())}><If when={row().ttft_ms}>{(ms) => <Mini icon="firstToken" tone={T.level.first(ms())} text={T.duration(ms())} tip={t("common.ttft")} />}</If><If when={speedOf(row())}>{(speed) => <Mini icon="speed" tone={speedTone(row(), speed())} text={T.speed(speed())} tip={t("requests.speed")} />}</If></If></View>
       <If when={hasPills(row())}><View class="min-h-5 flex-row flex-wrap items-center gap-1.5">
-        <Marks row={row()} inline /><TaskQuery row={row()} /><CostNotes row={row()} />
+        <Marks row={row()} inline faced /><TaskQuery row={row()} /><CostNotes row={row()} />
         <If when={whole(row())}><Pill {...transportPill("sync")} tip={t("requests.no_ttft")} /></If>
-        <If when={converted(row())}><View class="shrink-0 flex-row items-center gap-1"><Pill {...direct(row())} /><ProtocolConversion row={row()} /></View></If>
+        <If when={row().search_api || converted(row())}><View class="shrink-0 flex-row items-center gap-1"><Pill {...direct(row())} /><ProtocolConversion row={row()} /></View></If>
         <If when={row().class === "subagent"}><Subagent /><If when={row().session}>{(id) => <Label size="xs" tone="muted" text={t("requests.session_n", { id: short(id()) })} />}</If></If>
       </View></If>
       <If when={!row().error}>
