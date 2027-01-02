@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { openChat } from "./chat.mjs";
-import { Failed, NotTested, Untriggered } from "./gateway.mjs";
+import { Broken, Failed, NotTested, Untriggered } from "./gateway.mjs";
 
 const number = () => String(randomInt(1000, 10000));
 const COUNT = "不要调用工具。从 1 写到 1500，用空格分隔，不要省略。";
@@ -192,7 +192,7 @@ export const FLOWS = {
     },
     async (run) => {
       const [record] = passed(await say(await openChat(run), "不要调用工具。只回复 OK。"));
-      if (!record) throw new Failed("网关没有成功的请求记录");
+      if (!record) throw new Broken("读请求记录", "网关没有成功的请求记录");
       const { usage, cost_usd: cost } = record;
       if (!(usage?.output > 0) || cost == null) throw new Failed("用量 " + JSON.stringify(usage) + "，费用 " + cost);
       return "输出 " + usage.output + " 个 token，费用 " + cost + " 美元";
@@ -206,7 +206,7 @@ export const FLOWS = {
     async (run) => {
       const turn = await (await openChat(run)).ask(COUNT, { stopOn: "text" });
       const record = turn.records.at(-1);
-      if (!record) throw new Failed("网关没有这条请求的记录");
+      if (!record) throw new Broken("读请求记录", "网关没有这条请求的记录");
       const after = record.time_ms + record.duration_ms - turn.stoppedAt;
       if (!(record.aborted || record.result === "canceled") || after > 5000) throw new Failed("旧请求结果 " + record.result + "，按停后 " + after + " 毫秒才结束");
       return "旧请求记为 " + record.result + "，按停后 " + after + " 毫秒内结束";
