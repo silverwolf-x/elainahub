@@ -39,7 +39,8 @@ const FLASH: &str = "deepseek-flash";
 const FLASH_NAMES: [&str; 3] = ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash"];
 
 /// 一个型号里要看的字段。
-const WANTED: [&str; 7] = ["type", "status", "cost", "limit", "capabilities", "modalities", "api"];
+const WANTED: [&str; 8] =
+    ["type", "status", "release_date", "cost", "limit", "capabilities", "modalities", "api"];
 
 /// 价表里的字段名，它在来源的哪一边、哪个位置。写了几处的取第一处。
 /// 分开写了隐式和显式缓存的（千问），读价取隐式那个；写价只有显式缓存才有。12 小时缓存写没有对应的用量，不收。
@@ -270,7 +271,7 @@ fn entry(vendor: &str, cost: &Json, today: &str) -> Option<Json> {
     Some(entry)
 }
 
-/// 价表里的 `about`：`[context, output, can, efforts, thinks, effort, wire, deprecated]`，含义见 `elaina_plugin::About`。
+/// 价表里的 `about`：`[context, output, can, efforts, thinks, effort, wire, deprecated, released]`，含义见 `elaina_plugin::About`。
 fn about(name: &str, vendor: &str, raw: &Json) -> Json {
     let (can, limit) = (&raw["capabilities"], &raw["limit"]);
     let think = &can["reasoning"];
@@ -329,7 +330,7 @@ fn about(name: &str, vendor: &str, raw: &Json) -> Json {
     }
     let context = count(&limit["input"]).or_else(|| count(&limit["context"])).unwrap_or(0);
     let output = count(&limit["output"]).unwrap_or(0);
-    json!([context, output, bits, efforts, thinks, effort, wire, raw["status"] == "deprecated"])
+    json!([context, output, bits, efforts, thinks, effort, wire, raw["status"] == "deprecated", raw["release_date"].as_str()])
 }
 
 struct Found {

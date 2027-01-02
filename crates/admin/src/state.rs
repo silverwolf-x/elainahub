@@ -95,7 +95,10 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
     }
     let rules =
         index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || rule.set.is_some() || !members.is_empty());
-    let names = rules.map(|(rule, members)| {
+    let mut rules: Vec<_> = rules.collect();
+    // 新发布的在前，没有日期的在最后，同一天的保持名字顺序。只排给页面看的。O(n log n)。
+    rules.sort_by(|(a, _), (b, _)| b.released().cmp(&a.released()));
+    let names = rules.into_iter().map(|(rule, members)| {
         json!({
             "official": &*rule.official,
             "vendor": rule.vendor,

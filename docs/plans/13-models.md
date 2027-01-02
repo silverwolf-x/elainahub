@@ -97,12 +97,12 @@ Codex 的后台任务同样按卡 10 的类别走。
 
 ## 模型能力
 
-从 models.dev v2 里和价格一起取，一次解析、同一份缓存和更新。存成每个型号的 `about`：`[context, output, can, efforts, thinks, effort, wire, deprecated]`。`can`、`efforts` 和 `wire` 是位集，名字和顺序在 `sdk` 的 `about` 模块。每个型号在插件和主程序各多几十字节，价表原文每个型号多约 45 字节。
+从 models.dev v2 里和价格一起取，一次解析、同一份缓存和更新。存成每个型号的 `about`：`[context, output, can, efforts, thinks, effort, wire, deprecated, released]`。`can`、`efforts` 和 `wire` 是位集，名字和顺序在 `sdk` 的 `about` 模块。每个型号在插件和主程序各多几十字节，价表原文每个型号多约 45 字节。
 
 | 字段 | 来源 |
 | --- | --- |
 | `context`、`output` | `limit.input`，没有看 `limit.context`；`limit.output` |
-| `can` | 识图、PDF、音频、视频和出图看 `modalities`；工具看 `capabilities.tools.supported`；按格式输出看 `capabilities.structured_output`；缓存看 `capabilities.cache`；联网搜索看有没有 `cost.web_search`。并行工具、指定工具和操作电脑没取到，一律留空，只影响模型页显示 |
+| `can` | 识图、PDF、音频、视频和出图看 `modalities`；工具看 `capabilities.tools.supported`；按格式输出看 `capabilities.structured_output`；缓存看 `capabilities.cache`；联网搜索看有没有 `cost.web_search`。指定工具看各接口的 `capabilities.tools.choice`，有 `auto` 以外的就算；并行工具和操作电脑来源没写，一律留空，只影响模型页显示 |
 | `efforts`、`effort` | `capabilities.reasoning.effort` 列了哪几档就是哪几档，没列是空。默认档看 `capabilities.reasoning.default`，`type` 是 `effort` 才取 |
 | `thinks` | 看 `capabilities.reasoning`：`supported` 是 false → no；没有 `toggle`、档位里也没有 `none` → always（关不掉）；默认是开，或默认档不是 `none` → default；其余 → yes；没写 `supported` 是不知道（null） |
 | `wire` | 四位。`capabilities.temperature` 是 false → 不收采样参数；Gemini 有档位 → 写档位，只有 `budget` → 写预算；工具间思考见下面 |
@@ -110,6 +110,8 @@ Codex 的后台任务同样按卡 10 的类别走。
 
 - 自适应思考不看价表，按 Claude 版本号判断，4.6 起用，规则在转换插件里。
 - 工具间思考（`between_tools`）来源没写。换算代码里按型号名写了一行，只有 `claude-sonnet-5-5` 算支持。没有读官方 Models API，以后有别的型号支持要手工加。
+
+`released` 是来源的 `release_date`，没有是 null。模型页每家里按它从新到旧排，没有日期的排最后，同一天的保持名字顺序。网关排好 `GET /api/state` 的 `names`，不动归类规则的次序，所以不影响归类和计价。
 
 `GET /api/state` 的每个官方模型带 `about`，价表里没有是 null。`can` 只列写明支持的，没列出的意思是“价表没写支持”。同一型号带日期的写法并到主名字时，用主名字的能力。价格被扣下的型号，能力也沿用旧的。
 

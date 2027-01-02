@@ -63,6 +63,7 @@ export function AboutSection(props: { about: About }) {
         </Fact>
         <Fact label={t("models.effort_default")}><If when={props.about.effort} else={<Label tone="muted" text="–" />}>{(effort) => <Pills list={[effortPill(effort())]} />}</If></Fact>
       </If>
+      <Fact label={t("models.released")}><Label text={props.about.released ?? "–"} /></Fact>
       <Fact label={t("models.abilities")}>
         <If when={yes().length} else={<Label tone="muted" text="–" />}><Pills wrap list={yes().map((one) => ({ text: name(one) }))} /></If>
       </Fact>

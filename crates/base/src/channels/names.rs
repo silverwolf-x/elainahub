@@ -22,12 +22,12 @@ pub struct Model {
     /// 标准档每百万 token 的输入价加输出价，只用来挑最便宜的模型做测试。
     #[serde(default)]
     pub price: Option<f64>,
-    /// `[context, output, can, efforts, thinks, effort, wire, deprecated]`，含义见 `elaina_plugin::About`。
+    /// `[context, output, can, efforts, thinks, effort, wire, deprecated, released]`，含义见 `elaina_plugin::About`。
     #[serde(default)]
     pub about: Option<Card>,
 }
 
-pub type Card = (u32, u32, u16, u8, u8, u8, u8, bool);
+pub type Card = (u32, u32, u16, u8, u8, u8, u8, bool, Option<String>);
 
 pub struct Rule {
     pub official: Arc<str>,
@@ -71,7 +71,9 @@ const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh",
 impl Rule {
     /// `/api/state` 里的 `about`，价表没有就是 null。
     pub fn card(&self) -> Value {
-        let Some((context, output, can, efforts, thinks, effort, _, deprecated)) = &self.about else { return Value::Null };
+        let Some((context, output, can, efforts, thinks, effort, _, deprecated, released)) = &self.about else {
+            return Value::Null;
+        };
         let list = |all: &[&'static str], bits: u16| named(all, bits).collect::<Vec<_>>();
         json!({
             "context": (*context > 0).then_some(context),
@@ -81,7 +83,13 @@ impl Rule {
             "thinks": at(&about::THINKS, *thinks),
             "effort": at(&about::EFFORTS, *effort),
             "deprecated": deprecated,
+            "released": released,
         })
+    }
+
+    /// 发布日期，价表没写就没有。
+    pub fn released(&self) -> Option<&str> {
+        self.about.as_ref()?.8.as_deref()
     }
 }
 
@@ -319,7 +327,7 @@ impl Names {
     /// 价表对这个模型能力的说法，给转换插件。不认识就全是 0。O(1)（渠道列出过的名字）。
     pub fn about(&self, model: &str) -> About {
         let card = self.find(model).and_then(|at| self.rules[at].about.as_ref());
-        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, wire, _)| About {
+        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, wire, ..)| About {
             context,
             output,
             can,

@@ -69,8 +69,8 @@ pub struct Model {
     pub rows: Vec<Row>,
     /// 每次搜索多少纳美元。
     pub search: Option<u64>,
-    /// 能力，和来源有没有标弃用。没写的是 `None`。
-    pub about: Option<(About, bool)>,
+    /// 能力、来源有没有标弃用、发布日期。没写的是 `None`。
+    pub about: Option<(About, bool, Option<Box<str>>)>,
 }
 
 /// 不收的原因，形状同 `said!` 的结果。
@@ -150,8 +150,10 @@ fn span(pair: &Json) -> Option<(u16, u16)> {
     (from < to && to <= 7 * 1440).then_some((from, to))
 }
 
-fn about(value: &Json) -> Option<(About, bool)> {
-    let [context, output, can, efforts, thinks, effort, wire, deprecated] = value.as_array()?.as_slice() else { return None };
+fn about(value: &Json) -> Option<(About, bool, Option<Box<str>>)> {
+    let [context, output, can, efforts, thinks, effort, wire, deprecated, released] = value.as_array()?.as_slice() else {
+        return None;
+    };
     let wide = |v: &Json| u32::try_from(v.as_u64()?).ok();
     let narrow = |v: &Json| u8::try_from(v.as_u64()?).ok();
     let about = About {
@@ -163,7 +165,7 @@ fn about(value: &Json) -> Option<(About, bool)> {
         effort: narrow(effort)?,
         wire: narrow(wire)?,
     };
-    Some((about, deprecated.as_bool()?))
+    Some((about, deprecated.as_bool()?, released.as_str().map(Into::into)))
 }
 
 fn row(row: &Json) -> Result<Row, String> {

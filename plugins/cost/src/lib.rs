@@ -327,8 +327,8 @@ impl Plugin for Cost {
             let row = m.rows.iter().find(|r| r.tier == table::Tier::Standard && r.over == 0);
             // 皮美元每 token 换成美元每百万 token。
             let price = row.map(|r| (r.rates.input + r.rates.output) as f64 / 1e6);
-            let about = m.about.as_ref().map(|(a, deprecated)| {
-                json!([a.context, a.output, a.can, a.efforts, a.thinks, a.effort, a.wire, deprecated])
+            let about = m.about.as_ref().map(|(a, deprecated, released)| {
+                json!([a.context, a.output, a.can, a.efforts, a.thinks, a.effort, a.wire, deprecated, released])
             });
             json!({ "name": m.name, "vendor": m.vendor, "same": m.same, "price": price, "about": about })
         });
