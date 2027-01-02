@@ -19,7 +19,7 @@
 3. 模型：New API 按分组问，sub2api 和粘贴来的用密钥问 `/v1/models`。同一分组只问一次，同时最多 8 个。
 4. 同一分组的密钥放进一个渠道，各是一个账号；分组导过就加进原来的渠道。粘贴来的没有分组，模型列表完全相同的放进一个渠道，因为选路认定一个渠道里的账号能接同样的模型。
 5. 渠道名是“分组 · 站点地址”，粘贴来的是“厂商 · 站点地址”，认不出厂商的只用地址。账号名是密钥在站点上的名称。
-6. 没有密钥的分组不能导，用一行写有几个。
+6. 没有密钥的分组不能导，接口给出名单。停用的密钥照样列出，写明原因，它的分组不算没有密钥。
 7. 同步：让本地和站点一致，仍只读站点。
    - 站点上新出现的密钥连同新分组自动加进来，走导入同一条路。没有密钥的分组加不了，列出名字。
    - 导入时列出来没选的、本地删掉的密钥记在 `skipped`，不加回来；其余本地没有的都加进来，结果里列出名字，删掉以后不再回来。
@@ -38,8 +38,12 @@
 
 ## 接口和存储
 
-- `POST sites/look`：给登录信息，或者 `base_url` 加 `keys`（粘贴的文字）。回 `{ kind, base_url, keys, keyless }`，每把是 `{ id, name, key_tail, group, platform, ratio, models, channel, usable, why }`。粘贴来的 `kind` 是空，`id` 是第几把。
-- `POST sites/import`：登录来的给 `tokens`（编号），粘贴来的再交一次 `keys`。回 `{ id, channels, added, skipped: [{ name, why }] }`。
+- `POST sites/look`：给登录信息，或者 `base_url` 加 `keys`（粘贴的文字）。回 `{ kind, base_url, reveal, keys, keyless }`。
+  - `reveal`：能读明文是 `true`，站点拒绝（403）是 `false`，问不出来（限流、旧版没有这个接口、网络错误）是 `null`。sub2api 和粘贴来的是 `true`。new-api 靠给 `/api/token/batch/keys` 发空的 `ids` 来问，和列表同时发，不回明文，占一次读明文的限流次数。
+  - `keys`：每把是 `{ id, name, key_tail, group, platform, ratio, models, channel, usable, why }`。停用的也列出，`why.key` 是 `site.key_off`；没选分组的是 `site.no_group`，分组没了的是 `site.group_gone`。
+  - `keyless`：`[{ group, ratio, platform }]`，站点列出、一把密钥都没有的分组（`auto` 除外）。
+  - 粘贴来的 `id` 是第几行。地址上没有登录过的站点时 `kind` 是空、`keyless` 是空数组；有的话 `kind` 是那个站点的种类，每行带 `group`、`ratio`、`platform`，没写 `name` 用站点上的名称，对不上的是 `site.key_unmatched`。看和导入用同一套对法。
+- `POST sites/import`：登录来的给 `tokens`（编号），粘贴来的再交一次 `keys`。回 `{ id, channels, added, skipped: [{ name, why }] }`。`added` 是 0 时不改 `[[site]].skipped`，登录和倍率照旧存。
 - `POST sites/:id/sync`：回 `{ added, moved, restored, restored_groups, accounts, groups, removed, kept, ratios, keyless, skipped }`。
 - `[[site]]` 加 `skipped`（不要的密钥编号）和 `stopped`（同步停用的渠道、账号编号）。
 - 同步时间 O(密钥数 × (分组数 + 账号数))。
@@ -57,7 +61,7 @@
 - `POST sites/:id/login`：`{ user, secret, user_id? }`。`user` 空着时 `secret` 是访问令牌；new-api 用访问令牌时要填 `user_id`。地址用站点记着的。已登录的站点也能用，换登录。
 - `POST sites/import` 带登录、地址上有粘贴来的站点时，做同样的升级，`tokens` 可以是空数组，空着是全要。
 - `POST sites/:id/sync`：不变。
-- `POST sites/import` 只带 `keys`、地址上有登录过的站点时：按打码列表认出每把属于哪个分组，放进那个分组；对不上的不导，写进 `skipped`（`site.key_unmatched`），不另建站点。
+- `POST sites/import` 只带 `keys`、地址上有登录过的站点时：按打码列表认出每把属于哪个分组，放进那个分组；对不上的不导，写进 `skipped`（`site.key_unmatched`），停用、没分组、已经导入过（`site.key_stored`）的各写各的原因，不另建站点。
 
 ### 回答
 
@@ -67,10 +71,11 @@
 { added: [{ name, group }], linked: [{ id, label, group }], moved: [{ id, label, from, to }],
   restored: [{ channel, id, label }], restored_groups: [string], accounts: [{ channel, id, label }], groups: [string],
   removed: [string], kept: [string], ratios: [{ group, from, to }], keyless: [string],
-  need_paste: [{ name, group }], skipped: [{ name, why }] }
+  need_paste: [{ name, group }], unpicked: [{ name, group }], skipped: [{ name, why }] }
 ```
 
 - `linked`：本地已有、这次按打码列表对上的账号（`id` 是账号编号）。
+- `unpicked`：站点上启用着、记在 `[[site]].skipped` 里、本地没有的密钥。只有 `sync` 和 `login` 回。
 - `need_paste`：站点不让读明文、本地又没有的密钥。界面说“在站点上复制后粘贴进来”。
 - `skipped` 的 `why.key`：`site.key_ambiguous`（一把对上多把，跳过）、`site.key_unmatched`、原有的读明文原因。
 - 只读、一次写盘：登录或列表失败时回错误（`site.captcha`、`site.two_factor`、`site.refused`、`site.bad_answer`、`site.unknown_kind`），配置逐字不变。读明文 403 不算失败：登录、倍率、余额和对上的账号照存。

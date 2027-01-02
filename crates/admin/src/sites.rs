@@ -129,18 +129,30 @@ fn mark(app: &App, login: &Login) -> [u8; 32] {
     sha256(&json!([login.base, login.user, login.user_id, login.secret, config.proxy]).to_string())
 }
 
-/// 站点现在的分组和密钥。站点可能在报错里回显密码和会话令牌，都遮住。
-async fn contents(app: &App, login: &Login, site: &Site) -> Result<(Vec<Group>, Vec<Token>), Said> {
-    site.list().await.map_err(|why| hidden(app, why, &[&login.secret, &site.session]))
+/// 站点现在的分组和密钥，`probe` 时同时问能不能读明文，问不出来记日志。站点可能在报错里回显密码和会话令牌，都遮住。
+async fn contents(app: &App, login: &Login, site: &Site, probe: bool) -> Result<Contents, Said> {
+    let hide = |why: Said| hidden(app, why, &[&login.secret, &site.session]);
+    let reveal = async {
+        if !probe {
+            return None;
+        }
+        let asked = site.can_reveal().await;
+        asked.map_err(|why| log::warn!("{} 问不出能不能读密钥：{}", login.base, hide(why).text(&app.config().language))).ok()
+    };
+    let (list, reveal) = tokio::join!(site.list(), reveal);
+    let (groups, tokens) = list.map_err(hide)?;
+    Ok((groups, tokens, reveal))
 }
 
+type Contents = (Vec<Group>, Vec<Token>, Option<bool>);
+
 /// 登录好的站点，和它现在的分组、密钥。刚列过密钥的会话直接用，用过就丢；它用不了就记进日志，重新登录再列。
-async fn listed(app: &App, login: &Login) -> Result<(Arc<Site>, Vec<Group>, Vec<Token>), Failure> {
+async fn listed(app: &App, login: &Login, probe: bool) -> Result<(Arc<Site>, Contents), Failure> {
     let mark = mark(app, login);
     let held = app.looked().take_if(|looked| looked.mark == mark);
     if let Some(held) = held {
-        match contents(app, login, &held.site).await {
-            Ok((groups, tokens)) => return Ok((held.site, groups, tokens)),
+        match contents(app, login, &held.site, probe).await {
+            Ok(found) => return Ok((held.site, found)),
             Err(why) => {
                 let why = why.text(&app.config().language);
                 log::warn!("{} 刚才的会话用不了，重新登录：{why}", login.base);
@@ -148,8 +160,28 @@ async fn listed(app: &App, login: &Login) -> Result<(Arc<Site>, Vec<Group>, Vec<
         }
     }
     let site = open(app, login).await?;
-    let (groups, tokens) = contents(app, login, &site).await.map_err(Failure::upstream)?;
-    Ok((Arc::new(site), groups, tokens))
+    let found = contents(app, login, &site, probe).await.map_err(Failure::upstream)?;
+    Ok((Arc::new(site), found))
+}
+
+/// 密钥没有可去的分组：没选，或者分组没了。
+fn homeless(token: &Token) -> Said {
+    Said::new(if token.ungrouped() { "site.no_group" } else { "site.group_gone" })
+}
+
+/// 站点列出的这把为什么不能导。
+fn unusable(token: &Token, groups: &[Group]) -> Option<Said> {
+    if !token.live {
+        return Some(Said::new("site.key_off"));
+    }
+    (!groups.iter().any(|g| g.name == token.group)).then(|| homeless(token))
+}
+
+/// 站点列出、一把密钥都没有的分组，停用的密钥也算有。auto 不是真的分组。时间 O((分组数 + 密钥数) × log 密钥数)。
+fn keyless(groups: &[Group], tokens: &[Token]) -> Vec<Value> {
+    let keyed: BTreeSet<&str> = tokens.iter().map(|t| t.group.as_str()).collect();
+    let bare = groups.iter().filter(|g| g.name != "auto" && !keyed.contains(g.name.as_str()));
+    bare.map(|g| json!({ "group": g.name, "ratio": g.ratio, "platform": g.platform })).collect()
 }
 
 /// 用站点登录查一次整站余额，记在站点上。会话能接着用时一个请求，否则重新登录。查不到记原因，不退回逐个密钥查。
@@ -339,12 +371,11 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
     }
     let login = login(app, &ask)?;
     let mark = mark(app, &login);
-    let (site, groups, mut tokens) = listed(app, &login).await?;
-    tokens.retain(|t| t.live);
-    // 每个分组用它的第一把密钥问模型。
+    let (site, (groups, tokens, reveal)) = listed(app, &login, true).await?;
+    // 每个分组用它的第一把启用着的密钥问模型。
     let index: HashMap<&str, usize> = groups.iter().enumerate().map(|(at, g)| (g.name.as_str(), at)).collect();
     let mut first: BTreeMap<usize, String> = BTreeMap::new();
-    for token in &tokens {
+    for token in tokens.iter().filter(|t| t.live) {
         if let Some(at) = index.get(token.group.as_str()) {
             first.entry(*at).or_insert_with(|| token.key.clone());
         }
@@ -372,11 +403,12 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
         let at = groups.iter().position(|g| g.name == token.group);
         let empty = Vec::new();
         let (models, why) = match at.and_then(|at| models.get(&at)) {
-            None => (&empty, Some(Said::new("site.group_gone"))),
+            None => (&empty, None),
             Some(Err(why)) => (&empty, Some(why.clone())),
             Some(Ok(models)) if models.is_empty() => (models, Some(Said::new("site.no_models"))),
             Some(Ok(models)) => (models, None),
         };
+        let blocked = unusable(token, groups);
         let linked = had.and_then(|site| site.keys.get(&token.id.to_string())).and_then(|id| config.account(*id));
         let linked = linked.map(|(channel, _)| channel.id);
         let channel = linked.or_else(|| stored.iter().find(|(key, _)| token.is(key)).map(|(_, channel)| *channel));
@@ -385,13 +417,12 @@ pub(super) async fn look(app: &App, ask: Ask) -> Outcome {
             "platform": at.map(|at| groups[at].platform.as_str()).unwrap_or_default(),
             "ratio": at.and_then(|at| groups[at].ratio), "models": models, "channel": channel,
             // sub2api 没问到模型也能导，导入后的探测会再问。
-            "usable": why.is_none() || (kind == SiteKind::Sub2api && at.is_some()), "why": why,
+            "usable": blocked.is_none() && (why.is_none() || kind == SiteKind::Sub2api), "why": blocked.or(why),
         }));
     }
-    // auto 不是真的分组。
-    let keyless = groups.iter().enumerate().filter(|(at, g)| g.name != "auto" && !first.contains_key(at)).count();
     *app.looked() = Some(Looked { mark, site: shared.0.clone(), at: Instant::now() });
-    Ok(json!({ "kind": kind, "base_url": login.base, "keys": rows, "keyless": keyless }))
+    let keyless = keyless(groups, &tokens);
+    Ok(json!({ "kind": kind, "base_url": login.base, "reveal": reveal, "keys": rows, "keyless": keyless }))
 }
 
 /// 末 4 位。打过码的取星号后面的。
@@ -406,19 +437,91 @@ async fn look_lines(app: &App, ask: &Ask) -> Outcome {
     let (base, _) = normalize(&ask.base_url).map_err(Failure::bad)?;
     let lines = lines(app, &ask.keys);
     let models = ask_lines(app, &base, &lines, || true, |_| ()).await?;
+    let sites = logged_at(&app.config(), &base);
+    let (listings, hits) = match_lines(app, &sites, &lines).await?;
     let stored = stored(app, &app.config(), &base);
     let mut rows = Vec::with_capacity(lines.len());
     for (at, got) in models {
         let line = &lines[at];
         let key = line.key.as_deref().unwrap_or_default();
+        let hit = hits[at].map(|(site, token)| (&listings[site].groups, &listings[site].tokens[token]));
+        let group = hit.and_then(|(groups, token)| groups.iter().find(|g| g.name == token.group));
         let (models, why) = got.map_or_else(|why| (Vec::new(), Some(why)), |models| (models, None));
+        let why = if sites.is_empty() { why } else { pasted_why(line, hit, why) };
+        let name = match hit {
+            Some((_, token)) if line.name.is_empty() => &token.name,
+            _ => &line.name,
+        };
         rows.push(json!({
-            "id": at, "name": line.name, "key_tail": tail(key), "group": "", "platform": "", "ratio": null,
+            "id": at, "name": name, "key_tail": tail(key), "group": hit.map_or("", |(_, token)| token.group.as_str()),
+            "platform": group.map_or("", |g| g.platform.as_str()), "ratio": group.and_then(|g| g.ratio),
             "models": models, "channel": stored.iter().find(|(old, _)| old == key).map(|(_, channel)| channel),
             "usable": why.is_none(), "why": why,
         }));
     }
-    Ok(json!({ "kind": null, "base_url": base, "keys": rows, "keyless": 0 }))
+    // 没登录过的站点，种类和分组都无从知道。
+    let first = listings.first();
+    let kind = first.map(|l| l.site.kind);
+    let keyless = first.map(|l| keyless(&l.groups, &l.tokens)).unwrap_or_default();
+    // 紧接着的导入接着用这次登录。
+    if let Some(last) = listings.last() {
+        *app.looked() = Some(Looked { mark: last.mark, site: last.site.clone(), at: Instant::now() });
+    }
+    Ok(json!({ "kind": kind, "base_url": base, "reveal": true, "keys": rows, "keyless": keyless }))
+}
+
+/// 这个地址上登录过的站点。
+fn logged_at(config: &Config, base: &str) -> Vec<u32> {
+    config.sites.iter().filter(|s| s.logged() && s.base_url == base).map(|s| s.id).collect()
+}
+
+/// 一个登录过的站点现在的样子。
+struct Listing {
+    id: u32,
+    mark: [u8; 32],
+    site: Arc<Site>,
+    groups: Vec<Group>,
+    tokens: Vec<Token>,
+}
+
+/// 一行对上的是哪个站点的哪一把，都是下标。
+type Hit = Option<(usize, usize)>;
+
+/// 粘贴的密钥按打码列表对站点，看和导入共用。对上多把的不认；几个站点都有时取能用的。时间 O(站点数 × 行数 × 密钥数)。
+async fn match_lines(app: &App, sites: &[u32], lines: &[Line]) -> Result<(Vec<Listing>, Vec<Hit>), Failure> {
+    let mut listings: Vec<Listing> = Vec::new();
+    let mut hits: Vec<Hit> = vec![None; lines.len()];
+    let mut settled = vec![false; lines.len()];
+    for &id in sites {
+        if settled.iter().all(|done| *done) {
+            break;
+        }
+        let login = saved(app, id)?;
+        let (site, (groups, tokens, _)) = listed(app, &login, false).await?;
+        for (at, line) in lines.iter().enumerate().filter(|(at, _)| !settled[*at]) {
+            let Ok(key) = &line.key else { continue };
+            let mut matched = tokens.iter().enumerate().filter(|(_, t)| t.is(key));
+            let (Some((found, token)), None) = (matched.next(), matched.next()) else { continue };
+            let fine = unusable(token, &groups).is_none();
+            if fine || hits[at].is_none() {
+                hits[at] = Some((listings.len(), found));
+                settled[at] = fine;
+            }
+        }
+        listings.push(Listing { id, mark: mark(app, &login), site, groups, tokens });
+    }
+    Ok((listings, hits))
+}
+
+/// 登录过的站点上，粘贴的这一行为什么不能导。`asked` 是问模型时的报错。
+fn pasted_why(line: &Line, hit: Option<(&Vec<Group>, &Token)>, asked: Option<Said>) -> Option<Said> {
+    if let Err(why) = &line.key {
+        return Some(why.clone());
+    }
+    match hit {
+        None => Some(Said::new("site.key_unmatched")),
+        Some((groups, token)) => unusable(token, groups).or(asked),
+    }
 }
 
 /// 占着“正在导入”，同时只许一个。放手就清掉，出错和崩溃也一样。
@@ -498,7 +601,7 @@ pub(super) async fn import(app: Arc<App>, ask: Ask) -> Outcome {
         report["added"] = added.into();
         return Ok(report);
     }
-    let (site, groups, mut tokens) = listed(&app, &login).await?;
+    let (site, (groups, mut tokens, _)) = listed(&app, &login, false).await?;
     let all: Vec<i64> = tokens.iter().filter(|t| t.live).map(|t| t.id).collect();
     tokens.retain(|t| t.live && ask.tokens.contains(&t.id));
     let mut skipped: Skipped = Vec::new();
@@ -606,7 +709,7 @@ fn sort(
         let token = &tokens[at];
         let name = named(token);
         let Some(place) = groups.iter().position(|g| g.name == token.group) else {
-            skipped.push((name, Said::new("site.group_gone")));
+            skipped.push((name, homeless(token)));
             continue;
         };
         match key {
@@ -643,16 +746,9 @@ async fn import_lines(app: &Arc<App>, ask: &Ask, busy: &Busy) -> Outcome {
     let lines = lines(app, &ask.keys);
     busy.set(|now| now.total = lines.len());
     let asked = ask_lines(app, &base, &lines, || !busy.stopped(), |ok| busy.count(ok)).await?;
-    let logged: Vec<u32> = app.config().sites.iter().filter(|s| s.logged() && s.base_url == base).map(|s| s.id).collect();
-    if !logged.is_empty() {
-        let (mut usable, mut skipped) = (Vec::new(), Skipped::new());
-        for (at, got) in asked {
-            match got {
-                Ok(_) => usable.push(at),
-                Err(why) => skipped.push((format!("…{}", tail(lines[at].key.as_deref().unwrap_or_default())), why)),
-            }
-        }
-        return paste_into(app, logged, &base, &lines, usable, skipped).await;
+    let sites = logged_at(&app.config(), &base);
+    if !sites.is_empty() {
+        return paste_into(app, &sites, &base, &lines, asked).await;
     }
     let language = app.config().language.clone();
     let mut skipped: Skipped = Vec::new();
@@ -785,6 +881,10 @@ fn save(
                 entry["kind"] = json!(kind);
                 entry["user"] = login.user.as_str().into();
                 entry["secret"] = format!("secret:{name}").into();
+                // 一把都没导成的不算挑过，记着的不动。
+                if added == 0 {
+                    unwanted = had.map(|had| had.skipped.clone()).unwrap_or_default();
+                }
                 unwanted.retain(|token| !links.contains_key(&token.to_string()));
                 entry["skipped"] = json!(unwanted);
                 entry["keys"] = json!(links);
@@ -911,18 +1011,19 @@ struct Seen<'a> {
 
 /// `chosen` 是导入时勾的那几把，空着或没给是全要。`relog` 时把登录写进站点。
 async fn align(app: &Arc<App>, busy: &Busy, id: u32, login: Login, chosen: Option<&BTreeSet<i64>>, relog: bool) -> Outcome {
-    let (site, groups, tokens) = listed(app, &login).await?;
+    let (site, (groups, tokens, _)) = listed(app, &login, false).await?;
     let config = app.config();
     let entry = config.sites.iter().find(|s| s.id == id).ok_or_else(|| Failure::missing("error.site_missing"))?;
     let (linked, unsure) = link(app, &config, entry, &tokens);
     let stored = stored(app, &config, &login.base);
-    // 本地没有的：启用着、没对上、用户没说过不要的。
-    let fresh = tokens.iter().filter(|t| {
-        t.live
-            && !entry.skipped.contains(&t.id)
-            && !entry.keys.contains_key(&t.id.to_string())
-            && !stored.iter().any(|(key, _)| t.is(key))
+    // 本地没有的：启用着、没对上。用户没说过不要的才加，说过的列出来。
+    let missing = |t: &&Token| t.live && !entry.keys.contains_key(&t.id.to_string()) && !stored.iter().any(|(key, _)| t.is(key));
+    // 同步和补登录才回，导入的回答不带。
+    let unpicked: Option<Vec<Value>> = chosen.is_none().then(|| {
+        let left = tokens.iter().filter(missing).filter(|t| entry.skipped.contains(&t.id));
+        left.map(|t| json!({ "name": named(t), "group": t.group })).collect()
     });
+    let fresh = tokens.iter().filter(missing).filter(|t| !entry.skipped.contains(&t.id));
     let chosen = chosen.filter(|chosen| !chosen.is_empty());
     let (fresh, unwanted): (Vec<&Token>, Vec<&Token>) = fresh.partition(|t| chosen.is_none_or(|c| c.contains(&t.id)));
     let fresh: Vec<Token> = fresh.into_iter().cloned().collect();
@@ -961,6 +1062,9 @@ async fn align(app: &Arc<App>, busy: &Busy, id: u32, login: Login, chosen: Optio
         .collect();
     report["keyless"] = json!(keyless);
     report["need_paste"] = json!(need_paste);
+    if let Some(unpicked) = unpicked {
+        report["unpicked"] = json!(unpicked);
+    }
     report["skipped"] = json!(unsaid(skipped));
     Ok(report)
 }
@@ -1138,7 +1242,10 @@ fn mend(app: &App, draft: &mut Draft, id: u32, seen: Seen<'_>, mut pots: Vec<Pot
         .collect();
     let number = id.to_string();
     let mut skip = site.skipped.clone();
-    skip.extend(unwanted);
+    // 一把都没导成的不算挑过。
+    if !placed.added.is_empty() {
+        skip.extend(unwanted);
+    }
     let mut fields = vec![
         ("groups", json!(groups), groups != site.groups),
         ("keys", json!(links), links != site.keys),
@@ -1171,39 +1278,44 @@ fn mend(app: &App, draft: &mut Draft, id: u32, seen: Seen<'_>, mut pots: Vec<Pot
     }))
 }
 
-/// 地址上有登录过的站点时，粘贴的密钥按打码列表归进它对应的分组，不另建站点。每个站点写盘一次。
-async fn paste_into(app: &Arc<App>, sites: Vec<u32>, base: &str, lines: &[Line], usable: Vec<usize>, mut skipped: Skipped) -> Outcome {
-    let mut left = usable;
-    let (mut id, mut channels, mut added) = (None, Vec::new(), 0);
-    for site_id in sites {
-        if left.is_empty() {
-            break;
-        }
-        let login = saved(app, site_id)?;
-        let (_, groups, tokens) = listed(app, &login).await?;
-        let stored = stored(app, &app.config(), base);
-        let mut pots: BTreeMap<String, Pot> = BTreeMap::new();
-        left.retain(|at| {
-            let line = &lines[*at];
-            let Ok(key) = &line.key else { return true };
-            let mut matched = tokens.iter().filter(|t| t.is(key));
-            let (Some(token), None) = (matched.next(), matched.next()) else { return true };
-            if token.group.is_empty() || stored.iter().any(|(old, _)| old == key) {
-                return true;
+/// 地址上有登录过的站点时，粘贴的密钥归进它在站点上的分组，不另建站点。每个站点写盘一次。
+async fn paste_into(
+    app: &Arc<App>,
+    sites: &[u32],
+    base: &str,
+    lines: &[Line],
+    asked: BTreeMap<usize, Result<Vec<String>, Said>>,
+) -> Outcome {
+    let (listings, hits) = match_lines(app, sites, lines).await?;
+    let stored = stored(app, &app.config(), base);
+    let mut skipped = Skipped::new();
+    let mut per_site: Vec<BTreeMap<String, Pot>> = listings.iter().map(|_| BTreeMap::new()).collect();
+    for (at, got) in asked {
+        let line = &lines[at];
+        let key = line.key.as_deref().unwrap_or_default();
+        let hit = hits[at].map(|(site, token)| (site, &listings[site].groups, &listings[site].tokens[token]));
+        let why = pasted_why(line, hit.map(|(_, groups, token)| (groups, token)), got.err())
+            .or_else(|| stored.iter().any(|(old, _)| old == key).then(|| Said::new("site.key_stored")));
+        match (why, hit) {
+            (None, Some((site, _, token))) => {
+                let pot = per_site[site].entry(token.group.clone()).or_insert_with(|| Pot {
+                    group: token.group.clone(),
+                    title: format!("{} · {}", token.group, host(base)),
+                    channel: None,
+                    keys: Vec::new(),
+                });
+                let label = if line.name.is_empty() { named(token) } else { line.name.clone() };
+                pot.keys.push(Picked { name: label.clone(), token: Some(token.id), text: format!("{key},{label}") });
             }
-            let pot = pots.entry(token.group.clone()).or_insert_with(|| Pot {
-                group: token.group.clone(),
-                title: format!("{} · {}", token.group, host(base)),
-                channel: None,
-                keys: Vec::new(),
-            });
-            let label = if line.name.is_empty() { named(token) } else { line.name.clone() };
-            pot.keys.push(Picked { name: label.clone(), token: Some(token.id), text: format!("{key},{label}") });
-            false
-        });
-        if pots.is_empty() {
-            continue;
+            (why, _) => {
+                let name = if line.name.is_empty() { format!("…{}", tail(key)) } else { line.name.clone() };
+                skipped.push((name, why.unwrap_or_else(|| Said::new("site.key_unmatched"))));
+            }
         }
+    }
+    let (mut id, mut channels, mut added) = (None, Vec::new(), 0);
+    for (listing, pots) in listings.iter().zip(per_site).filter(|(_, pots)| !pots.is_empty()) {
+        let site_id = listing.id;
         app.update(None, |draft| {
             let now = draft.now.clone();
             let Some(site) = now.sites.iter().find(|s| s.id == site_id) else {
@@ -1221,7 +1333,7 @@ async fn paste_into(app: &Arc<App>, sites: Vec<u32>, base: &str, lines: &[Line],
             draft.set(&["site", &number, "groups"], &json!(have))?;
             draft.set(&["site", &number, "keys"], &json!(links))?;
             draft.set(&["site", &number, "skipped"], &json!(skip))?;
-            draft.set(&["site", &number, "ratios"], &json!(rates(&have, &site.ratios, &groups)))?;
+            draft.set(&["site", &number, "ratios"], &json!(rates(&have, &site.ratios, &listing.groups)))?;
             draft.arrange(site_id, &placed.made)?;
             added += placed.added.len();
             channels.extend(placed.channels);
@@ -1231,11 +1343,5 @@ async fn paste_into(app: &Arc<App>, sites: Vec<u32>, base: &str, lines: &[Line],
         app.warm();
         recheck(app, site_id);
     }
-    skipped.extend(left.into_iter().map(|at| {
-        let line = &lines[at];
-        let key = line.key.as_deref().unwrap_or_default();
-        let name = if line.name.is_empty() { format!("…{}", tail(key)) } else { line.name.clone() };
-        (name, Said::new("site.key_unmatched"))
-    }));
     Ok(json!({ "id": id, "channels": channels, "added": added, "skipped": unsaid(skipped) }))
 }
