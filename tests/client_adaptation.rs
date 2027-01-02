@@ -116,6 +116,9 @@ impl hyper::body::Body for Split {
     }
 }
 
+/// 网关代写摘要那次生成请求的回复。
+const SUMMARY: &str = r#"{"id":"m","type":"message","role":"assistant","model":"claude-sonnet-5-6","content":[{"type":"text","text":"recap"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+
 const CROSS: &str = r#"{"id":"m","type":"message","role":"assistant","model":"claude-sonnet-5-6","content":[
     {"type":"tool_use","id":"t1","name":"proxy_mcp__cal__add","input":{"name":"proxy_apply_patch"}},
     {"type":"tool_use","id":"t2","name":"proxy_apply_patch","input":{"input":"patch text"}}],
@@ -162,7 +165,13 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener) {
                         let first = tail.split_to(STREAM.find("proxy_Read").unwrap() + 3);
                         Split(Some(first), Some(tail))
                     } else {
-                        let reply = if text.contains("proxy_apply_patch") { CROSS } else { BODY };
+                        let reply = if text.contains("proxy_apply_patch") {
+                            CROSS
+                        } else if text.contains("context checkpoint compaction") {
+                            SUMMARY
+                        } else {
+                            BODY
+                        };
                         Split(Some(Bytes::from_static(reply.as_bytes())), None)
                     });
                     response.headers_mut().insert(
@@ -592,6 +601,18 @@ fn claude_adaptation() {
         assert!(std::time::Instant::now() < deadline, "这次要记成提示词压缩");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+
+    // #311 Responses 客户端的原生压缩转给 Claude 登录账号时，网关代写摘要，那次生成请求也补 Claude Code 特征。
+    let compact = json!({"model": "claude-sonnet-5-6", "input": [{"role": "user", "content": "keep this"}]});
+    let (status, reply) =
+        api.send("POST", &format!("{base}/v1/responses/compact"), &[("authorization", &auth), ("user-agent", "third-party/1.0")], compact.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    assert_eq!(serde_json::from_slice::<Value>(&reply).expect("json")["object"], "response.compaction");
+    let sent = last(&seen);
+    assert_eq!(sent.path, "/claude/v1/messages?beta=true");
+    assert!(sent.headers.contains("user-agent=claude-cli/2.1.358 (external, cli)"), "{}", sent.headers);
+    assert!(sent.body.contains("x-anthropic-billing-header: cc_version=2.1.358.") && sent.body.contains(SENTENCE), "{}", sent.body);
+    assert!(sent.body.contains("context checkpoint compaction") && sent.body.contains("keep this"), "{}", sent.body);
 
     // 关掉开关不校验：system 和 metadata 类型不对也原样发给上游。
     api.set(&gateway, "/feature/codex-fidelity/claude_adaptation", &json!(false));

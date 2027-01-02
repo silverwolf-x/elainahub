@@ -267,7 +267,7 @@ fn part<'a>(block: Node<'a>, prefix: &'static str, context: &mut Context<'_>) ->
             }
             Part::Text(Block { seal: None, text, cache })
         }
-        // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。开头加一句，让模型知道这是之前对话的摘要。
+        // 压缩块里是明文摘要，它替下了前面的对话，丢了模型就失忆。开头这句和网关自己的摘要（forward/compact.rs）相同。
         "compaction" => match fields.text("content").filter(|text| !text.is_empty()) {
             Some(text) => Part::Text(Block {
                 seal: None,

@@ -52,7 +52,8 @@ use base::routing::rules::{self, Lost, Seen, classify};
 use base::said::Said;
 use base::reply::{Body, Unrecorded, coded_reply, json_reply, numbered, plugin_reply, reply};
 use base::types::{
-    AccountKind, AttemptState, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope, Transport, Try,
+    AccountKind, AttemptState, Availability, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope,
+    Transport, Try,
 };
 use base::{App, Snapshot, apart, now_ms, usable_key};
 
@@ -99,11 +100,19 @@ pub struct Engine {
     pub stopped: tokio::sync::watch::Receiver<bool>,
     /// 没有旧压缩接口、但会用新写法压缩的地址。只放内存，重启后重新认。
     no_compact: Mutex<HashSet<Arc<str>>>,
+    /// 收到明确不支持远程压缩的证据后，只走网关摘要的账号和地址。只放内存，429 和普通回答不会写进来。
+    summary_only: Mutex<HashSet<(u32, Arc<str>)>>,
 }
 
 impl Engine {
     pub fn new(app: Arc<App>, stopped: tokio::sync::watch::Receiver<bool>) -> Engine {
-        Engine { app, stopped, references: Arc::default(), no_compact: Mutex::default() }
+        Engine {
+            app,
+            stopped,
+            references: Arc::default(),
+            no_compact: Mutex::default(),
+            summary_only: Mutex::default(),
+        }
     }
 
     /// 清掉过期的上游对象引用，由监听循环定时调用。
@@ -230,6 +239,15 @@ async fn forward_turn(
     if let Err(unread) = received {
         return cut_short(log, unread);
     }
+    let restored = if protocol == Protocol::Responses {
+        apart(upload.size() as usize, || compact::restore(&upload.whole(), client.id.as_bytes(), &app.secrets))
+    } else {
+        Ok(None)
+    };
+    let restored = match restored {
+        Ok(body) => body.map(Bytes::from),
+        Err(message) => return reject(log, StatusCode::BAD_REQUEST, message),
+    };
 
     if let Some(api @ (Api::Decisions | Api::SystemOne | Api::ImageEdit)) = api
         && upload.form.is_none()
@@ -447,6 +465,7 @@ async fn forward_turn(
         guardian_parent,
         guardian_tier: None,
         upload,
+        restored,
         protocol,
         method,
         query,
@@ -472,6 +491,7 @@ async fn forward_turn(
         version: 0,
         left,
         stripped: None,
+        summary: None,
         edited: None,
         body_states: BodyStates::default(),
         private: BodyCache::default(),
@@ -760,6 +780,12 @@ enum Held {
     Lost(Lost, Said),
 }
 
+#[derive(Clone, Copy)]
+enum Summary {
+    Legacy,
+    V2 { stream: bool },
+}
+
 struct EditedBody {
     channel: u32,
     protocol: Protocol,
@@ -780,6 +806,7 @@ struct Flow {
     guardian_parent: Option<Bound>,
     guardian_tier: Option<String>,
     upload: Arc<Upload>,
+    restored: Option<Bytes>,
     protocol: Protocol,
     method: Method,
     query: String,
@@ -809,6 +836,7 @@ struct Flow {
     left: Option<Duration>,
     /// 被拒后改过、用来重试的正文：剥掉了加密推理，或者补了空的 thinking 块。
     stripped: Option<Bytes>,
+    summary: Option<Summary>,
     edited: Option<EditedBody>,
     body_states: BodyStates,
     private: BodyCache,
@@ -1046,6 +1074,7 @@ impl Flow {
         self.drops_thoughts = false;
         self.claude_adapted = false;
         self.restore_tools = None;
+        self.summary = None;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
         if let Some(bound) = &self.bound
@@ -1054,6 +1083,25 @@ impl Flow {
             return Step::MissingReference(bound.kind);
         }
         let target = pick.protocol;
+        let declared_generation_only = account.kind == AccountKind::ApiKey && channel.compact == Availability::No;
+        let learned_summary_only = account.kind == AccountKind::ApiKey
+            && channel.compact == Availability::Unknown
+            && self
+                .engine
+                .summary_only
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&(account.id, pick.prefix.clone()));
+        let summarize = self.protocol == Protocol::Responses
+            && self.log.compacts() == Some(CompactKind::Remote)
+            && (target != Protocol::Responses || declared_generation_only || learned_summary_only);
+        self.summary = summarize.then_some(
+            if self.log.record().req.operation == operation::COMPACT {
+                Summary::Legacy
+            } else {
+                Summary::V2 { stream: self.log.record().req.stream }
+            },
+        );
         let cloud_error = if target != Protocol::Chat
             && let Some(cloud) = Cloud::of(&channel.preset)
         {
@@ -1078,7 +1126,7 @@ impl Flow {
         let req = &record.req;
         let fidelity = plugins.codex_fidelity();
         let fidelity_enabled = fidelity.is_some();
-        let claude = adapt::claude_applies(fidelity.is_some_and(|settings| settings.claude_adaptation), req, account.kind, target, &pick.prefix, self.generates);
+        let claude = adapt::claude_applies(fidelity.is_some_and(|settings| settings.claude_adaptation), req, account.kind, target, &pick.prefix, self.generates, self.summary.is_some());
         let codex = adapt::codex_applies(fidelity.is_some_and(|settings| settings.codex_adaptation), req, account.kind, target, &pick.prefix, self.generates);
         let responses = target == Protocol::Responses && self.method == Method::POST
             && self.generates && req.operation == operation::GENERATE;
@@ -1163,7 +1211,7 @@ impl Flow {
             return self.refuse(message.into());
         }
 
-        self.rewritten = target == Protocol::Responses
+        self.rewritten = self.summary.is_none() && target == Protocol::Responses
             && self.log.record().req.operation == operation::COMPACT
             && (account.kind != AccountKind::ApiKey
                 || self.missing.as_ref() == Some(&prefix)
@@ -1176,7 +1224,7 @@ impl Flow {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
         let streams = forced.is_some_and(|f| f.set.get("stream").is_some_and(|v| v == true));
-        self.collect = streams && !self.streaming();
+        self.collect = self.summary.is_some() || streams && !self.streaming();
         if self.collect || self.rewritten {
             self.limit_stream_progress();
         }
@@ -1857,6 +1905,7 @@ impl Flow {
                 self.log.this().partial = self.log.tap.is_none() && answer.source.is_some();
                 Step::Deliver(answer, outcome::OK)
             }
+            Held::Good if self.summary.is_some() => self.summarized(answer).await,
             Held::Good if self.rewritten => self.restore(answer).await,
             Held::Good if self.collect && answer.sse => self.collected(answer).await,
             Held::Good => {
@@ -2130,7 +2179,7 @@ impl Flow {
             let said = Said::new("attempt.stream_preamble_limit").with("events", events).with("bytes", bytes);
             return Some(Held::Lost(Lost::Preamble, said.with("last", last)));
         }
-        if self.log.compacts() == Some(CompactKind::Remote) {
+        if self.log.compacts() == Some(CompactKind::Remote) && self.summary.is_none() {
             // 收完才知道压没压成，中途不提交。
             return match tap.failed() {
                 Some(error) => Some(Held::Failed(error.clone())),
@@ -2214,7 +2263,7 @@ impl Flow {
             self.log.this().ttft_ms = None;
             return Held::Failed(body);
         }
-        if partial || !self.generates && !remote || remote && tap::compacted_body(&body) {
+        if partial || !self.generates && !remote || remote && self.summary.is_none() && tap::compacted_body(&body) {
             return Held::Good;
         }
         let reply = tap::judge_body(self.log.this().protocol, &body);
@@ -2224,7 +2273,7 @@ impl Flow {
         }
         match reply {
             // 让原厂压缩，却没有压缩条目。
-            Reply::Good if remote => Held::Empty,
+            Reply::Good if remote && self.summary.is_none() => Held::Empty,
             Reply::Good => Held::Good,
             Reply::Empty => Held::Empty,
             Reply::Unreadable => Held::Unreadable,
@@ -2248,6 +2297,51 @@ impl Flow {
             self.engine.no_compact.lock().unwrap_or_else(PoisonError::into_inner).insert(pick.prefix);
         }
         Step::Deliver(answer, outcome::OK)
+    }
+
+    async fn summarized(&mut self, mut answer: Box<Answer>) -> Step {
+        let ended = match &answer.pipe {
+            Pipe::Convert(_) if answer.sse => answer.end(),
+            Pipe::Convert(_) => answer.convert_body(),
+            Pipe::Direct => {
+                answer.flush();
+                Ok(())
+            }
+        };
+        let reply = match ended {
+            Ok(()) => answer.ready.make_contiguous().concat(),
+            Err(message) => {
+                return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, None, message).await;
+            }
+        };
+        let mode = self.summary.expect("summary mode");
+        let made = {
+            let identity = self.log.record().req.client.as_bytes();
+            let secrets = &self.engine.app.secrets;
+            match mode {
+                Summary::Legacy => compact::summary_body(&reply, identity, secrets),
+                Summary::V2 { stream: false } => compact::summary_response(&reply, identity, secrets),
+                Summary::V2 { stream: true } => compact::summary_stream(&reply, identity, secrets),
+            }
+        };
+        let body = match made {
+            Ok(body) => body,
+            Err(message) if message == Said::new("attempt.not_compacted") => return self.uncompacted(answer),
+            Err(message) => {
+                return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, Some(answer), message).await;
+            }
+        };
+        self.log.succeed(&answer.head.headers);
+        self.log.this().losses.extend(answer.take_losses());
+        if matches!(mode, Summary::V2 { stream: true }) {
+            answer.source = None;
+            answer.sse = true;
+            answer.replace(body.into());
+            answer.head.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        } else {
+            plain(&mut answer, body.into());
+        }
+        self.end(outcome::OK, 0).err().unwrap_or(Step::Deliver(answer, outcome::OK))
     }
 
     /// 收完的事件流合成客户端要的那一段 JSON。转换过的由插件攒好，同协议的这里拼。O(回复)。
@@ -2308,7 +2402,7 @@ impl Flow {
         {
             self.empty = None;
         }
-        if self.bound.is_some() && decision.next != Next::Retry {
+        if self.bound.is_some() && !matches!(decision.next, Next::Retry | Next::CompactOnce) {
             decision.next = Next::Stop;
         }
         if decision.next == Next::RefreshOnce
@@ -2332,6 +2426,25 @@ impl Flow {
             // 报 400：Codex 见到 404 和 5xx 会自己重试。
             let status = StatusCode::BAD_REQUEST;
             let message = Said::new("attempt.cannot_compact").with("channel", pick.channel.name.as_str());
+            if self.summary.is_some() {
+                return Step::Reject(status, message);
+            }
+            let summary_evidence = self.protocol == Protocol::Responses
+                && pick.protocol == Protocol::Responses
+                && pick.account.kind == AccountKind::ApiKey
+                && pick.channel.compact == Availability::Unknown
+                && (self.log.record().req.operation == operation::GENERATE || self.rewritten);
+            if summary_evidence {
+                self.engine
+                    .summary_only
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((pick.account.id, pick.prefix.clone()));
+                self.passing = false;
+                self.error = None;
+                self.lost = Some((status, message));
+                return Step::Same(pick, "attempt.compact_summary");
+            }
             if self.missing.is_some() || self.rewritten || self.log.record().req.operation != operation::COMPACT {
                 return Step::Reject(status, message);
             }
@@ -2405,7 +2518,7 @@ impl Flow {
             self.padded_for = matches!(pick.protocol, Protocol::Messages | Protocol::Chat).then_some(pick.account.id);
             return self.padded_for.is_some();
         }
-        let body = self.upload.whole();
+        let body = self.latest();
         self.sealed = scan::member(&body, "input").is_some_and(tap::compacted);
         let stripped = match rule {
             47 => match self.protocol {
@@ -2428,7 +2541,7 @@ impl Flow {
 
     /// 完整的正文，改过就是改过的。
     fn latest(&self) -> Bytes {
-        self.retry_body().unwrap_or_else(|| self.upload.whole())
+        self.retry_body().or_else(|| self.restored.clone()).unwrap_or_else(|| self.upload.whole())
     }
 
     fn edit_body(
@@ -2541,7 +2654,23 @@ impl Flow {
         {
             path.replace_range(range.clone(), model);
         }
-        if target != self.protocol && (converter.is_none() || op != operation::GENERATE || !self.generates) {
+        let compact = self.log.compacts() == Some(CompactKind::Remote);
+        if let Some(summary) = self.summary {
+            let whole = adapted.clone().unwrap_or_else(|| self.latest());
+            let stream = matches!(summary, Summary::V2 { stream: true });
+            adapted = Some(Bytes::from(
+                compact::summary_request(&whole, stream)
+                    .ok_or_else(|| Unsendable::Convert(Said::new("attempt.compact_input")))?,
+            ));
+            if op == operation::COMPACT {
+                path.truncate(path.trim_end_matches("/compact").len());
+            }
+        }
+        if target != self.protocol
+            && (converter.is_none()
+                || !matches!(op, operation::GENERATE | operation::COMPACT)
+                || !self.generates && !compact)
+        {
             return Err(Unsendable::Convert(Said::new("attempt.no_converter")));
         }
         let same = target == self.protocol;
@@ -2564,7 +2693,7 @@ impl Flow {
             && converter.as_ref().is_some_and(|c| c.id() == "translate");
         // 其他同协议转换只在需清理本地签名标记时调用。
         if let Some(converter) = converter
-            && self.generates
+            && (self.generates || compact)
             && (!same || chat_request || carry_request || tagged || summarizing || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
@@ -2574,7 +2703,8 @@ impl Flow {
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();
                 let req = &self.log.record().req;
-                let stream = req.stream;
+                let stream =
+                    self.summary.map_or(req.stream, |summary| matches!(summary, Summary::V2 { stream: true }));
                 let web_search = if same { None } else { channel.web_search(target, prefix, model, kind) };
                 // 图片展开之前按输入余量给转换器预算，避免短链接绕过上传限制。
                 let limit = [self.snapshot.config.max_body_mb, self.snapshot.config.max_total_body_mb]
@@ -2721,7 +2851,7 @@ impl Flow {
         {
             let client = self.log.record().req.client.clone();
             let ids = adapt::codex_ids(&self.engine.app.secrets, account.id, &client, Some(session.as_bytes()), 0);
-            let body = edited.unwrap_or_else(|| self.upload.whole());
+            let body = edited.unwrap_or_else(|| self.latest());
             let derived = scan::rewrite_member(&body, "id", |_| Some(format!("\"{}\"", ids.session).into_bytes()))
                 .map_err(|()| Unsendable::BadRequest(Said::new("error.private_metadata").with("field", "id")))?;
             Some(derived.map_or(body, Bytes::from))
@@ -2797,7 +2927,7 @@ impl Flow {
         headers: &mut HeaderMap,
     ) -> Result<SendBody, Unsendable> {
         let edited = if self.codex_request.active() {
-            let input = edited.clone().unwrap_or_else(|| self.upload.whole());
+            let input = edited.clone().unwrap_or_else(|| self.latest());
             self.codex_request.project(&input, headers.get("x-openai-internal-codex-responses-lite")
                 .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"true"))).map_err(Unsendable::BadRequest)?.or(edited)
         } else {
@@ -2811,7 +2941,7 @@ impl Flow {
             edited
         };
         let edited = if self.guardian_wire && self.guardian_role == Some(guardian::Role::Reviewer) {
-            let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+            let raw = edited.clone().unwrap_or_else(|| self.latest());
             let stripped = scan::rewrite_member(&raw, "service_tier", |_| None)
                 .map_err(|_| Unsendable::BadRequest(Said::new("error.private_metadata").with("field", "service_tier")))?;
             stripped.map(Bytes::from).or(edited)
@@ -2819,7 +2949,7 @@ impl Flow {
             if self.guardian_wire && self.guardian_role.is_none()
                 && (edited.is_some() || self.log.record().req.facts.tier.is_some())
             {
-                let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+                let raw = edited.clone().unwrap_or_else(|| self.latest());
                 self.guardian_tier = scan::member(&raw, "service_tier")
                     .and_then(|tier| serde_json::from_slice(tier).ok());
             }
@@ -2828,7 +2958,7 @@ impl Flow {
         let projected = if let Some(body) = &edited {
             self.project_client_metadata(body)?
         } else if self.upload.scan.codex_metadata() {
-            let body = self.upload.whole();
+            let body = self.latest();
             self.project_client_metadata(&body)?
         } else {
             None
@@ -2837,7 +2967,7 @@ impl Flow {
         let plugins = &self.snapshot.plugins;
         if plugins.wire_enabled() || billing && (edited.is_some() || projected.is_some() || self.upload.scan.billing_candidate()) {
             // 计费行的 cch 按最终字节算：先把模型名换好，再封签，不再交给发送层延后替换。
-            let body = projected.or(edited).unwrap_or_else(|| self.upload.whole());
+            let body = projected.or(edited).unwrap_or_else(|| self.latest());
             let swap = rename.and_then(|(original, name)| {
                 let range = if original.is_empty() {
                     let at = body.len() - body.trim_ascii_start().len() + 1;
