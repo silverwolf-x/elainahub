@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr;
 
-use elaina_plugin::{AttemptView, Headers, List, RecordView, RequestView, RuleHit, Str, Tokens, TryView, Visit};
+use elaina_plugin::{AttemptView, Headers, List, RecordView, RequestView, RuleHit, Str, Tokens, TryView, Visit, operation};
 use hyper::HeaderMap;
 
 use crate::secrets::Secrets;
@@ -226,6 +226,7 @@ fn tries<'a>(
             account: t.account_id,
             duration_ms: t.duration_ms,
             ttft_ms: f.ttft_ms.map_or(u32::MAX, |ms| ms.min(u32::MAX - 1)),
+            searches: if record.operation == operation::ALPHA_SEARCH { 0 } else { t.searches },
             body_bytes: f.body_bytes,
             tokens: Tokens {
                 reported: u8::from(f.cache_read.is_some()) | u8::from(f.reasoning_tokens.is_some()) << 1,

@@ -2,21 +2,17 @@
 //! 客户端回传的合成搜索结果转成历史文字。时间和空间 O(来源总长)。
 use std::collections::HashMap;
 
-use elaina_plugin::{mark, protocol};
+use elaina_plugin::search::{CLAUDE_TOOLS, finished, returned, searching};
+use elaina_plugin::{class, mark, protocol};
 
 use crate::flow::{Flow, SearchStatus, Searched};
 use crate::ir::{Block, Choice, Losses, Request, Text};
 use crate::json::{self, Fields, Kind, List, Node, Object};
 use crate::Context;
 
-/// 只认这两版 Claude 的搜索工具，别的版本按原厂专属工具处理。
-pub const CLAUDE: [&str; 2] = ["web_search_20250305", "web_search_20260209"];
 /// 去掉可选的搜索时加在系统提示词最后。
 const NOTE: &str = "Web search is unavailable for this request. Do not claim or imply that you searched the web; \
                     if the answer needs a search, say that you could not search.";
-pub fn responses_kind(kind: &str) -> bool {
-    matches!(kind, "web_search" | "web_search_2025_08_26" | "web_search_preview" | "web_search_preview_2025_03_11")
-}
 
 /// 客户端声明的联网搜索。域名列表保留 JSON 原文。
 pub struct Search<'a> {
@@ -92,7 +88,7 @@ impl<'a> Search<'a> {
 
     pub fn write_claude(&self, list: &mut List<'_>) {
         list.object(|o| {
-            o.str("type", CLAUDE[0]);
+            o.str("type", CLAUDE_TOOLS[0]);
             o.str("name", "web_search");
             if let Some(limit) = self.max_uses {
                 o.put("max_uses", limit);
@@ -125,6 +121,14 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
     if matches!(request.tool_choice, Some(Choice::None | Choice::Tool(_))) {
         request.search = None;
     }
+    if context.class == class::COMPACTION && request.search.is_some() {
+        if matches!(request.tool_choice, Some(Choice::Search)) {
+            request.tool_choice = None;
+        }
+        context.losses.add("tools[].web_search (compaction)");
+        request.search = None;
+        return Ok(());
+    }
     let Some(search) = &request.search else {
         return if matches!(request.tool_choice, Some(Choice::Search)) {
             Err(elaina_plugin::said!("search_not_declared").to_string())
@@ -137,20 +141,57 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         Some(Choice::Required) => request.tools.is_empty(),
         _ => false,
     };
-    let Err(reason) = searchable(request, search, context, upstream, forced) else { return Ok(()) };
-    if forced {
-        return Err(reason);
+    let Err(reason) = searchable(request, search, context, upstream, forced) else {
+        // 上游限不了次数时去掉上限照搜，sub2api、AxonHub、CLIProxyAPI、new-api、magpie 都这么做。
+        if search.max_uses.is_some() && !limits_uses(context, upstream) {
+            context.losses.add("tools[].max_uses");
+            request.search.as_mut().expect("search declared").max_uses = None;
+        }
+        return Ok(());
+    };
+    // 只带搜索的请求去掉搜索就没用了，和必须搜索一样按 R14 换候选，都不能搜时返回原因。
+    if forced || request.tools.is_empty() {
+        return Err(reason.message());
     }
-    context.losses.add("tools[].web_search");
+    context.losses.add(&reason.loss());
     request.search = None;
     request.system.push(Block::new(NOTE));
     Ok(())
 }
 
+enum Blocked {
+    Limits,
+    OffMessages,
+    OffNative,
+    Denied(String),
+}
+
+impl Blocked {
+    fn message(self) -> String {
+        match self {
+            Self::Limits => elaina_plugin::said!("search_limits").to_string(),
+            Self::OffMessages => elaina_plugin::said!("search_off_messages").to_string(),
+            Self::OffNative => elaina_plugin::said!("search_off_native").to_string(),
+            Self::Denied(source) => elaina_plugin::said!("search_denied", source = source).to_string(),
+        }
+    }
+
+    fn loss(self) -> String {
+        let reason = match self {
+            Self::Limits => "search_limits".to_owned(),
+            Self::OffMessages => "search_off_messages".to_owned(),
+            Self::OffNative => "search_off_native".to_owned(),
+            Self::Denied(source) if source.is_empty() => "search_denied".to_owned(),
+            Self::Denied(source) => format!("search_denied:{source}"),
+        };
+        format!("tools[].web_search ({reason})")
+    }
+}
+
 /// 依次看限制和选择能否保留、收费许可、端点能力，不能搜时给出原因。
 fn searchable(
     request: &Request<'_>, search: &Search<'_>, context: &Context<'_>, upstream: u8, forced: bool,
-) -> Result<(), String> {
+) -> Result<(), Blocked> {
     let messages = upstream == protocol::MESSAGES;
     let preserves = !search.cached_only && match upstream {
         protocol::RESPONSES => search.blocked.is_none(),
@@ -160,26 +201,27 @@ fn searchable(
         _ => false,
     };
     if !preserves {
-        return Err(elaina_plugin::said!("search_limits").to_string());
+        return Err(Blocked::Limits);
     }
     if messages && !context.settings.claude_search {
-        return Err(elaina_plugin::said!("search_off_messages").to_string());
+        return Err(Blocked::OffMessages);
     }
     if !messages && !context.settings.paid_search {
-        return Err(elaina_plugin::said!("search_off_native").to_string());
+        return Err(Blocked::OffNative);
     }
     let capability = context.quirks.get("web_search");
-    let flag = |key: &str| capability.and_then(|value| value.get(key)).and_then(Node::as_bool);
+    let supported = capability.and_then(|value| value.get("supported")).and_then(Node::as_bool);
     // 渠道没说就看价表的 `supports_web_search`。都没说时，必须搜索的照发，由上游决定。
-    if !flag("supported").unwrap_or(forced || context.about.can & (1 << 10) != 0) {
+    if !supported.unwrap_or(forced || context.about.can & (1 << 10) != 0) {
         let source = capability.and_then(|value| value.str("source")).unwrap_or_default();
-        return Err(elaina_plugin::said!("search_denied", source = source).to_string());
-    }
-    // `max_uses` 是 Messages 的标准字段，别的上游要确认能限制次数。
-    if search.max_uses.is_some() && !flag("max_uses").unwrap_or(messages) {
-        return Err(elaina_plugin::said!("search_limits").to_string());
+        return Err(Blocked::Denied(source.to_owned()));
     }
     Ok(())
+}
+
+/// `max_uses` 是 Messages 的标准字段，别的上游要渠道确认能限制次数（目前只有 OpenAI 官方 API Key）。
+fn limits_uses(context: &Context<'_>, upstream: u8) -> bool {
+    context.quirks.at(&["web_search", "max_uses"]).and_then(Node::as_bool).unwrap_or(upstream == protocol::MESSAGES)
 }
 
 /// Claude 的参数增量按块收集，结果按 tool_use_id 配对。只提取公开字段。
@@ -244,8 +286,8 @@ impl Claude {
         }
         let mut sources = Sources::default();
         let status = match block.get("content") {
-            Some(Node { kind: Kind::List(results), .. }) => {
-                for result in results {
+            Some(content) if returned(content.raw.as_bytes()) => {
+                for result in block.list("content") {
                     if !sources.add(result) {
                         flow.losses.add("response.web_search_tool_result.content[].url");
                     }
@@ -271,14 +313,16 @@ impl Claude {
         });
     }
 
-    pub fn finish(&mut self, flow: &mut Flow) {
+    pub fn finish(&mut self, flow: &mut Flow, paused: bool) {
         self.active = None;
         self.positions.clear();
         for call in self.calls.drain(..).filter(|call| !call.returned) {
-            flow.losses.add("response.server_tool_use.result");
+            if !paused {
+                flow.losses.add("response.server_tool_use.result");
+            }
             flow.searched(Searched {
                 id: call.id, queries: call.query.into_iter().collect(), sources: Vec::new(),
-                status: SearchStatus::Incomplete,
+                status: if paused { SearchStatus::InProgress } else { SearchStatus::Incomplete },
             });
         }
     }
@@ -407,7 +451,7 @@ impl Found {
             status.clone_into(&mut call.status);
         }
         let Some(action) = item.get("action") else { return };
-        if action.str("type").is_some_and(|kind| kind != "search") {
+        if !searching(action.str("type").unwrap_or_default().as_bytes()) {
             call.skip = true;
             return flow.losses.add("response.web_search_call.action.type");
         }
@@ -433,8 +477,9 @@ impl Found {
             .filter(|c| !c.1.is_empty()).map(|(url, title)| (bare_url(url), title.as_str())).collect();
         for call in self.calls.drain(..).filter(|c| !c.skip) {
             let status = match call.status.as_str() {
-                "" | "completed" => SearchStatus::Completed,
+                status if finished(status.as_bytes()) => SearchStatus::Completed,
                 "failed" => SearchStatus::Failed,
+                "in_progress" | "searching" | "interpreting" | "calling" => SearchStatus::InProgress,
                 _ => SearchStatus::Incomplete,
             };
             let mut sources = call.sources.rows;

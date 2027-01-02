@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -121,20 +121,40 @@ fn dead_proxy() -> String {
     config
 }
 
-/// 代替 LiteLLM 的网站：问什么都回 `body` 现在的内容，写明是 gzip。
-fn serve(body: Arc<Mutex<Vec<u8>>>) -> String {
+/// 供应商和它那份文件，压好的。空的是下载失败。
+type Files = BTreeMap<String, Vec<u8>>;
+
+/// 代替 models.dev 的网站：按供应商回 `files` 现在的内容，写明是 gzip。没写的供应商一个型号都没有。
+fn serve(files: Arc<Mutex<Files>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.expect("accept");
-            let lines = BufReader::new(&stream).lines().map(|line| line.expect("read").to_lowercase());
-            let asked: Vec<String> = lines.take_while(|line| !line.is_empty()).collect();
+        let answer = |mut stream: TcpStream| -> std::io::Result<()> {
+            let mut asked = Vec::new();
+            for line in BufReader::new(&stream).lines() {
+                let line = line?.to_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                asked.push(line);
+            }
+            if asked.is_empty() {
+                return Ok(());
+            }
             assert!(asked.iter().any(|line| line == "accept-encoding: gzip"), "{asked:?}");
-            let body = body.lock().expect("body").clone();
-            let head = "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\nconnection: close\r\ncontent-length: ";
-            write!(stream, "{head}{}\r\n\r\n", body.len()).expect("head");
-            stream.write_all(&body).expect("write");
+            let path = asked[0].strip_prefix("get /experimental/v2.0/providers/").and_then(|rest| rest.split_once(".json "));
+            let vendor = path.expect("path").0;
+            let body = files.lock().expect("files").get(vendor).cloned().unwrap_or_else(|| gzip(r#"{"models": {}}"#));
+            let status = if body.is_empty() { "500 Internal Server Error" } else { "200 OK" };
+            let head = "content-encoding: gzip\r\nconnection: close\r\ncontent-length: ";
+            write!(stream, "HTTP/1.1 {status}\r\n{head}{}\r\n\r\n", body.len())?;
+            stream.write_all(&body)
+        };
+        for stream in listener.incoming() {
+            // 有一份失败，网关就断开其余几份，这边会读写出错。该收到的没收到，下面比价钱时会看出来。
+            if let Err(e) = answer(stream.expect("accept")) {
+                eprintln!("{e}");
+            }
         }
     });
     base
@@ -146,83 +166,113 @@ fn gzip(text: &str) -> Vec<u8> {
     all.finish().expect("gzip")
 }
 
-/// LiteLLM 的形状。前两个和内嵌的价表同价，后面的内嵌价表里没有。
-fn litellm() -> Value {
-    json!({
-        "sample_spec": {
-            "litellm_provider": "one of the providers", "mode": "one of: chat, embedding",
-            "deprecation_date": "date when the model becomes deprecated", "input_cost_per_token": 0.0
-        },
-        "gpt-5.2": {
-            "litellm_provider": "openai", "mode": "chat", "supported_endpoints": ["/v1/responses"],
-            "input_cost_per_token": 1.75e-6, "cache_read_input_token_cost": 1.75e-7, "output_cost_per_token": 1.4e-5,
-            "input_cost_per_token_flex": 8.75e-7, "cache_read_input_token_cost_flex": 8.75e-8,
-            "output_cost_per_token_flex": 7e-6, "input_cost_per_token_priority": 3.5e-6,
-            "cache_read_input_token_cost_priority": 3.5e-7, "output_cost_per_token_priority": 2.8e-5
-        },
-        "claude-haiku-5-5": {
-            "litellm_provider": "anthropic", "mode": "chat",
-            "input_cost_per_token": 1e-7, "cache_read_input_token_cost": 1e-8,
-            "cache_creation_input_token_cost": 1.25e-7, "cache_creation_input_token_cost_above_1hr": 2e-7,
-            "output_cost_per_token": 5e-7, "input_cost_per_token_above_100k_tokens": 5e-7,
-            "cache_read_input_token_cost_above_100k_tokens": 5e-8,
-            "cache_creation_input_token_cost_above_100k_tokens": 6.25e-7,
-            "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 1e-6,
-            "output_cost_per_token_above_100k_tokens": 2.5e-6
-        },
-        "gpt-99": {
-            "litellm_provider": "openai", "mode": "responses", "deprecation_date": "2999-01-01",
-            "input_cost_per_token": 5e-6, "cache_creation_input_token_cost": 6.25e-6,
-            "cache_creation_input_token_cost_above_12hr": 9e-6, "output_cost_per_token": 3e-5,
-            "input_cost_per_token_above_272k_tokens_priority": 2e-5,
-            "output_cost_per_token_above_272k_tokens_priority": 9e-5
-        },
-        "claude-opus-99": {
-            "litellm_provider": "anthropic", "mode": "chat", "provider_specific_entry": {"us": 1.1, "fast": 2},
-            "input_cost_per_token": 4e-6, "cache_creation_input_token_cost": 5e-6,
-            "cache_creation_input_token_cost_above_1hr": 8e-6, "output_cost_per_token": 2e-5
-        },
-        "deepseek/deepseek-v99": {
-            "litellm_provider": "deepseek", "mode": "chat", "input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6,
-            "off_peak_pricing": {
-                "input_cost_per_token": 1.5e-7, "output_cost_per_token": 6e-7,
-                "windows": [
-                    {"hours_utc": ["04:00-06:00", "10:00-00:00"], "weekdays": [1, 5]},
-                    {"hours_utc": "00:00-00:00", "weekdays": [7]}
-                ]
-            }
-        },
-        "dashscope/qwen99": {
-            "litellm_provider": "dashscope", "mode": "chat", "tiered_pricing": [
-                {"range": [0, 256000], "input_cost_per_token": 4e-7, "output_cost_per_token": 1.6e-6},
-                {"range": [256000, 1000000], "input_cost_per_token": 1.2e-6, "output_cost_per_token": 4.8e-6}
-            ]
-        },
-        // 同名的有一条没填价，用填了的。
-        "gemini/gemini-99": {
-            "litellm_provider": "gemini", "mode": "chat", "input_cost_per_token": 0, "output_cost_per_token": 0
-        },
-        "gemini-99": {
-            "litellm_provider": "gemini", "mode": "chat", "input_cost_per_token": 3e-7, "output_cost_per_token": 2.5e-6
-        },
-        // 过了停用日的照收，别家托管的不收。
-        "gpt-98": {
-            "litellm_provider": "openai", "mode": "chat", "deprecation_date": "2020-01-01",
-            "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6
-        },
-        "mistral/deepseek-v98": {
-            "litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6
-        }
-    })
+fn files(table: &Value) -> Files {
+    table.as_object().expect("vendors").iter().map(|(name, one)| (name.clone(), gzip(&one.to_string()))).collect()
 }
 
+/// models.dev v2 各家的文件，键是供应商。`gpt-5.2` 和 `claude-haiku-5-5` 同内嵌的价，其他内嵌价表里没有。
+/// `gpt-96` 的条件不认识，`deepseek-v98` 是别家托管的，都不收。`gemini-99` 有一条没填价，用填了的。
+const MODELS_DEV: &str = r#"{
+  "openai": {"id": "openai", "models": {
+    "gpt-5.2": {"type": "chat", "cost": {
+      "text": {"input": {"price": 1.75, "cache": {"read": 0.175}}, "output": {"price": 14}},
+      "multipliers": [
+        {"when": {"service_tier": {"equals": "priority"}}, "factor": {"text": 2}},
+        {"when": {"service_tier": {"equals": "flex"}}, "factor": {"text": {"input": {"price": 0.5, "cache": {"read": 0.5}}, "output": 0.5}}}
+      ]
+    }},
+    "gpt-99": {"type": "chat", "release_date": "2026-12-01",
+      "modalities": {"input": ["text", "image/png"], "output": ["text"]},
+      "capabilities": {"tools": {"supported": true}, "structured_output": true, "temperature": false,
+        "reasoning": {"supported": true, "effort": ["low", "high"], "default": {"type": "effort", "value": "high"}}},
+      "limit": {"context": 1050000, "input": 922000, "output": 128000},
+      "cost": {
+        "text": {
+          "input": {"price": 5, "cache": {"write": {"30m": 6.25, "12h": 9}}, "overrides": [
+            {"when": {"context": {"gt": 272000}}, "price": 10, "cache": {"write": {"30m": 12.5, "12h": 18}}}
+          ]},
+          "output": {"price": 30, "overrides": [{"when": {"context": {"gt": 272000}}, "price": 45}]}
+        },
+        "web_search": {"price": 10},
+        "multipliers": [
+          {"when": {"service_tier": {"equals": "priority"}}, "factor": {"text": 2}},
+          {"when": {"not": {"region": {"equals": "global"}}}, "factor": {"text": 1.1}},
+          {"when": {"batch": {"equals": true}}, "factor": {"text": 0.5}}
+        ]
+      }
+    },
+    "gpt-98": {"type": "chat", "status": "deprecated", "cost": {"text": {"input": {"price": 1}, "output": {"price": 1}}}},
+    "gpt-97": {"type": "chat", "cost": {
+      "text": {
+        "input": {"price": 1, "overrides": [{"when": {"date": {"gte": "2999-01-01"}, "not": {"batch": {"equals": true}}}, "price": 3}]},
+        "output": {"price": 2}
+      },
+      "multipliers": [{"when": {"date": {"lt": "2020-01-01"}}, "factor": {"text": 0.5}}]
+    }},
+    "gpt-96": {"type": "chat", "cost": {
+      "text": {"input": {"price": 1}, "output": {"price": 2}},
+      "multipliers": [{"when": {"moon": {"equals": "full"}}, "factor": {"text": 2}}]
+    }}
+  }},
+  "anthropic": {"id": "anthropic", "models": {
+    "claude-haiku-5-5": {"type": "chat", "cost": {"text": {
+      "input": {"price": 0.1, "cache": {"read": 0.01, "write": {"5m": 0.125, "1h": 0.2}}, "overrides": [
+        {"when": {"context": {"gt": 100000}}, "price": 0.5, "cache": {"read": 0.05, "write": {"5m": 0.625, "1h": 1}}}
+      ]},
+      "output": {"price": 0.5, "overrides": [{"when": {"context": {"gt": 100000}}, "price": 2.5}]}
+    }}},
+    "claude-opus-99": {"type": "chat", "cost": {
+      "text": {"input": {"price": 4, "cache": {"write": {"5m": 5, "1h": 8}}}, "output": {"price": 20}},
+      "multipliers": [
+        {"when": {"service_tier": {"equals": "fast"}}, "factor": {"text": 2}},
+        {"when": {"region": {"equals": "us"}}, "factor": {"text": 1.1}}
+      ]
+    }}
+  }},
+  "deepseek": {"id": "deepseek", "models": {
+    "deepseek-v99": {"type": "chat", "cost": {
+      "text": {"input": {"price": 0.15}, "output": {"price": 0.6, "reasoning": 0.6}},
+      "multipliers": [{"when": {
+        "utc_days": {"in": ["mon", "fri"]},
+        "any": [
+          {"all": [{"utc_hours": {"gte": "01:00"}}, {"utc_hours": {"lt": "04:00"}}]},
+          {"all": [{"utc_hours": {"gte": "06:00"}}, {"utc_hours": {"lt": "10:00"}}]}
+        ],
+        "not": {"holiday": {"equals": "CN"}}
+      }, "factor": 2}]
+    }}
+  }},
+  "xai": {"id": "xai", "models": {
+    "grok-99": {"type": "chat", "cost": {"text": {
+      "input": {"price": 2, "overrides": [{"when": {"context": {"gte": 200000}}, "price": 4}]},
+      "output": {"price": 6, "overrides": [{"when": {"context": {"gte": 200000}}, "price": 12}]}
+    }}}
+  }},
+  "alibaba": {"id": "alibaba", "models": {
+    "qwen99": {"type": "chat", "cost": {"text": {
+      "input": {"price": 0.4, "cache": {"read": 0.08, "explicit": {"read": 0.04, "write": 0.5}}, "overrides": [
+        {"when": {"context": {"gt": 256000}}, "price": 1.2, "cache": {"read": 0.24, "explicit": {"read": 0.12, "write": 1.5}}}
+      ]},
+      "output": {"price": 1.6, "overrides": [{"when": {"context": {"gt": 256000}}, "price": 4.8}]}
+    }}}
+  }},
+  "google": {"id": "google", "models": {
+    "google/gemini-99": {"type": "chat", "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}},
+    "gemini-99": {"type": "chat",
+      "capabilities": {"reasoning": {"supported": true, "toggle": true, "budget": {"max": 24576}}},
+      "cost": {"text": {"input": {"price": 0.3}, "output": {"price": 2.5}}}
+    }
+  }},
+  "mistral": {"id": "mistral", "models": {
+    "deepseek-v98": {"type": "chat", "cost": {"text": {"input": {"price": 1}, "output": {"price": 1}}}}
+  }}
+}"#;
+
 /// 收下一份错的价表，之后每个请求都会算错钱。网站给出一份，走真实的下载，看用的是哪个价。
-fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>) {
-    const PATH: &str = "/BerriAI/litellm/main/model_prices_and_context_window.json";
+fn only_believable_prices_are_used(dir: &Path, site: &Mutex<Files>) {
     const PRICE: &str = "/models/gpt-5.2/in";
     const SURCHARGE: &str = "/models/claude-haiku-5-5/more/0/in";
     const OVER: &str = "/models/claude-haiku-5-5/more/0/over";
-    type Change = fn(&str, &Value) -> Option<(String, Value)>;
     let built: Value = serde_json::from_str(include_str!("../plugins/cost/prices.json")).expect("prices");
     let price = |all: &Value, at: &str| all.pointer(at).and_then(Value::as_f64);
     let [old, surcharge, over] = [PRICE, SURCHARGE, OVER].map(|at| price(&built, at).expect("price"));
@@ -230,48 +280,55 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     std::fs::create_dir_all(&feeds).expect("dir");
     let rt = Runtime::new().expect("runtime");
     let start = || Gateway::start(dir.to_path_buf(), Some("127.0.0.1:0".into())).expect("start");
-    let good = litellm();
+    let good: Value = serde_json::from_str(MODELS_DEV).expect("models.dev");
     let set = |to: f64| {
         let mut table = good.clone();
-        table["gpt-5.2"]["input_cost_per_token"] = to.into();
+        table["openai"]["models"]["gpt-5.2"]["cost"]["text"]["input"]["price"] = to.into();
         table
     };
-    // 把长上下文那一档的五个价换成 `change` 给的，`None` 是去掉。它收到标准价的名字和价。
-    let long = |change: Change| {
+    // 长上下文那一档换成：超过多少才用、五个价是标准价的几倍。`None` 是去掉这一档。
+    let long = |to: Option<(u64, f64)>| {
         let mut table = good.clone();
-        let entry = table["claude-haiku-5-5"].as_object_mut().expect("entry");
-        let all = std::mem::take(entry);
-        for (name, value) in &all {
-            match name.strip_suffix("_above_100k_tokens") {
-                Some(short) => entry.extend(change(short, &all[short])),
-                None => entry.extend([(name.clone(), value.clone())]),
-            }
-        }
+        let text = &mut table["anthropic"]["models"]["claude-haiku-5-5"]["cost"]["text"];
+        let (input, output) = to.map_or((json!([]), json!([])), |(gt, times)| {
+            let [input, read, write, hour, output] = [0.1, 0.01, 0.125, 0.2, 0.5].map(|usd| usd * times);
+            let when = json!({"context": {"gt": gt}});
+            let cache = json!({"read": read, "write": {"5m": write, "1h": hour}});
+            (json!([{"when": when, "price": input, "cache": cache}]), json!([{"when": when, "price": output}]))
+        });
+        text["input"]["overrides"] = input;
+        text["output"]["overrides"] = output;
         table
     };
-    let none = long(|_, _| None);
-    let flat = long(|short, base| Some((format!("{short}_above_100k_tokens"), base.clone())));
-    let moved = long(|short, base| {
-        let five = base.as_f64().expect("price") * 5.0;
-        Some((format!("{short}_above_1000k_tokens"), five.into()))
-    });
+    let none = long(None);
+    let flat = long(Some((100_000, 1.0)));
+    let moved = long(Some((1_000_000, 5.0)));
     let mut fewer = good.clone();
-    fewer.as_object_mut().expect("models").remove("gpt-5.2");
-    let cut = gzip(&good.to_string());
+    fewer["openai"]["models"].as_object_mut().expect("models").remove("gpt-5.2");
+    let mut odd = set(old * 2.0);
+    odd["openai"]["models"]["gpt-5.2"]["cost"]["multipliers"][0]["when"] = json!({"moon": {"equals": "full"}});
+    // 别家都是好的新价，只有 Google 那份不对。
+    let google = |body: Vec<u8>| {
+        let mut all = files(&set(old * 2.0));
+        all.insert("google".to_owned(), body);
+        (all, false)
+    };
+    let cut = files(&good).remove("google").expect("google");
     let cut = cut[..cut.len() / 2].to_vec();
-    let send = |table: Value| (gzip(&table.to_string()), true);
-    // 正常的调价收下。变成 0、差一千倍、少了型号、少了长上下文价，都仍按原来的价。没下载完和没有模型的整份不收。
-    let per_token = old / 1e6;
+    let send = |table: Value| (files(&table), true);
+    // 正常的调价收下。变成 0、差一千倍、少了型号、有不认识的条件、少了长上下文价，都仍按原来的价。有一家没下载完、读不懂或下载失败就整次不收。
     let cases = [
-        (send(set(per_token * 2.0)), PRICE, old * 2.0),
+        (send(set(old * 2.0)), PRICE, old * 2.0),
         (send(set(0.0)), PRICE, old),
         (send(fewer), PRICE, old),
+        (send(odd), PRICE, old),
         (send(none), SURCHARGE, surcharge),
         (send(moved), OVER, over),
         (send(flat), SURCHARGE, surcharge),
-        ((cut, false), PRICE, old),
-        ((gzip("{}"), false), PRICE, old),
-        (send(set(per_token * 1000.0)), PRICE, old),
+        (google(cut), PRICE, old),
+        (google(gzip("{}")), PRICE, old),
+        (google(Vec::new()), PRICE, old),
+        (send(set(old * 1000.0)), PRICE, old),
     ];
     for (n, ((body, fine), at, used)) in cases.into_iter().enumerate() {
         std::fs::remove_dir_all(&feeds).expect("clean");
@@ -280,35 +337,57 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
         let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
         assert_eq!(price(&got, at), Some(used), "{n} {at}");
         assert_eq!(got["error"].is_null(), fine, "{n} {}", got["error"]);
+        assert!(fine || got["error"].to_string().contains("google"), "{n} {}", got["error"]);
         gateway.shutdown();
     }
     // 最后那份还存着。用户确认了千倍价，就用它，重启也不变回去。
     let gateway = start();
     let got = ask(&rt, &gateway, "POST", "/api/prices/refresh", String::new());
-    // 从 LiteLLM 换算来的：长上下文价、快速档、1 小时缓存写、空闲时段、分段价、停用日期。
-    let want = json!({
+    // 从 models.dev 换算来的：长上下文价（gt、gte）、各档位、5 分钟和 1 小时缓存写、空闲时段、没到日子的调价、能力和弃用标记。
+    let want: Value = serde_json::from_str(
+        r#"{
         "gpt-99": {
-            "vendor": "openai", "in": 5.0, "write": 6.25, "out": 30.0,
-            "more": [{"tier": "priority", "over": 272_000, "in": 20.0, "out": 90.0}],
-            "about": [0, 0, 0, 0, 0, 0, 0, "2999-01-01"]
+            "vendor": "openai", "search": 0.01, "in": 5.0, "write": 6.25, "out": 30.0,
+            "more": [
+                {"over": 272000, "in": 10.0, "write": 12.5, "out": 45.0},
+                {"tier": "priority", "in": 10.0, "write": 12.5, "out": 60.0},
+                {"tier": "priority", "over": 272000, "in": 20.0, "write": 25.0, "out": 90.0}
+            ],
+            "about": [922000, 128000, 1601, 20, 3, 5, 1, false, "2026-12-01"]
         },
+        "gpt-98": {"vendor": "openai", "in": 1.0, "out": 1.0, "about": [0, 0, 0, 0, 0, 0, 0, true, null]},
+        "gpt-97": {
+            "vendor": "openai", "in": 1.0, "out": 2.0,
+            "more": [{"from": "2999-01-01T00:00:00Z", "in": 3.0, "out": 2.0}],
+            "about": [0, 0, 0, 0, 0, 0, 0, false, null]
+        },
+        "gpt-96": null,
         "claude-opus-99": {
             "vendor": "anthropic", "in": 4.0, "write": 5.0, "write_1h": 8.0, "out": 20.0,
-            "more": [{"tier": "fast", "in": 8.0, "write": 10.0, "write_1h": 16.0, "out": 40.0}]
+            "more": [{"tier": "fast", "in": 8.0, "write": 10.0, "write_1h": 16.0, "out": 40.0}],
+            "about": [0, 0, 0, 0, 0, 0, 0, false, null]
         },
         "deepseek-v99": {
             "vendor": "deepseek", "in": 0.3, "out": 1.2,
             "more": [{
-                "week": [[240, 360], [600, 1440], [6000, 6120], [6360, 7200], [8640, 10_080]], "in": 0.15, "out": 0.6
-            }]
+                "week": [[0, 60], [240, 360], [600, 5820], [6000, 6120], [6360, 10080]], "in": 0.15, "out": 0.6
+            }],
+            "about": [0, 0, 0, 0, 0, 0, 0, false, null]
+        },
+        "grok-99": {
+            "vendor": "xai", "in": 2.0, "out": 6.0, "more": [{"over": 199999, "in": 4.0, "out": 12.0}],
+            "about": [0, 0, 0, 0, 0, 0, 0, false, null]
         },
         "qwen99": {
-            "vendor": "alibaba", "in": 0.4, "out": 1.6, "more": [{"over": 256_000, "in": 1.2, "out": 4.8}]
+            "vendor": "alibaba", "in": 0.4, "read": 0.08, "write": 0.5, "out": 1.6,
+            "more": [{"over": 256000, "in": 1.2, "read": 0.24, "write": 1.5, "out": 4.8}],
+            "about": [0, 0, 0, 0, 0, 0, 0, false, null]
         },
-        "gemini-99": {"vendor": "google", "in": 0.3, "out": 2.5},
-        "gpt-98": {"vendor": "openai", "in": 1.0, "out": 1.0, "about": [0, 0, 0, 0, 0, 0, 0, "2020-01-01"]},
+        "gemini-99": {"vendor": "google", "in": 0.3, "out": 2.5, "about": [0, 0, 0, 0, 2, 0, 32, false, null]},
         "deepseek-v98": null
-    });
+    }"#,
+    )
+    .expect("want");
     for (name, want) in want.as_object().expect("want") {
         assert_eq!(&got["models"][name], want, "{name}");
     }
@@ -324,10 +403,8 @@ fn only_believable_prices_are_used(dir: &Path, base: &str, site: &Mutex<Vec<u8>>
     let mut future = built;
     future["updated"] = "2099-01-01".into();
     future["models"]["gpt-5.2"]["in"] = (old * 2.0).into();
-    *site.lock().expect("site") = gzip(&good.to_string());
+    *site.lock().expect("site") = files(&good);
     std::fs::write(feeds.join("cost.prices.data"), future.to_string()).expect("data");
-    let note = json!({"url": format!("{base}{PATH}"), "fetched_ms": 1}).to_string();
-    std::fs::write(feeds.join("cost.prices.json"), note).expect("note");
     let gateway = start();
     let got = ask(&rt, &gateway, "GET", "/api/prices", String::new());
     assert_eq!(price(&got, PRICE), Some(old));
@@ -380,7 +457,7 @@ fn names_fold_to_the_priced_model(dir: &Path) {
 #[test]
 fn cost_of_every_protocol_matches_hand_arithmetic() {
     elainahub::init();
-    let site = Arc::new(Mutex::new(Vec::new()));
+    let site = Arc::new(Mutex::new(Files::new()));
     let base = serve(site.clone());
     // SAFETY: CI 让每个测试各占一个进程，这时还没有别的线程读环境变量。
     unsafe { std::env::set_var("ELAINAHUB_TEST_ENDPOINT", &base) };
@@ -523,6 +600,60 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     save(&parse(relay, &secrets));
     let last = "SELECT cost_nano FROM ft_cost WHERE seq > 0 ORDER BY time_ms DESC LIMIT 1";
     assert_eq!(db.int(last, &[]).expect("relay"), 2_670_000);
+
+    // DeepSeek 搜索按次收，不看用量：每千次 0.75 美元，一次 0.75 ÷ 1000 = 0.00075 美元。
+    let mut search = record(12, "deepseek-flash", &[], &plugins);
+    search.req.operation = operation::ALPHA_SEARCH;
+    // 就算回复里也数出了搜索，也只按独立搜索收一次。
+    search.tries[0].searches = 1;
+    save(&parse(search, &secrets));
+    assert_eq!(db.int(last, &[]).expect("search"), 750_000);
+
+    // 内嵌价表的各种条件，单位同上：门槛两侧、各档位、空闲时段、到了日子才变的价。第 0 毫秒是 2027-01-15（周五）08:00 UTC。
+    let usage = |tier: &str, input: u64| {
+        format!(
+            r#"{{"choices":[{{"finish_reason":"stop"}}],"service_tier":"{tier}","usage":{{"prompt_tokens":{input},"completion_tokens":10}}}}"#
+        )
+    };
+    // 10×4 + 2000×0.2 + 200×5（5 分钟）+ 100×8（1 小时）+ 200×20 = 6240，快速档 2 倍。
+    let claude = |speed: &str| {
+        format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"usage":{{"input_tokens":10,
+            "cache_read_input_tokens":2000,"cache_creation_input_tokens":300,"cache_creation":{{
+            "ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":100}},"output_tokens":200,"speed":"{speed}"}}}}"#
+        )
+    };
+    let hour = HOUR as u64;
+    let march = 1072 * hour;
+    for (n, model, event, nano) in [
+        // 272000×2.5 + 10×15；272001×5 + 10×22.5
+        (20, "gpt-5.4", usage("default", 272_000), 680_150_000),
+        (21, "gpt-5.4", usage("default", 272_001), 1_360_230_000),
+        // 1000×1.25 + 10×7.5；1000×5 + 10×30，响应写 fast 也是这一档
+        (22, "gpt-5.4", usage("flex", 1000), 1_325_000),
+        (23, "gpt-5.4", usage("priority", 1000), 5_300_000),
+        (24, "gpt-5.4", usage("fast", 1000), 5_300_000),
+        // 199999×2 + 10×6；200000×4 + 10×12
+        (25, "grok-4.5", usage("default", 199_999), 400_058_000),
+        (26, "grok-4.5", usage("default", 200_000), 800_120_000),
+        (27, "claude-opus-5-5", claude("standard"), 6_240_000),
+        (28, "claude-opus-5-5", claude("fast"), 12_480_000),
+        // 高峰 1000×0.3 + 10×1.2，10:00 起减半
+        (2 * hour - 1, "deepseek-flash", usage("default", 1000), 312_000),
+        (2 * hour, "deepseek-flash", usage("default", 1000), 156_000),
+        // 08:00 本是高峰钟点，按空闲价 1000×0.15 + 10×0.6：2027-01-16 是周六，2027-02-05（周五）是春节假期
+        (24 * hour, "deepseek-flash", usage("default", 1000), 156_000),
+        (21 * 24 * hour, "deepseek-flash", usage("default", 1000), 156_000),
+        // 1000×24 + 10×120，2027-03-01 起翻倍
+        (march - 1, "gpt-6.2-astra", usage("ultrafast", 1000), 25_200_000),
+        (march, "gpt-6.2-astra", usage("ultrafast", 1000), 50_400_000),
+    ] {
+        let event: &'static str = event.leak();
+        let one = record(n, model, &[event], &plugins);
+        let sql = format!("SELECT cost_nano FROM ft_cost WHERE time_ms = {}", one.time_ms);
+        save(&parse(one, &secrets));
+        assert_eq!(db.int(&sql, &[]).expect("cost"), nano, "{model} {n}");
+    }
 
     drop(db);
 
@@ -680,6 +811,70 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         assert_eq!(hours.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum::<i64>(),
             after.iter().map(|r| nano(r.cost_usd.unwrap_or_default())).sum::<i64>());
         assert_eq!(hours.iter().map(|r| classified(&r.cost_counts, "unpriced")).sum::<u64>(), 0);
+    }
+
+    // 对话里的搜索按次另收，同一次出现在几个事件里只算一遍，每次尝试各算各的。Claude 以用量里报的次数为准。
+    let claude = [
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"web_search_tool_result","tool_use_id":"s1","content":[{"type":"web_search_result","url":"u"}]}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":1000,"output_tokens":50,"server_tool_use":{"web_search_requests":2}}}"#,
+    ];
+    const DONE: &str = r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws1","status":"completed","action":{"type":"search"}}}"#;
+    let openai = [
+        DONE,
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws1","status":"completed","action":{"type":"search"}}],"usage":{"input_tokens":1000,"output_tokens":10}}}"#,
+    ];
+    let failed = [DONE, r#"{"type":"response.failed","response":{"status":"failed"}}"#];
+    let gemini = [r#"{"candidates":[{"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["a","b"]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":10}}"#];
+    use Protocol::{Gemini, Messages, Responses};
+    let mut waiting = 0;
+    for (n, model, protocol, tries, state, want, per_call, count) in [
+        // 1000×3 + 50×15 = 3750，加 2×0.01
+        (600, "claude-sonnet-4-6", Messages, &[&claude[..]][..], CostState::Ok, 23_750_000, json!(0.01), 2),
+        // 1000×2.5 + 10×15 = 2650，加 1×0.01
+        (601, "gpt-5.4", Responses, &[&openai[..]][..], CostState::Ok, 12_650_000, json!(0.01), 1),
+        // 1000×1.5 + 10×7.5 = 1575，加 2×0.014
+        (602, "gemini-2.5-pro", Gemini, &[&gemini[..]][..], CostState::Ok, 29_575_000, json!(0.014), 2),
+        // 高峰 1000×0.3 + 10×1.2 = 312，搜索含在里面
+        (603, "deepseek-flash", Responses, &[&openai[..]][..], CostState::Ok, 312_000, json!(0.0), 1),
+        // 第一次搜完就失败、没给用量，只收搜索费；第二次照常
+        (604, "gpt-5.4", Responses, &[&failed[..], &openai[..]][..], CostState::Partial, 22_650_000, json!(0.01), 1),
+        // 搜索没有单价：Token 费照算
+        (605, "by-hand", Messages, &[&claude[..]][..], CostState::Partial, 3_750_000, Value::Null, 2),
+    ] {
+        let mut r = record(n, model, &[], &plugins);
+        r.req.protocol = protocol;
+        let first = r.tries.remove(0);
+        for (at, events) in (0..).zip(tries) {
+            let mut tap = Tap::new(protocol);
+            for event in *events {
+                tap.feed(&Bytes::from(format!("data: {event}\n\n")));
+            }
+            let (rule, searches) = (if tap.failed().is_some() { 20 } else { 0 }, tap.searches());
+            r.tries.push(Try { seq: at + 1, protocol, rule, searches, ttft_ms: None, events: tap.into_events().0, ..first.clone() });
+        }
+        waiting = r.req.id;
+        store.submit(r);
+        store.write(|_| Ok(())).expect("written");
+        let cost = store.read(|db| cost::of(db, waiting)).expect("of").expect("cost");
+        assert_eq!((cost.state, cost.nano), (state, Some(want)), "{n}");
+        let bill = store.read(|db| cost::bill(db, &plugins, waiting)).expect("bill");
+        let usd = |one: &Value| {
+            let lines = one["lines"].as_array().expect("lines").iter();
+            lines.chain([&one["searches"]]).map(|line| nano(line["usd"].as_f64().expect("usd"))).sum::<i64>()
+        };
+        assert_eq!(bill.iter().map(usd).sum::<i64>(), want, "{bill:?}");
+        for one in &bill {
+            assert_eq!((&one["searches"]["per_call"], &one["searches"]["count"]), (&per_call, &json!(count)), "{bill:?}");
+        }
+    }
+    // 填上搜索单价后补算：3750 加 2×0.02。
+    let mut priced = feature.clone();
+    priced.settings["prices"]["by-hand"] = json!({"in": 3, "out": 15, "read": 0.3, "write": 3.75, "write_1h": 6, "search": 0.02});
+    store.configure(StorageConfig::default(), Default::default(), load(&priced));
+    let started = Instant::now();
+    while store.read(|db| cost::of(db, waiting)).expect("of").expect("cost").nano != Some(43_750_000) {
+        assert!(started.elapsed() < Duration::from_secs(10), "search not repriced");
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     // WebSocket 建连成功，流里报错。第一字即使在 0 ms 到达，也不能把随后断掉的尝试当成免费。
@@ -1075,6 +1270,6 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     gateway.shutdown();
 
     names_fold_to_the_priced_model(&dir.join("gateway"));
-    only_believable_prices_are_used(&dir.join("saved"), &base, &site);
+    only_believable_prices_are_used(&dir.join("saved"), &site);
     std::fs::remove_dir_all(&dir).expect("clean");
 }

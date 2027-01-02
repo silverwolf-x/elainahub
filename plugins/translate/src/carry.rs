@@ -37,8 +37,10 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// `reasoning_retry`：上游已经报缺思考（R47），不看设置和客户端关没关思考，照补。
     pub fn new(enabled: bool, body: &Node<'_>, quirks: &Node<'_>, mistral: bool) -> Self {
-        if !enabled || muted(body) {
+        let retry = quirks.get("reasoning_retry").and_then(Node::as_bool) == Some(true);
+        if !retry && (!enabled || muted(body)) {
             return Self::default();
         }
         let Some(field) = quirks.str("reasoning_field").filter(|_| !mistral) else {

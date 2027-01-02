@@ -44,6 +44,8 @@ export const complain = (error: unknown) => toast({ text: why(error), tone: "red
 // 对话框和抽屉盖在根视图上面，提示条要画在最后打开的那一层里，才看得见、点得到。0 是根视图。
 const layers = signal<number[]>([0]);
 let layer = 0;
+/** 有对话框或抽屉开着。 */
+export const covered = () => layers().length > 1;
 
 /** 对话框、抽屉用：返回的组件放在弹层里面，开着并且在最上面时提示条画在这里。 */
 export function useLayer(open: () => boolean) {

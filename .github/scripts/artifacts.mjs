@@ -58,7 +58,7 @@ function command(exe, ...args) {
   return execFileSync(exe, args, { encoding: "utf8", windowsHide: true, maxBuffer: 16 << 20 }).trim();
 }
 
-function snapshot(ref) {
+function snapshot(ref, nsh) {
   const sha = command("git", "rev-parse", ref);
   const tree = new Map(command("git", "ls-tree", "-rz", sha).split("\0").filter(Boolean).map((entry) => {
     const tab = entry.indexOf("\t");
@@ -71,7 +71,7 @@ function snapshot(ref) {
     sha256(JSON.stringify([schema, compatibility, [...tree].filter(([path]) => filter(path))]));
   return {
     sha, tree, abi,
-    keys: { rust: fingerprint(rustInput), ui: fingerprint(uiInput, abi) },
+    keys: { rust: fingerprint(rustInput), ui: fingerprint(uiInput, [abi, nsh]) },
     methods: fingerprint((path) => path === "crates/admin/src/lib.rs" || uiMethods(path)),
     dto: fingerprint((path) => path.startsWith("crates/admin/") || ["crates/base/src/flights.rs", "crates/base/src/types.rs"].includes(path) || uiMethods(path)),
   };
@@ -82,8 +82,17 @@ function output(name, value) {
   writeFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`, { flag: "a" });
 }
 
+/** NSH 最新正式版的标签。地址会转到 …/releases/tag/<标签>。 */
+function latestNsh() {
+  const reply = command("curl", "-fsSI", "--retry", "3", "https://github.com/longbridge/nsh/releases/latest");
+  const tag = reply.match(/^location: .*\/releases\/tag\/(v[\d.]+)\s*$/im)?.[1];
+  if (!tag) throw new Error(`查不到 NSH 最新版，GitHub 回的是：${reply}`);
+  return tag;
+}
+
 function plan() {
-  const checkout = snapshot("HEAD");
+  const nsh = latestNsh();
+  const checkout = snapshot("HEAD", nsh);
   let base = null;
   let head = null;
   if (process.env.GITHUB_EVENT_NAME === "pull_request") {
@@ -92,7 +101,7 @@ function plan() {
       throw new Error(`检出 ${checkout.sha} 不是当前 PR head 的合并提交`);
     }
     head = prHead;
-    base = snapshot(parent);
+    base = snapshot(parent, nsh);
   }
   if (base && ![...checkout.tree, ...base.tree].some(([path]) =>
     isCode(path) && checkout.tree.get(path) !== base.tree.get(path))) {
@@ -100,7 +109,7 @@ function plan() {
   }
   const compile = Object.fromEntries(components.map((name) => [name, checkout.keys[name] !== base?.keys[name]]));
   mkdirSync("dist", { recursive: true });
-  writeJson("dist/build-inputs.json", { checkout: checkout.sha, head, keys: checkout.keys, compile });
+  writeJson("dist/build-inputs.json", { checkout: checkout.sha, head, nsh, keys: checkout.keys, compile });
   for (const name of components) output(`${name}_key`, checkout.keys[name]);
 }
 
@@ -247,7 +256,7 @@ function componentHashes(files, name) {
 async function assemble() {
   const plan = json("dist/build-inputs.json");
   const selections = json("dist/build-sources.json");
-  const checkout = snapshot("HEAD");
+  const checkout = snapshot("HEAD", plan.nsh);
   if (checkout.sha !== plan.checkout || components.some((name) => checkout.keys[name] !== plan.keys[name])) {
     throw new Error("组包时重算的 checkout 或组件输入键与编译前不符");
   }
