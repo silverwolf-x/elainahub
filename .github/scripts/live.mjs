@@ -33,12 +33,16 @@ function credentials() {
   return { url, key: found.live_key };
 }
 
-// 之后写到标准输出和错误输出的东西都过一遍，导入方自己的 console.log 和未捕获的报错也一样。
 function hide({ url, key }) {
   const { host, hostname } = new URL(url);
   const labels = hostname.split(".");
   // 上游自己的响应头名字里常带它的名字，主机名里 4 个字符以上的每一段也遮掉。
-  const secrets = [key, url, host, hostname, labels.slice(-2).join("."), ...labels].filter((s) => s.length > 3).sort((a, b) => b.length - a.length);
+  return veil([key, url, host, hostname, labels.slice(-2).join("."), ...labels].filter((s) => s.length > 3));
+}
+
+// 之后写到标准输出和错误输出的东西都过一遍，导入方自己的 console.log 和未捕获的报错也一样。
+export function veil(words) {
+  const secrets = words.sort((a, b) => b.length - a.length);
   const escaped = secrets.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const pattern = new RegExp([...escaped, "sk-[\\w*.-]{6,}"].join("|"), "gi");
   const mask = (text) => String(text).replace(pattern, "***");
