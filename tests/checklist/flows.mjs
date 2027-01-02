@@ -14,16 +14,27 @@ const ESSAY = "下面的数字只是占位，不用理会：" + Array.from({ len
 // 问训练数据里不会有的事，并点名工具，模型才不会凭记忆直接答。
 const searchFor = (chat) => "调用 " + chat.searchTool + " 工具，查询词填 \"Rust blog latest post\"。告诉我搜到的最新一篇文章的标题和网址。必须先调用工具，不许凭记忆回答；只搜一次。";
 
-// 白底黑字的数字图，5 行 3 列点阵放大。几行字就排几行，长宽都在 768 以内，免得被客户端或上游缩小认错。
-const FONT = ["111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001", "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111"];
-function picture(run, name, digits = number()) {
-  const rows = digits.split("\n"), size = 20, width = (rows[0].length * 4 + 1) * size, height = (rows.length * 7) * size;
+// 图里画几排大色块，5 块一排，相邻不同色。数字会被便宜的模型看错一两位，色块不会；一排有三千多种，蒙不中。
+// 每种颜色写明画什么、模型可能怎么写（繁体、思考里的英文也认）。
+const COLORS = { 红: [[230, 0, 0], "红|紅|\\bred"], 黄: [[255, 220, 0], "黄|黃|\\byellow"], 蓝: [[0, 70, 230], "蓝|藍|\\bblue"], 绿: [[0, 160, 60], "绿|綠|\\bgreen"], 黑: [[0, 0, 0], "黑|\\bblack"], 紫: [[150, 0, 180], "紫|\\bpurple|\\bviolet"] };
+const ANY = Object.values(COLORS).map(([, words]) => words).join("|");
+function colors() {
+  let row = "";
+  while (row.length < 5) { const next = Object.keys(COLORS)[randomInt(6)]; if (!row.endsWith(next)) row += next; }
+  return row;
+}
+// 找一个值。颜色之间可以夹顿号、空格和“色”字，不能夹别的颜色。
+const pattern = (value) => COLORS[value[0]] ? new RegExp([...value].map((one) => "(?:" + COLORS[one][1] + ")").join("(?:(?!" + ANY + ")[\\s\\S]){0,12}"), "i") : new RegExp("(?<!\\w)" + value + "(?!\\w)");
+const hit = (text, value) => COLORS[value[0]] ? pattern(value).test(text) : text.includes(value);
+const LOOK = "从左到右是什么颜色？按顺序每块只写一个颜色字，不要写别的。";
+function picture(run, name, rows = [colors()]) {
+  const block = 100, step = 140, width = 5 * step + 40, height = rows.length * step + 40; // 长宽都在 768 以内，不会被缩小。
   const raw = Buffer.alloc((width * 3 + 1) * height, 255);
   for (let y = 0; y < height; y++) {
     raw[y * (width * 3 + 1)] = 0;
     for (let x = 0; x < width; x++) {
-      const column = Math.floor(x / size) - 1, at = Math.floor(y / size), row = at % 7 - 1, line = rows[Math.floor(at / 7)];
-      if (column >= 0 && row >= 0 && row < 5 && column % 4 < 3 && FONT[line[Math.floor(column / 4)]]?.[row * 3 + (column % 4)] === "1") raw.fill(0, y * (width * 3 + 1) + 1 + x * 3, y * (width * 3 + 1) + 4 + x * 3);
+      const left = x - 40, top = y - 40;
+      if (left >= 0 && top >= 0 && left % step < block && top % step < block) raw.set(COLORS[rows[Math.floor(top / step)][Math.floor(left / step)]][0], y * (width * 3 + 1) + 1 + x * 3);
     }
   }
   const chunk = (type, body) => {
@@ -38,7 +49,7 @@ function picture(run, name, digits = number()) {
   const data = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", header), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
   const path = join(run.work, name);
   writeFileSync(path, data);
-  return { digits, data, path };
+  return { row: rows[0], data, path };
 }
 const textFile = (run, name) => { const code = "EE" + number(); writeFileSync(join(run.work, name), code); return code; };
 
@@ -52,8 +63,6 @@ async function say(chat, text, options) {
   }
   return turn;
 }
-// 值是一组时答出其中一个就算。
-const hit = (text, value) => [value].flat().some((one) => text.includes(one));
 function includes(turn, values) {
   const missing = Object.entries(values).filter(([, value]) => !hit(turn.text, value));
   if (missing.length) throw new Failed("期望" + missing.map(([name, value]) => name + " " + value).join("、") + "，实得 " + JSON.stringify(turn.text.slice(-120)));
@@ -71,7 +80,7 @@ async function recall(chat, values) {
   const turn = await say(chat, "前面没做完的任务已经取消，不要继续做，不要调用工具。根据这次对话，只回复这几项的值：" + Object.keys(values).join("、") + "。");
   try { return includes(turn, values); } catch (error) {
     // 答错时先看客户端有没有把值交给网关。交了还答错照旧没过；没交就怪不到网关，压缩过的是丢在摘要里，分不清是谁丢的。
-    const holds = (calls, [name, value]) => calls.find((c) => new RegExp("(?<!\\w)(" + [value].flat().join("|") + ")(?!\\w)").test(c.body) || (name.startsWith("图里") && /image\/(png|jpe?g|webp)/.test(c.body)));
+    const holds = (calls, [name, value]) => calls.find((c) => pattern(value).test(c.body) || (name.startsWith("图里") && /image\/(png|jpe?g|webp)/.test(c.body)));
     const missing = Object.entries(values).filter(([, value]) => !hit(turn.text, value));
     if (chat.packed.length && turn.sent.some((c) => /"type":\s*"(context_)?compaction(_summary)?"/.test(c.body))) throw new Failed(error.message + "（压缩结果是加密的，看不到摘要）");
     if (missing.some((one) => holds(turn.sent, one))) throw error;
@@ -82,7 +91,7 @@ async function recall(chat, values) {
 
 // 思考里也可能抄过几个，思考会跟着历史发回去，所以也不能用。
 function unsaid(turn, values) {
-  const left = values.filter((value) => !(turn.text + turn.thoughts).includes(value));
+  const left = values.filter((value) => !hit(turn.text + turn.thoughts, value));
   if (!left.length) throw new Untriggered("模型把所有值都说了出来，之后答对也证明不了历史还在");
   return left;
 }
@@ -105,13 +114,12 @@ async function history(run, chat, { tool, image, search, spoken } = {}) {
     }
   }
   if (image) {
-    const first = number(), rest = [number(), number(), number()], shown = picture(run, "history.png", spoken ? first : first + " " + rest[0] + "\n" + rest[1] + " " + rest[2]);
-    // 爱思考的模型会在思考里把四个数都抄一遍。读得出已经证明过，重来时就先不让它看内容。
-    const turn = await say(chat, run.seen ? "这张图后面才用，现在不要看也不要描述图里的内容，只回复 OK。" : "不要调用工具。" + (spoken ? "图里的数字是多少？只回复数字。" : "图里有两行，每行两个四位数。只回复第一行左边的四位数，不要提别的。"), { images: [shown] });
-    if (!run.seen) includes(turn, { 图里的数字: first });
-    // 便宜的模型会认错一位或记错位置，另外三个里答对一个就证明图还在，图丢了一个也蒙不中。
-    if (spoken) values["图里的数字"] = first;
-    else { run.seen = true; values["图里除第一行左边以外的三个四位数"] = unsaid(turn, rest); }
+    const first = colors(), second = colors(), shown = picture(run, "history.png", spoken ? [first] : [first, second]);
+    // 爱思考的模型会在思考里把两排都抄一遍。读得出已经证明过，重来时就先不让它看内容。
+    const turn = await say(chat, run.seen ? "这张图后面才用，现在不要看也不要描述图里的内容，只回复 OK。" : "不要调用工具。" + (spoken ? "图里一排 5 个色块，" : "图里有两排色块，每排 5 个。只说第一排，不要提第二排。第一排") + LOOK, { images: [shown] });
+    if (!run.seen) includes(turn, { 图里的颜色: first });
+    if (spoken) values["图里 5 个色块从左到右的颜色"] = first;
+    else { run.seen = true; [values["图里第二排 5 个色块从左到右的颜色"]] = unsaid(turn, [second]); }
     unlinkSync(shown.path);
   }
   if (search) await searched(run, chat);
@@ -393,17 +401,17 @@ export const FLOWS = {
     },
   ],
   图片: [
-    async (run) => { const chat = await openChat(run), one = picture(run, "1.png"); return includes(await say(chat, "不要调用工具。图里的数字是多少？只回复数字。", { images: [one] }), { 图里的数字: one.digits }); },
+    async (run) => { const chat = await openChat(run), one = picture(run, "1.png"); return includes(await say(chat, "不要调用工具。图里一排 5 个色块，" + LOOK, { images: [one] }), { 图里的颜色: one.row }); },
     async (run) => {
       const chat = await openChat(run), images = [picture(run, "1.png"), picture(run, "2.png")];
-      const turn = await say(chat, "不要调用工具。两张图里各有一个数字，按顺序只回复这两个数字，用空格分隔。", { images });
-      if (!new RegExp(images[0].digits + "\\D+" + images[1].digits).test(turn.text)) throw new Failed("期望 " + images.map((i) => i.digits).join(" ") + "，实得 " + JSON.stringify(turn.text.slice(-80)));
-      return "两张图按顺序答对 " + images.map((i) => i.digits).join("、");
+      const turn = await say(chat, "不要调用工具。两张图里各有一排 5 个色块，每张写一行，先写第一张。" + LOOK, { images });
+      if (!hit(turn.text, images[0].row + images[1].row)) throw new Failed("期望 " + images.map((i) => i.row).join(" ") + "，实得 " + JSON.stringify(turn.text.slice(-80)));
+      return "两张图按顺序答对 " + images.map((i) => i.row).join("、");
     },
     async (run) => {
-      const chat = await openChat(run), shot = picture(run, "shot.png"), turn = await say(chat, "用读文件或看图的工具打开当前目录的 shot.png，只回复图里的数字。");
+      const chat = await openChat(run), shot = picture(run, "shot.png"), turn = await say(chat, "用读文件或看图的工具打开当前目录的 shot.png。图里一排 5 个色块，" + LOOK);
       if (!turn.tools.length) throw new Untriggered("模型没有用工具打开图片");
-      return "工具返回的图" + includes(turn, { 数字: shot.digits });
+      return "工具返回的图" + includes(turn, { 颜色: shot.row });
     },
     async (run) => { const chat = await openChat(run), values = await before(run, "接着聊", history(run, chat, { image: true })); await say(chat, "不要调用工具。用一句话说说雨。"); return "隔一轮后" + await recall(chat, values); },
   ],

@@ -50,7 +50,7 @@ const brief = (r, channels) => ({ id: String(r.id), channel: r.channel_id ? "渠
 
 async function runItem(base, cell, spec, item) {
   const run = { ...base, chat: undefined }, from = run.records.length;
-  let result = "通过", basis;
+  let result = "通过", basis, since = from; // 换了渠道，核对证据只看换之后的请求。
   try {
     if (run.hub.broken) throw new Broken("运行中", run.hub.broken);
     run.hub.rearm(cell.id + "-" + item);
@@ -67,8 +67,13 @@ async function runItem(base, cell, spec, item) {
         if (first) { if (error instanceof NotTested) error.message = first + "；换第二个渠道：" + error.message; throw error; }
         if (error instanceof Upstream) {
           first = error.message;
-          try { run.from = pickChannels(run.hub, { ...cell, column: "" }, { ...spec, channel: (spec.channel ?? 1) + 1 }).from; } catch (none) { error.message += "；" + none.message; throw error; }
+          try {
+            const next = pickChannels(run.hub, { ...cell, column: "" }, { ...spec, channel: (spec.channel ?? 1) + 1 }).from;
+            if (next.id === run.to?.id) throw new NotTested("第二个渠道就是要切去的那个，换过去就不是切换了");
+            run.from = next;
+          } catch (none) { error.message += "；" + none.message; throw error; }
           run.log("    上游的问题，换第二个渠道再试：" + first);
+          since = run.records.length;
           await run.hub.use([run.from]);
           continue;
         }
@@ -79,7 +84,7 @@ async function runItem(base, cell, spec, item) {
   } catch (error) {
     let cause = error;
     // 网关自己拒的搜索还没选渠道，不用核对走没走指定渠道。
-    if (cause instanceof Failed && !cause.refused) try { proven(run, run.records.slice(from)); } catch (missing) { cause = missing; }
+    if (cause instanceof Failed && !cause.refused) try { proven(run, run.records.slice(since)); } catch (missing) { cause = missing; }
     result = cause instanceof Failed ? "没过" : cause instanceof NotTested ? "没测到" : "框架出错";
     basis = cause instanceof Failed || cause instanceof NotTested || cause instanceof Broken ? cause.message : "脚本异常：" + (cause.stack ?? cause).split("\n").slice(0, 2).join(" ");
   } finally { await run.chat?.close(); }
