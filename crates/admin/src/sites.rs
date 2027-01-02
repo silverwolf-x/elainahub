@@ -457,7 +457,8 @@ async fn look_lines(app: &App, ask: &Ask) -> Outcome {
             _ => &line.name,
         };
         rows.push(json!({
-            "id": at, "name": name, "key_tail": tail(key), "group": hit.map_or("", |(_, token)| token.group.as_str()),
+            "id": at, "token": hit.map(|(_, token)| token.id), "name": name, "key_tail": tail(key),
+            "group": hit.map_or("", |(_, token)| token.group.as_str()),
             "platform": group.map_or("", |g| g.platform.as_str()), "ratio": group.and_then(|g| g.ratio),
             "models": models, "channel": stored.iter().find(|(old, _)| old == key).map(|(_, channel)| channel),
             "usable": why.is_none(), "why": why,

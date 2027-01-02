@@ -42,7 +42,7 @@
   - `reveal`：能读明文是 `true`，站点拒绝（403）是 `false`，问不出来（限流、旧版没有这个接口、网络错误）是 `null`。sub2api 和粘贴来的是 `true`。new-api 靠给 `/api/token/batch/keys` 发空的 `ids` 来问，和列表同时发，不回明文，占一次读明文的限流次数。
   - `keys`：每把是 `{ id, name, key_tail, group, platform, ratio, models, channel, usable, why }`。停用的也列出，`why.key` 是 `site.key_off`；没选分组的是 `site.no_group`，分组没了的是 `site.group_gone`。
   - `keyless`：`[{ group, ratio, platform }]`，站点列出、一把密钥都没有的分组（`auto` 除外）。
-  - 粘贴来的 `id` 是第几行。地址上没有登录过的站点时 `kind` 是空、`keyless` 是空数组；有的话 `kind` 是那个站点的种类，每行带 `group`、`ratio`、`platform`，没写 `name` 用站点上的名称，对不上的是 `site.key_unmatched`。看和导入用同一套对法。
+  - 粘贴来的 `id` 是第几行，`token` 是对上的那把在站点上的编号（登录来的那份名单里的 `id`），对不上是空。地址上没有登录过的站点时 `kind` 是空、`keyless` 是空数组；有的话 `kind` 是那个站点的种类，每行带 `group`、`ratio`、`platform`，没写 `name` 用站点上的名称，对不上的是 `site.key_unmatched`。看和导入用同一套对法。
 - `POST sites/import`：登录来的给 `tokens`（编号），粘贴来的再交一次 `keys`。回 `{ id, channels, added, skipped: [{ name, why }] }`。`added` 是 0 时不改 `[[site]].skipped`，登录和倍率照旧存。
 - `POST sites/:id/sync`：回 `{ added, moved, restored, restored_groups, accounts, groups, removed, kept, ratios, keyless, skipped }`。
 - `[[site]]` 加 `skipped`（不要的密钥编号）和 `stopped`（同步停用的渠道、账号编号）。
