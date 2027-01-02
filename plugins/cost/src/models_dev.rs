@@ -39,7 +39,7 @@ const FLASH: &str = "deepseek-flash";
 const FLASH_NAMES: [&str; 3] = ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash"];
 
 /// 一个型号里要看的字段。
-const WANTED: [&str; 6] = ["type", "status", "cost", "limit", "capabilities", "modalities"];
+const WANTED: [&str; 7] = ["type", "status", "cost", "limit", "capabilities", "modalities", "api"];
 
 /// 价表里的字段名，它在来源的哪一边、哪个位置。写了几处的取第一处。
 /// 分开写了隐式和显式缓存的（千问），读价取隐式那个；写价只有显式缓存才有。12 小时缓存写没有对应的用量，不收。
@@ -278,7 +278,11 @@ fn about(name: &str, vendor: &str, raw: &Json) -> Json {
     let media = |side: &str, kind: &str| {
         list(&raw["modalities"][side]).iter().filter_map(Json::as_str).any(|one| one.starts_with(kind))
     };
-    // 顺序同 `CAN`。并行工具、指定工具和操作电脑来源没写。
+    // 指定工具按接口分开写，有一个接口收 `auto` 以外的就算。
+    let choice = raw["api"].as_object().into_iter().flatten().any(|(_, api)| {
+        list(&api["capabilities"]["tools"]["choice"]).iter().any(|one| one != "auto")
+    });
+    // 顺序同 `CAN`。并行工具和操作电脑来源没写。
     let able: [bool; CAN.len()] = [
         media("input", "image"),
         media("input", "application/pdf"),
@@ -288,7 +292,7 @@ fn about(name: &str, vendor: &str, raw: &Json) -> Json {
         media("output", "image"),
         can["tools"]["supported"] == true,
         false,
-        false,
+        choice,
         can["structured_output"] == true,
         raw["cost"]["web_search"].is_object(),
         !can["cache"].is_null() && can["cache"] != false,
