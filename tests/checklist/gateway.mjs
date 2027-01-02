@@ -1,0 +1,166 @@
+// 隔离的网关实例：复制配置、只开选中的渠道、切换走法、限制请求数、读请求记录。用户的网关目录只读。
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, request } from "node:http";
+import { join } from "node:path";
+import { sleep, start } from "./process.mjs";
+
+// 强制转换时，每类模型的渠道只留这一种上游格式。
+const KEEP = { Claude: "messages", GPT: "responses", Gemini: "gemini", DeepSeek: "chat" };
+const FORMATS = ["chat", "responses", "messages", "gemini"];
+export const CONFIG_FILES = ["config.toml", "secrets.dat", "discovery.json"];
+
+// 结果记“没测到”的原因。
+export class NotTested extends Error {}
+
+const field = (block, name) => block.map((line) => line.match(new RegExp("^" + name + "\\s*=\\s*\"?([^\"]*)"))?.[1]).find((value) => value !== undefined);
+
+// 按段落切开配置，去掉站点、更新和 Codex 登录。Codex 的刷新令牌会轮换，用副本会让原登录失效。
+function paragraphs(text) {
+  const blocks = [[]], channels = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("[")) blocks.push([]);
+    blocks.at(-1).push(line);
+  }
+  for (const block of blocks) {
+    if (block[0] === "[[upstream]]") channels.push([block]);
+    else if (/^\[+upstream\./.test(block[0])) channels.at(-1).push(block);
+  }
+  const codex = new Set(channels.filter((parts) => parts.some((b) => field(b, "channel") === "codex" || field(b, "kind") === "codex")).flat());
+  return blocks.filter((b) => !codex.has(b) && !/^\[+(site|update)\b/.test(b[0]))
+    .map((b) => b[0] === "[server]" ? b.filter((line) => !/^listen\s*=/.test(line)) : b);
+}
+
+export async function gateway({ exe, config, dir, limit, mode }) {
+  const data = join(dir, "data"), file = join(data, "config.toml");
+  mkdirSync(data, { recursive: true });
+  for (const name of CONFIG_FILES.slice(1)) copyFileSync(join(config, name), join(data, name));
+  let blocks = paragraphs(readFileSync(join(config, "config.toml"), "utf8"));
+
+  // 只开 on 里的渠道和账号，其余全部停用，请求不会跑到别处。
+  const render = (on) => {
+    let open;
+    return [...blocks.flatMap((block) => {
+      const top = block[0] === "[[upstream]]";
+      if (!top && block[0] !== "[[upstream.account]]") return block;
+      const id = Number(field(block, "id"));
+      if (top) open = on.find((c) => c.id === id);
+      const force = top && open && mode === "convert";
+      return [block[0],
+        "enabled = " + Boolean(top ? open : open?.accounts.includes(id)),
+        ...(force ? ["endpoints = { " + FORMATS.filter((f) => f !== KEEP[open.family]).map((f) => f + ' = "off"').join(", ") + " }"] : []),
+        ...block.slice(1).filter((line) => !/^enabled\s*=/.test(line) && !(force && /^endpoints\s*=/.test(line)))];
+    }), "[update]", "auto = false", ""].join("\n");
+  };
+  const enabled = Object.fromEntries(blocks.filter((b) => /^\[\[upstream(\.account)?\]\]$/.test(b[0])).map((b) => [field(b, "id"), field(b, "enabled")?.trim() !== "false"]));
+  writeFileSync(file, render([]));
+
+  const env = { ...process.env, ELAINA_LISTEN: "127.0.0.1:0", TEMP: dir, TMP: dir, USERPROFILE: dir, APPDATA: dir, LOCALAPPDATA: dir };
+  const child = start(exe, ["--headless", "--data", data], { env });
+  const [base, token] = await new Promise((done, fail) => {
+    let text = "";
+    const timer = setTimeout(() => fail(new Error("网关 30 秒内没启动：" + child.tail())), 30_000);
+    child.stdout.on("data", (chunk) => {
+      const match = (text += chunk).match(/(http:\/\/127\.0\.0\.1:\d+)\/#t=(\w+)/);
+      if (match) { clearTimeout(timer); done([match[1], match[2]]); }
+    });
+    child.gone.then((why) => fail(new Error("网关没起来，" + why + "：" + child.tail())));
+  });
+
+  const admin = async (method, path, body) => {
+    const response = await fetch(base + path, { method, body: body && JSON.stringify(body), signal: AbortSignal.timeout(15_000), headers: { "x-elaina-admin": token, "content-type": "application/json" } });
+    const text = await response.text();
+    if (!response.ok) throw new Error(method + " " + path + "：HTTP " + response.status + " " + text.slice(0, 300));
+    return JSON.parse(text);
+  };
+  await admin("POST", "/api/clients", { id: "checklist" });
+  const { key } = await admin("GET", "/api/clients/checklist/key");
+  blocks = paragraphs(readFileSync(file, "utf8")); // 网关把新客户端写进了配置，之后以这份为准。
+  const state = await admin("GET", "/api/state");
+
+  // 符合一行要求的渠道，用户自己开着的排前面。
+  const candidates = (row, model) => state.channels.flatMap((channel) => {
+    const host = new URL(channel.base_url).hostname, fit = row.host(host) ? channel.accounts.filter(row.account) : [];
+    if (!fit.length || !channel.discovery?.models.includes(model)) return [];
+    const live = fit.filter((a) => enabled[a.id]);
+    return [{ id: channel.id, family: row.family, live: enabled[channel.id] && live.length > 0, accounts: (live.length ? live : fit).map((a) => a.id) }];
+  }).sort((a, b) => b.live - a.live);
+
+  // 热加载，不用重启，记录还在。
+  const use = async (on) => {
+    writeFileSync(file, render(on));
+    for (const end = Date.now() + 20_000; Date.now() < end;) {
+      await sleep(300);
+      const now = await admin("GET", "/api/state");
+      const bad = now.banners.filter((b) => b.level === "error");
+      if (bad.length) throw new Error("网关没接受配置：" + JSON.stringify(bad.map((b) => b.say)));
+      const ready = (channel) => {
+        const want = on.find((c) => c.id === channel.id);
+        return channel.enabled === Boolean(want) && channel.accounts.every((a) => !want || a.enabled === want.accounts.includes(a.id)) &&
+          (!want || mode === "direct" || channel.discovery.endpoints.every((e) => e.status !== "yes" || e.protocol === KEEP[want.family]));
+      };
+      if (now.channels.every(ready)) return void (active = on);
+    }
+    throw new Error("网关 20 秒内没换好渠道");
+  };
+  let active = [];
+
+  // 客户端连这个本机转发，不直接连网关：在这里数请求、到上限就拦下。内容原样转给网关。
+  let missing = 0, onTrip = () => {};
+  const sent = [];
+  const hub = { base: "", key, admin, candidates, use, sent, limit, version: state.version, tripped: null, set onTrip(call) { onTrip = call; } };
+  const trip = (why) => { hub.tripped ??= why; onTrip(); };
+  const relay = createServer((incoming, reply) => {
+    const chunks = [];
+    incoming.on("data", (chunk) => chunks.push(chunk));
+    incoming.on("end", () => {
+      const body = Buffer.concat(chunks), text = body.toString();
+      const call = { path: incoming.url.split("?")[0], search: /"(type|name)"\s*:\s*"web_search|"google_?[sS]earch"\s*:/.test(text), snapshot: text.includes("state_snapshot") };
+      if (incoming.method === "POST" && !/count_?tokens/i.test(call.path)) {
+        if (sent.length >= limit) trip("到了请求数上限 " + limit);
+        if (hub.tripped) return void reply.writeHead(400, { "content-type": "application/json" }).end('{"error":{"message":"checklist: stopped"}}');
+        sent.push(call);
+      }
+      const { connection, host, ...headers } = incoming.headers;
+      const out = request(base + incoming.url, { method: incoming.method, headers }, (answer) => {
+        call.status = answer.statusCode;
+        missing = answer.statusCode === 404 ? missing + 1 : 0;
+        if (missing >= 4) trip("网关连续 4 次返回 404（没有渠道提供客户端要的模型）");
+        reply.writeHead(answer.statusCode, answer.headers);
+        answer.pipe(reply);
+        answer.on("error", () => reply.destroy());
+      });
+      // 客户端按停就断开，网关才能跟着停；网关断开也如实断给客户端。
+      out.on("error", () => reply.destroy());
+      reply.on("close", () => out.destroy());
+      out.end(body);
+    });
+  });
+  await new Promise((done) => relay.listen(0, "127.0.0.1", done));
+  hub.base = "http://127.0.0.1:" + relay.address().port;
+  hub.close = () => { relay.closeAllConnections(); relay.close(); };
+
+  // 取还没取过的请求记录。发了几条就等几条记完账，等不齐 10 秒后有几条算几条。
+  const seen = new Set();
+  hub.records = async () => {
+    let fresh = [];
+    for (const end = Date.now() + 10_000; Date.now() < end; await sleep(300)) {
+      fresh = (await admin("GET", "/api/requests?limit=1000&origin=client")).items.filter((r) => !seen.has(r.id)).reverse();
+      if (seen.size + fresh.length >= sent.length && fresh.every((r) => r.cost_state !== "pending")) break;
+    }
+    for (const r of fresh) {
+      seen.add(r.id);
+      const want = active.find((c) => c.id === r.channel_id);
+      if (mode === "convert" && want && r.upstream_protocol && r.upstream_protocol !== KEEP[want.family]) throw new Error("请求 " + r.id + " 没按强制转换走，上游格式是 " + r.upstream_protocol);
+    }
+    return fresh;
+  };
+
+  // 输出里要遮掉的：密钥、口令、渠道名、备注、邮箱、域名。公共厂商名不算。
+  const common = /^(anthropic|openai|deepseek|gemini|google|claude|codex|chat|gpt|messages|responses)$/i;
+  hub.secrets = [key, token, ...state.channels.flatMap((c) => {
+    const { host, hostname } = new URL(c.base_url);
+    const official = /(^|\.)(anthropic|openai|deepseek|googleapis)\.com$/.test(hostname);
+    return [c.name, ...c.name.split(" · "), ...c.accounts.flatMap((a) => [a.label, a.email, a.note]), ...(official ? [] : [c.base_url, host, hostname.split(".").slice(-2).join(".")])];
+  })].filter((word) => word?.length > 3 && !common.test(word));
+  return hub;
+}
