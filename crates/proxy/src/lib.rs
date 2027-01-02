@@ -2227,12 +2227,14 @@ impl Flow {
         let (events, partial) = tap::keep_body(&mut answer.ready);
         let body = events.first().cloned().unwrap_or_default();
         self.log.keep((events, partial));
+        // 截断后写线程只拿到头尾，数不出搜索（20 次搜索的 Messages 回复约 400 KiB），趁整段还在这里数。O(正文)。
+        let full = partial.then(|| Bytes::from(answer.ready.make_contiguous().concat()));
+        if let Some(full) = &full {
+            let protocol = self.log.this().protocol;
+            self.log.this().searches = apart(full.len(), || tap::body_searches(protocol, full));
+        }
         if self.api == Some(Api::AlphaSearch) {
-            let full = if partial {
-                Bytes::from(answer.ready.make_contiguous().concat())
-            } else {
-                body
-            };
+            let full = full.unwrap_or(body);
             let reply = apart(full.len(), || SearchReply::read(&full));
             return match reply {
                 Ok(SearchReply { error: None }) => {
