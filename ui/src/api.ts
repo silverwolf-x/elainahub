@@ -533,7 +533,7 @@ export interface Site {
   why: { balance: "site.no_login" | "site.login_expired" | "site.not_checked" | "site.query_failed" | null; ratio: "site.no_login" | "site.no_ratio" | null };
 }
 /** 能导的一把密钥。id 是它在站点上的编号，粘贴来的是第几把。channel 是导进了哪个渠道。能用的也可能有 why：sub2api 没问到模型。 */
-export interface SiteKey { id: number; name: string; key_tail: string; group: string; platform: string; ratio: number | null; models: string[]; channel: number | null; usable: boolean; why: Said | null }
+export interface SiteKey { id: number; name: string; key_tail: string; group: string; platform: string; ratio: number | null; models: string[]; channel: number | null; usable: boolean; why: Said | null; /** 只有粘贴来的有：对上的是名单里哪一把。 */ token?: number | null }
 /** 导过的给编号就行；user 空着时 secret 是访问令牌；keys 是粘贴的密钥，一行一把，可以写“密钥,名称”。 */
 export type SiteSource = { id: number } | { base_url: string; user: string; secret: string; user_id?: number } | { base_url: string; keys: string };
 export interface Importing { done: number; total: number; failed: number }

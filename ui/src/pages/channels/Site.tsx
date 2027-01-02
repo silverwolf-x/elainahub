@@ -286,20 +286,17 @@ function PasteKeys(props: { listed: Listed; cancel: () => void; reload: () => vo
     }, 600);
   };
   const waiting = computed(() => props.listed.keys.filter(free).map(rowOf));
-  /** 名单一直是要粘贴的那些：贴上的原地标成可导入、排到前面，对不上的和导过的放最后。粘贴来的编号是行号，和名单的编号对不上，按分组、名称、末几位认。O(名单 + 行数)。 */
+  /** 名单一直是要粘贴的那些：贴上的原地标成可导入、排到前面，对不上的和导过的放最后。粘贴来的编号是行号，名单里是哪一把看网关回的 token。O(名单 + 行数)。 */
   const list = computed(() => {
-    const key = (one: SiteKey) => JSON.stringify([one.group, one.name, one.key_tail]);
-    const at = new Map<string, number[]>();
-    waiting().forEach((one, i) => { const had = at.get(key(one)); if (had) had.push(i); else at.set(key(one), [i]); });
-    const hit = new Set<number>(), ready: Row[] = [], rest: Row[] = [];
+    const at = new Map(waiting().map((one) => [one.id, one]));
+    const ready: Row[] = [], rest: Row[] = [];
     for (const one of matched()?.keys ?? []) {
-      const i = free(one) ? at.get(key(one))?.shift() : undefined;
-      if (i !== undefined) { hit.add(i); ready.push({ ...waiting()[i], ready: true }); }
+      const row = free(one) && one.token != null ? at.get(one.token) : undefined;
+      if (row) { at.delete(row.id); ready.push({ ...row, ready: true }); }
       // 名单里没有的行换成负数编号，免得和名单撞上。
       else (free(one) ? ready : rest).push({ ...rowOf(one), id: -1 - one.id, ready: free(one) });
     }
-    const left = waiting().filter((_, i) => !hit.has(i));
-    return { rows: [...ready, ...left, ...rest], left: left.length };
+    return { rows: [...ready, ...at.values(), ...rest], left: at.size };
   });
   const ready = computed(() => new Set((matched()?.keys ?? []).filter(free).map((one) => one.id)));
   /** 不能导的行，原因一样的合成一条，整句写全：对不上时这句话是唯一的线索。O(行数)。 */
