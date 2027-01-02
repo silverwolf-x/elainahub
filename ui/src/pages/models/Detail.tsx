@@ -4,12 +4,12 @@ import { type Member, type Official, fingerprint, previewNames, say, why } from 
 import { Jump } from "../../shell/Jump";
 import { toRequests } from "../../shell/routes";
 import * as T from "../../text";
-import { Button, Drawer, EditField, effortPill, type IconName, Label, Pill, StateMark, TextField, type Tone } from "../../ui";
+import { Button, Drawer, EditField, effortPill, type IconName, Label, Pill, StateMark, TextField, toast, type Tone } from "../../ui";
 import { VERDICT } from "../channels/test";
 import { AboutSection } from "./about";
-import { PriceHeads, Prices, rateName, vendorName } from "./cells";
+import { perCall, PriceHeads, Prices, rateName, vendorName } from "./cells";
 import { Targets } from "./Route";
-import { custom, data, opened, ownPrice, priceOf, prices, reroute, setPattern, setPrice, split } from "./state";
+import { custom, data, opened, ownPrice, ownSearch, priceOf, prices, pricingFor, reroute, setPattern, setPrice, split } from "./state";
 
 const Title = (props: { text: string; note?: string }) => (
   <View class="flex-row items-baseline gap-2"><View class="shrink-0"><Label strong text={props.text} /></View><Label size="xs" tone="muted" wrap grow text={props.note ?? ""} /></View>
@@ -47,6 +47,31 @@ function Channel(props: { member: Member }) {
   );
 }
 
+/** 手填价格：token 价和两个搜索单价，改哪个存哪个。 */
+function OwnForm(props: { name: string }) {
+  const own = () => ownSearch(props.name);
+  const saveSearch = (key: "search" | "alpha_search", text: string) => {
+    const value = text.trim() === "" ? undefined : Number(text);
+    if (value !== undefined && !(value >= 0 && value <= 1e6)) { toast({ text: t("models.search_invalid"), tone: "red" }); return; }
+    if (value !== own()[key]) void setPrice(props.name, ownPrice(props.name), { ...own(), [key]: value });
+  };
+  const field = (key: "search" | "alpha_search", label: string) => (
+    <View class="flex-row items-center gap-2">
+      <View class="w-28 shrink-0"><Label size="xs" text={label} /></View>
+      <EditField mono class="min-w-0 flex-1" label={label} placeholder={perCall(priceOf(props.name)?.[key])} value={String(own()[key] ?? "")} onSave={(text) => saveSearch(key, text)} />
+    </View>
+  );
+  return (
+    <View class="gap-1">
+      <EditField mono class="w-full" label={t("models.own_price")} placeholder="3/15/0.3/3.75" value={ownPrice(props.name)} onSave={(value) => void setPrice(props.name, value.trim(), own())} />
+      <Label size="xs" tone="muted" wrap text={t("models.own_price_note")} />
+      {field("search", t("models.search_chat"))}
+      {field("alpha_search", t("models.search_alone"))}
+      <Label size="xs" tone="muted" wrap text={t("models.search_note")} />
+    </View>
+  );
+}
+
 function Body(props: { one: Official }) {
   const draft = signal(props.one.pattern);
   const hits = signal<string[] | null>(null);
@@ -71,6 +96,12 @@ function Body(props: { one: Official }) {
   });
   const price = () => priceOf(props.one.official);
   const pricing = signal(false);
+  effect(() => { if (pricingFor() === props.one.official) { pricing.set(true); untracked(() => pricingFor.set(null)); } });
+  const searches = () => {
+    const now = price();
+    const show = (usd: number | undefined) => (usd === undefined ? t("common.unpriced") : usd === 0 ? t("models.search_free") : t("models.per_call", { price: perCall(usd) }));
+    return [[t("models.search_chat"), show(now?.search)], [t("models.search_alone"), show(now?.alpha_search ?? now?.search)]];
+  };
   const rates = () => (price() ? [price()!, ...(price()!.more ?? [])].map((rate, at) => ({ rate, at })) : []);
   const before = () => new Set(props.one.members.map((member) => member.model));
   const changes = () => {
@@ -89,11 +120,14 @@ function Body(props: { one: Official }) {
             {(row) => <View class="border-b border-line py-1 md:flex-row md:items-center"><View class="min-w-0 flex-row md:flex-1"><Label size="xs" text={rateName(row().rate, price())} /></View><View class="flex-row justify-end"><Prices rate={row().rate} /></View></View>}
           </Each>
           <If when={rates().some((row) => row.rate.write_1h !== undefined)}><View class="pt-1.5"><Label size="xs" tone="muted" text={t("models.write_1h", { price: price()!.write_1h ?? "–" })} /></View></If>
+          <Each of={searches()} key={(row) => row[0]}>
+            {(row) => <View class="flex-row items-center border-b border-line py-1"><View class="min-w-0 flex-1"><Label size="xs" text={row()[0]} /></View><Label size="xs" text={row()[1]} /></View>}
+          </Each>
         </View>
       </If>
       <If when={prices()}>
         <If when={pricing()} else={<View class="items-start"><Button size="sm" icon="edit" text={t("models.own_price")} onPress={() => pricing.set(true)} /></View>}>
-          <View class="gap-1"><EditField mono class="w-full" label={t("models.own_price")} placeholder="3/15/0.3/3.75" value={ownPrice(props.one.official)} onSave={(value) => void setPrice(props.one.official, value)} /><Label size="xs" tone="muted" wrap text={t("models.own_price_note")} /></View>
+          <OwnForm name={props.one.official} />
         </If>
       </If>
       <Title text={t("nav.channels")} />

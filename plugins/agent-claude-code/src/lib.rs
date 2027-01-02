@@ -38,8 +38,9 @@ impl Plugin for ClaudeCode {
         let header = |name| view.headers.find(name).filter(|value| !value.is_empty());
         let ours = header("x-claude-code-session-id").is_some() || header("user-agent").is_some_and(is_claude_cli);
         if view.operation == operation::MODELS {
-            // 别的 Anthropic 客户端也只读得懂这个形状。
-            if ours || header("anthropic-version").is_some() {
+            // Claude Code 拉模型列表时的 user-agent 是 `claude-code/版本`，也不带会话头（2.1.358 实测）。
+            // 别的 Anthropic 客户端走默认列表：同样的形状，还带能力字段。
+            if ours || header("user-agent").is_some_and(|ua| ua.starts_with("claude-code/")) {
                 out.respond(200, "application/json", model_list(view).to_string().as_bytes());
             }
             return Ok(());
