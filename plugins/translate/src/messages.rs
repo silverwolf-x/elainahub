@@ -483,7 +483,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
     let forced = matches!(request.tool_choice, Some(Choice::Required | Choice::Tool(_) | Choice::Search))
         && (!request.tools.is_empty() || request.search.is_some());
     let mut thinks = request.reasoning.filter(|r| !r.off());
-    let too_small = request.max_tokens.is_some_and(|limit| limit <= MIN_BUDGET);
+    // 强度由模型定时旧款给最低预算，上限装不下它加回答就不开。
+    let least = if thinks.is_some_and(|r| r.auto()) { MIN_BUDGET + ANSWER } else { MIN_BUDGET + 1 };
+    let too_small = request.max_tokens.is_some_and(|limit| limit < least);
     if thinks.is_some() && !adaptive && (too_small || forced || !context.history.plain && bare_tools(request, context)) {
         // 旧款不许同时强制工具，也要求带工具的那一轮以自己签名的推理开头。
         thinks = None;
@@ -576,7 +578,9 @@ pub fn write(request: &Request<'_>, context: &mut Context<'_>, out: &mut String)
                     .budget
                     .unwrap_or(match reasoning.effort {
                         Some(Effort::None | Effort::Minimal | Effort::Low) => 5000,
-                        Some(Effort::Medium) | None => 15_000,
+                        Some(Effort::Medium) => 15_000,
+                        // 强度由模型定，照 CLIProxyAPI 给最低预算。
+                        None => MIN_BUDGET,
                         Some(Effort::High | Effort::Xhigh | Effort::Max) => 30_000,
                     })
                     .max(MIN_BUDGET);
