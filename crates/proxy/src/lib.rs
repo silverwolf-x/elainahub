@@ -2544,9 +2544,14 @@ impl Flow {
         self.stripped.clone().filter(|_| !elsewhere)
     }
 
+    /// 和原始上传不同的完整正文：这次尝试改过的，或解开过网关摘要的；都没有时是 None。
+    fn changed(&self) -> Option<Bytes> {
+        self.retry_body().or_else(|| self.restored.clone())
+    }
+
     /// 完整的正文，改过就是改过的。
     fn latest(&self) -> Bytes {
-        self.retry_body().or_else(|| self.restored.clone()).unwrap_or_else(|| self.upload.whole())
+        self.changed().unwrap_or_else(|| self.upload.whole())
     }
 
     fn edit_body(
@@ -2823,8 +2828,7 @@ impl Flow {
             }
             fixed.or(adapted).or_else(|| self.retry_body())
         } else {
-            // 解开过网关摘要的正文是之后所有改写和发送的底稿，不能回落到原始上传。
-            adapted.or_else(|| self.retry_body()).or_else(|| self.restored.clone())
+            adapted.or_else(|| self.retry_body())
         };
         let edited = if claude {
             match edited {
@@ -2994,7 +2998,8 @@ impl Flow {
             } else { body };
             return Ok(if billing { adapt::claude_billing(&body).unwrap_or(body) } else { body }.into());
         }
-        let Some(body) = projected.or(edited) else { return Ok(self.upload.body(rename)) };
+        // 没有环节改正文时，改过或解开过网关摘要的正文仍要发出去；只有两者都没有才原样发上传。
+        let Some(body) = projected.or(edited).or_else(|| self.changed()) else { return Ok(self.upload.body(rename)) };
         let length = body.len() as u64;
         if let Some((original, name)) = rename {
             let range = if original.is_empty() {
