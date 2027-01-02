@@ -69,8 +69,8 @@ pub struct Model {
     pub rows: Vec<Row>,
     /// 每次搜索多少纳美元。
     pub search: Option<u64>,
-    /// 能力和停用日期。旧版存盘的和内嵌里没带的是 `None`。
-    pub about: Option<(About, Option<Box<str>>)>,
+    /// 能力，和来源有没有标弃用。没写的是 `None`。
+    pub about: Option<(About, bool)>,
 }
 
 /// 不收的原因，形状同 `said!` 的结果。
@@ -150,8 +150,8 @@ fn span(pair: &Json) -> Option<(u16, u16)> {
     (from < to && to <= 7 * 1440).then_some((from, to))
 }
 
-fn about(value: &Json) -> Option<(About, Option<Box<str>>)> {
-    let [context, output, can, efforts, thinks, effort, wire, retires] = value.as_array()?.as_slice() else { return None };
+fn about(value: &Json) -> Option<(About, bool)> {
+    let [context, output, can, efforts, thinks, effort, wire, deprecated] = value.as_array()?.as_slice() else { return None };
     let wide = |v: &Json| u32::try_from(v.as_u64()?).ok();
     let narrow = |v: &Json| u8::try_from(v.as_u64()?).ok();
     let about = About {
@@ -163,11 +163,7 @@ fn about(value: &Json) -> Option<(About, Option<Box<str>>)> {
         effort: narrow(effort)?,
         wire: narrow(wire)?,
     };
-    let retires = match retires {
-        Json::Null => None,
-        date => Some(date.as_str()?.into()),
-    };
-    Some((about, retires))
+    Some((about, deprecated.as_bool()?))
 }
 
 fn row(row: &Json) -> Result<Row, String> {

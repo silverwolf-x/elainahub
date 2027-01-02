@@ -38,9 +38,6 @@ export function Caps(props: { about: About | null | undefined }) {
   );
 }
 
-/** 下线日期离现在不到这么多天就提醒。 */
-const SOON_DAYS = 90;
-
 const Fact = (props: { label: string; children?: import("nsh").JSX.Element }) => (
   <View class="flex-row items-center gap-3 border-b border-line py-1">
     <View class="w-24 shrink-0"><Label size="xs" tone="muted" text={props.label} /></View>
@@ -52,15 +49,9 @@ const Fact = (props: { label: string; children?: import("nsh").JSX.Element }) =>
 export function AboutSection(props: { about: About }) {
   const yes = () => ABILITIES.filter((one) => props.about.can.includes(one));
   const no = () => ABILITIES.filter((one) => !props.about.can.includes(one));
-  const days = () => (props.about.retires ? Math.ceil((Date.parse(props.about.retires) - Date.now()) / 86_400_000) : null);
-  const retiring = () => {
-    const left = days();
-    if (left == null || left > SOON_DAYS) return null;
-    return left <= 0 ? { tone: "red" as const, text: t("models.retired", { date: props.about.retires! }) } : { tone: "yellow" as const, text: t("models.retiring", { date: props.about.retires!, n: left }) };
-  };
   return (
     <View>
-      <If when={retiring()}>{(now) => <View class="flex-row pb-1"><StateMark icon="warn" tone={now().tone} text={now().text} /></View>}</If>
+      <If when={props.about.deprecated}><View class="flex-row pb-1"><StateMark icon="warn" tone="yellow" text={t("models.deprecated")} /></View></If>
       <Fact label={t("models.context")}><Label text={sizeOf(props.about.context)} /></Fact>
       <Fact label={t("models.max_output")}><Label text={sizeOf(props.about.output)} /></Fact>
       <Fact label={t("models.can_think")}><Label wrap text={t(`models.thinks_${props.about.thinks ?? "no"}`)} /></Fact>
@@ -72,7 +63,6 @@ export function AboutSection(props: { about: About }) {
         </Fact>
         <Fact label={t("models.effort_default")}><If when={props.about.effort} else={<Label tone="muted" text="–" />}>{(effort) => <Pills list={[effortPill(effort())]} />}</If></Fact>
       </If>
-      <Fact label={t("models.retires")}><Label text={props.about.retires ?? "–"} tone={retiring()?.tone ?? "default"} /></Fact>
       <Fact label={t("models.abilities")}>
         <If when={yes().length} else={<Label tone="muted" text="–" />}><Pills wrap list={yes().map((one) => ({ text: name(one) }))} /></If>
       </Fact>

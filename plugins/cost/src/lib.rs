@@ -3,8 +3,8 @@
 //! 用量由主程序归成互斥的几类：未命中的输入、缓存读、缓存写（分两种时长）、输出，各乘各的价再相加。
 //! 长上下文价优先于档位价，做法移植自 gpt-load `internal/pricing/quote.go`（MIT）。
 //! 金额是整数，单位是十亿分之一美元。
-mod litellm;
 mod merge;
+mod models_dev;
 mod names;
 mod prices;
 mod table;
@@ -102,13 +102,13 @@ impl Cost {
     /// 换上下载的或上次存盘的价表。返回要存盘的内容，`None` 表示照原样存。
     fn renew(&self, view: &TaskView<'_>, out: &Out) -> Result<Option<String>, Why> {
         let text = view.data.text().ok_or_else(|| why("not_text", json!({})))?;
-        // `status` 是 0 表示上次存盘的，已经换算过；刚下载的是 LiteLLM 的原样。
+        // `status` 是 0 表示上次存盘的，已经换算过；刚下载的是 models.dev 的原样。
         let text = if view.status == 0 {
             text.to_owned()
         } else {
-            // LiteLLM 没写日期，用今天的。电脑的钟慢了，也不比内嵌的早。
+            // 来源没写日期，用今天的。电脑的钟慢了，也不比内嵌的早。
             let today = date(view.now_ms);
-            litellm::convert(text, today.as_str().max(&self.built))?
+            models_dev::convert(text, today.as_str().max(&self.built))?
         };
         let table = Table::parse(Cow::Owned(text))?;
         let ahead = table.day - view.now_ms.div_euclid(DAY_MS);
@@ -327,8 +327,8 @@ impl Plugin for Cost {
             let row = m.rows.iter().find(|r| r.tier == table::Tier::Standard && r.over == 0);
             // 皮美元每 token 换成美元每百万 token。
             let price = row.map(|r| (r.rates.input + r.rates.output) as f64 / 1e6);
-            let about = m.about.as_ref().map(|(a, retires)| {
-                json!([a.context, a.output, a.can, a.efforts, a.thinks, a.effort, a.wire, retires])
+            let about = m.about.as_ref().map(|(a, deprecated)| {
+                json!([a.context, a.output, a.can, a.efforts, a.thinks, a.effort, a.wire, deprecated])
             });
             json!({ "name": m.name, "vendor": m.vendor, "same": m.same, "price": price, "about": about })
         });

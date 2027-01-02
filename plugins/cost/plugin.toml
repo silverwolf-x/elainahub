@@ -42,12 +42,17 @@ how = { zh = "参考思路", en = "Idea" }
 repo = "https://github.com/BerriAI/litellm"
 path = "model_prices_and_context_window.json"
 license = "MIT"
-how = { zh = "每 6 小时查一次价格更新；prices.json 用于离线回退", en = "Price data, checked every 6 hours; prices.json is the offline fallback" }
+how = { zh = "prices.json 里 models.dev 没有的旧型号，最后一次的价格，不再更新", en = "Last known prices in prices.json for older models that models.dev does not list; no longer updated" }
 
-# 直接取 LiteLLM 的公开价表，src/litellm.rs 换算。
+[[source]]
+repo = "https://github.com/sst/models.dev"
+license = "MIT"
+how = { zh = "价格和模型信息，每 6 小时查一次更新；prices.json 用于离线回退", en = "Prices and model details, checked every 6 hours; prices.json is the offline fallback" }
+
+# 直接取 models.dev 的公开模型表，src/models_dev.rs 换算。
 [[feed]]
 name = "prices"
-url = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+url = "https://models.dev/experimental/v2.0/api.json"
 hours = 6
 
 [[setting]]
