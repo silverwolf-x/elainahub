@@ -686,6 +686,7 @@ pub mod op {
     /// record、task：查询的一行，由 [`Host::query`] 送回，b 是 [`Value`] 数组，n 是个数。
     pub const QUERY_ROW: u32 = 17;
     /// task：[`Plugin::models`](super::Plugin::models) 的结果变了，请主程序重新取一次。
+    /// 算花费的插件用 n 说有没有原来缺价、现在有价的写法：不是 0 就重算缺价的请求。
     pub const MODELS: u32 = 19;
     /// convert：a 是写进上游请求的推理强度。协议不同的转换写了就要报，主程序不再从正文里找。
     pub const EFFORT: u32 = 20;

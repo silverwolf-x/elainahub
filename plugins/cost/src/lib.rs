@@ -119,11 +119,13 @@ impl Cost {
         if table.updated < self.built {
             return Ok(None);
         }
-        // 存盘的不再和内嵌的比，否则用户点过的“用新价”重启后又被扣下。
-        let table = if saved { table } else { merge(&table, &self.table.get(), &HashSet::new(), view.now_ms)? };
-        let text = (!saved).then(|| table.text());
-        self.install(table, out);
-        Ok(text)
+        // 存盘的不再和内嵌的比，否则用户点过的“用新价”重启后又被扣下。这时还没有快照，不用叫主程序重读。
+        if saved {
+            self.table.set(table);
+            return Ok(None);
+        }
+        let (table, fresh) = merge(&table, &self.table.get(), &HashSet::new(), view.now_ms)?;
+        Ok(Some(self.install(table, fresh, out)))
     }
 
     /// 用户确认了几个型号的新价。返回要存盘的内容。
@@ -135,19 +137,21 @@ impl Cost {
             return Err(elaina_plugin::said!("nothing_pending").to_string());
         }
         let next = Table::new(&now.updated, now.offered.clone(), Json::Null, Vec::new());
-        let table = next.and_then(|next| merge(&next, &now, &names, view.now_ms)).map_err(|why| why.0.to_string())?;
-        let text = table.text();
-        self.install(table, out);
-        Ok(text)
+        let merged = next.and_then(|next| merge(&next, &now, &names, view.now_ms));
+        let (table, fresh) = merged.map_err(|why| why.0.to_string())?;
+        Ok(self.install(table, fresh, out))
     }
 
-    /// 换上新价表，叫主程序重读型号、重算缺价的请求。只有日期变了就不换：什么都不用重算，单价的来源日期也仍是价格变动那天。
-    /// 时间 O(型号数)。
-    fn install(&self, table: Table, out: &Out) {
+    /// 换上新价表，叫主程序重读型号；`fresh` 是有新定价的写法，还要重算缺价的请求。返回要存盘的内容。
+    /// 只有日期变了就不换：什么都不用重算，单价的来源日期也仍是价格变动那天。存盘的照样写新日期，
+    /// 免得升级后内嵌的比它新，丢掉用户确认过的价。时间 O(型号数)。
+    fn install(&self, table: Table, fresh: bool, out: &Out) -> String {
+        let text = table.text();
         if !table.same_as(&self.table.get()) {
             self.table.set(table);
-            out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+            out.put(op::MODELS, fresh.into(), Str::NONE, Str::NONE);
         }
+        text
     }
 
     /// 记下用到的单价，返回编号。每次都按主键查：库坏了会换成空的，记在内存里就再也不写了。

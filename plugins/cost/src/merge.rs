@@ -89,8 +89,8 @@ fn doubts(old: &[Row], new: &[Row], now_ms: i64) -> Vec<Json> {
     all
 }
 
-/// 返回并好的价表。`trusted` 里的型号不查。时间 O(写法数 + 型号数 × (档数² + log 型号数))，空间 O(写法数)，没变的型号不复制。
-pub fn merge(next: &Table, now: &Table, trusted: &HashSet<&str>, now_ms: i64) -> Result<Table, Why> {
+/// 返回并好的价表，和有没有原来查不到价（或搜索价）、现在查得到的写法。`trusted` 里的型号不查。时间 O(写法数 + 型号数 × (档数² + log 型号数))，空间 O(写法数)，没变的型号不复制。
+pub fn merge(next: &Table, now: &Table, trusted: &HashSet<&str>, now_ms: i64) -> Result<(Table, bool), Why> {
     let asked = |model: &&Arc<Model>| !trusted.contains(model.name.as_str());
     let mut models: Vec<Arc<Model>> = Vec::with_capacity(next.models.len() + now.models.len());
     let mut held = Vec::new();
@@ -133,8 +133,13 @@ pub fn merge(next: &Table, now: &Table, trusted: &HashSet<&str>, now_ms: i64) ->
 
     // 每种写法现在归在哪个型号下。
     let mut home: HashMap<String, usize> = HashMap::new();
+    let mut fresh = false;
     for (at, model) in models.iter().enumerate() {
-        home.extend(model.names().map(|name| (key(name), at)));
+        for name in model.names().map(|name| key(name)) {
+            // 每个生效日期都有标准价（换算时保证），所以有这个型号就是有价。
+            fresh |= now.model(&name).is_none_or(|old| old.search.is_none() && model.search.is_some());
+            home.insert(name, at);
+        }
     }
     for model in &now.models {
         let missing: Vec<&String> = model.names().filter(|name| !home.contains_key(&key(name))).collect();
@@ -154,5 +159,5 @@ pub fn merge(next: &Table, now: &Table, trusted: &HashSet<&str>, now_ms: i64) ->
     }
 
     let offered = if held.is_empty() { Vec::new() } else { next.models.clone() };
-    Table::new(&next.updated, models, held.into(), offered)
+    Ok((Table::new(&next.updated, models, held.into(), offered)?, fresh))
 }
