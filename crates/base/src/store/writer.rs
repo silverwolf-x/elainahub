@@ -19,7 +19,7 @@ use crate::now_ms;
 use crate::plugins::{PluginError, Plugins};
 use crate::said::Said;
 use crate::store::cost::{self, Cost};
-use crate::types::{Compact, Search};
+use crate::types::{Compact, Protocol, Search};
 use crate::store::parse::{Parsed, ParsedTry, compact, parse};
 use crate::store::redact::{HeaderList, HeaderRules};
 use crate::store::sqlite::{Db, DbError, Stmt, Tx, Value};
