@@ -617,7 +617,10 @@ pub(crate) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot,
     let skip_record = detail.is_none() && !model.is_empty();
     let reason = detail.filter(|_| detailed).unwrap_or_else(|| Said::new("error.model_unserved").with("model", model));
     log.skip_record = skip_record;
-    let mut response = reject(log, StatusCode::NOT_FOUND, reason);
+    // Gemini CLI 的工具模型收到 404 会不加延时地一直重发，收到 400 就停。
+    let gemini = log.record().req.protocol == Protocol::Gemini;
+    let status = if gemini { StatusCode::BAD_REQUEST } else { StatusCode::NOT_FOUND };
+    let mut response = reject(log, status, reason);
     if skip_record {
         response.extensions_mut().insert(Unrecorded);
     }
