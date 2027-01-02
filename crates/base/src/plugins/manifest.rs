@@ -114,6 +114,34 @@ pub struct Action {
     confirm: Value,
 }
 
+/// `[[same]]` 的一条：同协议请求满足它时要经过本插件，其余同协议请求直通、不调用插件。
+/// 一条里写了的条件都要满足，没写的不看；除了 `marked`，都只看生成请求。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Same {
+    pub protocols: Vec<Protocol>,
+    /// 渠道预设的编号，如 `bailian`。
+    #[serde(default)]
+    pub vendors: Vec<String>,
+    /// 渠道和模型要求回传历史思考，由 `reasoning.toml` 认出。
+    #[serde(default)]
+    pub replay: bool,
+    /// 请求类别，写法同请求记录，如 `compaction`。
+    #[serde(default, rename = "class")]
+    class_name: Option<String>,
+    #[serde(skip)]
+    pub class: Option<u8>,
+    /// 正文里要出现的原文。
+    #[serde(default)]
+    pub mentions: Option<String>,
+    /// 正文带网关写进历史的标记。单独成一条，不和别的条件合写。
+    #[serde(default)]
+    pub marked: bool,
+    /// 插件出错时请求失败，不带着原文照发。
+    #[serde(default)]
+    pub strict: bool,
+}
+
 /// 插件页按它分组。写了别的值，加载时报错。
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -187,6 +215,9 @@ pub struct Manifest {
     pub plugin_requests: bool,
     #[serde(default)]
     converts: Vec<String>,
+    /// 同协议请求什么时候要经过本插件，见 [`Same`]。
+    #[serde(default)]
+    pub same: Vec<Same>,
     #[serde(default)]
     #[expect(dead_code, reason = "同上")]
     source: Vec<Value>,
@@ -314,6 +345,22 @@ impl Manifest {
             };
             let (from, to) = text.split_once('>').ok_or_else(|| coded(Said::new("error.plugin.converts").with("text", text.as_str())))?;
             self.pairs.push((protocol(from)?, protocol(to)?));
+        }
+        for same in &mut self.same {
+            let bad = |text: &str| coded(Said::new("error.plugin.same").with("text", text));
+            if same.protocols.is_empty() {
+                return Err(bad("protocols"));
+            }
+            if let Some(p) = same.protocols.iter().find(|&&p| !self.pairs.contains(&(p, p))) {
+                return Err(bad(&format!("protocols: {p:?}")));
+            }
+            if same.marked && (!same.vendors.is_empty() || same.replay || same.class_name.is_some() || same.mentions.is_some()) {
+                return Err(bad("marked"));
+            }
+            if let Some(name) = &same.class_name {
+                let code = crate::forward::scan::CLASSES.iter().find(|(one, _)| one == name).map(|(_, code)| *code);
+                same.class = Some(code.ok_or_else(|| bad(&format!("class: {name}")))?);
+            }
         }
         let base = format!("ft_{}", id.replace('-', "_"));
         for table in &mut self.tables {

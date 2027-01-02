@@ -5,7 +5,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, class, event, hook, plugin, protocol};
-use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY};
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY, REQUEST_ONLY};
 
 mod aisdk;
 mod cache_marks;
@@ -751,7 +751,8 @@ impl Plugin for Translate {
         if client == upstream {
             if client == protocol::CHAT {
                 let clean = chat::native_request(&body, &mut context);
-                out.bytes(clean.as_deref().map_or(input, str::as_bytes));
+                let clean = clean.as_deref().map_or(input, str::as_bytes);
+                out.put(elaina_plugin::op::BYTES, REQUEST_ONLY, elaina_plugin::Str::new(clean), elaina_plugin::Str::NONE);
                 if let Some(word) = context.sent {
                     out.effort(word);
                 }
