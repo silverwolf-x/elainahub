@@ -37,6 +37,10 @@ const NOT_TEXT: [&str; 10] =
 /// <https://api-docs.deepseek.com/quick_start/pricing>
 const FLASH: &str = "deepseek-flash";
 const FLASH_NAMES: [&str; 3] = ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash"];
+/// 来源没写、官网写明的搜索价，单位纳美元：Codex 的 Alpha Search 每千次 0.75 美元，只支持这两个型号。来源写了就用来源的。
+/// <https://api-docs.deepseek.com/guides/search>、<https://api-docs.deepseek.com/guides/responses_api>
+const SEARCH: u64 = 750_000;
+const SEARCH_NAMES: [&str; 2] = [FLASH, "deepseek-v4-pro"];
 
 /// 输入、缓存读、缓存写、1 小时缓存写、输出的价在来源的哪一边、哪个位置。写了几处的取第一处。
 /// 分开写了隐式和显式缓存的（千问），读价取隐式那个；写价只有显式缓存才有。12 小时缓存写没有对应的用量，不收。
@@ -326,6 +330,7 @@ fn pick(path: &str, vendor: &str, raw: &Json, today: &str) -> Option<Model> {
     // 来源写的是每千次搜索多少美元。
     let search = raw["cost"]["web_search"]["price"].as_f64().filter(|usd| *usd > 0.0);
     let search = search.map(|usd| (usd * 1e3).round() as u64 * 1000);
+    let search = search.or_else(|| SEARCH_NAMES.contains(&name.as_str()).then_some(SEARCH));
     let about = Some(details(&name, vendor, raw));
     Some(Model { name, vendor: vendor.to_owned(), same: Vec::new(), rows, search, about, kept: None })
 }

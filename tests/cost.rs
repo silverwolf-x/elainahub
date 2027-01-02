@@ -601,6 +601,12 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
     let last = "SELECT cost_nano FROM ft_cost WHERE seq > 0 ORDER BY time_ms DESC LIMIT 1";
     assert_eq!(db.int(last, &[]).expect("relay"), 2_670_000);
 
+    // DeepSeek 搜索按次收，不看用量：每千次 0.75 美元，一次 0.75 ÷ 1000 = 0.00075 美元。
+    let mut search = record(12, "deepseek-flash", &[], &plugins);
+    search.req.operation = operation::ALPHA_SEARCH;
+    save(&parse(search, &secrets));
+    assert_eq!(db.int(last, &[]).expect("search"), 750_000);
+
     // 内嵌价表的各种条件，单位同上：门槛两侧、各档位、空闲时段、到了日子才变的价。第 0 毫秒是 2027-01-15（周五）08:00 UTC。
     let usage = |tier: &str, input: u64| {
         format!(
