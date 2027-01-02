@@ -2704,16 +2704,20 @@ impl Flow {
         });
         // 曾经跨协议的对话可能在路由调整后只剩同协议目标，不能把本地标记发给它。
         let tagged = marks && matches!(target, Protocol::Messages | Protocol::Responses) && self.upload.scan.tagged_seal;
+        // 正文还是客户端原文时，标记、元数据和强度在收正文那一遍里都看过了，不再重扫；改过的才重扫。
+        let scanned = adapted.is_none() && self.changed().is_none() && self.upload.scan.done();
+        let mixed = marks && self.snapshot.routes.mixed(self.protocol) && (!scanned || self.upload.scan.marked());
         if let Some(converter) = converter
             && (self.generates || compact)
-            && (!same || asked || tagged || marks && self.snapshot.routes.mixed(self.protocol))
+            && (!same || asked || tagged || mixed)
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
             let rules = if same { converter.same() } else { &[] };
             let mentioned = |rule: &Same| rule.mentions.as_ref().is_none_or(|m| memchr::memmem::find(&whole, m.as_bytes()).is_some());
             let strict = rules.iter().any(|rule| rule.strict && fits(rule) && mentioned(rule));
-            if !same || strict || rules.iter().any(|rule| fits(rule) && mentioned(rule)) || tagged || marks && scan::marked(&whole) {
-                let projected = self.project_client_metadata(&whole)?;
+            let marked = || if scanned { self.upload.scan.marked() } else { scan::marked(&whole) };
+            if !same || strict || rules.iter().any(|rule| fits(rule) && mentioned(rule)) || tagged || marks && marked() {
+                let projected = if scanned && !self.upload.scan.codex_metadata() { None } else { self.project_client_metadata(&whole)? };
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();
                 let req = &self.log.record().req;
@@ -2753,7 +2757,8 @@ impl Flow {
                             body = fixed.into();
                             headers.append("anthropic-beta", HeaderValue::from_static(THINKING_BINDING_BETA));
                         }
-                        let mut reread = same;
+                        // 同协议只清洗历史，不动强度。
+                        let mut reread = same && !scanned;
                         if let Some(forced) = forced {
                             let session = scan::cache_session(&self.log.record().req);
                             if let Some(fixed) = forced.apply(&body, session.as_deref()) {
@@ -2762,7 +2767,13 @@ impl Flow {
                             }
                         }
                         // 转换时插件报了强度，不用再扫一遍正文。
-                        let effort = if reread { scan::effort(&body) } else { conversion.effort.take() };
+                        let effort = if reread {
+                            scan::effort(&body)
+                        } else if same {
+                            self.upload.scan.effort().map(Into::into)
+                        } else {
+                            conversion.effort.take()
+                        };
                         let seq = self.log.this().seq;
                         self.log.record().efforts.push((seq, effort));
                         if self.protocol == Protocol::Chat && target == Protocol::Messages
@@ -2798,7 +2809,11 @@ impl Flow {
                     // 协议相同，不清洗也能发。
                     Err(why) => {
                         converter.complain(&why);
-                        adapted = projected.or(adapted);
+                        // 插件读不懂的正文，扫描也可能没看全，原样发之前按整份正文再过滤一遍。
+                        adapted = match projected {
+                            Some(body) => Some(body),
+                            None => self.project_client_metadata(&whole)?.or(adapted),
+                        };
                     }
                 }
             }

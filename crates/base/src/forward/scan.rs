@@ -76,7 +76,7 @@ pub fn items(array: &[u8]) -> Vec<&[u8]> {
 /// 文字类字段最多看这么多字节。算会话和前缀都只用开头。
 const CAP: usize = 4096;
 /// 引用和隐私字段的键可能把每个字母都写成 \uNNNN。
-const LONGEST_KEY: usize = 6 * b"previous_response_id".len();
+const LONGEST_KEY: usize = 6 * b"x-codex-turn-metadata".len();
 const MAX_DEPTH: usize = 8;
 /// 看一个字符串是不是图片、文件或密文，只看开头这么多字节。
 const SNIFF: usize = 256;
@@ -298,6 +298,10 @@ pub struct Scan {
     references: Vec<Reference>,
     codex_metadata: bool,
     pub tagged_seal: bool,
+    marked: bool,
+    /// 正在看的字符串的开头，跨块时才攒；`led` 是已经判断过。
+    lead: Vec<u8>,
+    led: bool,
     billing_candidate: bool,
     messages_user: bool,
     effort: Option<Box<str>>,
@@ -372,6 +376,21 @@ impl Scan {
         self.codex_metadata
     }
 
+    /// 有没有字符串以转换插件的标记开头，和对整份正文调用 `marked` 是同一个判断。正文扫完了才作数。
+    pub fn marked(&self) -> bool {
+        self.marked
+    }
+
+    /// 最外层的对象从头到尾扫完了。JSON 有毛病提前停下的不算，这时上面的结论不能当作没有。
+    pub fn done(&self) -> bool {
+        self.at == At::End && self.depth == 0
+    }
+
+    /// 正文里写的强度。
+    pub fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
+
     pub fn billing_candidate(&self) -> bool {
         self.billing_candidate
     }
@@ -409,6 +428,9 @@ impl Scan {
                 At::KeyText | At::Text => {
                     let close = self.close_quote(b, i);
                     let end = close.unwrap_or(b.len());
+                    if !self.marked {
+                        self.sniff(&b[i..end], close.is_some());
+                    }
                     if self.at == At::Text {
                         self.measure(&b[i..end], close.is_some());
                     }
@@ -478,6 +500,26 @@ impl Scan {
         }
         self.offset += b.len();
         Ok(())
+    }
+
+    /// 看一个字符串是不是以标记开头。每个字符串至多看开头 `LEAD` 字节。
+    fn sniff(&mut self, part: &[u8], closed: bool) {
+        if !self.led {
+            if self.lead.is_empty() && (closed || part.len() >= LEAD) {
+                self.marked = starts_marked(part, &mark::ALL);
+                self.led = true;
+            } else {
+                self.lead.extend_from_slice(&part[..part.len().min(LEAD - self.lead.len())]);
+                if closed || self.lead.len() == LEAD {
+                    self.marked = starts_marked(&self.lead, &mark::ALL);
+                    self.led = true;
+                }
+            }
+        }
+        if closed {
+            self.lead.clear();
+            self.led = false;
+        }
     }
 
     /// 累计一段字符串值的长度，照原文算，转义不解开。不关心的对象里分不清键和值，键也算进来。
@@ -972,6 +1014,8 @@ pub fn may_contain(raw: &[u8], names: &[&str]) -> bool {
 }
 
 const LONGEST_MARK: usize = mark::MESSAGES_SEARCH.len();
+/// 标记可能把每个字都写成 \uNNNN。
+const LEAD: usize = 6 * LONGEST_MARK;
 
 /// JSON 字符串原文解开转义后是不是以某个标记开头。只解开头最多 `LONGEST_MARK` 个字：
 /// 标记只有 ASCII 字母、下划线和冒号，遇到别的字、闭引号或不完整的转义就停。时间和空间 O(1)。
@@ -1006,23 +1050,14 @@ fn starts_marked(raw: &[u8], marks: &[&str]) -> bool {
 /// 原样的标记含 elaina:，转义的在开头必有 \u。时间 O(正文)，空间 O(1)。
 pub fn marked(body: &[u8]) -> bool {
     let seal = memmem::Finder::new(mark::SEAL);
-    let escape = |mut from: usize| -> Option<usize> {
-        loop {
-            let at = from + memchr(b'\\', body.get(from..)?)?;
-            if body.get(at + 1) == Some(&b'u') {
-                return Some(at);
-            }
-            from = at + 2;
-        }
-    };
-    first_marked(body, |from| seal.find(&body[from..]).map(|n| from + n)) || first_marked(body, escape)
+    // `\\u` 也会找到，随后的精确判断会排除它。
+    let escape = memmem::Finder::new(b"\\u");
+    [seal, escape].iter().any(|finder| first_marked(body, |from| finder.find(&body[from..]).map(|n| from + n)))
 }
 
 /// `next(from)` 给出 `from` 起下一个可能落在标记前缀里的位置。同一个字符串只看第一次出现，看完跳到下一个引号再找，
 /// 每个字节最多往回看一次。时间 O(正文)，空间 O(1)。
 fn first_marked(body: &[u8], mut next: impl FnMut(usize) -> Option<usize>) -> bool {
-    // 前缀可能把每个字都写成 \uNNNN。
-    const LEAD: usize = 6 * LONGEST_MARK;
     let (mut from, mut seen) = (0, 0);
     while let Some(at) = next(from) {
         let start = at.saturating_sub(LEAD).max(seen);
