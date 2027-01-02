@@ -643,10 +643,12 @@ impl Plugins {
         self.running(PRICES).is_ok()
     }
 
-    /// 两份快照的价格设置不一样。
+    /// 两份快照里会影响金额的设置不一样：手写的价，和用的是哪份插件文件。
     pub fn price_settings_differ(&self, other: &Plugins) -> bool {
-        let of = |all: &Plugins| all.features.get(PRICES).map(|f| f.settings.clone());
-        of(self) != of(other)
+        ["prices", "alpha_search_prices", PIN].into_iter().any(|key| {
+            let of = |all: &Plugins| all.features.get(PRICES).and_then(|f| f.settings.get(key).cloned());
+            of(self) != of(other)
+        })
     }
 
     /// 用户开着算花费的插件。插件出错停用时，符合条件的请求还会等着补算。

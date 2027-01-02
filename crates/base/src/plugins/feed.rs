@@ -2,7 +2,7 @@
 //! 只有启用着的插件才下载。插件不收就继续用旧的，原因留给界面看。
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -206,8 +206,13 @@ async fn renew(app: &Arc<App>, plugin: &Arc<Instance>, feed: &Feed, force: bool)
     }
     let reader = format!("{}/{}", crate::embedded().release, plugin.manifest.version);
     let upgraded = now.reader != reader;
+    let hours = plugin.settings.lock().unwrap_or_else(PoisonError::into_inner)[&feed.hours].as_i64();
+    let hours = hours.ok_or_else(|| {
+        coded(Said::new("error.plugin.setting").with("name", feed.hours.as_str()).with("why", Said::new("error.plugin.want_int")))
+    });
+    let hours = hours.inspect_err(|why| plugin.complain(why))?;
     // 失败后一小时再试。
-    let wait = if now.error.is_none() { i64::from(feed.hours) * HOUR_MS } else { HOUR_MS };
+    let wait = if now.error.is_none() { hours.saturating_mul(HOUR_MS) } else { HOUR_MS };
     let due = (upgraded && now.error.is_none()) || !(0..wait).contains(&(now_ms() - now.checked_ms));
     if !(due || force) || !app.snapshot().plugins.is_live(plugin) {
         return Ok(());

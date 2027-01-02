@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -129,18 +129,32 @@ fn serve(files: Arc<Mutex<Files>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.expect("accept");
-            let lines = BufReader::new(&stream).lines().map(|line| line.expect("read").to_lowercase());
-            let asked: Vec<String> = lines.take_while(|line| !line.is_empty()).collect();
+        let answer = |mut stream: TcpStream| -> std::io::Result<()> {
+            let mut asked = Vec::new();
+            for line in BufReader::new(&stream).lines() {
+                let line = line?.to_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                asked.push(line);
+            }
+            if asked.is_empty() {
+                return Ok(());
+            }
             assert!(asked.iter().any(|line| line == "accept-encoding: gzip"), "{asked:?}");
             let path = asked[0].strip_prefix("get /experimental/v2.0/providers/").and_then(|rest| rest.split_once(".json "));
             let vendor = path.expect("path").0;
             let body = files.lock().expect("files").get(vendor).cloned().unwrap_or_else(|| gzip(r#"{"models": {}}"#));
             let status = if body.is_empty() { "500 Internal Server Error" } else { "200 OK" };
             let head = "content-encoding: gzip\r\nconnection: close\r\ncontent-length: ";
-            write!(stream, "HTTP/1.1 {status}\r\n{head}{}\r\n\r\n", body.len()).expect("head");
-            stream.write_all(&body).expect("write");
+            write!(stream, "HTTP/1.1 {status}\r\n{head}{}\r\n\r\n", body.len())?;
+            stream.write_all(&body)
+        };
+        for stream in listener.incoming() {
+            // 有一份失败，网关就断开其余几份，这边会读写出错。该收到的没收到，下面比价钱时会看出来。
+            if let Err(e) = answer(stream.expect("accept")) {
+                eprintln!("{e}");
+            }
         }
     });
     base

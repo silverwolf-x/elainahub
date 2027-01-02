@@ -48,12 +48,20 @@ repo = "https://github.com/sst/models.dev"
 license = "MIT"
 how = { zh = "价格和模型信息，定时更新；prices.json 用于离线回退", en = "Prices and model details, updated regularly; prices.json is the offline fallback" }
 
-# 直接取 models.dev 各家的公开模型表，src/models_dev.rs 换算。收哪几家两处要一致。
+# 直接取 models.dev 各家的公开模型表，src/models_dev.rs 换算。收哪几家两处要一致。hours 是下面那个设置的键。
 [[feed]]
 name = "prices"
 url = "https://models.dev/experimental/v2.0/providers/{}.json"
 parts = ["anthropic", "openai", "google", "deepseek", "moonshotai", "zai", "minimax", "xai", "xiaomi", "meta", "mistral", "alibaba"]
-hours = 24
+hours = "refresh_hours"
+
+[[setting]]
+key = "refresh_hours"
+type = "int"
+default = 24
+min = 1
+max = 720
+label = { zh = "价格表更新间隔（小时）", en = "Price list update interval (hours)" }
 
 [[setting]]
 key = "prices"

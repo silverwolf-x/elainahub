@@ -132,7 +132,8 @@ pub struct Feed {
     /// 只许 https。`{}` 换成 `parts` 里的名字就是那一份的地址。
     pub url: String,
     pub parts: Vec<String>,
-    pub hours: u32,
+    /// 几小时下载一次，写的是本插件一个整数设置的键，用户能改。
+    pub hours: String,
 }
 
 impl Feed {
@@ -300,7 +301,8 @@ impl Manifest {
                 is_name(part) && feed.at(part).parse::<hyper::Uri>().is_ok_and(|u| u.scheme_str() == Some("https"))
             };
             let parts = feed.url.contains("{}") && !feed.parts.is_empty() && feed.parts.iter().all(https);
-            if !is_name(&feed.name) || !parts || !(1..=720).contains(&feed.hours) {
+            let hours = |s: &Setting| s.key == feed.hours && s.kind == Kind::Int && s.min.is_some_and(|min| min >= 1.0);
+            if !is_name(&feed.name) || !parts || !self.settings.iter().any(hours) {
                 return Err(coded(Said::new("error.plugin.bad_feed").with("name", feed.name.as_str())));
             }
         }
