@@ -4,7 +4,7 @@
 ## 一、共识表
 | 功能 | 谁有 | 他们的叫法 | 我们现在 | 取不取 |
 |---|---|---|---|---|
-| 推理强度单独显示 | CCH 单列 claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:749；sub2api 单列 sub2api/frontend/src/views/admin/UsageView.vue:677；axonhub 模型下药丸 axonhub/frontend/src/features/requests/components/requests-columns.tsx:269；octopus 紫药丸 octopus/web/src/components/modules/log/Item.tsx:225 | 推理强度 sub2api/frontend/src/i18n/locales/zh/dashboard.ts:391 | 只在插件事实里 plugins/model-check/src/lib.rs:39,86；列表没有 | 取，独立列：用户点名 |
+| 推理强度单独显示 | CCH 单列 claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:749；sub2api 单列 sub2api/frontend/src/views/admin/UsageView.vue:677；axonhub 模型下药丸 axonhub/frontend/src/features/requests/components/requests-columns.tsx:269；octopus 紫药丸 octopus/web/src/components/modules/log/Item.tsx:225 | 推理强度 sub2api/frontend/src/i18n/locales/zh/dashboard.ts:391 | 独立列，默认显示；发给上游的不同或没带时第二行写 ui/src/pages/requests/cells.tsx | 取，独立列：用户点名 |
 | 流式类型 | sub2api sub2api/frontend/src/components/admin/usage/UsageTable.vue:752-765；axonhub axonhub/frontend/src/features/requests/components/requests-columns.tsx:172-178；new-api new-api/web/src/features/usage-logs/components/columns/common-logs-columns.tsx:707 | 流式/同步/WS | 只有 stream 布尔 src/types.rs:83 起的 RequestView | 取，独立列 |
 | 服务档（Fast） | sub2api 花费悬浮 UsageTable.vue:524；CCH 药丸 claude-code-hub/src/app/[locale]/dashboard/logs/_components/virtualized-logs-table.tsx:1216-1242；magpie magpie/internal/gui/assets/plugins/usage/page.js:3134-3149 | Fast/Ultrafast/Flex/Standard dashboard.ts:456-459 | 尝试事实有 tier_sent src/types.rs:518 起，列表不返回 | 取，独立列，标准档留空 |
 | 客户端请求值→实发值 | sub2api UsageTable.vue:106-112；magpie magpie/internal/gui/assets/plugins/usage/page.js:3181-3185 | A → B / ↳ | 有 sent/reported 两值 src/types.rs:518 起 | 取，只在不同时显示箭头 |
@@ -45,7 +45,7 @@
 ### 1920px（在上表后加，合计约 1640）
 账号拆出单列 110；推理 token 72；缓存写 72；输出速度 t/s 72；尝试次数 56；会话 80（前 8 位）。
 ### 默认与列选择
-1440 默认显示上表全部；“列”按钮勾选显示/隐藏，存 localStorage；时间、状态、模型不可关。窄屏先藏：协议、客户端、档位。
+默认显示 13 列：时间、会话、渠道、模型、推理强度、接口格式、客户端、输入、缓存命中率、输出、费用、首字延迟、总耗时；密钥收起。“列设置”里改过的按保存的显示。不按宽度收起列，窄于 760 改画卡片。有第二行的列上对齐，其余水平垂直居中。
 ### 筛选（顶部一行，顺序固定）
 时间范围｜状态（全部/成功/失败/空回复/取消/中断）｜模型（输入）｜渠道｜账号｜客户端｜类型｜强度｜档位｜协议｜来源。
 点任意药丸 = 加该筛选，筛选条显示可删除的小标签。帮助字：“点表格里的标签可以直接筛选”。

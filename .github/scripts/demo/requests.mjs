@@ -80,6 +80,8 @@ export async function seedRequests({F,G,request,admin,set,fail,data,stop,token},
   for(const effort of ['none','minimal','low','medium','high','xhigh','max']){
     record('推理 '+effort,'atlas-reasoning-'+effort,{extra:{reasoning:{effort}}},r=>r.effort===effort);
   }
+  // gpt-4.1 不收推理强度，转换时去掉。
+  record('推理强度没带','atlas-reasoning-unsent',{target:'chat',extra:{reasoning:{effort:'high'}}},r=>r.effort==='high'&&r.effort_sent==='');
   for(const kind of ['main','subagent','auxiliary','workflow','compaction']){
     record(kind,'atlas-ledger-'+kind,{kind},r=>r.class===kind&&(kind!=='compaction'||!!r.compact));
   }
