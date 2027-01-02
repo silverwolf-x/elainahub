@@ -1108,8 +1108,10 @@ impl Flow {
             if self.method != Method::POST {
                 Some("attempt.cloud_native_operation")
             } else {
-                let upload = &self.upload;
-                let body = self.cloud_body.get_or_insert_with(|| NativeRequest::read(target, &upload.whole()));
+                let (upload, restored) = (&self.upload, &self.restored);
+                let body = self.cloud_body.get_or_insert_with(|| {
+                    NativeRequest::read(target, &restored.clone().unwrap_or_else(|| upload.whole()))
+                });
                 match body {
                     Ok(body) => body.check(cloud, target).err(),
                     Err(why) => return Step::Reject(StatusCode::BAD_REQUEST, Said::new(*why)),
@@ -2327,8 +2329,11 @@ impl Flow {
         let body = match made {
             Ok(body) => body,
             Err(message) if message == Said::new("attempt.not_compacted") => return self.uncompacted(answer),
+            // 上游回答的形态不合规：不能把它当成压缩结果交给客户端，回 502 写明原因。
             Err(message) => {
-                return self.fail(Seen { lost: Some(Lost::Undecodable), ..self.seen() }, Some(answer), message).await;
+                self.log.this().error = Some(message.clone());
+                self.log.end(outcome::ERROR, elaina_plugin::uncertain::UNDECODABLE);
+                return Step::Reject(StatusCode::BAD_GATEWAY, message);
             }
         };
         self.log.succeed(&answer.head.headers);
@@ -2818,7 +2823,8 @@ impl Flow {
             }
             fixed.or(adapted).or_else(|| self.retry_body())
         } else {
-            adapted.or_else(|| self.retry_body())
+            // 解开过网关摘要的正文是之后所有改写和发送的底稿，不能回落到原始上传。
+            adapted.or_else(|| self.retry_body()).or_else(|| self.restored.clone())
         };
         let edited = if claude {
             match edited {
@@ -2935,7 +2941,7 @@ impl Flow {
         };
         // Codex 客户端的正文都带 client_metadata；只有它会发 agent_message。
         let edited = if edited.is_some() || self.upload.scan.codex_metadata() {
-            let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+            let raw = edited.clone().unwrap_or_else(|| self.latest());
             adapt::codex_agent_plaintext(&raw).or(edited)
         } else {
             edited

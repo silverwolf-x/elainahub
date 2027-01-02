@@ -18,6 +18,8 @@ use crate::secrets::Secrets;
 const TRIGGER: &str = r#"{"type":"compaction_trigger"}"#;
 const CAPSULE_PREFIX: &str = "elaina-compact-v1:";
 const CAPSULE_DOMAIN: &[u8] = b"elainahub.compaction.v1\0";
+/// 信封密钥的派生域，和附加认证数据分开，也和指纹的域分开。
+const KEY_DOMAIN: &[u8] = b"elainahub.compaction.key.v1\0";
 const NONCE: usize = 12;
 const TAG: usize = 16;
 const MAX_SUMMARY: usize = 1024 * 1024;
@@ -39,13 +41,17 @@ fn binding(identity: &[u8]) -> Result<Vec<u8>, Said> {
     Ok(value)
 }
 
+fn capsule_key(identity: &[u8], secrets: &Secrets) -> [u8; 32] {
+    secrets.derive(&[KEY_DOMAIN, identity].concat())
+}
+
 /// 将摘要封成 ``encrypted_content`` 字段可携带的自包含值，绑定下游身份；时间和空间均为 O(摘要)。
 pub fn seal(summary: &str, identity: &[u8], secrets: &Secrets) -> Result<String, Said> {
     if summary.is_empty() || summary.len() > MAX_SUMMARY {
         return Err(invalid_capsule());
     }
     let aad = binding(identity)?;
-    let key = secrets.derive(&aad);
+    let key = capsule_key(identity, secrets);
     let cipher = AesGcm::new(&key);
     let mut nonce = [0u8; NONCE];
     graviola::random::fill(&mut nonce).map_err(|_| Said::new("config.random"))?;
@@ -70,7 +76,7 @@ pub fn open(value: &str, identity: &[u8], secrets: &Secrets) -> Result<Option<St
         return Err(invalid_capsule());
     }
     let aad = binding(identity)?;
-    let key = secrets.derive(&aad);
+    let key = capsule_key(identity, secrets);
     let cipher = AesGcm::new(&key);
     let mut nonce = [0u8; NONCE];
     nonce.copy_from_slice(&raw[..NONCE]);

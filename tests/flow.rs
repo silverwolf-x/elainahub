@@ -331,6 +331,11 @@ async fn upstream(seen: Arc<Mutex<Vec<Seen>>>, listener: TcpListener, gate: Gate
                         };
                         *response.body_mut() = Full::new(Bytes::from(ANSWER.replace("resp_answer", id)));
                         response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
+                    } else if path == "/bad-summary/v1/responses" {
+                        let bad = r#""object":"response","created_at":null,"status":"completed""#;
+                        let reply = ANSWER.replace(r#""object":"response","status":"completed""#, bad);
+                        *response.body_mut() = Full::new(reply.into());
+                        response.headers_mut().insert("content-type", "text/event-stream".parse().expect("header"));
                     } else if path.ends_with("/responses")
                         && body.windows(29).any(|w| w == br#"context checkpoint compaction"#)
                     {
@@ -1229,6 +1234,7 @@ fn failover_stream_usage_and_restart() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let body: Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(body["object"], "response.compaction");
+    let known_item = body["output"][0].clone();
     let known_trigger = json!({"model": "known-summary", "stream": true,
         "input": [{"role": "user", "content": "plain"}, {"type": "compaction_trigger"}]});
     let (status, body) = api.send("POST", &responses, &talk, known_trigger.to_string());
@@ -1244,6 +1250,35 @@ fn failover_stream_usage_and_restart() {
             assert!(!one.body.contains("compaction_trigger"), "{}", one.body);
         }
     }
+    // 代写后的下一轮同协议直通 Responses、不走转换插件：上游收到展开后的普通历史，信封不能原样发出去。
+    let before = seen.lock().expect("lock").len();
+    let next_turn = json!({"model": "known-summary", "input": [known_item, {"role": "user", "content": "next question"}]});
+    let (status, body) = api.send("POST", &responses, &talk, next_turn.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    {
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len() - before, 1);
+        let sent = &seen[before];
+        assert_eq!(sent.path, "/known/v1/responses");
+        assert!(sent.body.contains("Context summary from earlier in this conversation:") && sent.body.contains("next question"), "{}", sent.body);
+        assert!(!sent.body.contains("elaina-compact-v1:") && !sent.body.contains("encrypted_content"), "{}", sent.body);
+    }
+    // 摘要回复的形态不合规（created_at 是 null）：回 502 写明原因，不把上游回答当压缩结果交给客户端。
+    let mut malformed = channel(format!("{mock}/bad-summary/v1"));
+    malformed["channel"] = json!("deepseek");
+    malformed["discovery"]["models"] = json!(["bad-summary"]);
+    malformed["discovery"]["endpoints"] = json!([{
+        "protocol": "responses", "status": "yes", "prefix": format!("{mock}/bad-summary/v1"),
+        "reason": {"key": "detect.manual", "args": {}}
+    }]);
+    api.admin(&gateway, "POST", "/api/upstreams", malformed);
+    let before = seen.lock().expect("lock").len();
+    let bad_compact = json!({"model": "bad-summary", "input": [{"role": "user", "content": "plain"}]});
+    let (status, body) = api.send("POST", &format!("{responses}/compact"), &talk, bad_compact.to_string());
+    let shown = String::from_utf8_lossy(&body);
+    assert_eq!(status, 502, "{shown}");
+    assert!(!shown.contains("hello") && !shown.contains("resp_answer"), "{shown}");
+    assert_eq!(seen.lock().expect("lock").len() - before, 1);
     // 旧 /compact 往只有 Messages 的渠道转换时，只能发送明确的摘要请求。
     let mut translated = channel(format!("{mock}/translated/v1"));
     translated["discovery"]["models"] = json!(["translated-summary"]);
