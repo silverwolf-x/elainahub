@@ -158,6 +158,8 @@ export interface Row {
   key: string; client: string;
   protocol: Protocol; upstream_protocol: Protocol | null;
   task_query: boolean;
+  /** 独立搜索接口 /alpha/search，接口一栏不算 Chat。 */
+  search_api: boolean;
   model: string; upstream_model: string; reported_model: string; model_mismatch: boolean;
   channel_id: number; channel: string; account_id: number; account: string;
   stream: boolean;

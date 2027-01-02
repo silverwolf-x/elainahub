@@ -26,6 +26,7 @@ pub struct Flight {
     time_ms: i64,
     protocol: Protocol,
     task_query: bool,
+    search_api: bool,
     origin: Origin,
     /// 客户端密钥的编号和客户端程序。
     key: Arc<str>,
@@ -94,6 +95,7 @@ impl Flights {
             time_ms: record.time_ms,
             protocol: req.protocol,
             task_query: req.operation == operation::TASK_QUERY,
+            search_api: req.operation == operation::ALPHA_SEARCH,
             origin: record.origin.clone(),
             key: req.client.clone(),
             client: crate::store::parse::program(&req.headers),
@@ -227,6 +229,7 @@ impl Flight {
             "time_ms": self.time_ms,
             "protocol": self.protocol,
             "task_query": self.task_query,
+            "search_api": self.search_api,
             "origin": self.origin.name(),
             "plugin": self.origin.plugin(),
             "key": &*self.key,
