@@ -78,7 +78,7 @@ pub struct Row {
 }
 
 /// 一个官方模型。
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Model {
     /// 官方名，原样。
     pub name: String,
@@ -337,6 +337,11 @@ impl Table {
         let mut all: Json = serde_json::from_str(text)?;
         let held = all["held"].take();
         Table::new(all["updated"].as_str().unwrap_or_default(), read(&all["models"])?, held, read(&all["offered"])?)
+    }
+
+    /// 除了日期都一样。
+    pub fn same_as(&self, other: &Table) -> bool {
+        self.models == other.models && self.held == other.held && self.offered == other.offered
     }
 
     /// 存盘的内容，`parse` 反过来。

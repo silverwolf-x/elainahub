@@ -141,10 +141,13 @@ impl Cost {
         Ok(text)
     }
 
-    /// 换上新价表，叫主程序重读型号。
+    /// 换上新价表，叫主程序重读型号、重算缺价的请求。只有日期变了就不换：什么都不用重算，单价的来源日期也仍是价格变动那天。
+    /// 时间 O(型号数)。
     fn install(&self, table: Table, out: &Out) {
-        self.table.set(table);
-        out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+        if !table.same_as(&self.table.get()) {
+            self.table.set(table);
+            out.put(op::MODELS, 0, Str::NONE, Str::NONE);
+        }
     }
 
     /// 记下用到的单价，返回编号。每次都按主键查：库坏了会换成空的，记在内存里就再也不写了。
