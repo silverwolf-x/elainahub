@@ -121,12 +121,31 @@ pub struct Compact {
     pub before: u64,
     /// 摘要的输出。
     pub out: u64,
-    /// 同一会话下一次主对话的全部输入。还没有下一次时为空。
-    pub after: Option<u64>,
+    /// 这条请求没成功。读和推给界面时按结果判断。
+    pub failed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Search {
+    /// 独立搜索算 1；对话里是回复中实际发生的次数。
+    pub count: u32,
+    /// 只有独立搜索会失败；对话里记下的搜索已经发生过。
+    pub failed: bool,
+}
+
+impl Search {
+    pub fn of(op: u8, count: u32, ok: bool) -> Option<Search> {
+        if op == elaina_plugin::operation::ALPHA_SEARCH {
+            Some(Search { count: 1, failed: !ok })
+        } else {
+            (count > 0).then_some(Search { count, failed: false })
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestView {
+    pub search: Option<Search>,
     /// 最后一次尝试走的是上游 WebSocket。
     pub upstream_ws: bool,
     pub id: u64,
@@ -660,6 +679,8 @@ pub struct Try {
     pub interaction: Option<Box<crate::store::parse::InteractionUsage>>,
     /// 流里收到的文字、思考和工具参数有多少 UTF-8 字节。上游没给用量时估输出用，不入库。
     pub received: u64,
+    /// 流里发生的网页搜索次数。非流式的由写线程从正文里数。
+    pub searches: u32,
     pub partial: bool,
     pub losses: Vec<Box<str>>,
     /// 这次走的是上游 WebSocket。
@@ -1009,12 +1030,14 @@ pub enum RequestSort {
     Ttft,
 }
 
-/// 请求页按结果筛。`Ok` 和 `Error` 合起来是全部。
+/// 请求页按结果筛。`Ok`、`Error`、`Canceled` 合起来是全部，互不重叠。
 #[derive(Clone, Copy, Debug)]
 pub enum ResultFilter {
     Ok,
-    /// 一切没有成功的，口径同 `RequestTotals::failed`。
+    /// 失败的，含空响应、不完整，和上游先失败、没等到内容就取消的。口径同 `RequestTotals::failed`。
     Error,
+    /// 取消的，不含已经算进 `Error` 的。
+    Canceled,
     /// 只要这一种，编号见 `elaina_plugin::outcome`。
     Only(u8),
 }
@@ -1065,6 +1088,8 @@ pub struct RequestQuery {
     pub session: Option<u64>,
     /// 编号见 `elaina_plugin::class`。
     pub class: Option<u8>,
+    /// 只看搜过网页的和独立搜索。
+    pub search: bool,
     /// 访问密钥的编号。
     pub key: Option<String>,
     /// 模型、渠道、账号的名字或报错里有这一段，会话编号以它开头，或就是这个请求编号。不分英文字母的大小写。
@@ -1203,7 +1228,7 @@ pub struct UsageRow {
     /// 渠道和账号的名字，其余为空。
     pub name: String,
     pub requests: u64,
-    /// 没成功的次数。
+    /// 失败的次数，口径同 `RequestTotals::failed`。
     pub errors: u64,
     pub usage: Usage,
     /// 首字毫秒数的和、有首字的次数，只算成功的。按渠道和账号分时是上游首字，从发送算；其余是请求首字。

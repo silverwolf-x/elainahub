@@ -20,6 +20,7 @@ const FIXED: Partial<Record<Kind, Option[]>> = {
   protocol: PROTOCOLS.map((value) => ({ value, text: protocolPill(value).text })),
   class: [
     { value: "compaction", get text() { return t("requests.compaction"); } },
+    { value: "search", get text() { return t("requests.web_search"); } },
     { value: "subagent", get text() { return t("requests.subagent"); } },
   ],
   cost_state: COST_FILTERS.map((value) => ({ value, get text() { return costName(value); } })),

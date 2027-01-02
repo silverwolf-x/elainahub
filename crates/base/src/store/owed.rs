@@ -154,6 +154,7 @@ fn attempt(owed: &Owed) -> ParsedTry {
         usage: owed.usage,
         usage_state: owed.state,
         compacted: None,
+        searches: 0,
         context: owed.context,
         received: 0,
         req_headers: HeaderList::new(),

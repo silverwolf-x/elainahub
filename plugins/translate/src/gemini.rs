@@ -2,7 +2,7 @@
 //! 移植自 pansy `proto/gemini.rs`（MIT，提交 2c32011）。工具返回的图片、结构化输出和丢失报告是补的。
 use std::collections::{HashMap, VecDeque};
 
-use elaina_plugin::{about, protocol};
+use elaina_plugin::{about, mark, protocol};
 
 use crate::custom_tools::Form;
 use crate::flow::{Answer, Cite, Flow, Ids, Piece, Reader, SearchStatus, Searched, Writer as Write, data_url};
@@ -14,7 +14,7 @@ use crate::ir::{
 use crate::json::{self, Fields, Kind, List, Node, Object, sse};
 use crate::messages::object_text;
 use crate::names::Name;
-use crate::search::{self, Search};
+use crate::search::Search;
 use crate::token_details::TokenDetails;
 use crate::{Context, chat, custom_tools, signature};
 
@@ -420,7 +420,7 @@ fn write_parts(list: &mut List<'_>, message: &Message<'_>, context: &mut Context
                     }
                 }),
                 Part::Thinking(_) => {}
-                Part::Missing(_) | Part::Refusal(_) => unreachable!("fit_media"),
+                Part::Missing(_) | Part::Refusal(_) | Part::Hosted(..) => unreachable!("fit_media"),
             }
         });
     }
@@ -756,7 +756,7 @@ impl Reader for Upstream {
         if self.queries.is_empty() && self.found.is_empty() {
             return;
         }
-        let id = format!("{}{}", search::OURS, self.calls);
+        let id = format!("{}{}", mark::MESSAGES_SEARCH, self.calls);
         let queries = std::mem::take(&mut self.queries);
         let sources = std::mem::take(&mut self.found);
         flow.searched(Searched { id, queries, sources, status: SearchStatus::Completed });

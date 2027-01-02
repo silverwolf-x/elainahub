@@ -11,21 +11,21 @@ use super::writer::{header_key, id_at, state_code};
 use super::{HOUR_MS, Hour, Store, add_usage, lock};
 use crate::forward::scan::{class_name, same_model};
 use crate::now_ms;
-use crate::routing::rules::describe;
+use crate::routing::rules::{describe, not_upstream};
 use crate::said::Said;
 use crate::secrets::Secrets;
 use crate::store::cost::{self, CostCounts, CostState, NANO};
 use crate::store::redact::{HeaderList, read_back};
 use crate::store::sqlite::{Db, DbError, Stmt, Value};
 use crate::types::{
-    AttemptTiming, Compact, CompactKind, CompareRow, Generation, HeaderSend, HeaderTrace, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals,
+    AttemptTiming, Compact, CompactKind, CompareRow, Generation, HeaderSend, HeaderTrace, HealthRow, Protocol, RequestDetail, RequestQuery, RequestSort, RequestTotals, Search,
     RequestView, ResultFilter, StorageView, Transport, TransportFilter, TryView, Usage, UsageBy, UsageRow, UsageState,
 };
 
 const TOKENS: &str = "in_uncached, in_cache_read, in_cache_write, in_cache_write_1h, out_tokens, out_reasoning";
-macro_rules! failed {
+macro_rules! succeeded {
     () => {
-        "(r.outcome <> 0 OR r.status = 0 OR r.status >= 400)"
+        "(r.outcome = 0 AND r.status BETWEEN 1 AND 399)"
     };
 }
 /// 接上算进输出速率的那次尝试，不算的 `gen_ms`、`gen_tokens` 是 NULL。口径和 `super::rate` 是同一个，改一处要改另一处。
@@ -35,23 +35,19 @@ macro_rules! rated_join {
         concat!(
             "LEFT JOIN (SELECT request_id, seq, model_sent AS gen_model, duration_ms AS gen_ms, out_tokens AS gen_tokens,
                 protocol AS gen_protocol, finish AS gen_finish, usage_state AS gen_state FROM attempt) g ON g.request_id = r.id
-                AND g.seq = (SELECT attempts FROM request_info WHERE id = r.id) AND NOT ", failed!(), "
+                AND g.seq = (SELECT attempts FROM request_info WHERE id = r.id) AND ", succeeded!(), "
                 AND r.operation IN (0, 2) AND g.gen_state = 0 AND g.gen_tokens > 0 AND g.gen_ms > 0
                 AND (g.gen_protocol <> 3 OR g.gen_finish IS NOT NULL)"
         )
     };
 }
 pub(super) const RATED: &str = rated_join!();
-/// 按页中编号取请求。压缩后多大，看同一个会话里下一条正常的主对话。
+/// 按页中编号取请求。
 const PAGE: &str = concat!("SELECT r.id, r.protocol, i.channel, r.model, i.reported, i.mismatch, r.status, i.attempts, r.stream,
     r.outcome, i.gw_us, r.ttft_ms, coalesce(d.total_ms, r.duration_ms), i.error, r.in_uncached, r.in_cache_read, r.in_cache_write,
     r.in_cache_write_1h, r.out_tokens, r.out_reasoning, i.plugin, r.origin, r.key, r.client, r.channel_id,
     r.account_id, i.account, r.sent, i.sent_protocol, i.transport, r.effort, i.effort_sent, i.tier, i.tier_used,
-    r.session, r.class, r.compact, r.compact_before, i.compact_out, CASE WHEN r.compact IS NULL THEN NULL ELSE (
-        SELECT n.in_uncached + n.in_cache_read + n.in_cache_write
-            - CASE WHEN n.compact IS NULL THEN 0 ELSE n.compact_before END
-        FROM request n WHERE n.session = r.session AND n.id > r.id AND n.operation = 0 AND n.class IN (0, 1)
-            AND n.outcome = 0 AND n.usage_state <> 2 ORDER BY n.id LIMIT 1) END, i.upstream_ws,
+    r.session, r.class, r.compact, r.compact_before, i.compact_out, (SELECT n FROM request_search WHERE request_id = r.id), i.upstream_ws,
     r.cost_nano, c.state, c.pending, g.gen_ms, g.gen_tokens, r.operation,
     coalesce(r.tries, i.attempts)
     FROM json_each(?1) j CROSS JOIN request r ON r.id = j.value CROSS JOIN request_info i ON i.id = r.id
@@ -208,11 +204,10 @@ impl<'a> Pairs<'a> {
     }
 }
 
-/// 从第 `at` 列起：种类、压缩前、摘要、压缩后。
-fn compact(row: &Stmt<'_>, at: i32) -> Option<Compact> {
+/// 从第 `at` 列起：种类、压缩前、摘要。
+fn compact(row: &Stmt<'_>, at: i32, failed: bool) -> Option<Compact> {
     let kind = CompactKind::ALL.into_iter().find(|kind| *kind as i64 == row.int(at)).filter(|_| !row.is_null(at))?;
-    let after = (!row.is_null(at + 3)).then(|| small(row, at + 3));
-    Some(Compact { kind, before: small(row, at + 1), out: small(row, at + 2), after })
+    Some(Compact { kind, before: small(row, at + 1), out: small(row, at + 2), failed })
 }
 
 /// `priced` 是花费插件开着。关掉就不显示花费。
@@ -221,7 +216,9 @@ fn view(row: &Stmt<'_>) -> RequestView {
     let own: u32 = small(row, 7);
     let sent = maybe_text(row, 27).unwrap_or_else(|| if own > 0 { model.clone() } else { String::new() });
     let cost = cost::cost(row, 41);
+    let failed = !super::succeeded(small(row, 6), small(row, 9));
     RequestView {
+        search: Search::of(small(row, 46), small(row, 39), !failed),
         id: small(row, 0),
         time_ms: row.int(0) >> 10,
         protocol: protocol(row, 1).unwrap_or(Protocol::Chat),
@@ -246,7 +243,7 @@ fn view(row: &Stmt<'_>) -> RequestView {
         key: row.text(22),
         client: row.text(23),
         class: class_name(small(row, 35)),
-        compact: compact(row, 36),
+        compact: compact(row, 36, failed),
         result: result_name(small(row, 9)),
         channel_id: small(row, 24),
         account_id: small(row, 25),
@@ -380,14 +377,19 @@ fn words(filter: &mut Filter, q: &str) {
     filter.and(&format!("({any})"), values);
 }
 
-/// 没有成功的，含取消、空响应和不完整。和小时汇总用的 `super::failed` 是同一个口径。三列都不会是 NULL。
-const FAILED: &str = failed!();
+/// 和小时汇总用的 `super::succeeded`、`super::failed` 是同一个口径。两列都不会是 NULL。
+const SUCCEEDED: &str = succeeded!();
+/// 含空响应和不完整。取消的（3）只有没给过内容、又有尝试败在上游的才算，哪些规则不算见 `not_upstream`。
+/// 只有取消的行才查 `attempt`，走它的主键，每行 O(log 尝试总数 + 这条的尝试数)。
+const FAILED: &str = concat!("(CASE r.outcome WHEN 3 THEN r.ttft_ms IS NULL AND r.status <> 101 AND EXISTS (
+    SELECT 1 FROM attempt f WHERE f.request_id = r.id AND f.rule NOT IN (", not_upstream!(sql), ")) ELSE NOT ", succeeded!(), " END)");
 /// 最后一次尝试走上游 WebSocket 的。条件要和 `writer::open` 里的部分索引一字不差，才用得上它。
 const WS: &str = "(SELECT id FROM request_info WHERE upstream_ws = 1)";
 
 fn conditions(q: &RequestQuery) -> Filter {
     // 边答边压的是主对话，按压缩筛时也要有它。
     let kind = if q.class == Some(class::COMPACTION) { "r.compact IS NOT NULL AND ? >= 0" } else { "r.class = ?" };
+    let searched = "(r.operation = ? OR r.id IN (SELECT request_id FROM request_search))";
     let number = |v: Option<i64>| v.map(Bound::Int);
     let text = |v: &Option<String>| v.clone().map(Bound::Text);
     let time = |ms: i64| id_at(ms.min(i64::MAX >> 10));
@@ -404,6 +406,7 @@ fn conditions(q: &RequestQuery) -> Filter {
         (kind, number(q.class.map(i64::from))),
         ("r.session = ?", number(q.session.map(|v| v as i64))),
         ("r.key = ?", text(&q.key)),
+        (searched, q.search.then_some(Bound::Int(operation::ALPHA_SEARCH.into()))),
         ("r.origin = ?", text(&q.origin).filter(|_| q.origin.as_deref() != Some("external"))),
     ];
     let mut filter = Filter { sql: String::from("1"), values: Vec::new() };
@@ -414,8 +417,9 @@ fn conditions(q: &RequestQuery) -> Filter {
     }
     match q.result {
         None => {}
-        Some(ResultFilter::Ok) => filter.and(&format!("NOT {FAILED}"), []),
+        Some(ResultFilter::Ok) => filter.and(SUCCEEDED, []),
         Some(ResultFilter::Error) => filter.and(FAILED, []),
+        Some(ResultFilter::Canceled) => filter.and(&format!("r.outcome = 3 AND NOT {FAILED}"), []),
         Some(ResultFilter::Only(code)) => filter.and("r.outcome = ?", [Bound::Int(code.into())]),
     }
     match q.transport {
@@ -495,10 +499,10 @@ fn totals(db: &Db, q: &RequestQuery) -> Result<RequestTotals, DbError> {
     let sql = format!(
         "SELECT count(*), sum({FAILED}), sum(in_uncached), sum(in_cache_read),
          sum(in_cache_write), sum(in_cache_write_1h), sum(out_tokens), sum(out_reasoning),
-         sum(CASE WHEN NOT {FAILED} THEN ttft_ms END), count(CASE WHEN NOT {FAILED} THEN ttft_ms END),
-         sum(CASE WHEN NOT {FAILED} THEN coalesce(d.total_ms, r.duration_ms) END), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
-         count(compact), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
-         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(g.gen_ms), sum(g.gen_tokens), sum(NOT {FAILED}), {states},
+         sum(CASE WHEN {SUCCEEDED} THEN ttft_ms END), count(CASE WHEN {SUCCEEDED} THEN ttft_ms END),
+         sum(CASE WHEN {SUCCEEDED} THEN coalesce(d.total_ms, r.duration_ms) END), min(id) >> 10, max(id) >> 10, total(cost_nano), count(cost_nano),
+         sum(compact IS NOT NULL AND {SUCCEEDED}), total(CASE WHEN compact IS NOT NULL THEN cost_nano END),
+         count(CASE WHEN compact IS NOT NULL THEN cost_nano END), sum(g.gen_ms), sum(g.gen_tokens), sum({SUCCEEDED}), {states},
          sum({shown})
          FROM request r LEFT JOIN request_cost c ON c.request_id = r.id
          LEFT JOIN request_timing d ON d.request_id = r.id {RATED} WHERE {}",
@@ -750,7 +754,7 @@ fn usage_rows(
         let rows = format!(
             "(SELECT ((r.id >> 10) + r.duration_ms) / 60000 * 60000 AS minute, 1 AS n, {FAILED} AS n_err,
               cost_nano IS NULL AS n_unpriced, {TOKENS},
-              CASE WHEN NOT {FAILED} THEN ttft_ms END AS ttft_sum_ms, ttft_ms IS NOT NULL AND NOT {FAILED} AS ttft_n,
+              CASE WHEN {SUCCEEDED} THEN ttft_ms END AS ttft_sum_ms, ttft_ms IS NOT NULL AND {SUCCEEDED} AS ttft_n,
               g.gen_ms AS window_ms, g.gen_tokens AS generated_tokens, cost_nano
               FROM request r {RATED}
               WHERE r.id BETWEEN ?1 AND ?2 AND (origin IN ('probe', 'hidden', 'test')) = ?3)"
@@ -847,9 +851,11 @@ fn compare_rows(db: &Db, from_ms: i64) -> Result<Vec<CompareRow>, DbError> {
     let mut groups: HashMap<(u32, u32, String), (CompareRow, Vec<u32>)> = HashMap::new();
     while stmt.step()? {
         let (row, ttft) = groups.entry((small(&stmt, 0), small(&stmt, 1), stmt.text(2))).or_default();
-        let ok = (200..400).contains(&stmt.int(3)) && stmt.int(4) == 0;
+        let (status, rule) = (stmt.int(3), stmt.int(4));
+        let ok = (200..400).contains(&status) && rule == 0;
         row.tries += 1;
-        row.errors += u64::from(!ok);
+        // 没收到回复又没命中失败规则的是取消。
+        row.errors += u64::from(!ok && (status, rule) != (0, 0));
         row.usage_missing += u64::from(ok && usage_state(stmt.int(6)) == UsageState::Missing);
         add_usage(&mut row.usage, &usage(&stmt, 7));
         ttft.extend(maybe(&stmt, 5));
@@ -1001,6 +1007,7 @@ impl Store {
                     if all {
                         tx.run("DELETE FROM attempt_timing", &[])?;
                         tx.run("DELETE FROM attempt_result", &[])?;
+                        tx.run("DELETE FROM request_search", &[])?;
                         tx.run("DELETE FROM attempt", &[])?;
                         tx.run("DELETE FROM request_timing", &[])?;
                         tx.run("DELETE FROM request_info", &[])?;

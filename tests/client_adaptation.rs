@@ -491,6 +491,46 @@ fn claude_adaptation() {
     let total = seen.lock().expect("lock").len();
     assert!(total >= 6 && total <= 12, "{total}");
 
+    // system 和 metadata 是 null 时原位替换，不多插一个同名键。
+    let mut nulls = ask.clone();
+    nulls["system"] = json!(null);
+    nulls["metadata"] = json!(null);
+    let (status, reply) =
+        api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "third-party/1.0")], nulls.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let filled = last(&seen);
+    for key in ["\"system\":", "\"metadata\":"] {
+        assert_eq!(filled.body.matches(key).count(), 1, "{}", filled.body);
+    }
+    let body: Value = serde_json::from_str(&filled.body).expect("json");
+    assert_eq!(body["system"][1]["text"], SENTENCE);
+    assert!(body["metadata"]["user_id"].is_string(), "{}", filled.body);
+
+    // 正文改不了就整项跳过：请求头、会话头、地址、正文和工具名都不改，详情里只写字段名。
+    let mut broken = ask.clone();
+    broken["metadata"] = json!("third-party");
+    let (status, reply) =
+        api.send("POST", &messages, &[("authorization", &auth), ("user-agent", "third-party/1.0")], broken.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let skipped = last(&seen);
+    assert_eq!(skipped.path, "/claude/v1/messages");
+    assert!(!skipped.headers.contains("user-agent=claude-cli/"), "{}", skipped.headers);
+    for name in ["x-claude-code-session-id", "x-stainless-lang", "x-app"] {
+        assert_eq!(header_of(&skipped, name), None, "{}", skipped.headers);
+    }
+    assert_eq!(serde_json::from_str::<Value>(&skipped.body).expect("json"), broken);
+    assert!(String::from_utf8_lossy(&reply).contains("proxy_Read"), "没加前缀就不该还原");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let id = api.admin(&gateway, "GET", "/api/requests", json!(null))["items"][0]["id"].clone();
+        let lost = api.admin(&gateway, "GET", &format!("/api/plugins/translate/view/0?subject={id}"), json!(null));
+        if lost["rows"].as_array().is_some_and(|rows| rows.iter().any(|row| row[1] == "claude_adaptation.metadata.invalid")) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "详情没有写明原因：{lost}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
     api.admin(&gateway, "POST", "/api/plugins/codex-fidelity/disable", json!({}));
     let (status, _) = api.send("POST", &messages, &[("authorization", &auth)], native_ask.to_string());
     assert_eq!(status, 200);

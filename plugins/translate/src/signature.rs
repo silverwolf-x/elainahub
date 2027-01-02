@@ -8,15 +8,13 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use elaina_plugin::protocol;
+use elaina_plugin::{mark, protocol};
 
 use crate::carry;
 use crate::gemini::NO_SIGNATURE;
 use crate::ir::{Losses, Part, Request, Seal, Text, Thinking};
 use crate::json::{self, Kind, Node};
 use crate::search;
-
-pub const TAG: &str = "elaina:";
 
 /// 伪造思考签名的厂商标记。值放在后面，读回来当没签名处理。
 pub const FORGED: &str = "forged";
@@ -49,7 +47,7 @@ pub fn forged(seed: u64, index: u64) -> String {
 
 /// 签名值是不是我们的“没签名”标记：`elaina:carry:` 或伪造签名 `elaina:forged:...`。
 fn unsigned(sealed: &str) -> bool {
-    sealed.strip_prefix(TAG).is_some_and(|rest| rest == "carry:" || rest.starts_with("forged:"))
+    sealed.strip_prefix(mark::SEAL).is_some_and(|rest| rest == "carry:" || rest.starts_with("forged:"))
 }
 
 /// 签名缺省、空的，或者是我们自己标的无签名。
@@ -76,7 +74,7 @@ pub fn bind(request: &mut Request<'_>, losses: &mut Losses) {
         message.parts.retain_mut(|part| {
             if let Some((image, seal)) = pending.take() {
                 match part {
-                    Part::Text(block) if !image => block.seal = Some(seal),
+                    Part::Text(block) | Part::Hosted(block, _) if !image => block.seal = Some(seal),
                     Part::Media(media) if image => media.seal = Some(seal),
                     _ => losses.add("thoughtSignature"),
                 }
@@ -121,7 +119,7 @@ pub fn for_client(client: u8, upstream: u8, vendor: &str, text: &str, value: &st
     if !matches!(client, protocol::MESSAGES | protocol::RESPONSES) {
         return None;
     }
-    let mut out = format!("{TAG}{vendor}:");
+    let mut out = format!("{}{vendor}:", mark::SEAL);
     if client == protocol::RESPONSES && upstream == protocol::MESSAGES {
         json::list(&mut out, |l| {
             if !redacted {
@@ -138,7 +136,7 @@ pub fn for_client(client: u8, upstream: u8, vendor: &str, text: &str, value: &st
 /// 读客户端发回来的签名。`own` 是没有标记时的出处。标记后面读不懂时，这个签名谁也不给。
 pub fn read<'a>(text: Text<'a>, sealed: Text<'a>, own: &'static str) -> Thinking<'a> {
     let unreadable = |text| Thinking { text, seal: Some(seal("", "".into())) };
-    let Some(tagged) = sealed.strip_prefix(TAG) else {
+    let Some(tagged) = sealed.strip_prefix(mark::SEAL) else {
         return Thinking { text, seal: Some(seal(own, sealed)) };
     };
     let Some((vendor, value)) = tagged.split_once(':') else { return unreadable(text) };
@@ -301,7 +299,7 @@ fn replaced(whole: &str, part: &str, new: &str) -> String {
 fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
     let Some(sealed) = block.get(key) else { return Cleaned::Same };
     let text = sealed.text().unwrap_or_default();
-    let Some(tagged) = text.strip_prefix(TAG) else { return Cleaned::Same };
+    let Some(tagged) = text.strip_prefix(mark::SEAL) else { return Cleaned::Same };
     match tagged.strip_prefix(vendor).and_then(|t| t.strip_prefix(':')).filter(|v| !v.is_empty() && !v.starts_with('['))
     {
         Some(own) => {
@@ -314,7 +312,7 @@ fn unsealed(block: &Node<'_>, key: &str, vendor: &str) -> Cleaned {
 }
 
 fn reasoning_item(item: &Node<'_>, vendor: &str, history: carry::Policy) -> Cleaned {
-    if item.str("type") == Some("web_search_call") && item.str("id").is_some_and(|id| id.starts_with("ws_elaina:")) {
+    if item.str("type") == Some("web_search_call") && item.str("id").is_some_and(|id| id.starts_with(mark::RESPONSES_SEARCH)) {
         let mut text = String::new();
         json::object(&mut text, |o| {
             o.str("role", "assistant");
@@ -329,7 +327,7 @@ fn reasoning_item(item: &Node<'_>, vendor: &str, history: carry::Policy) -> Clea
     let sealed = item.str("encrypted_content").unwrap_or_default();
     let carried = history.plain && unsigned(sealed);
     // 官方地址不认密文时，没标记的也是换渠道前别家留下的。中转站的密文可能是它自己的，不动。
-    let foreign = history.unsealed && !sealed.is_empty() && !sealed.starts_with(TAG);
+    let foreign = history.unsealed && !sealed.is_empty() && !sealed.starts_with(mark::SEAL);
     if carried || foreign || history.content && sealed.is_empty() {
         let words = |key| {
             let texts = item.list(key).iter().filter_map(|part| part.str("text")).filter(|text| !text.is_empty());
@@ -505,7 +503,7 @@ fn message(item: &Node<'_>, vendor: &str, history: carry::Policy, bare_tools: &m
 }
 
 fn ours(block: &Node<'_>) -> bool {
-    block.str("id").or_else(|| block.str("tool_use_id")).is_some_and(|id| id.starts_with(search::OURS))
+    block.str("id").or_else(|| block.str("tool_use_id")).is_some_and(|id| id.starts_with(mark::MESSAGES_SEARCH))
 }
 
 fn renumbered(block: &Node<'_>, key: &str) -> Cleaned {

@@ -107,6 +107,7 @@ impl<'a> Payer<'a> {
             events: Vec::new(),
             interaction: None,
             received: 0,
+            searches: 0,
             partial: false,
             losses: Vec::new(),
             upstream_ws: false,
@@ -256,6 +257,7 @@ fn note(log: &mut Log, got: &Got, stream: Option<&Tap>) {
     if let Some(tap) = stream {
         this.transport = Transport::Sse;
         this.received = tap.received();
+        this.searches = tap.searches();
     }
     this.res_headers = got.headers.clone();
     this.events = vec![got.body.clone()];

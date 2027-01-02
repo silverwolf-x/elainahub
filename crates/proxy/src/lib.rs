@@ -24,7 +24,6 @@ use hyper::header::{
 use hyper_util::client::legacy::connect::capture_connection;
 use hyper::http::response::Parts;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use memchr::memmem;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::client_login::Login;
@@ -34,7 +33,7 @@ use base::config::{Channel, Config};
 use base::forward::adapt;
 use base::forward::encoding::encoded;
 use base::forward::multipart::Multipart;
-use base::forward::native::{self, Api, SearchReply, generates};
+use base::forward::native::{self, Api, Search, SearchReply, generates};
 use base::forward::outgoing::{
     HOP_BY_HOP, THINKING_BINDING_BETA, TURN_STATE, binds_thinking, escaped, native_path, official_http_order,
     order_headers, outgoing_headers, provider_id, quirks, translate_headers, upstream_uri, wire_headers,
@@ -51,16 +50,18 @@ use base::plugins::{BodyEdit, BodyStates, Opening};
 use base::routing::route::{CLOSED, PATIENCE, Pick, PickError, Queue, Route, Tried, bare};
 use base::routing::rules::{self, Lost, Seen, classify};
 use base::said::Said;
-use base::reply::{Body, coded_reply, json_reply, plugin_reply, reply};
+use base::reply::{Body, Unrecorded, coded_reply, json_reply, numbered, plugin_reply, reply};
 use base::types::{
     AccountKind, AttemptState, CompactKind, HeaderSend, Next, Protocol, RequestRecord, RequestState, Scope, Transport, Try,
 };
 use base::{App, Snapshot, apart, now_ms, usable_key};
 
 const MIN_RECOVERY_DELAY: Duration = Duration::from_secs(1);
-/// 一个渠道的搜索最多等这么久。见过的成功搜索最慢 27.7 秒，留一倍余量。
+/// 后面还有能用的渠道时，一个渠道的搜索最多等这么久。
+const SEARCH_SWITCH: Duration = Duration::from_secs(10);
+/// 没有别的渠道可换时，搜索最多等这么久。见过的成功搜索最慢 27.7 秒，留一倍余量。
 const SEARCH_REPLY: Duration = Duration::from_secs(60);
-/// 一次搜索连排队带换渠道最多这么久，够等满两个渠道。Codex 自己不限时，出错后还会重发 4 次。
+/// 一次搜索连排队带换渠道最多这么久。Codex 自己不限时，出错后还会重发 4 次。
 const SEARCH_TOTAL: Duration = Duration::from_secs(120);
 const AUTH_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
 const WORKSPACE_HEADERS: [&str; 3] = ["openai-organization", "openai-project", "x-goog-user-project"];
@@ -431,6 +432,7 @@ async fn forward_turn(
     } else {
         deadline(start, Duration::from_secs(config.stream_progress_timeout.into())).filter(|_| req.stream)
     };
+    let search = (api == Some(Api::AlphaSearch)).then(|| apart(upload.size() as usize, || Search::read(&upload.whole())));
     let early = early_at.map(|_| Arc::new(AtomicBool::new(false)));
     log.early.clone_from(&early);
     let flow = Flow {
@@ -455,6 +457,8 @@ async fn forward_turn(
         bound,
         generates,
         api,
+        search,
+        search_reply: SEARCH_REPLY,
         log,
         clock,
         tried: Tried::default(),
@@ -476,6 +480,7 @@ async fn forward_turn(
         auto_cache: false,
         no_replay: false,
         drops_thoughts: false,
+        claude_adapted: false,
         restore_tools: None,
         padded_for: None,
         sealed: false,
@@ -593,7 +598,11 @@ pub(crate) fn reject_missing_model(mut log: Log, app: &App, snapshot: &Snapshot,
     let skip_record = detail.is_none() && !model.is_empty();
     let reason = detail.filter(|_| detailed).unwrap_or_else(|| Said::new("error.model_unserved").with("model", model));
     log.skip_record = skip_record;
-    reject(log, StatusCode::NOT_FOUND, reason)
+    let mut response = reject(log, StatusCode::NOT_FOUND, reason);
+    if skip_record {
+        response.extensions_mut().insert(Unrecorded);
+    }
+    response
 }
 
 fn shutting_down(log: Log) -> Response<Body> {
@@ -624,9 +633,13 @@ fn refused(
         log::info!(target: "elainahub::forward::unserved", "{}", message.replace(['\r', '\n'], " "));
     }
     let early = log.early();
+    let recorded = !log.skip_record;
     let record = log.record();
     if let Some(marker) = marker.filter(|_| record.req.protocol == Protocol::Messages) {
         message = format!("capability_rejected: {marker} {message}");
+    }
+    if recorded {
+        message = numbered(&message, record.req.id);
     }
     record.outcome = outcome::ERROR;
     record.error = Some(say);
@@ -649,13 +662,13 @@ fn unavailable_reference(log: Log, kind: Kind, reason: &'static str) -> Response
 }
 
 /// OpenAI 客户端看到这个 code 后会重发完整历史。
-fn missing_reference(log: Log, kind: Kind) -> Response<Body> {
+fn missing_reference(mut log: Log, kind: Kind) -> Response<Body> {
     if kind != Kind::Response {
         return unavailable_reference(log, kind, "attempt.reference_unavailable");
     }
     let say = Said::new("attempt.no_continuation");
     if log.early() { return reject(log, StatusCode::BAD_REQUEST, say) }
-    let message = say.text(&log.language());
+    let message = numbered(&say.text(&log.language()), log.record().req.id);
     let mut response = reject(log, StatusCode::BAD_REQUEST, say);
     let error = serde_json::json!({"message": message, "type": "invalid_request_error",
         "param": "previous_response_id", "code": "previous_response_not_found"});
@@ -777,6 +790,9 @@ struct Flow {
     bound: Option<Bound>,
     generates: bool,
     api: Option<Api>,
+    search: Option<Search>,
+    /// 这一次搜索最多等多久。
+    search_reply: Duration,
     log: Log,
     clock: Clock,
     /// 这一轮不再选的账号。
@@ -804,6 +820,8 @@ struct Flow {
     no_replay: bool,
     /// 本次正文请官方 Claude 丢掉对不上的思考块，要配一个 beta 头。
     drops_thoughts: bool,
+    /// 本次正文按 Claude Code 适配好了，地址要配 `?beta=true`。
+    claude_adapted: bool,
     /// 本次尝试给非官方客户端的工具名加了前缀，回给客户端时要还原。
     restore_tools: Option<adapt::Restore>,
     /// 空的 thinking 块没有签名，别的账号可能不认，所以补过的正文只发给要它的账号。
@@ -899,6 +917,11 @@ impl Flow {
             };
 
             let slot = pick.slot;
+            if self.search.is_some() {
+                let more = (max_tries == 0 || self.sent + 1 < max_tries)
+                    && route.another(&self.log.record().req, slot, &self.tried, &self.snapshot.plugins);
+                self.search_reply = if more { SEARCH_SWITCH } else { SEARCH_REPLY };
+            }
             let mut stopped = self.engine.stopped.clone();
             let step = tokio::select! {
                 biased;
@@ -968,7 +991,7 @@ impl Flow {
     }
 
     fn first_deadline(&self) -> Option<Instant> {
-        let search = (self.api == Some(Api::AlphaSearch)).then(|| self.sent_at + SEARCH_REPLY);
+        let search = self.search.as_ref().map(|_| self.sent_at + self.search_reply);
         deadline(self.sent_at, self.log.first_timeout()).into_iter().chain(self.progress_by).chain(search).min()
     }
 
@@ -995,7 +1018,12 @@ impl Flow {
         };
         let mut stop = self.engine.stopped.clone();
         let owner = self.bound.as_ref().map(|bound| &bound.owner);
-        let picking = route.pick(req, &self.tried, owner, &self.snapshot.plugins, skipped, self.left, &mut self.queue, named);
+        let sticky = self.engine.app.pool.sticky();
+        let cited = self.search.as_ref().and_then(|search| {
+            let session = search.session.as_deref()?;
+            search.references.iter().find_map(|id| sticky.cited(&req.client, session, id.as_bytes()))
+        });
+        let picking = route.pick(req, &self.tried, owner, cited, &self.snapshot.plugins, skipped, self.left, &mut self.queue, named);
         let picked = tokio::select! {
             biased;
             _ = stop.changed() => Err(PickError::Unavailable(0)),
@@ -1015,6 +1043,7 @@ impl Flow {
         self.auto_cache = false;
         self.no_replay = false;
         self.drops_thoughts = false;
+        self.claude_adapted = false;
         self.restore_tools = None;
         let plugins = &self.snapshot.plugins;
         let (account, channel) = (pick.account.clone(), pick.channel.clone());
@@ -1093,6 +1122,7 @@ impl Flow {
             events: Vec::new(),
             interaction: None,
             received: 0,
+            searches: 0,
             partial: false,
             losses: Vec::new(),
             upstream_ws: false,
@@ -1284,9 +1314,6 @@ impl Flow {
         };
         let removed = privacy::upstream_headers(&mut headers, &prefix, fidelity_enabled);
         self.log.this().losses.extend(removed);
-        if claude {
-            adapt::claude_headers(&mut headers);
-        }
         if codex {
             self.adapt_codex_headers(&mut headers);
         }
@@ -1344,7 +1371,7 @@ impl Flow {
                 path.push_str(&self.query);
             }
         }
-        if claude {
+        if self.claude_adapted {
             adapt::claude_beta_path(&mut path);
         }
         if self.guardian_wire {
@@ -1785,7 +1812,8 @@ impl Flow {
         }
         if !answer.head.status.is_success() {
             self.clock.pause();
-            let body_error = read_error(&mut answer, &mut self.log, self.progress_by).await;
+            let end = if self.search.is_some() { self.first_deadline() } else { self.progress_by };
+            let body_error = read_error(&mut answer, &mut self.log, end).await;
             self.clock.resume();
             answer.clean_catalog_body();
             self.log.keep((vec![answer.error.clone()], false));
@@ -1878,7 +1906,8 @@ impl Flow {
                 let message = told(&mut self.log, &error, Said::new("attempt.stream_error"));
                 if self.rewritten || self.collect {
                     // 客户端等的是一段 JSON，不能给它事件流。
-                    let body = serde_json::json!({"error": {"message": message.text(&self.log.language())}}).to_string();
+                    let message = numbered(&message.text(&self.log.language()), self.log.record().req.id);
+                    let body = serde_json::json!({"error": {"message": message}}).to_string();
                     answer.head.status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
                     plain(&mut answer, body.into());
                 }
@@ -2154,7 +2183,19 @@ impl Flow {
             };
             let reply = apart(full.len(), || SearchReply::read(&full));
             return match reply {
-                Ok(SearchReply { error: None }) => Held::Good,
+                Ok(SearchReply { error: None }) => {
+                    if let Some(Search { session: Some(session), references }) = &self.search
+                        && let Some(account) = self.log.account()
+                    {
+                        let client = &self.log.record().req.client;
+                        let sticky = self.engine.app.pool.sticky();
+                        // 请求自己带的编号只是被复述，不是这家给的。
+                        apart(full.len(), || native::search_references(&full)
+                            .filter(|id| !references.iter().any(|asked| asked.as_bytes() == *id))
+                            .for_each(|id| sticky.cite(client, session, id, account.id)));
+                    }
+                    Held::Good
+                }
                 Ok(SearchReply { error: Some(_) }) => {
                     self.log.this().ttft_ms = None;
                     Held::Failed(full)
@@ -2460,7 +2501,7 @@ impl Flow {
                 body
             };
             let body = if codex {
-                match adapt::codex_body(&body, adapt::CODEX_ORIGINATOR) {
+                match self.adapt_codex(&body) {
                     Some(adapted) => adapted,
                     None => body,
                 }
@@ -2523,7 +2564,7 @@ impl Flow {
             && (!same || chat_request || carry_request || tagged || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            if !same || chat_request || carry_request || tagged || memmem::find(&whole, b"elaina:").is_some() {
+            if !same || chat_request || carry_request || tagged || scan::marked(&whole) {
                 let projected = self.project_client_metadata(&whole)?;
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();
@@ -2601,7 +2642,7 @@ impl Flow {
                             body
                         };
                         let body = if codex {
-                            match adapt::codex_body(&body, adapt::CODEX_ORIGINATOR) {
+                            match self.adapt_codex(&body) {
                                 Some(adapted) => adapted,
                                 None => body,
                             }
@@ -2663,15 +2704,28 @@ impl Flow {
         };
         let edited = if codex && self.upload.scan.codex_metadata() {
             match edited {
-                Some(body) => Some(match adapt::codex_body(&body, adapt::CODEX_ORIGINATOR) {
+                Some(body) => Some(match self.adapt_codex(&body) {
                     Some(adapted) => adapted,
                     None => body,
                 }),
                 None => {
                     let body = self.latest();
-                    adapt::codex_body(&body, adapt::CODEX_ORIGINATOR)
+                    self.adapt_codex(&body)
                 }
             }
+        } else {
+            edited
+        };
+        let edited = if self.log.kind() == AccountKind::Codex
+            && let Some(session) = self.search.as_ref().and_then(|search| search.session.as_deref())
+            && let Some(account) = self.log.account()
+        {
+            let client = self.log.record().req.client.clone();
+            let ids = adapt::codex_ids(&self.engine.app.secrets, account.id, &client, Some(session.as_bytes()), 0);
+            let body = edited.unwrap_or_else(|| self.upload.whole());
+            let derived = scan::rewrite_member(&body, "id", |_| Some(format!("\"{}\"", ids.session).into_bytes()))
+                .map_err(|()| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "id")))?;
+            Some(derived.map_or(body, Bytes::from))
         } else {
             edited
         };
@@ -2680,7 +2734,7 @@ impl Flow {
         Ok((path, body, Pipe::Direct))
     }
 
-    /// 给 Claude Code 适配补会话头和正文身份，工具名加前缀。O(正文)。
+    /// 给 Claude Code 适配改正文，正文没问题才补请求头，免得只改一半。改不了就整项跳过并记下原因。O(正文)。
     fn adapt_claude(&mut self, body: &[u8], headers: &mut HeaderMap) -> Option<Bytes> {
         let carried = adapt::carried_session(body);
         let session = {
@@ -2691,17 +2745,36 @@ impl Flow {
         let secrets = &self.engine.app.secrets;
         let session_id = adapt::claude_session_id(secrets, account.id, session.as_deref(), carried.as_deref());
         let user_id = adapt::claude_user_id(secrets, account.id, &session_id);
+        let adapted = match apart(body.len(), || adapt::claude_body(body, &user_id)) {
+            Ok(adapted) => adapted,
+            Err(invalid) => {
+                self.log.this().losses.push(invalid.into());
+                return None;
+            }
+        };
+        adapt::claude_headers(headers);
         headers.insert("x-claude-code-session-id", HeaderValue::from_str(&session_id).expect("session UUID"));
-        let adapted = apart(body.len(), || adapt::claude_body(body, &user_id));
-        self.restore_tools = adapted.restore;
-        adapted.body
+        self.claude_adapted = true;
+        let (body, restore) = adapted?;
+        self.restore_tools = restore;
+        Some(body)
+    }
+
+    /// 正文的来源名跟请求头对齐。畸形的 `client_metadata` 随后由隐私过滤整块删掉，不会和请求头矛盾，所以只记原因。O(正文)。
+    fn adapt_codex(&mut self, body: &[u8]) -> Option<Bytes> {
+        adapt::codex_body(body, adapt::CODEX_ORIGINATOR).unwrap_or_else(|invalid| {
+            self.log.this().losses.push(invalid.into());
+            None
+        })
     }
 
     /// 给 Codex 登录账号补官方身份和关联头：值都由本机密钥按账号派生。O(头数)。
     fn adapt_codex_headers(&mut self, headers: &mut HeaderMap) {
+        let searching = self.search.as_ref().and_then(|search| search.session.clone()).map(String::into_bytes);
         let (seed, client, request) = {
             let record = self.log.record();
-            (scan::cache_session(&record.req).map(|session| session.into_owned()), record.req.client.clone(), record.req.id)
+            let session = searching.or_else(|| scan::cache_session(&record.req).map(|session| session.into_owned()));
+            (session, record.req.client.clone(), record.req.id)
         };
         let Some(account) = self.log.account() else { return };
         let ids = adapt::codex_ids(&self.engine.app.secrets, account.id, &client, seed.as_deref(), request);

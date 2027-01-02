@@ -63,7 +63,7 @@ function rich(req,res,path,body,token){
   const protocol=match[1] ?? 'responses';
   if(path.endsWith('/videos')||req.method==='GET'){json(res,200,{id:'video_demo_atlas_2026',object:'video',status:'completed',progress:100});return true;}
   const j=JSON.parse(body);
-  const text=JSON.stringify(j.input??j.messages??j.contents??'');
+  const text=JSON.stringify(j.input??j.messages??j.contents??j.commands??'');
   const scenario=/\[demo:([\w-]+)\]/.exec(text)?.[1]??(['northstar-0','northstar-1'].includes(token)?'guard-top-p':'normal');
   const model=j.model??decodeURIComponent(path.match(/models\/([^:]+)/)?.[1]??'gemini-2.5-flash');
   if (scenario==='account-switch' && (rejectedAccount ??= token)===token ||
@@ -78,6 +78,11 @@ function rich(req,res,path,body,token){
     return true;
   }
   const status=Number(/^http-(\d+)$/.exec(scenario)?.[1]??0);
+  if(path.endsWith('/alpha/search')){
+    if(scenario==='search-failed')json(res,400,{error:{type:'api_error',code:'demo_search_failed',message:'Demo search rejected'}});
+    else json(res,200,{output:'Demo search results',results:[]});
+    return true;
+  }
   if(status){json(res,status,{error:{type:'api_error',code:'demo_upstream_'+status,message:'Demo incident at the regional inference endpoint'}});return true;}
   const replyText='The settlement report reconciles 48 invoices across three regions.';
   const item=scenario==='tool-only'?{type:'function_call',id:'fc_atlas',call_id:'call_atlas',name:'lookup_invoice',arguments:'{"region":"taipei"}',status:'completed'}:
@@ -91,7 +96,7 @@ function rich(req,res,path,body,token){
   const tier={ 'tier-fast':'fast','tier-surprise':'fast','tier-priority':'priority','tier-default':'default','guard-combined-fast':'default','tier-downgrade':'default','tier-upgrade':'priority','tier-flex':'flex' }[scenario];
   const answer={id:'resp_'+sequence,object:'response',status:scenario==='incomplete'?'incomplete':'completed',
     created_at:Math.floor(Date.now()/1000),model:reported,top_p:guard&&['guard-top-p','guard-combined','guard-combined-fast'].includes(scenario)?0.98:1,
-    service_tier:tier,output:scenario==='empty'?[]:[item],usage};
+    service_tier:tier,output:scenario==='empty'?[]:scenario==='web-search'?[{type:'web_search_call',id:'ws_atlas',status:'completed',action:{type:'search'}},item]:[item],usage};
   if(safety)res.setHeader('x-codex-safety-buffering-enabled','false');
   if(protocol==='chat'){
     json(res,200,{id:'chatcmpl_'+sequence,object:'chat.completion',created:answer.created_at,model,

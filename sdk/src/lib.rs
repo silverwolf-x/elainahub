@@ -230,6 +230,17 @@ pub mod protocol {
     pub const GEMINI: u8 = 3;
 }
 
+/// 转换时写进客户端历史的标记，都在字符串开头。插件只用这里的常量写，主程序按 `ALL` 找。
+pub mod mark {
+    /// 签名，后面接 `厂商:签名`。别的标记都以它结尾。
+    pub const SEAL: &str = "elaina:";
+    /// Messages 搜索块的编号。
+    pub const MESSAGES_SEARCH: &str = "srvtoolu_elaina:";
+    /// Responses 搜索项的编号。
+    pub const RESPONSES_SEARCH: &str = "ws_elaina:";
+    pub const ALL: [&str; 3] = [SEAL, MESSAGES_SEARCH, RESPONSES_SEARCH];
+}
+
 /// 请求要做什么。
 pub mod operation {
     pub const GENERATE: u8 = 0;

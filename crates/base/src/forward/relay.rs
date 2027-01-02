@@ -33,6 +33,7 @@ use crate::forward::references::{self, Publish};
 use crate::forward::scan::member;
 use crate::forward::tap::{Event, MAX_EVENT, MAX_WIRE_EVENT, Output, Tap, type_of};
 use crate::forward::upload::Upload;
+use crate::reply::numbered;
 use crate::resends;
 use crate::forward::ws;
 use crate::plugins::{Conversion, Converter};
@@ -224,7 +225,7 @@ impl Log {
     /// 回复定下来了，正文不会再重放，放掉它。失败的先算指纹给重发认领用，成功的不算。失败时 O(正文)。
     pub fn release(&mut self, status: u16, outcome: u8) {
         let Some(upload) = &self.upload else { return };
-        if crate::store::failed(status, outcome) && self.asked.is_some()
+        if !crate::store::succeeded(status, outcome) && self.asked.is_some()
             && self.record.as_deref().is_some_and(|record| record.req.facts.session_known)
         {
             self.hashed = resends::hash(upload);
@@ -357,6 +358,7 @@ impl Log {
         if let Some(tap) = self.tap.take() {
             self.this().timing.unknown_event = tap.unknown().map(Into::into);
             self.this().received = tap.received();
+            self.this().searches = tap.searches();
             self.keep(tap.into_events());
         }
     }
@@ -504,8 +506,8 @@ impl Drop for Log {
             record.error_identifiers = None;
         }
         // 在客户端拿到结果之前记好，它紧接着重发时才认得出。
-        // 流式已经交出过内容才断的不算，和旧库搬迁一个口径。
-        if crate::store::failed(record.status, record.outcome) && record.ttft_ms.is_none()
+        // 客户端等不及取消再重发的也要认。流式已经交出过内容才断的不算，和旧库搬迁一个口径。
+        if !crate::store::succeeded(record.status, record.outcome) && record.ttft_ms.is_none()
             && let (Some(model), Some(upload)) = (self.asked.take(), &self.upload)
         {
             self.app.resends.failed(&record.req, model, self.hashed.or_else(|| resends::hash(upload)));
@@ -1064,6 +1066,8 @@ pub fn ping(protocol: Protocol, client: u8, opened: bool) -> Bytes {
         Protocol::Messages => b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
         // Codex 只认事件。其他 Responses 客户端在 response.created 之前只能收注释。
         Protocol::Responses if opened || client == agent::CODEX => b"data: {\"type\":\"keepalive\"}\n\n",
+        // Gemini CLI 用的 @google/genai 1.30.0 遇到注释就切不出后面的事件。官方 Go 库按两个换行切，只发一个会粘坏下一个事件。
+        Protocol::Gemini => b"\n\n",
         _ => b": keepalive\n\n",
     })
 }
@@ -1416,6 +1420,7 @@ impl Relay {
         let text = reason.text(&self.log.language());
         if self.answer.sse {
             let message = self.log.masked(text.clone());
+            let message = numbered(&message, self.log.record().req.id);
             let told = match &mut self.answer.pipe {
                 // 转换器什么都没说，也由网关来说。
                 Pipe::Convert(convert) if !convert.broken => {

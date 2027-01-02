@@ -2,9 +2,12 @@
 use std::ops::Range;
 
 use elaina_plugin::operation;
+use memchr::memmem;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+
+use super::scan;
 
 #[derive(Deserialize)]
 pub struct SearchReply<'a> {
@@ -19,6 +22,47 @@ impl<'a> SearchReply<'a> {
         }
         serde_json::from_slice(bytes).map_err(|_| "error.alpha_search_reply")
     }
+}
+
+/// 搜索请求里选路和隐私要用的部分。
+pub struct Search {
+    /// 正文的 `id`，就是会话编号。
+    pub session: Option<String>,
+    /// 打开、点击、查找用到的结果编号，不含网址。
+    pub references: Vec<String>,
+}
+
+impl Search {
+    /// O(正文)。
+    pub fn read(body: &[u8]) -> Self {
+        let session = scan::member(body, "id").filter(|raw| *raw != b"null")
+            .map(|raw| serde_json::from_slice(raw).unwrap_or_else(|_| String::from_utf8_lossy(raw).into_owned()));
+        let commands = scan::member(body, "commands").map_or(Ok(serde_json::Value::Null), serde_json::from_slice)
+            .unwrap_or_else(|why| {
+                log::warn!("读取搜索命令失败，不按结果编号选渠道：{why}");
+                serde_json::Value::Null
+            });
+        let references = ["open", "click", "find"].into_iter()
+            .filter_map(|command| commands[command].as_array()).flatten()
+            .filter_map(|item| item["ref_id"].as_str())
+            .filter(|id| search_references(id.as_bytes()).next() == Some(id.as_bytes()))
+            .map(str::to_owned).collect();
+        Self { session, references }
+    }
+}
+
+/// 文字里 `turn0search0` 这类结果编号。O(文字)，不分配。
+pub fn search_references(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    memmem::find_iter(text, b"turn").filter_map(move |at| {
+        let rest = &text[at..];
+        let skip = |from: usize, part: fn(&u8) -> bool| {
+            let length = rest[from..].iter().take_while(|byte| part(byte)).count();
+            (length != 0).then_some(from + length)
+        };
+        let kind = skip(4, u8::is_ascii_digit)?;
+        let index = skip(kind, u8::is_ascii_lowercase)?;
+        Some(&rest[..skip(index, u8::is_ascii_digit)?])
+    })
 }
 
 pub fn query_model(query: &str) -> Result<Option<(String, Range<usize>)>, &'static str> {
