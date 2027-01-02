@@ -48,14 +48,16 @@ const CLAUDE_HEADERS: [(&str, &str); 11] = [
     ("x-stainless-timeout", "600"),
 ];
 
-/// 这次尝试要不要给 Claude 登录账号补 Claude Code 特征。客户端让模型写摘要的压缩也是普通生成，照样补；原厂压缩不补。O(1)。
+/// 这次尝试要不要给 Claude 登录账号补 Claude Code 特征。客户端让模型写摘要的压缩也是普通生成，照样补；原厂压缩不补。
+/// `summary`：网关把原生压缩改成自己发起的摘要生成，发出去的是普通生成请求，也补。O(1)。
 pub fn claude_applies(
-    enabled: bool, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool,
+    enabled: bool, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool, summary: bool,
 ) -> bool {
     enabled
-        && generates
-        && req.operation == operation::GENERATE
-        && matches!(req.facts.compact, None | Some(CompactKind::Prompt))
+        && (summary
+            || generates
+                && req.operation == operation::GENERATE
+                && matches!(req.facts.compact, None | Some(CompactKind::Prompt)))
         && req.agent != agent::CLAUDE_CODE
         && account == AccountKind::Claude
         && target == Protocol::Messages
