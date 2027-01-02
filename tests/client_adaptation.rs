@@ -881,6 +881,16 @@ fn codex_adaptation() {
             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"input":"hello"}));
         }
     }
+    // 中转站把子代理任务明文放进 encrypted_content：改成 input_text，官方密文不动。
+    let sealed = json!({"type":"encrypted_content","encrypted_content":"gAAAAABsealed_-=="});
+    let task = json!({"input":[{"type":"agent_message","author":"/root","recipient":"/root/t","content":[
+        {"type":"input_text","text":"Payload:\n"},{"type":"encrypted_content","encrypted_content":"reply PAPAYA"},sealed]}]});
+    let sent = base::forward::adapt::codex_agent_plaintext(&serde_json::to_vec(&task).unwrap()).unwrap();
+    let sent: Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(sent["input"][0]["content"][1], json!({"type":"input_text","text":"reply PAPAYA"}));
+    assert_eq!(sent["input"][0]["content"][2], sealed);
+    let only_sealed = json!({"input":[{"type":"agent_message","content":[sealed]}]});
+    assert!(base::forward::adapt::codex_agent_plaintext(&serde_json::to_vec(&only_sealed).unwrap()).is_none());
     let replay = json!({"tools":[],"input":[{"type":"web_search_call"},
         {"type":"message","role":"user","id":"item_kept","content":"hi"},
         {"type":"item_reference","id":"item_kept"},{"type":"configuration_update","reasoning":{"effort":"none"}},

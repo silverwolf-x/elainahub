@@ -1084,6 +1084,15 @@ fn losses_are_told(kit: &Kit) -> Check {
     same!(turn.sent["tools"].as_array().map(Vec::len), Some(1));
     same!(turn.sent["tools"][0]["function"]["name"], json!("run"));
     same!(turn.sent["tool_choice"], json!("auto"));
+    // Codex 子代理任务：中转站给的明文接在信封后面，官方密文打不开，记丢失。
+    let task = json!({"input": [{"type": "agent_message", "author": "/root", "recipient": "/root/t", "content": [
+        {"type": "input_text", "text": "Payload:\n"}, {"type": "encrypted_content", "encrypted_content": "reply PAPAYA"},
+        {"type": "encrypted_content", "encrypted_content": "gAAAAABsealed_-=="},
+    ]}]});
+    let turn = kit.open((RESPONSES, CHAT), "m", false, &task.to_string())?;
+    same!(turn.sent["messages"][0]["role"], json!("user"));
+    same!(turn.sent["messages"][0]["content"], json!("Payload:\nreply PAPAYA"));
+    same!(turn.losses, ["input[].agent_message.content[].encrypted_content"]);
     let file = json!({"type": "input_file", "file_id": "remote-only"});
     let mixed = json!({"input": [{"role":"user","content":[{"type":"input_text","text":"read"},file]}]});
     holds!(kit.open((RESPONSES, CHAT), "m", false, &mixed.to_string()).is_err(), "文件编号不能跨厂商读取");

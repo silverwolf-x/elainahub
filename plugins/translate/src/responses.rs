@@ -276,6 +276,30 @@ fn read_item<'a>(mut item: Fields<'a>, request: &mut Request<'a>, context: &mut 
             item.skip(&["role"]);
             (Role::User, Vec::new())
         }
+        // Codex 多代理 v2 派给子代理的任务或子代理的回复：信封在 input_text，正文在 encrypted_content。
+        // 第三方上游给的是明文，接在信封后面拼成一条用户消息（同 sub2api、CLIProxyAPI）；官方密文别家打不开，记丢失。
+        "agent_message" => {
+            let mut texts: Vec<Text<'a>> = Vec::new();
+            for mut part in item.list("content").into_iter().filter_map(Node::into_fields) {
+                let kind = part.text("type").unwrap_or_default();
+                let text = match &*kind {
+                    "input_text" | "output_text" | "text" => part.text("text"),
+                    "encrypted_content" => part.text("encrypted_content").filter(|t| !elaina_plugin::agent::sealed(t)),
+                    _ => None,
+                };
+                match text {
+                    Some(text) if !text.is_empty() => texts.push(text),
+                    Some(_) => {}
+                    None => context.losses.add(&format!("input[].agent_message.content[].{kind}")),
+                }
+            }
+            item.skip(&["author", "recipient"]);
+            if texts.is_empty() {
+                context.losses.rest("input[].", item);
+                return Ok(());
+            }
+            (Role::User, vec![Part::Text(Block::new(joined(texts.iter(), "").into_owned()))])
+        }
         "reasoning" => {
             let texts = ["content", "summary"].map(|key| {
                 let parts = item.list(key).into_iter().filter_map(Node::into_fields);

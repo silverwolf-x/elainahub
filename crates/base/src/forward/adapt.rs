@@ -816,6 +816,28 @@ pub fn codex_body(raw: &[u8], originator: &str) -> Result<Option<Bytes>, Invalid
     Ok(Some(body.into()))
 }
 
+/// Codex 多代理 v2 的 `agent_message`：`encrypted_content` 片段不是官方密文时是第三方上游返回的明文，
+/// 原样发出模型读不到，改成 `input_text`（同 CLIProxyAPI）；官方密文不动。没有要改的是 `None`。O(正文)。
+pub fn codex_agent_plaintext(raw: &[u8]) -> Option<Bytes> {
+    if memmem::find(raw, b"agent_message").is_none() && memmem::find(raw, b"\\u").is_none() {
+        return None;
+    }
+    let mut edited = None;
+    change_field(raw, &mut edited, "input", |input| edit_array(input, |item| {
+        if !kind(item, "agent_message") {
+            return None;
+        }
+        let mut edited = None;
+        change_field(item, &mut edited, "content", |parts| edit_array(parts, |part| {
+            let value = scan::member(part, "encrypted_content").filter(|_| kind(part, "encrypted_content"))?;
+            let text: String = serde_json::from_slice(value).ok()?;
+            (!agent::sealed(&text)).then(|| [&br#"{"type":"input_text","text":"#[..], value, b"}"].concat())
+        }));
+        edited
+    }));
+    edited.map(Bytes::from)
+}
+
 const CACHE_BREAKPOINT: &str = "prompt_cache_breakpoint";
 const RESPONSE_STATE: [&str; 3] = ["previous_response_id", "response_id", "conversation"];
 
