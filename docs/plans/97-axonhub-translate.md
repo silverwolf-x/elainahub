@@ -21,7 +21,7 @@
 
 | 编号 | 用户会看到的现象 | AxonHub 怎么做 | 我们现在怎么做 | 怎么改 | 大概几行 | 把握 | 附录 | 状态 |
 |---|---|---|---|---|---|---|---|---|
-| 错1 | Claude Code 或 Codex 选的思考强度到了 DeepSeek、智谱、Kimi、Gemini 上没用或变了档；关不掉思考；新型号收到它不认的参数时，整个请求可能 400 | 也是手写名单，散在各厂商目录：shared/gemini_thinking.go:57-142、zai/outbound.go:139-206、moonshot/outbound.go:129-139、xai/outbound.go:112-143、deepseek/outbound.go:105-131 | 名单写死在 models.rs 全部 46 行；ir.rs:178-187 把 max 一律写成 xhigh；gemini.rs:19-20、408-435；chat.rs:373、430-438、476-486；messages.rs:322-324、385-414、432-441 | 能力从 LiteLLM 来，随价表每天更新，写请求时查。见 2.1 | 90，删掉约 50 | 字段和我们的代码都核对过；上游反应要实测 | G2 G3 G4 GT25 H1 H2 H3 H4 H5 H6 H12 H13 H14 CT3 CT4 CT5 CT6 CT7 CT8 M1 M9 M12 M19 R46 R47 G76 G77 MT25 | 已做（PR #144） |
+| 错1 | Claude Code 或 Codex 选的思考强度到了 DeepSeek、智谱、Kimi、Gemini 上没用或变了档；关不掉思考；新型号收到它不认的参数时，整个请求可能 400 | 也是手写名单，散在各厂商目录：shared/gemini_thinking.go:57-142、zai/outbound.go:139-206、moonshot/outbound.go:129-139、xai/outbound.go:112-143、deepseek/outbound.go:105-131 | 名单写死在 models.rs 全部 46 行；ir.rs:178-187 把 max 一律写成 xhigh；gemini.rs:19-20、408-435；chat.rs:373、430-438、476-486；messages.rs:322-324、385-414、432-441 | 能力从价表来，定时更新，写请求时查。见 2.1 | 90，删掉约 50 | 字段和我们的代码都核对过；上游反应要实测 | G2 G3 G4 GT25 H1 H2 H3 H4 H5 H6 H12 H13 H14 CT3 CT4 CT5 CT6 CT7 CT8 M1 M9 M12 M19 R46 R47 G76 G77 MT25 | 已做（PR #144） |
 | 错2 | Chat 客户端要 GPT 回 JSON（`response_format` 是 json_object），“用 JSON 回答”只写在 system 里：整个请求 400 | 发给 Responses 上游前看一遍用户消息，没有 json 字样就在 input 最前面补一条固定的提醒；助手说过的话不算。openai/responses/outbound_convert.go:161-251，issue #3004 | responses.rs:361-364 把 system 挪进 instructions，input 里就没有 json 了；全插件没有补提醒的代码 | 写 input 时判断一次，缺了就在第一条补提醒 | 12 | 代码确认；400 要实测 | R8 T21 | 已做（PR #144） |
 | 错3 | Gemini 客户端要按格式回 JSON，上游是 GPT：400，说 schema 不合严格模式。Claude 客户端的 output_config.format 也有同样问题 | 只带名字和 schema，不写 strict。gemini/inbound_convert.go:313-324 | gemini.rs:58 和 messages.rs:90 都写死 strict:true，chat.rs:365 原样写出。严格模式要求每个字段都必填、不许有多余字段，一般的 schema 不满足 | 两处改成 false | 2 | 代码确认；400 要实测 | G1 | 已做（PR #144） |
 | 错4 | 无参数的工具（很多 MCP 工具）在 GPT 上：一个工具写得不全，整个请求 400 | schema 只写了 type:object 时补空的 properties。openai/responses/outbound_convert.go:609-614 | chat.rs:349-354 只处理空串、{}、null 三种，{"type":"object"} 原样发 | write_schema 多认这一种 | 6 | 代码确认；400 要实测 | C10 T22 | 已做（PR #144） |
@@ -43,19 +43,11 @@
 | 错20 | 阿里百炼在工具参数后又多发一个 {}：参数拼坏，工具执行失败 | 前面已有参数时丢掉单独的 {}。bailian/stream_filter.go:133-153 | flow.rs:240-241 直接接在后面 | 参数已经完整时忽略多出来的 {} | 3 | 代码确认；没有百炼账号实测 | H40 CT1 | 已做（PR #144） |
 | 错21 | 给 Claude 传 docx、csv 这类文件：可能 400 | 它不把这类文件发给 Claude。anthropic/outbound_convert.go:417-466 | messages.rs:245-256 不管什么类型都按 document 发 | 先实测；文本类转成文字，其余报清楚 | 5 | 代码确认；400 要实测 | M30 | 已做（PR #144） |
 
-#### 2.1 错1 的做法：模型能力从 LiteLLM 来
+#### 2.1 错1 的做法：模型能力从价表来
 
-**原因只有一个。** 哪个型号支持哪几档强度、能不能关思考、收不收 temperature，现在都手写在代码里。型号一更新，名单就错。AxonHub 也是手写，不学它这一点。LiteLLM 的公开价表里已经有这些，我们每天本来就在下载它。
+**原因只有一个。** 哪个型号支持哪几档强度、能不能关思考、收不收 temperature，现在都手写在代码里。型号一更新，名单就错。AxonHub 也是手写，不学它这一点。价表的来源里已经有这些，我们本来就在下载它。来源 2027-01-02 从 LiteLLM 换成 models.dev v2，原因见 [58](58-cost.md)。
 
-**取哪些字段**（2026-12-28 下载核对，共 7,932 条，括号里是有这个字段的条数）
-
-- 支持哪几档：reasoning_effort_levels（254），加上 supports_none / minimal / low / xhigh / max _reasoning_effort（226 / 333 / 61 / 489 / 380）。
-- 会不会思考、默认开不开、能不能关：supports_reasoning（3020）、thinking_on_by_default（63）、thinking_always_on（195）、default_reasoning_effort（109）。
-- Claude 用哪种写法：supports_adaptive_thinking（328）、supports_legacy_thinking（41）、supports_between_tools_thinking（30）。
-- Gemini 写档位还是写预算：gemini_uses_thinking_level（105）。
-- 收不收 temperature 这类参数：supports_sampling_params（323）。
-- 能不能按 schema 回 JSON：supports_response_schema（3013）。
-- 最长能写多少：max_output_tokens（4945）。
+**取哪些字段。** 见 [13 的“模型能力”](13-models.md#模型能力)。
 
 **现在写错的例子**
 
@@ -70,19 +62,15 @@
 2. 主程序按官方名放进一张哈希表（和 src/names.rs 用同一个名字）。来请求时查一次，O(1)，内存随型号数增长。
 3. 主程序把查到的能力放进交给转换插件的上下文（ConvertView）。插件写请求时直接读，自己不存名单。
 
-**听谁的。** 渠道文件 channels/*.toml 写了就听它的，其次听 LiteLLM，都没有就算不知道。
-
-**档位表没给全怎么办。** 官方 GPT、Claude、Gemini 大多没有档位列表，只有一个个“支不支持”的开关。这时用 low、medium、high 打底：low 明写不支持才去掉（例如 gpt-5.5-pro），none、minimal、xhigh、max 明写支持才加上。一个开关都没写就算不知道。只取列表会漏掉这三家。
+**听谁的。** 渠道文件 channels/*.toml 写了就听它的，其次听价表，都没有就算不知道。
 
 **要的档位不支持时。** 换成最近的一档；两边一样近就取高的（AxonHub 对 GLM-5.3 也是这样：medium 变 high，xhigh 变 max，minimal 变 low）。思考关不掉就用最低档。每次改动都记进丢失报告。
 
-**LiteLLM 没说时。** 不发强度，也不猜，记进丢失报告。DeepSeek、kimi-k2.x、glm-5.2 及更早只写了“会思考”，没有档位，由渠道文件说明。
+**价表没说时。** 不发强度，也不猜，记进丢失报告。glm-5.1 及更早只写了能开关，没有档位，由渠道文件说明。
 
-**LiteLLM 里没有的，仍写在渠道文件里：** Kimi 固定的采样值、Grok 不收 stop、Gemini 预算的上下限、上一轮思考要不要带回去、开关和档位写在哪个字段。
+**价表里没有的，仍写在渠道文件里：** Kimi 固定的采样值、Grok 不收 stop、Gemini 预算的上下限、上一轮思考要不要带回去、开关和档位写在哪个字段。
 
-**Claude 的 between_tools。** 现在写“关”时变成 low。支持它的型号（例如 claude-sonnet-5-5）应改写成 between_tools。读到它时现在当成打开思考（messages.rs:102），应当成“关”，一行。
-
-**注意。** 写这份文档时，工作区里已有别人没提交的同类改动。只看了那份改动的代码，没有跑。它已经取了档位列表和逐档开关。和上面的做法比，还差三处：没取 supports_sampling_params、adaptive、between_tools、gemini_uses_thinking_level；被价表过滤掉的旧型号（例如 gemini-2、glm-4）没有能力数据；一样近时取低的，和 AxonHub 相反。
+**Claude 的 between_tools。** 现在写“关”时变成 low。支持它的型号应改写成 between_tools，现在按名字只认 claude-sonnet-5-5。读到它时现在当成打开思考（messages.rs:102），应当成“关”，一行。
 
 ### 悄悄丢信息或多花钱（14 件）
 
@@ -199,7 +187,7 @@
 - GT10：单事件超过 16 MiB 时的行为。
 - 非流式：仓库里没有录下来的 Codex 流，官方后端是否一定发 output_item.done 没有依据。
 - response.cancelled 从没在真实上游见过。智谱、百炼、MiMo、Kimi、Grok 没有实测。
-- LiteLLM 写的能力没有逐个型号和官方文档比。
+- models.dev 写的思考档位只抽查了 29 个主流型号，其余能力没有逐个和官方文档比。
 
 ## 七、附录：全部细节
 

@@ -8,9 +8,7 @@ use regex_lite::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::accounts::utc;
 use crate::config::NameConfig;
-use crate::now_ms;
 use crate::said::Said;
 
 /// 插件报上来的一个官方型号。`same` 是它的别的官方写法。
@@ -24,12 +22,12 @@ pub struct Model {
     /// 标准档每百万 token 的输入价加输出价，只用来挑最便宜的模型做测试。
     #[serde(default)]
     pub price: Option<f64>,
-    /// `[context, output, can, efforts, thinks, effort, wire, retires]`，含义见 `elaina_plugin::About`。
+    /// `[context, output, can, efforts, thinks, effort, wire, deprecated, released]`，含义见 `elaina_plugin::About`。
     #[serde(default)]
     pub about: Option<Card>,
 }
 
-pub type Card = (u32, u32, u16, u8, u8, u8, u8, Option<String>);
+pub type Card = (u32, u32, u16, u8, u8, u8, u8, bool, Option<String>);
 
 pub struct Rule {
     pub official: Arc<str>,
@@ -73,7 +71,9 @@ const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh",
 impl Rule {
     /// `/api/state` 里的 `about`，价表没有就是 null。
     pub fn card(&self) -> Value {
-        let Some((context, output, can, efforts, thinks, effort, _, retires)) = &self.about else { return Value::Null };
+        let Some((context, output, can, efforts, thinks, effort, _, deprecated, released)) = &self.about else {
+            return Value::Null;
+        };
         let list = |all: &[&'static str], bits: u16| named(all, bits).collect::<Vec<_>>();
         json!({
             "context": (*context > 0).then_some(context),
@@ -82,8 +82,14 @@ impl Rule {
             "efforts": list(&about::EFFORTS, u16::from(*efforts)),
             "thinks": at(&about::THINKS, *thinks),
             "effort": at(&about::EFFORTS, *effort),
-            "retires": retires,
+            "deprecated": deprecated,
+            "released": released,
         })
+    }
+
+    /// 发布日期，价表没写就没有。
+    pub fn released(&self) -> Option<&str> {
+        self.about.as_ref()?.8.as_deref()
     }
 }
 
@@ -321,7 +327,7 @@ impl Names {
     /// 价表对这个模型能力的说法，给转换插件。不认识就全是 0。O(1)（渠道列出过的名字）。
     pub fn about(&self, model: &str) -> About {
         let card = self.find(model).and_then(|at| self.rules[at].about.as_ref());
-        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, wire, _)| About {
+        card.map_or_else(About::default, |&(context, output, can, efforts, thinks, effort, wire, ..)| About {
             context,
             output,
             can,
@@ -332,11 +338,10 @@ impl Names {
         })
     }
 
-    /// 价表里这个模型的价钱（输入加输出），挑测试模型用。不认识的和过了停用日的没有。
+    /// 价表里这个模型的价钱（输入加输出），挑测试模型用。不认识的和标了弃用的没有。
     pub fn price(&self, model: &str) -> Option<f64> {
         let rule = &self.rules[self.find(model)?];
-        let retires = rule.about.as_ref().and_then(|card| card.7.as_deref());
-        rule.price.filter(|_| retires.is_none_or(|date| *date >= utc(now_ms())[..10]))
+        rule.price.filter(|_| !rule.about.as_ref().is_some_and(|card| card.7))
     }
 
     /// 这个名字或它归到的官方名是停用的：明确关掉，或关了自动启用而没有明确打开。

@@ -114,7 +114,8 @@ pub enum Op {
     Notify(String, String),
     Send(String, Errand),
     Result(serde_json::Value),
-    Models,
+    /// 有没有原来缺价、现在有价的写法。
+    Models(bool),
 }
 
 /// 各钩子能用的操作，按编号的位。
@@ -220,7 +221,7 @@ fn read(code: u32, n: u64, a: Str<'_>, b: Str<'_>) -> Result<Op, String> {
         op::RESULT => {
             Op::Result(serde_json::from_slice(a.bytes().unwrap_or_default()).map_err(|e| super::coded(Said::new("error.plugin.unreadable").with("detail", e.to_string())))?)
         }
-        op::MODELS => Op::Models,
+        op::MODELS => Op::Models(n != 0),
         _ => return Err(super::coded(Said::new("error.plugin.bad_op").with("n", code))),
     })
 }

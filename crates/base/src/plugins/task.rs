@@ -102,12 +102,15 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
     let mut result = Value::Null;
     let mut writes = Vec::new();
     let mut sends = Vec::new();
-    let mut renamed = false;
+    let (mut renamed, mut recost) = (false, false);
     for op in sink.ops {
         match op {
             Op::Send(tag, errand) => sends.push((tag, errand)),
             Op::Result(value) => result = value,
-            Op::Models => renamed = true,
+            Op::Models(priced) => {
+                renamed = true;
+                recost |= priced;
+            }
             op => writes.push(op),
         }
     }
@@ -121,7 +124,7 @@ fn run(app: &Arc<App>, plugin: &Arc<Instance>, job: &Job) -> Result<Value, Strin
     }
     if renamed {
         app.rename().inspect_err(|why| plugin.complain(why))?;
-        if plugin.id() == PRICES {
+        if recost && plugin.id() == PRICES {
             app.store.recost();
         }
     }

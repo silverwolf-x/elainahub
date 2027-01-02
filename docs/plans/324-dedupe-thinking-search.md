@@ -21,7 +21,7 @@
 
 | 项 | 方向 | 含义 |
 | --- | --- | --- |
-| `convert_flags::PADDED = 4` | 插件 → 主程序，随 `op::BYTES` 的标志位 | 插件给发往 Chat、Messages 的历史回复补了空思考 |
+| `convert_flags::PADDED = 8` | 插件 → 主程序，随 `op::BYTES` 的标志位 | 插件给发往 Chat、Messages 的历史回复补了空思考 |
 | 怪癖 `reasoning_every: true` | 主程序 → 插件 | 已有键。每条助手回复缺思考都补，不只带工具调用的 |
 | 怪癖 `reasoning_retry: true` | 主程序 → 插件 | 新键。上游已经报缺思考，不看推理回传开关（`reasoning_carry`）和客户端关没关思考，照补 |
 
@@ -30,7 +30,7 @@
 ## R47 重试的新流程
 
 1. 上游回缺思考（R47），`strip` 只记下这个账号（`padded_for`），目标是 Messages 或 Chat 才重试。
-2. 重试时 `outgoing_body` 见账号对得上，给 `quirks` 加 `reasoning_every`、`reasoning_retry`（没有 `reasoning_field` 时补一个占位，Chat、Messages 目标不看它写在哪），同协议也走转换插件（`carry_request`）。
+2. 重试时 `outgoing_body` 见账号对得上，给 `quirks` 加 `reasoning_every`、`reasoning_retry`（没有 `reasoning_field` 时补一个占位，Chat、Messages 目标不看它写在哪），同协议也走转换插件：插件清单里 `replay = true` 的 `[[same]]` 规则在这时也算命中（#350 之后同协议过不过插件由清单声明）。
 3. 插件按这两个怪癖补空思考，报 `PADDED`。
 4. 主程序见 `PADDED` 没置位就不发，按 R47 报错（原来补不出变化时也这样，省一条注定失败的请求）。
 

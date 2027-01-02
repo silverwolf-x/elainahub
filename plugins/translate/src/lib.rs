@@ -5,7 +5,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use elaina_plugin::{About, ConvertView, Host, Live, Out, Plugin, RecordView, about, class, event, hook, plugin, protocol};
-use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY, PADDED};
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY, PADDED, REQUEST_ONLY};
 
 mod aisdk;
 mod cache_marks;
@@ -116,9 +116,7 @@ impl Context<'_> {
     }
 
     fn adaptive(&self) -> bool {
-        let wire = self.about.wire;
-        wire & about::ADAPTIVE != 0
-            || wire & about::NOT_ADAPTIVE == 0 && models::claude(self.model).is_some_and(|v| v >= (4, 6))
+        models::claude(self.model).is_some_and(|v| v >= (4, 6))
     }
 
     /// Gemini 写预算还是档位：价表说了就听价表的，没说按型号名。
@@ -604,7 +602,7 @@ fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         // 一样近时取高的。
         fits.min_by_key(|e| ((*e as u8).abs_diff(want as u8), std::cmp::Reverse(*e)))
     };
-    // LiteLLM 的单档标注可能不全。DeepSeek Responses 明确收 none，其他未知型号不冒险发。
+    // 价表的档位里没有 none 就不发。DeepSeek Responses 例外：价表只写它能关，官方明确收 none。
     // https://api-docs.deepseek.com/api/create-response/
     let off_bit = 1u8 << Effort::None as u8;
     context.exact = levels & !off_bit != 0;
@@ -613,7 +611,6 @@ fn fit_effort(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         let deepseek = upstream == protocol::RESPONSES
             && (context.vendor == "deepseek" || name.starts_with("deepseek-"));
         let none = context.about.thinks != about::ALWAYS_THINKING
-            && context.about.wire & about::NO_NONE == 0
             && (levels & off_bit != 0 || deepseek);
         context.floor = if none { Effort::None } else { nearest(Effort::Minimal).unwrap_or(Effort::Low) };
         return;
@@ -757,8 +754,9 @@ impl Plugin for Translate {
         if client == upstream {
             if client == protocol::CHAT {
                 let clean = chat::native_request(&body, &mut context);
-                let flags = if context.padded { PADDED } else { 0 };
-                out.put(elaina_plugin::op::BYTES, flags, elaina_plugin::Str::new(clean.as_deref().map_or(input, str::as_bytes)), elaina_plugin::Str::NONE);
+                let clean = clean.as_deref().map_or(input, str::as_bytes);
+                let padded = if context.padded { PADDED } else { 0 };
+                out.put(elaina_plugin::op::BYTES, REQUEST_ONLY | padded, elaina_plugin::Str::new(clean), elaina_plugin::Str::NONE);
                 if let Some(word) = context.sent {
                     out.effort(word);
                 }

@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY, PADDED};
-use elaina_plugin::{agent, class, operation, outcome};
+use elaina_plugin::convert_flags::{AUTO_CACHE, NO_REPLAY, PADDED, REQUEST_ONLY};
+use elaina_plugin::{agent, operation, outcome};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{
@@ -46,7 +46,7 @@ use base::forward::tap::{self, Gate, Reply, Tap};
 use base::forward::upload::{SendBody, Unread, Upload, UploadReadError};
 use base::forward::upstream::{HttpClient, explain, first_proxy, permanent_connect_error, unwritten};
 use base::forward::{compact, ws};
-use base::plugins::{BodyEdit, BodyStates, Opening};
+use base::plugins::{BodyEdit, BodyStates, Opening, Same};
 use base::routing::route::{CLOSED, PATIENCE, Pick, PickError, Queue, Route, Tried, bare};
 use base::routing::rules::{self, Lost, Seen, classify};
 use base::said::Said;
@@ -2674,34 +2674,35 @@ impl Flow {
             return Err(Unsendable::Convert(Said::new("attempt.no_converter")));
         }
         let same = target == self.protocol;
-        let chat_adapter = same && target == Protocol::Chat && converter.as_ref().is_some_and(|c| c.id() == "translate");
-        let chat_request = chat_adapter && op == operation::GENERATE && matches!(provider_id(channel), "bailian" | "mistral");
         let replay = discover::replay(provider_id(channel), model);
         // 上游报过缺思考（R47）的账号，这次每条历史回复都要补空思考，补不了就不发。
         let padding = matches!(target, Protocol::Messages | Protocol::Chat)
             && self.padded_for.is_some_and(|id| self.log.account().is_some_and(|a| a.id == id));
-        // 同协议直通也要过插件：要求回传历史思考的厂商，缺思考字段的助手消息要补占位。
-        let carry_request = same && matches!(target, Protocol::Chat | Protocol::Messages | Protocol::Responses)
-            && converter.as_ref().is_some_and(|c| c.id() == "translate")
-            && forced.is_none()
-            && op == operation::GENERATE
-            && (replay.is_some() || padding);
+        // 同协议只在插件清单 [[same]] 声明的条件下过插件，其余直通。先比不看正文的条件，都不中就不读正文。
+        let (vendor, class) = (provider_id(channel), self.log.record().req.class);
+        let fits = |rule: &Same| {
+            !rule.marked
+                && op == operation::GENERATE
+                && rule.protocols.contains(&target)
+                && (rule.vendors.is_empty() || rule.vendors.iter().any(|v| v == vendor))
+                && (!rule.replay || replay.is_some() || padding)
+                && rule.class.is_none_or(|c| c == class)
+        };
+        let (asked, marks) = converter.as_ref().filter(|_| same).map_or((false, false), |c| {
+            let rules = c.same();
+            (rules.iter().any(fits), rules.iter().any(|rule| rule.marked && rule.protocols.contains(&target)))
+        });
         // 曾经跨协议的对话可能在路由调整后只剩同协议目标，不能把本地标记发给它。
-        let tagged = same && matches!(target, Protocol::Messages | Protocol::Responses) && self.upload.scan.tagged_seal;
-        // Pi 摘要收到工具调用就报错，Responses 直通时也要过插件去掉工具。
-        let summarizing = same
-            && target == Protocol::Responses
-            && op == operation::GENERATE
-            && self.log.record().req.class == class::COMPACTION
-            && converter.as_ref().is_some_and(|c| c.id() == "translate");
-        // 其他同协议转换只在需清理本地签名标记时调用。
+        let tagged = marks && matches!(target, Protocol::Messages | Protocol::Responses) && self.upload.scan.tagged_seal;
         if let Some(converter) = converter
             && (self.generates || compact)
-            && (!same || chat_request || carry_request || tagged || summarizing || !chat_adapter && self.snapshot.routes.mixed(self.protocol))
+            && (!same || asked || tagged || marks && self.snapshot.routes.mixed(self.protocol))
         {
             let whole = adapted.clone().unwrap_or_else(|| self.latest());
-            let pi_summary = summarizing && scan::mentions_pi_summary(&whole);
-            if !same || chat_request || carry_request || tagged || pi_summary || scan::marked(&whole) {
+            let rules = if same { converter.same() } else { &[] };
+            let mentioned = |rule: &Same| rule.mentions.as_ref().is_none_or(|m| memchr::memmem::find(&whole, m.as_bytes()).is_some());
+            let strict = rules.iter().any(|rule| rule.strict && fits(rule) && mentioned(rule));
+            if !same || strict || rules.iter().any(|rule| fits(rule) && mentioned(rule)) || tagged || marks && scan::marked(&whole) {
                 let projected = self.project_client_metadata(&whole)?;
                 let body = projected.as_ref().unwrap_or(&whole);
                 let kind = self.log.kind();
@@ -2726,7 +2727,7 @@ impl Flow {
                         if padding && conversion.request_flags & PADDED == 0 {
                             return Err(Unsendable::NoThinkingChange);
                         }
-                        if chat_request || chat_adapter && carry_request {
+                        if same && conversion.request_flags & REQUEST_ONLY != 0 {
                             if let Some(effort) = conversion.effort.take() {
                                 let seq = self.log.this().seq;
                                 self.log.record().efforts.push((seq, Some(effort)));
@@ -2780,7 +2781,7 @@ impl Flow {
                         let body = self.send_body(Some(body), None, target, billing, headers)?;
                         return Ok((path, body, Pipe::Convert(Box::new(Convert::new(conversion, fallback)))));
                     }
-                    Err(why) if !same || chat_request || pi_summary => return Err(Unsendable::Convert(why.into())),
+                    Err(why) if !same || strict => return Err(Unsendable::Convert(why.into())),
                     Err(why) if converter.must_not_skip() => {
                         return Err(Unsendable::Refused(Said::new("attempt.plugin_failed").with("why", why)));
                     }
