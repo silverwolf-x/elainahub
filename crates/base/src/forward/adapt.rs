@@ -16,7 +16,7 @@ use crate::forward::privacy::BILLING;
 use crate::forward::scan;
 use crate::said::Said;
 use crate::secrets::{Secrets, hex};
-use crate::types::{AccountKind, Protocol, RequestState};
+use crate::types::{AccountKind, CompactKind, Protocol, RequestState};
 
 /// 官方 Claude Code 在 system 最前面的固定身份句。
 pub(crate) const CLAUDE_CODE_SENTENCE: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
@@ -48,14 +48,14 @@ const CLAUDE_HEADERS: [(&str, &str); 11] = [
     ("x-stainless-timeout", "600"),
 ];
 
-/// 这次尝试要不要给 Claude 登录账号补 Claude Code 特征。O(1)。
+/// 这次尝试要不要给 Claude 登录账号补 Claude Code 特征。客户端让模型写摘要的压缩也是普通生成，照样补；原厂压缩不补。O(1)。
 pub fn claude_applies(
     enabled: bool, req: &RequestState, account: AccountKind, target: Protocol, prefix: &str, generates: bool,
 ) -> bool {
     enabled
         && generates
         && req.operation == operation::GENERATE
-        && req.facts.compact.is_none()
+        && matches!(req.facts.compact, None | Some(CompactKind::Prompt))
         && req.agent != agent::CLAUDE_CODE
         && account == AccountKind::Claude
         && target == Protocol::Messages

@@ -1519,16 +1519,24 @@ fn gone_tool_is_not_forced(kit: &Kit) -> Check {
         "tools": [{"type": "web_search"}, {"type": "function", "name": "run"}]});
     let error = kit.open((RESPONSES, CHAT), "m", false, &body.to_string()).err();
     same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
-    // 可选的搜索搜不了就去掉，告诉模型，请求照发。必须搜索的才报错。
+    // 只带搜索的请求搜不了就报错换候选，可选的也一样；和函数一起发时才去掉搜索、告诉模型、请求照发。
     let mut only = json!({"input": "hi", "tools": [{"type": "web_search"}], "max_tool_calls": 2});
     for upstream in [CHAT, MESSAGES, GEMINI] {
-        only["tool_choice"] = json!("auto");
-        let turn = kit.open((RESPONSES, upstream), "m", false, &only.to_string())?;
-        let left = ["tools", "tool_choice", "toolConfig", "max_tool_calls"].map(|k| turn.sent.get(k).is_some());
-        same!(left, [false; 4]);
-        holds!(turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
-        only["tool_choice"] = json!("required");
-        holds!(kit.open((RESPONSES, upstream), "m", false, &only.to_string()).is_err(), "{upstream}");
+        for choice in [json!("auto"), json!("required")] {
+            only["tool_choice"] = choice;
+            holds!(kit.open((RESPONSES, upstream), "m", false, &only.to_string()).is_err(), "{upstream}");
+        }
+    }
+    let error = kit.open((MESSAGES, CHAT), "m", false,
+        &json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "web_search_20250305", "name": "web_search"}]}).to_string()).err();
+    same!(error, Some(elaina_plugin::said!("search_limits").to_string()));
+    let mut with_run = only.clone();
+    with_run["tools"] = json!([{"type": "web_search"}, {"type": "function", "name": "run", "parameters": {"type": "object"}}]);
+    with_run["tool_choice"] = json!("auto");
+    for upstream in [CHAT, MESSAGES, GEMINI] {
+        let turn = kit.open((RESPONSES, upstream), "m", false, &with_run.to_string())?;
+        holds!(turn.raw.contains("run") && turn.raw.contains("Web search is unavailable"), "{}", turn.raw);
+        same!(turn.losses.iter().any(|loss| loss.starts_with("tools[].web_search (")), kit.settings["loss_report"] != false);
     }
     let body = json!({"messages": [{"role": "user", "content": "hi"}],
         "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": "2"}]});
