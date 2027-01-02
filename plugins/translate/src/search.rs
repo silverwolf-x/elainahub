@@ -153,7 +153,8 @@ pub fn settle(request: &mut Request<'_>, context: &mut Context<'_>, upstream: u8
         }
         return Ok(());
     };
-    if forced {
+    // 只带搜索的请求去掉搜索就没用了，和必须搜索一样按 R14 换候选，都不能搜时返回原因。
+    if forced || request.tools.is_empty() {
         return Err(reason.message());
     }
     context.losses.add(&reason.loss());
