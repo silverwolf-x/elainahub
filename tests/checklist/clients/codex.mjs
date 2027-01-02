@@ -5,10 +5,15 @@ import { cleanEnv, lines, start } from "../process.mjs";
 
 export default {
   command: "codex",
+  // 网关不转换独立搜索，强制转换会直接回 400，所以 GPT 渠道的搜索项走直连。
+  direct: "GPT",
   async open({ hub, command, home, work, model, childModel, needs, auto }) {
+    const standalone = needs.includes("search") && model.startsWith("gpt-");
     writeFileSync(join(home, "config.toml"), [
       'model_provider = "checklist"', "project_doc_max_bytes = 0", 'model_reasoning_effort = "medium"', 'model_reasoning_summary = "detailed"', "model_supports_reasoning_summaries = true",
-      "[model_providers.checklist]", 'name = "checklist"', 'base_url = "' + hub.base + '/v1"', 'wire_api = "responses"', 'env_key = "CHECKLIST_GATEWAY"', "[analytics]", "enabled = false",
+      "[model_providers.checklist]", 'name = "checklist"', 'base_url = "' + hub.base + '/v1"', 'wire_api = "responses"', 'env_key = "CHECKLIST_GATEWAY"',
+      // Codex 对 GPT 模型不声明普通搜索工具，开了这项才有独立搜索，走 /alpha/search。别的模型不开，否则测不到搜索工具的转换。
+      ...(standalone ? ["supports_standalone_web_search = true"] : []), "[analytics]", "enabled = false",
       // 不列举命令，交给 Codex 的只读沙箱挡写入和联网。Windows 上不写这一项，read-only 什么都不挡。
       "[windows]", 'sandbox = "unelevated"', ""].join("\n"));
     const child = start(command[0], [...command.slice(1), "app-server"], { cwd: work, env: cleanEnv(home, { CODEX_HOME: home, CHECKLIST_GATEWAY: hub.key }) });
@@ -49,7 +54,7 @@ export default {
     thread = (await rpc("thread/start", { model, modelProvider: "checklist", cwd: work, approvalPolicy: "never", sandbox: "read-only",
       config: { ...(needs.includes("search") && { web_search: "live" }), ...(auto && { model_auto_compact_token_limit: 32_000 }) } })).thread.id;
     return {
-      child, searchTool: "web_search", hosted: true, // 上游自己搜，看到时已经在搜了，晚一点按就搜完了。
+      child, searchTool: standalone ? "exec 里的 tools.web__run" : "web_search", hosted: !standalone, // 上游自己搜时，看到就已经在搜了，晚一点按就搜完了。
       sleepCommand: process.platform === "win32" ? "Start-Sleep -Seconds 20" : "sleep 20",
       prompt: (events, text, images) => begin(events, async () => {
         turn = (await rpc("turn/start", { threadId: thread, ...(switched && { model: switched }), input: [{ type: "text", text }, ...images.map((i) => ({ type: "localImage", path: i.path }))] })).turn.id;

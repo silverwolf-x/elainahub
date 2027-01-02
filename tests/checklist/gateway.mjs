@@ -12,6 +12,7 @@ export const CONFIG_FILES = ["config.toml", "secrets.dat", "discovery.json"];
 // 没测到：没触发到要测的情况。没过：有正面证据说明不符合标准。框架出错：本框架、客户端或网关进程的问题，与检查项无关。
 export class NotTested extends Error {}
 export class Untriggered extends NotTested {} // 模型没照做，开新会话再试可能就触发了。
+export class Upstream extends NotTested {} // 上游自己超时或报错，换个渠道再试。
 export class Failed extends Error {}
 export class Broken extends Error {
   constructor(step, message) { super(step + "：" + message); }
@@ -60,6 +61,8 @@ export async function gateway({ exe, config, dir, limit, mode }) {
   for (const name of CONFIG_FILES.slice(1)) copyFileSync(join(config, name), join(data, name));
   let blocks = paragraphs(readFileSync(join(config, "config.toml"), "utf8"));
 
+  // 强制转换时 hub.direct 这一类模型例外，照渠道原来的格式走。
+  const forced = (family) => mode === "convert" && family !== hub.direct;
   // 只开 on 里的渠道和账号，其余全部停用，请求不会跑到别处。
   const render = (on) => {
     let open;
@@ -68,7 +71,7 @@ export async function gateway({ exe, config, dir, limit, mode }) {
       if (!top && block[0] !== "[[upstream.account]]") return block;
       const id = Number(field(block, "id"));
       if (top) open = on.find((c) => c.id === id);
-      const force = top && open && mode === "convert";
+      const force = top && open && forced(open.family);
       return [block[0],
         "enabled = " + Boolean(top ? open : open?.accounts.includes(id)),
         ...(force ? ["endpoints = { " + FORMATS.filter((f) => f !== KEEP[open.family]).map((f) => f + ' = "off"').join(", ") + " }"] : []),
@@ -120,7 +123,7 @@ export async function gateway({ exe, config, dir, limit, mode }) {
       const ready = (channel) => {
         const want = on.find((c) => c.id === channel.id);
         return channel.enabled === Boolean(want) && channel.accounts.every((a) => !want || a.enabled === want.accounts.includes(a.id)) &&
-          (!want || mode === "direct" || channel.discovery.endpoints.every((e) => e.status !== "yes" || e.protocol === KEEP[want.family]));
+          (!want || !forced(want.family) || channel.discovery.endpoints.every((e) => e.status !== "yes" || e.protocol === KEEP[want.family]));
       };
       if (now.channels.every(ready)) return void (active = on);
     }
@@ -200,7 +203,7 @@ export async function gateway({ exe, config, dir, limit, mode }) {
       const want = active.find((c) => c.id === r.channel_id);
       // 有的判定要靠编号找到这条请求的正文，对不上就不能往下判。
       if (r.status === 200 && r.result === "ok" && !sent.some((c) => c.id === String(r.id))) throw new Broken("对请求编号", "请求 " + r.id + " 成功了，但转发收到的回复头里没有它的 x-elaina-request-id");
-      if (mode === "convert" && want && r.upstream_protocol && r.upstream_protocol !== KEEP[want.family]) throw new Broken("切换走法", "请求 " + r.id + " 没按强制转换走，上游格式是 " + r.upstream_protocol);
+      if (want && forced(want.family) && r.upstream_protocol && r.upstream_protocol !== KEEP[want.family]) throw new Broken("切换走法", "请求 " + r.id + " 没按强制转换走，上游格式是 " + r.upstream_protocol);
     }
     return fresh;
   };
