@@ -1248,6 +1248,9 @@ fn failover_stream_usage_and_restart() {
         // 只认 Claude Code 的凭据：R36。Claude 请求改写默认开，官方地址带 ?beta=true。
         let before = seen.lock().expect("lock").len();
         let (status, body) = api.send("POST", &messages, &talk, ask(model, "scope-deny"));
+        let fidelity = api.admin(&gateway, "GET", "/api/plugins", json!(null))["items"].as_array().expect("plugins").iter().find(|p| p["id"] == "codex-fidelity").cloned();
+        let probe = detail(model, 1);
+        eprintln!("DIAG fidelity={fidelity:?}\nDIAG detail={probe}\nDIAG headers={}\nDIAG state={}", seen.lock().expect("lock")[before].headers, api.admin(&gateway, "GET", "/api/state", json!(null))["channels"]);
         let shown = String::from_utf8_lossy(&body).into_owned();
         assert_eq!(status, 400, "{shown}");
         assert!(shown.contains("only authorized for use with Claude Code"), "{shown}");
