@@ -301,7 +301,10 @@ impl Setting {
                 let known = value.as_str().is_some_and(|v| self.choices.iter().any(|c| c == v));
                 known.then_some(()).ok_or_else(|| coded(Said::new("error.plugin.one_of").with("options", self.choices.clone())))
             }
-            Kind::Map if value.as_object().is_some_and(|all| all.values().all(scalar)) => Ok(()),
+            // 值也可以是一层对象，里面只放文字和数字。
+            Kind::Map if value.as_object().is_some_and(|all| {
+                all.values().all(|v| scalar(v) || v.as_object().is_some_and(|one| one.values().all(scalar)))
+            }) => Ok(()),
             Kind::Map => Err(coded(Said::new("error.plugin.want_map"))),
             Kind::List if value.as_array().is_some_and(|all| all.iter().all(scalar)) => Ok(()),
             Kind::List => Err(coded(Said::new("error.plugin.want_list"))),

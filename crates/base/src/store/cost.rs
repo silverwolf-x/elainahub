@@ -134,6 +134,16 @@ pub fn made(db: &Db) -> Result<bool, DbError> {
     Ok(db.int("SELECT count(*) FROM sqlite_master WHERE name = 'ft_cost_price'", &[])? > 0)
 }
 
+/// 花费表有没有搜索那两列。插件关着时旧库的表不会加列。
+fn has_search(db: &Db) -> Result<bool, DbError> {
+    Ok(db.int("SELECT count(*) FROM pragma_table_info('ft_cost') WHERE name = 'search_id'", &[])? > 0)
+}
+
+/// 挑出缺价的尝试（`ft_cost f`）：整次没价，或搜过但搜索没有单价。
+pub(super) fn missing_price(db: &Db) -> Result<&'static str, DbError> {
+    Ok(if has_search(db)? { "(f.state = 2 OR f.searches > 0 AND f.search_id IS NULL)" } else { "f.state = 2" })
+}
+
 /// 按主键扫描一次已记账的尝试。每条只访问一次，金额用整数累加。
 pub fn settled(db: &Db, id: i64, billed: bool, made: bool, multiple: bool) -> Result<Cost, DbError> {
     let pending = db.int("SELECT EXISTS (SELECT 1 FROM unbilled WHERE request_id = ?1)", &[Value::Int(id)])? != 0;
@@ -382,18 +392,23 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
     if !made(db)? {
         return Ok(Vec::new());
     }
+    let (search, search_price) = if has_search(db)? {
+        ("c.searches, s.rates", "LEFT JOIN ft_cost_price s ON s.id = c.search_id")
+    } else {
+        ("NULL, NULL", "")
+    };
     let sql = format!(
         "SELECT a.seq, r.operation, c.seq, c.cost_nano, c.state, p.source, p.rates,
            a.in_uncached, a.in_cache_read, a.in_cache_write, a.in_cache_write_1h, a.out_tokens,
            EXISTS (SELECT 1 FROM unbilled u WHERE u.request_id = a.request_id AND u.seq = a.seq),
            a.status, a.rule, a.ttft_ms, a.usage_state, r.outcome,
            a.seq = (SELECT max(seq) FROM attempt WHERE request_id = ?1), rc.state, i.seq, h.send, a.why <> ?2,
-           EXISTS (SELECT 1 FROM attempt_cost_input WHERE request_id = ?1)
+           EXISTS (SELECT 1 FROM attempt_cost_input WHERE request_id = ?1), {search}
          FROM attempt a JOIN request r ON r.id = a.request_id
          LEFT JOIN ft_cost c ON c.time_ms = (a.request_id >> 10) AND c.request_id = a.request_id AND c.seq = a.seq
          LEFT JOIN request_cost rc ON rc.request_id = a.request_id
          LEFT JOIN attempt_cost_input i ON i.request_id = a.request_id AND i.seq = a.seq
-         {HEAD_TRACE}
+         {HEAD_TRACE} {search_price}
          LEFT JOIN ft_cost_price p ON p.id = c.price_id WHERE a.request_id = ?1 ORDER BY a.seq"
     );
     let id = Value::Int(i64::try_from(id).unwrap_or(i64::MAX));
@@ -460,6 +475,15 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         {
             note.push(Said::new("upstream.incomplete"));
         }
+        // 搜索按次另算。没有单价时 `per_call` 是空的，金额不进合计。
+        let count = r.int(24);
+        let mut search_nano = 0;
+        if count > 0 {
+            let rates: Json = if r.is_null(25) { Json::Null } else { serde_json::from_str(&r.text(25)).map_err(bad)? };
+            let per_call = rates["per_call"].as_f64();
+            search_nano = count.saturating_mul(per_call.map_or(0, |usd| (usd * NANO).round() as i64));
+            one["searches"] = json!({ "count": count, "per_call": per_call, "usd": search_nano as f64 / NANO });
+        }
         if r.is_null(3) {
             one["note"] = json!(note);
             return Ok(one);
@@ -467,7 +491,10 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         let stored = r.int(3);
         one["usd"] = (stored as f64 / NANO).into();
         if r.is_null(6) {
-            note.push(Said::new("bill.price_lost"));
+            // Token 没算出来、只有搜索费的，本来就没有 Token 单价。
+            if !matches!(r.int(4), UNPRICED | UNKNOWN) {
+                note.push(Said::new("bill.price_lost"));
+            }
             one["note"] = json!(note);
             return Ok(one);
         }
@@ -481,7 +508,7 @@ pub fn bill(db: &Db, plugins: &Plugins, id: u64) -> Result<Vec<Json>, DbError> {
         if let Some(rate) = rates["per_call"].as_f64() {
             note.push(Said::new("bill.per_call").with("usd", rate));
         } else {
-            match lines([7, 8, 9, 10, 11].map(|at| r.int(at)), &rates, stored) {
+            match lines([7, 8, 9, 10, 11].map(|at| r.int(at)), &rates, stored - search_nano) {
                 Some(lines) => one["lines"] = lines.into(),
                 None => note.push(Said::new("bill.mismatch")),
             }

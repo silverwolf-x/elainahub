@@ -163,7 +163,7 @@ macro_rules! plugin_abi {
         pub const MANIFEST_MAGIC: &[u8] = concat!("ELAINA-PLUGIN-", stringify!($version), "\0").as_bytes();
     };
 }
-plugin_abi!(10);
+plugin_abi!(11);
 /// DLL 导出的唯一符号，类型是 [`EntryFn`]。
 pub const ENTRY: &str = "elaina_plugin_entry";
 
@@ -496,6 +496,8 @@ pub struct TryView<'a> {
     pub duration_ms: u32,
     /// `u32::MAX` 表示没有首个内容。
     pub ttft_ms: u32,
+    /// 上游在这次尝试里搜了几次网页，同一次只数一遍。独立搜索接口恒为 0。
+    pub searches: u32,
     pub body_bytes: u64,
     pub tokens: Tokens,
     pub model_sent: Str<'a>,

@@ -223,6 +223,9 @@ fn open(path: &Path) -> Result<Db, DbError> {
             PRIMARY KEY (request_id, seq)
          ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS request_search (request_id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS attempt_search (
+            request_id INTEGER NOT NULL, seq INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (request_id, seq)
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS usage_upstream_hourly (
             hour INTEGER NOT NULL, channel_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
             model TEXT NOT NULL, key TEXT NOT NULL, protocol INTEGER NOT NULL, own INTEGER NOT NULL,
@@ -967,6 +970,8 @@ fn save(
     if !records.is_empty() {
         let mut inserts = Inserts::new(tx)?;
         let mut input = tx.cached("INSERT INTO attempt_cost_input VALUES (?1,?2,?3,?4)")?;
+        // 每次尝试搜了几次，重算费用用；`request_search` 只记最后一次的，给列表看。
+        let mut searched = tx.cached("INSERT INTO attempt_search VALUES (?1,?2,?3)")?;
         for p in records {
             estimate(tx, p)?;
             let (key, mut hour) = hour_of(p);
@@ -981,6 +986,9 @@ fn save(
             for (_, attempt) in p.billable_tries() {
                 billed = true;
                 input.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), int(attempt.context), Value::Int(p.time_ms)])?;
+                if attempt.searches > 0 {
+                    searched.run(&[Value::Int(p.id as i64), Value::Int(attempt.seq.into()), Value::Int(attempt.searches.into())])?;
+                }
             }
             let cost = cost::settled(tx, p.id as i64, billed, made && p.plugins.prices_wanted(), p.multiple_for_cost())?;
             inserts.add(tx, p, cost, cache, keep_headers)?;

@@ -137,7 +137,9 @@ pub fn merge(next: &Table, now: &Table, trusted: &HashSet<&str>, now_ms: i64) ->
     for (at, model) in models.iter().enumerate() {
         for name in model.names().map(|name| key(name)) {
             // 每个生效日期都有标准价（换算时保证），所以有这个型号就是有价。
-            fresh |= now.model(&name).is_none_or(|old| old.search.is_none() && model.search.is_some());
+            fresh |= now.model(&name).is_none_or(|old| {
+                old.search.is_none() && model.search.is_some() || old.alpha_search.is_none() && model.alpha_search.is_some()
+            });
             home.insert(name, at);
         }
     }

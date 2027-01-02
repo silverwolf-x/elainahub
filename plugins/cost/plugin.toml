@@ -67,7 +67,7 @@ label = { zh = "价格表更新间隔（小时）", en = "Price list update inte
 key = "prices"
 type = "map"
 default = {}
-label = { zh = "自定义价格（优先于内置价格）。键：模型名或 渠道 ID/模型名；值：每百万 Token 美元价，输入/输出/缓存读取/缓存写入/1 小时缓存写入，后三项可省略，例如 3/15/0.3；填 0 表示免费", en = "Custom prices, used before the built-in ones. Key: model, or channel ID/model. Value: USD per million tokens as input/output/cache read/cache write/1h cache write, the last three optional, e.g. 3/15/0.3; 0 means free" }
+label = { zh = "自定义价格（优先于内置价格）。键：模型名或 渠道 ID/模型名；值：每百万 Token 美元价，输入/输出/缓存读取/缓存写入/1 小时缓存写入，后三项可省略，例如 3/15/0.3；填 0 表示免费。也可以写成对象 {in, out, read, write, write_1h, search, alpha_search}，后两项是对话内搜索和 Alpha Search 每次多少美元，可以只写它们", en = "Custom prices, used before the built-in ones. Key: model, or channel ID/model. Value: USD per million tokens as input/output/cache read/cache write/1h cache write, the last three optional, e.g. 3/15/0.3; 0 means free. Or an object {in, out, read, write, write_1h, search, alpha_search}, where the last two are USD per search in a chat and per Alpha Search request, and may be given alone" }
 
 [[setting]]
 key = "alpha_search_prices"
@@ -80,6 +80,8 @@ label = { zh = "Alpha Search 每次成功请求的美元价。键填渠道 ID �
 [[table]]
 columns = [
     "time_ms int", "request_id int", "seq int", "cost_nano int", "price_id int", "state int",
+    # 对话里搜了几次，和搜索单价的编号。搜过而编号是空的，是搜索没有单价。
+    "searches int", "search_id int",
 ]
 key = ["time_ms", "request_id", "seq"]
 keep_days = 90
