@@ -176,7 +176,7 @@ impl Gateway {
         let plugins = Plugins::load(&data_dir, BUILTIN, &config.features);
         plugins.attach(secrets.clone());
         let models = plugins.models();
-        let index = names::Names::new(&models, &config.names, config.auto_enable_models);
+        let index = names::Names::new(&models, &config.names, config.restrict_models);
         let routes = match index.and_then(|index| Routes::build(&config, &pool, index)) {
             Ok(routes) => routes,
             Err(e) => {

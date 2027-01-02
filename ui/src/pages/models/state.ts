@@ -98,7 +98,7 @@ export interface Edit { name: string; field: "enabled" | "pattern" | "split"; va
 function show(edits: Edit[]) {
   const now = data();
   if (!now) return;
-  const on = new Map(edits.filter((one) => one.field === "enabled").map((one) => [one.name, Boolean(one.value ?? now.auto_enable_models)]));
+  const on = new Map(edits.filter((one) => one.field === "enabled").map((one) => [one.name, Boolean(one.value ?? !now.restrict_models)]));
   data.set({
     ...now,
     names: now.names.map((one) => (on.has(one.official) ? { ...one, enabled: on.get(one.official)! } : one)),
@@ -120,7 +120,7 @@ let queue: Promise<unknown> = Promise.resolve();
 /** 网关上现在的开关、规则和路由。 */
 async function rules() {
   const got = await getModels();
-  return [got.auto_enable_models, got.names.map((one) => [one.official, one.enabled, one.pattern]), got.unnamed.map((one) => [one.model, one.enabled]), got.models];
+  return [got.restrict_models, got.names.map((one) => [one.official, one.enabled, one.pattern]), got.unnamed.map((one) => [one.model, one.enabled]), got.models];
 }
 /** 写成了给新版本号，没写成给 0。check 是撤销前的核对。 */
 function write(set: Record<string, unknown>, first?: () => void, check?: Check) {
@@ -164,8 +164,8 @@ export async function reroute(name: string, targets: Target[], text: string) {
   toast({ text, undo: () => void write(entry(old), undefined, mine) });
 }
 
-/** 和默认一样的写 null。默认开还是关看“新模型自动启用”。 */
-const flag = (name: string, on: boolean): Edit => ({ name, field: "enabled", value: on === data()!.auto_enable_models ? null : on });
+/** 和默认一样的写 null。开了“限制模型”默认就是关。 */
+const flag = (name: string, on: boolean): Edit => ({ name, field: "enabled", value: on === data()!.restrict_models ? on : null });
 export function turn(list: { name: string; enabled: boolean }[], on: boolean) {
   const moved = list.filter((one) => one.enabled !== on);
   return change(moved.map((one) => flag(one.name, on)), moved.map((one) => flag(one.name, !on)), t(on ? "models.enabled_n" : "models.disabled_n", { n: moved.length }));
@@ -176,13 +176,13 @@ export const split = (name: string, on: boolean, text: string) =>
 export const setPattern = (one: Official, pattern: string | null, text: string) =>
   change([{ name: one.official, field: "pattern", value: pattern }], [{ name: one.official, field: "pattern", value: one.changed ? one.pattern : null }], text);
 
-/** 关掉时，同一次保存把开着的官方名和自定义模型写成明确启用；没关联的名字不写，也就是停用。撤销一次全回去。 */
-export async function setAuto(on: boolean) {
+/** 打开时，同一次保存把开着的官方名和自定义模型写成明确启用；没关联的名字不写，也就是停用。撤销一次全回去。 */
+export async function setRestrict(on: boolean) {
   const now = data()!;
-  const keep = on ? [] : [...new Set([...now.names.filter((one) => one.enabled).map((one) => one.official), ...now.models.map((one) => one.name)])];
-  const set = (auto: boolean, value: true | null) => ({ [pointer("server", "auto_enable_models")]: auto, ...Object.fromEntries(keep.map((name) => [pointer("name", name, "enabled"), value])) });
-  const done = await write(set(on, on ? null : true));
+  const keep = !on ? [] : [...new Set([...now.names.filter((one) => one.enabled).map((one) => one.official), ...now.models.map((one) => one.name)])];
+  const set = (restrict: boolean, value: true | null) => ({ [pointer("server", "restrict_models")]: restrict, ...Object.fromEntries(keep.map((name) => [pointer("name", name, "enabled"), value])) });
+  const done = await write(set(on, on ? true : null));
   if (!done) return;
   const mine = guard(rules);
-  toast({ text: t(on ? "models.auto_on" : "models.auto_off"), undo: () => void write(set(!on, null), undefined, mine) });
+  toast({ text: t(on ? "models.restrict_on" : "models.restrict_off"), undo: () => void write(set(!on, null), undefined, mine) });
 }

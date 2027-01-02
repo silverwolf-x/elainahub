@@ -30,7 +30,7 @@
 - “立即同步”每次都有回话：按钮旁写上次同步时间或失败原因，另弹一条提示。
 
 ## 对外名单
-模型页是唯一的名单。`/v1/models`、`/models` 和请求放行用同一个判断 `Routes::is_off`，关着的请求 404。全局开关 `server.auto_enable_models`（页面叫“新模型自动启用”，默认开）关掉后，没明确启用的名字一律停用；自定义模型总是开着，自定义通配盖得住没写开关的名字，渠道通配别名盖不住。网关自己的测试和探测不经过这个判断。
+`/v1/models`、`/models`、请求放行和模型页的“对外提供 N 个”用同一个判断 `Routes::find`：选路找得到、没停用、至少有一个账号认它。模型页还列出停用的和停用渠道里的名字，好在那里打开。关着的请求 404。全局开关 `server.restrict_models`（页面叫“限制模型”，默认关）打开后，没明确启用的名字一律停用；自定义模型总是开着，自定义通配盖得住没写开关的名字，渠道通配别名盖不住。网关自己的测试和探测不经过这个判断。
 
 别人怎么做：
 - axonhub `internal/server/biz/system_default.go:92-93`：`query_all_channel_models` 和 `fallback_to_channels_on_model_not_found` 默认都是 true；`biz/model.go:791` 关掉后列表只给配置过的模型，`orchestrator/candidates.go:116` 关掉后请求报模型无效。
@@ -45,7 +45,7 @@
 中转把同一个型号写成 `DeepSeek-Flash`、`deepseek/deepseek-v4-flash`、`deepseek-flash-free`、`[xx]deepseek-flash-1017`。官方名和价格同一个来源：插件的 `models()` 给出 `[{name, vendor, same}]`，由 `cost` 的价表提供，不另存名字表。插件关掉就不归类。
 
 - 先洗干净：小写，去掉厂商路径、方括号标签和 `free`，Claude 还去掉 `-thinking`（同型号同价；别家的 `-thinking` 是单独的型号，留着），点、下划线、冒号、空格都写成横线。洗完先查表，再试去掉末尾日期的。横线有没有都算同一个，但数字之间的不能少（`gpt-5-6` 不是 `gpt-56`）。
-- 默认正则由官方名生成，例如 `gpt-5.6-sol` 是 `gpt-?5-6-?sol`，只给人看和改。用户写了 `[name."…"] pattern` 才真的跑正则，匹配整个干净的名字；优先级是用户正则高于内置表，同时匹配两条就不归类。改过规则的内置模型，内置表认得的叫法仍归它，除非别的用户规则明确分走。归类预览和实际归类是同一个函数。
+- 默认正则由官方名生成，例如 `gpt-5.6-sol` 是 `gpt-?5-6-?sol`，只给人看和改。用户写了 `[name."…"] pattern` 才真的跑正则，整个匹配上游原名或干净的名字，不分大小写；优先级是用户正则高于内置表，同时匹配两条就不归类。改过规则的内置模型，内置表认得的叫法仍归它，除非别的用户规则明确分走。归类预览和实际归类是同一个函数。
 - 价表里有带日期的版本，又没有用 `same` 说明是同一个模型时，这个名字不认别的日期（如 `gpt-4o`）。版本不同不合并。
 - `deepseek-v4-flash` 和 `deepseek-v4-flash-vision-exp` 归到 `deepseek-flash`。DeepSeek 的价格页（2026-12-28 查）写着这两个旧型号已下线，请求由 DeepSeek-V4.1-Flash-1214 处理，按 Flash 的价格收费。这份对照写在 `plugins/cost/src/models_dev.rs` 的 `FLASH_NAMES`。
 - `enabled = false` 停用一个官方名和它的所有写法，请求时回 404。没归类的名字也能这样停用。自己定义的 `[[model]]` 不受影响。

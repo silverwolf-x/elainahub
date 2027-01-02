@@ -133,10 +133,6 @@ impl Log {
         self.flight.named(&record.req, &record.credentials, &self.app.secrets);
     }
 
-    pub fn routing(&mut self) -> (&mut RequestRecord, &Flight, &Secrets) {
-        (self.record.as_deref_mut().expect("record is only taken in drop"), &self.flight, &self.app.secrets)
-    }
-
     /// 先记下再发：客户端在等响应头时断开，日志里也要有这次尝试。
     pub fn begin(&mut self, pick: Pick, entry: Try) {
         let req = &self.record.as_deref().expect("record is only taken in drop").req;

@@ -1,5 +1,5 @@
 //! `GET /api/state`：界面一次拿全的数据。里面没有任何密钥。
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
@@ -68,18 +68,21 @@ fn clients(app: &App) -> Vec<Value> {
     config.clients.iter().map(view).collect()
 }
 
-/// 归好类的和没归类的模型名。默认规则只列渠道里有的，不然几百条全是空的。
-fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
+/// 归好类的和没归类的模型名，和它们一共几个。默认规则只列渠道里有的，不然几百条全是空的。
+fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>, usize) {
     let index = &snapshot.routes.index;
     let mut members: Vec<Vec<Value>> = vec![Vec::new(); index.rules.len()];
     // 渠道照配置里的先后放进去，重复的只会挨着。
     let mut loose: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
-    for channel in &snapshot.config.channels {
-        // 能请求到的名字都要在页面上，不然关了自动启用没处打开：登录账号的预设名字和不带通配的别名也算。
+    let live = snapshot.plugins.live_catalog();
+    let live = snapshot.config.channels.iter().map(|channel| if live { snapshot.routes.live_names(channel.id) } else { BTreeSet::new() });
+    let live: Vec<_> = live.collect();
+    for (channel, live) in snapshot.config.channels.iter().zip(&live) {
+        // 能请求到的名字都要在页面上，不然开了限制模型没处打开：实时目录里的和不带通配的别名也算。
         let listed = discover::listed_models(channel);
-        let login = discover::login_names(channel).iter().filter(|name| !listed.contains(name));
+        let live = live.iter().filter(|name| !listed.contains(name));
         let aliases = channel.aliases.keys().filter(|name| !name.ends_with('*') && !listed.contains(name));
-        for model in listed.iter().chain(login).chain(aliases).map(|model| bare(model)) {
+        for model in listed.iter().chain(live).chain(aliases).map(|model| bare(model)) {
             match index.find(model) {
                 Some(at) => {
                     let effort = index.effort(model);
@@ -94,6 +97,7 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
             }
         }
     }
+    let total = loose.len() + members.iter().filter(|members| !members.is_empty()).count();
     let rules =
         index.rules.iter().zip(members).filter(|(rule, members)| rule.changed || rule.set.is_some() || !members.is_empty());
     let mut rules: Vec<_> = rules.collect();
@@ -117,7 +121,7 @@ fn names(snapshot: &Snapshot) -> (Vec<Value>, Vec<Value>) {
             json!({ "model": model, "channel_ids": channel_ids, "enabled": enabled, "unsplit": unsplit })
         },
     );
-    (names.collect(), unnamed.collect())
+    (names.collect(), unnamed.collect(), total)
 }
 
 /// 概览的数字，实时接口也推这一份。
@@ -134,7 +138,9 @@ pub(super) fn totals(app: &App) -> Value {
 pub(super) fn state(app: &App) -> Value {
     let snapshot = app.snapshot();
     let config = &snapshot.config;
-    let (names, unnamed) = names(&snapshot);
+    let (names, unnamed, total) = names(&snapshot);
+    let (exposed, _) = snapshot.routes.listed(None, snapshot.plugins.live_catalog());
+    let custom = config.models.iter().filter(|model| exposed.binary_search(&model.name).is_ok()).count();
     let preset = |p: &discover::Preset| {
         json!({
             "id": p.id,
@@ -154,7 +160,7 @@ pub(super) fn state(app: &App) -> Value {
         "address": app.addr.to_string(),
         "allowed_hosts": config.allowed_hosts,
         "proxy": mask_proxy(&config.proxy),
-        "auto_enable_models": config.auto_enable_models,
+        "restrict_models": config.restrict_models,
         "sticky_minutes": config.sticky_minutes,
         "quota_percent": config.quota_percent,
         "headers": {
@@ -189,6 +195,8 @@ pub(super) fn state(app: &App) -> Value {
         "models": config.models,
         "names": names,
         "unnamed": unnamed,
+        // 和 /v1/models 同一份名单的个数，其中自定义的几个，上游共有几个名字。
+        "exposed": { "n": exposed.len(), "custom": custom, "total": total },
         "plugins": app.snapshot().plugins.listed(),
         "banners": app.notices.list(),
     });

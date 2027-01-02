@@ -365,7 +365,7 @@ impl App {
         self.pool.sync(&next.config.channels, &next.config.proxy, next.config.auto_disable_times);
         let models = plugins.models();
         let build = |config: &Config, models: &[names::Model]| {
-            let index = names::Names::new(models, &config.names, config.auto_enable_models)?;
+            let index = names::Names::new(models, &config.names, config.restrict_models)?;
             Routes::build(config, &self.pool, index)
         };
         let routes = build(&next.config, &models).map_err(EditError::invalid);
@@ -392,7 +392,7 @@ impl App {
             // 拿着它，就不会和改配置的人互相覆盖。
             let _file = self.file();
             let now = self.snapshot();
-            let index = names::Names::new(&now.plugins.models(), &now.config.names, now.config.auto_enable_models).map_err(|say| say.text(&now.config.language))?;
+            let index = names::Names::new(&now.plugins.models(), &now.config.names, now.config.restrict_models).map_err(|say| say.text(&now.config.language))?;
             let routes = Routes::build(&now.config, &self.pool, index).map_err(|say| say.text(&now.config.language))?;
             let next = Snapshot::new(now.config.clone(), routes, now.plugins.clone(), &self.secrets);
             *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);

@@ -641,20 +641,8 @@ pub(crate) fn login_protocol(channel: &Channel) -> Option<Protocol> {
 /// 这个渠道列出哪些型号：自己的列表；只有登录账号又没有列表的，用预设的 `login_names`。
 /// 只管列出和挑测试模型，选路放行仍看 `channel.discovery`，没列出的官方模型照样能请求。
 pub fn listed_models(channel: &Channel) -> &[String] {
-    let own = &channel.discovery.models;
-    if !own.is_empty() || channel.has_api_key() {
-        return own;
-    }
-    match login_protocol(channel) {
-        None => own,
-        Some(_) => login_names(channel),
-    }
-}
-
-/// 渠道里登录账号对应预设的 `login_names`，没有登录账号是空的。
-pub fn login_names(channel: &Channel) -> &'static [String] {
-    let id = match login_protocol(channel) {
-        None => return &[],
+    let id = match login_protocol(channel).filter(|_| channel.unlisted_login()) {
+        None => return &channel.discovery.models,
         Some(Protocol::Responses) => "codex",
         Some(_) => "anthropic",
     };
@@ -1139,7 +1127,7 @@ pub async fn discover(
         let why = list.flaky.clone()?;
         Some(Broken::later(Fault::List, Said::new("detect.list_failed").with("why", why)))
     };
-    // 有端点没模型的渠道什么模型都接。接口一个都没确认时不能先交出去，否则会抢走别的渠道的请求。
+    // 接口一个都没确认时不能先交出去：列表没抓到，转发过去也多半失败。
     if !confirmed && let Some(broken) = flaky() {
         return Err(broken);
     }

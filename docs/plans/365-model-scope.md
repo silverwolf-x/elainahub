@@ -1,6 +1,6 @@
 # #365 对外模型的范围：开关、口径、兜底、拒绝、正则、成功率
 
-状态：方案，等用户确认后再写代码。代码基准 dev 4bf6d395。调研原文在 `tmp/model-scope-out.md` 和 `tmp/model-reject-out.md`，本文只留结论和改法。
+状态：用户已确认，第 1 到 5 项已实现（实现时的出入见第 9 节），第 6 项另做。代码基准 dev 4bf6d395。调研原文在 `tmp/model-scope-out.md` 和 `tmp/model-reject-out.md`，本文只留结论和改法。
 
 用户已定：接受“渠道模型列表为空时不再什么都接”的代价。抓不到模型列表的 API 密钥渠道，要手写模型列表或建自定义模型才能用；纯登录渠道保持现状。
 
@@ -8,12 +8,12 @@
 
 | 项 | 现在 | 改后 | PR |
 |---|---|---|---|
-| 1 开关 | `server.auto_enable_models`，页面叫“新模型自动启用”，默认开 | `server.restrict_models`，叫“限制模型”，默认关，意思反过来 | C |
-| 2 口径 | `/v1/models`、选路、模型页各算各的，4 处对不上 | 后端一份名单，三处都用它 | D |
-| 3 空列表 | 模型列表为空的渠道什么名字都接 | 只有纯登录渠道这样，含 API 密钥的不再兜底 | C |
-| 4 不存在的模型 | 两处漏洞会报错成别的原因并留记录；Chat/Responses 错误没有 `code` | 一律“没有渠道提供”，不留记录，`code: model_not_found` | A |
-| 5 正则 | 只比清洗后的小写名，区分大小写 | 不分大小写，原名和清洗后的名字都比 | C |
-| 6 已关闭 | 记录，算失败 | 记录，结果是“已关闭”，不进成功率 | B |
+| 1 开关 | `server.auto_enable_models`，页面叫“新模型自动启用”，默认开 | `server.restrict_models`，叫“限制模型”，默认关，意思反过来 | 1 |
+| 2 口径 | `/v1/models`、选路、模型页各算各的，4 处对不上 | 后端一份名单，三处都用它 | 1 |
+| 3 空列表 | 模型列表为空的渠道什么名字都接 | 只有纯登录渠道这样，含 API 密钥的不再兜底 | 1 |
+| 4 不存在的模型 | 两处漏洞会报错成别的原因并留记录；Chat/Responses 错误没有 `code` | 一律“没有渠道提供”，不留记录，`code: model_not_found` | 1 |
+| 5 正则 | 只比清洗后的小写名，区分大小写 | 不分大小写，原名和清洗后的名字都比 | 1 |
+| 6 已关闭 | 记录，算失败 | 记录，结果是“已关闭”，不进成功率 | 2 |
 
 请求路径：6 项都不在成功请求的路径上加步骤。选路仍是一次哈希查找加 O(通配数) 的前缀比较；改动落在建表（改配置时）、列模型、失败回复和写库。
 
@@ -131,7 +131,7 @@
 
 ### 4d. 渠道还在检测时
 
-现在 `lib.rs:623-624` 有渠道在检测、检测失败或排队时，找不到的模型会记录。第 3 项之后，没写列表的 API 密钥渠道不再兜底，检测中的渠道也不可能接这个名字，所以改成：回复里照旧写出这些原因（`attempt.unserved`），但不留记录，只写运行日志。**这一条和 #181 当时的取舍相反，需要用户确认。**
+现在 `lib.rs:623-624` 有渠道在检测、检测失败或排队时，找不到的模型会记录。第 3 项之后，没写列表的 API 密钥渠道不再兜底，检测中的渠道也不可能接这个名字，所以改成：回复里照旧写出这些原因（`attempt.unserved`），但不留记录，只写运行日志。这一条和 #181 当时的取舍相反，用户已确认。
 
 **共识**：不进请求记录三家：AxonHub（选渠道 `tmp/ref/axonhub/internal/server/orchestrator/orchestrator.go:338` 在写记录 `:345` 之前）、new-api（`tmp/ref/new-api/middleware/utils.go:14-34`，只写运行日志）、claude-code-hub（`tmp/ref/claude-code-hub/src/app/v1/_lib/proxy/guard-pipeline.ts:224`，`provider` 守卫在请求管线里，选不到供应商就停在这里）。错误带 `model_not_found` 三家：new-api（`channel_select.go:397`）、sub2api（`no_account_error.go:155`）、CLIProxyAPI（`tmp/ref/CLIProxyAPI/sdk/api/handlers/handlers_routing.go:379`）。
 
@@ -200,20 +200,25 @@
 
 ## 7. 拆 PR
 
-| PR | 内容 | 文件（约） | 格 | 依赖 | 分支 |
-|---|---|---|---|---|---|
-| A | 第 4 项 + 本方案 | `route.rs`、`names.rs`、`proxy/src/lib.rs`、`PROTOCOLS.md`、`architecture.md`、本文 | 1 | 无 | 普通分支 `fix/unserved-model-not-recorded`，把本文的提交拣过去；`Refs: #365` |
-| B | 第 6 项 | `sdk/src/lib.rs`、`proxy/src/lib.rs`、`store/mod.rs`、`store/query.rs`、`store/writer.rs`、界面 4 个文件、语言文件 | 1–2 | A（同改 `proxy/src/lib.rs` 的 `reject_missing_model`） | 普通分支 `fix/model-off-not-rated`；`Refs: #365` |
-| C | 第 1、3、5 项 | `config/mod.rs`、`config/read.rs`、`names.rs`、`route.rs`、`discover.rs`、`src/lib.rs`、`base/src/lib.rs`、`admin/src/state.rs`、`Models.tsx`、`models/state.ts`、语言文件、`13-models.md` | 2 | A（同改 `names.rs`、`route.rs`） | 普通分支 `fix/restrict-models`；`Refs: #365` |
-| D | 第 2 项 | `route.rs`、`src/server.rs`、`admin/src/state.rs`、`Models.tsx`、`api.ts` | 1–2 | C（同改 `route.rs`、`Models.tsx`、`state.rs`） | 本分支 `fix/issue-365-model-scope`；`Closes: #365` |
+两个 PR，由两个写手做：
 
-顺序：A 先合；B 和 C 改的文件不重叠，可以同时做；D 等 C。本分支是 `gh issue develop` 建的，合并时会关 issue，所以留给最后一个 PR。
+| PR | 内容 | 分支 |
+|---|---|---|
+| 1 | 第 1 到 5 项和本方案 | `fix/issue-365-model-scope`，`Closes: #365` |
+| 2 | 第 6 项 | 另一条分支，`Refs: #365` |
 
-C 超过 10 个文件（12 个左右），大半是改名带出的一两行。不拆的理由：开关改名和去兜底要一起上，单独去兜底时开关名字还是反的，用户读不懂。
+原来拆 4 个，用户改成 2 个：第 1 到 5 项改的是同几个文件（`names.rs`、`route.rs`、`Models.tsx`），拆开要一个等一个，开关改名和去兜底分开合还会有一段时间读不懂。文件数不设上限。
 
-## 8. 没定、没验证的
+## 8. 没验证的
 
-- 4d“渠道还在检测时不再记录”和 #181 的取舍相反，要用户定。
-- 所有行号基于 dev 4bf6d395；tmp/ref 的引用本次逐条打开核对过。
-- “已关闭”在本机是 751 条、占失败一半，是调研时的只读查询，本次没重跑。
-- 各 PR 的行数没估；测试要到实现时跑，本文只按 `rg` 列出可能受影响的用例。
+- 所有行号基于 dev 4bf6d395；tmp/ref 的引用逐条打开核对过。
+- “已关闭”在本机是 751 条、占失败一半，是调研时的只读查询，没重跑。
+
+## 9. 实现时和方案不同的地方
+
+- **第 4a 项：不再留 `only_login_model`。** “登录账号认不认这个名字”挪进 `Routes::find`：没有一个账号认就查不到，和没有渠道走同一条路。选账号时的专门判断、`PickError::LoginModel` 和为它推迟登记在途请求的回调一起删掉。成功路径多一次判断，多数时候看第一个候选就停。
+- **第 2 项：对外名单不在建表时算死。** Codex 实时目录会在运行中变，所以 `exposed.n` 直接数 `Routes::listed` 的结果，和 `/v1/models` 是同一个函数。目录里的名字也用 `find` 判断，渠道写了列表时名单外的自然不列。
+- **点名的渠道全关着的自定义模型不再列出。** 它请求不到，列出来就是第 5 处不一致。
+- **第 4b 项：“已禁用”还认三种名字**：渠道的别名、渠道列了别的写法的官方名、实时目录里的名字。只查渠道原名和开关的话，它们会被误报成不存在。
+- **第 5 项：界面“添加模型”的默认规则。** 去掉前端的清洗后，`gpt-5.6-sol` 会生成 `gpt-?5\.6-?sol`，认不出清洗后的 `gpt-5-6-sol`。默认规则里的点改成 `[-.]`，两种都认。
+- **混合渠道（登录账号加 API 密钥）列表为空时，登录账号也不再兜底。** 判断按整个渠道算，和 `listed_models` 一直以来的口径一致。这种渠道要写列表。

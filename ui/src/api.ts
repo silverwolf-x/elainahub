@@ -452,7 +452,7 @@ export interface Official { official: string; vendor: string; pattern: string; b
 export interface Loose { model: string; channel_ids: number[]; enabled: boolean; unsplit: boolean }
 /** 配置里的 [[model]]：别名和分组，targets 前面的先用。 */
 export interface Target { upstream: number; model: string }
-export interface ModelsState { revision: number; auto_enable_models: boolean; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[] }
+export interface ModelsState { revision: number; restrict_models: boolean; names: Official[]; unnamed: Loose[]; exposed: { n: number; custom: number; total: number }; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[] }
 /** 一档价格，美元每百万 token。 */
 export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
 /** 搜索单价是美元/次。没有 search 是没有单价，0 是不另收费；没有 alpha_search 就用 search。 */

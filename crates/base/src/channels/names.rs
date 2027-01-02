@@ -45,6 +45,8 @@ pub struct Rule {
     regex: Option<Regex>,
     /// 价表里有它的带日期版本，而且不是同一个模型，所以不认别的日期。
     strict: bool,
+    /// 有渠道提供它，不管用的是哪种写法。
+    offered: bool,
 }
 
 #[derive(Default)]
@@ -61,8 +63,8 @@ pub struct Names {
     /// 渠道列出的名字，建快照时归好。
     known: HashMap<String, Option<usize>>,
     any_off: bool,
-    /// 没写开关的名字算启用。
-    auto: bool,
+    /// 没写开关的名字算停用。
+    restrict: bool,
 }
 
 /// 中转写在模型名末尾的强度，AxonHub 和 new-api 认的那几个。
@@ -103,9 +105,9 @@ pub fn at(all: &[&'static str], n: u8) -> Option<&'static str> {
     usize::from(n).checked_sub(1).and_then(|at| all.get(at).copied())
 }
 
-/// 整个匹配干净的名字，不用自己写 `^` 和 `$`。
+/// 整个匹配，不用自己写 `^` 和 `$`，不分大小写。
 pub(crate) fn compile(pattern: &str) -> Result<Regex, Said> {
-    Regex::new(&format!("^(?:{pattern})$")).map_err(|e| Said::new("error.start.regex").with("detail", e.to_string()))
+    Regex::new(&format!("^(?i:{pattern})$")).map_err(|e| Said::new("error.start.regex").with("detail", e.to_string()))
 }
 
 /// 去掉末尾的一个日期：`-2025-08-07`、`-20250807`、`-250807`、`-0807`。
@@ -191,8 +193,8 @@ pub(crate) fn is_marked(model: &str) -> bool {
 
 impl Names {
     /// `models` 是空的（插件关着）时不归类，只留下用户的开关。时间 O(型号数 + 用户规则数)。
-    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>, auto: bool) -> Result<Names, Said> {
-        let mut names = Names { auto, ..Names::default() };
+    pub fn new(models: &[Model], user: &BTreeMap<String, NameConfig>, restrict: bool) -> Result<Names, Said> {
+        let mut names = Names { restrict, ..Names::default() };
         for model in models {
             let own = user.get(&model.name);
             let pattern = own.and_then(|own| own.pattern.as_deref());
@@ -224,7 +226,7 @@ impl Names {
                 }
             }
         }
-        names.any_off = !auto || names.rules.iter().any(|r| !r.enabled) || names.toggles.values().any(|on| !on);
+        names.any_off = restrict || names.rules.iter().any(|r| !r.enabled) || names.toggles.values().any(|on| !on);
         Ok(names)
     }
 
@@ -240,10 +242,11 @@ impl Names {
             pattern: pattern.map_or_else(|| hyphens(&clean(name).0, "-?"), str::to_owned),
             builtin: false,
             changed: pattern.is_some(),
-            enabled: own.and_then(|own| own.enabled).unwrap_or(self.auto),
+            enabled: own.and_then(|own| own.enabled).unwrap_or(!self.restrict),
             set: own.and_then(|own| own.enabled),
             regex: pattern.map(compile).transpose().map_err(|why| Said::new("error.start.model_regex").with("name", name).with("why", why))?,
             strict: false,
+            offered: false,
         });
         Ok(())
     }
@@ -288,10 +291,11 @@ impl Names {
             return Some(*at);
         }
         let (full, base) = clean(model);
+        // 原名、干净的名字、去掉日期的，中一个就算。
         let fits = |at: &&usize| {
             let rule = &self.rules[**at];
             let fits = |name: &str| rule.regex.as_ref().is_some_and(|regex| regex.is_match(name));
-            fits(&full) || !rule.strict && base.as_deref().is_some_and(fits)
+            fits(model) || fits(&full) || !rule.strict && base.as_deref().is_some_and(fits)
         };
         let mut hits = self.custom.iter().filter(fits);
         match (hits.next(), hits.next()) {
@@ -307,12 +311,24 @@ impl Names {
     pub fn learn(&mut self, model: &str) {
         if !self.known.contains_key(model) {
             let found = self.search(model);
+            if let Some(at) = found {
+                self.rules[at].offered = true;
+            }
             self.known.insert(model.to_owned(), found);
         }
     }
 
     pub fn find(&self, model: &str) -> Option<usize> {
         self.known.get(model).copied().unwrap_or_else(|| self.search(model))
+    }
+
+    /// 有渠道提供，或用户写过开关的名字。从没见过的不算，O(1)（渠道列出过的名字）。
+    pub fn knows(&self, model: &str) -> bool {
+        let official = |at: usize| {
+            let rule = &self.rules[at];
+            *rule.official == *model && (rule.offered || rule.set.is_some())
+        };
+        self.known.contains_key(model) || self.toggles.contains_key(model) || self.find(model).is_some_and(official)
     }
 
     pub fn official(&self, model: &str) -> Option<&Arc<str>> {
@@ -344,12 +360,12 @@ impl Names {
         rule.price.filter(|_| !rule.about.as_ref().is_some_and(|card| card.7))
     }
 
-    /// 这个名字或它归到的官方名是停用的：明确关掉，或关了自动启用而没有明确打开。
+    /// 这个名字或它归到的官方名是停用的：明确关掉，或开了限制模型而没有明确打开。
     pub fn is_off(&self, model: &str) -> bool {
         self.any_off
             && match self.find(model) {
                 Some(at) => !self.rules[at].enabled || self.toggles.get(model) == Some(&false),
-                None => !self.toggles.get(model).copied().unwrap_or(self.auto),
+                None => !self.toggles.get(model).copied().unwrap_or(!self.restrict),
             }
     }
 
@@ -369,7 +385,7 @@ impl Names {
             let mut user = user.clone();
             let own = user.entry(official.to_owned()).or_insert(NameConfig { pattern: None, enabled: None, split: true });
             own.pattern = Some(pattern.to_owned());
-            Some(Names::new(models, &user, self.auto)?)
+            Some(Names::new(models, &user, self.restrict)?)
         };
         let next = changed.as_ref().unwrap_or(self);
         let fits = |model: &&str| next.official(model).is_some_and(|found| **found == *official);
