@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
 import { signal, View } from "nsh";
-import { Failure, loginSite, say, type Site, type Skipped, type Synced, syncSite, why } from "../../api";
+import { Failure, loginSite, say, type Site, type SiteListing, type Skipped, type Synced, syncSite, why } from "../../api";
 import { go } from "../../shell/routes";
 import * as T from "../../text";
 import { Button, complain, Dialog, Field, Label, Segmented, TextField, toast } from "../../ui";
@@ -8,25 +8,38 @@ import { ratioText } from "./cells";
 import { importing, Progress, reload, watch } from "./Importing";
 import { accountById, busy, load, run } from "./state";
 
-// ---- 去导入站点那一页粘贴密钥
+// ---- 添加分组的入口
 /** 先填好的地址。 */
 export const filled = signal("");
-export function pasteKeys(url: string) {
-  filled.set(url);
-  go("channels", "new", "site");
+/** 交给一个站点添加页的东西，取走就没了：刚才没读到完整密钥，直接给粘贴框；刚列过的那份带过去，不用再读。里面没有填过的密码和密钥。 */
+let handed: { id: number; listed?: SiteListing } | null = null;
+export const take = (id: number) => { const got = handed?.id === id ? handed : null; if (got) handed = null; return got; };
+/** 给一个站点添加分组，全站只走这里：登录过的去它的添加页，粘贴来的去粘贴。返回和取消都要回站点页，所以先到站点页。 */
+export function pick(site: Pick<Site, "id" | "base_url" | "can_sync">, paste = false, listed?: SiteListing) {
+  handed = paste ? { id: site.id, listed } : null;
+  if (!site.can_sync) {
+    filled.set(site.base_url);
+    return go("channels", "new", "site");
+  }
+  go("channels", String(site.id));
+  setTimeout(() => go("channels", String(site.id), "add"));
 }
 
 // ---- 导入、同步、登录的结果。全好了只弹一句，有要用户接着做的才开对话框
-interface Told { site: { id: number; name: string; url: string; logged: boolean }; lines: string[]; paste: { name: string; group: string }[]; left: Skipped[]; open: boolean }
+interface Told { site: { id: number; name: string; url: string; logged: boolean }; lines: string[]; paste: { name: string; group: string }[]; unpicked: { name: string; group: string }[]; left: Skipped[]; open: boolean }
 const told = signal<Told | null>(null);
 /** 站点不让读明文的，不管在哪个名单里，都是去站点复制再粘贴。groupOf 给没写分组的补上。 */
-export function tell(site: Told["site"], lines: string[], got: { need_paste?: Told["paste"]; skipped: Skipped[] }, tone: "green" | "red" | "default" = "default", groupOf?: (name: string) => string) {
+export function tell(site: Told["site"], lines: string[], got: { need_paste?: Told["paste"]; unpicked?: Told["unpicked"]; skipped: Skipped[] }, tone: "green" | "red" | "default" = "default", groupOf?: (name: string) => string) {
   const refused = got.skipped.filter((one) => one.why.key === "site.key_session");
   const paste = [...(got.need_paste ?? []), ...refused.map(({ name }) => ({ name, group: groupOf?.(name) ?? "" }))];
   const left = got.skipped.filter((one) => one.why.key !== "site.key_session");
-  if (paste.length || left.length) told.set({ site, lines, paste, left, open: true });
+  const unpicked = got.unpicked ?? [];
+  if (paste.length || left.length || unpicked.length) told.set({ site, lines, paste, unpicked, left, open: true });
   else toast({ text: lines.join("\n"), tone });
 }
+/** 对话框和提示条里的名单只写前几个和总数：站点上的分组和密钥能有几百个。 */
+const FEW = 5;
+export const few = (names: string[]) => (names.length > FEW ? t("channels.site_few", { names: T.list(names.slice(0, FEW)), n: names.length }) : T.list(names));
 /** 过一会儿再同步就能好的。 */
 const LATER = ["site.key_limited", "site.key_refused", "site.key_unread"];
 /** 原因一样的合成一条。O(条数)。 */
@@ -39,17 +52,27 @@ function Outcome() {
   const now = () => told();
   const close = () => told.update((one) => one && { ...one, open: false });
   const site = () => now()?.site;
+  const add = () => { const { id, url, logged } = site()!; close(); pick({ id, base_url: url, can_sync: logged }, !!told()?.paste.length); };
   return (
-    <Dialog open={!!now()?.open} onClose={close} title={t("channels.site_unfinished")} note={site()?.name} footer={<Button text={t("channels.got_it")} onPress={close} />}>
+    <Dialog open={!!now()?.open} onClose={close} title={t(now()?.paste.length || now()?.left.length ? "channels.site_unfinished" : "channels.site_result")} note={site()?.name} footer={<Button text={t("channels.got_it")} onPress={close} />}>
       <Each of={now()?.lines ?? []} key={(_, at) => at}>{(line) => <Label wrap text={line()} />}</Each>
       <If when={now()?.paste.length}>
         {(n) => (
           <View class="gap-2">
-            <View class="flex-row items-center gap-3"><Label strong grow text={t("channels.site_need_paste", { n: n() })} /><Button variant="primary" icon="plus" text={t("channels.site_paste")} onPress={() => { const url = site()!.url; close(); pasteKeys(url); }} /></View>
+            <View class="flex-row items-center gap-3"><Label strong grow text={t("channels.site_need_paste", { n: n() })} /><Button variant="primary" icon="plus" text={t("channels.add_group")} onPress={add} /></View>
             <Label size="xs" tone="muted" wrap text={t("channels.site_need_paste_note")} />
             <View class="overflow-hidden rounded-lg border border-border">
-              <Each of={now()!.paste} key={(_, at) => at}>{(one) => <View class="flex-row items-center gap-3 border-b border-line px-3 py-1.5"><View class="min-w-0 flex-1"><Label text={one().name} tip={one().name} /></View><View class="min-w-0 max-w-1/2"><Label size="xs" tone="muted" text={one().group} tip={one().group} /></View></View>}</Each>
+              <Each of={now()!.paste.slice(0, FEW)} key={(_, at) => at}>{(one) => <View class="flex-row items-center gap-3 border-b border-line px-3 py-1.5"><View class="min-w-0 flex-1"><Label text={one().name} tip={one().name} /></View><View class="min-w-0 max-w-1/2"><Label size="xs" tone="muted" text={one().group} tip={one().group} /></View></View>}</Each>
+              <If when={now()!.paste.length > FEW}><View class="px-3 py-1.5"><Label size="xs" tone="muted" text={t("channels.site_more", { n: now()!.paste.length - FEW })} /></View></If>
             </View>
+          </View>
+        )}
+      </If>
+      <If when={now()?.unpicked.length}>
+        {(n) => (
+          <View class="gap-1">
+            <View class="flex-row items-center gap-3"><Label wrap grow text={t("channels.site_unpicked", { n: n() })} /><Button size="sm" icon="plus" text={t("channels.add_group")} onPress={add} /></View>
+            <Label size="xs" tone="muted" wrap text={few(now()!.unpicked.map((one) => `${one.group} · ${one.name}`))} />
           </View>
         )}
       </If>
@@ -57,7 +80,7 @@ function Outcome() {
         {(one) => (
           <View class="gap-1">
             <View class="flex-row items-center gap-3"><Label wrap grow tone="red" text={one().text} /><If when={one().later && site()?.logged}><Button size="sm" icon="refresh" text={t("channels.site_sync")} onPress={() => { const { id, name, url } = site()!; close(); void sync({ id, name, base_url: url }); }} /></If></View>
-            <Label size="xs" tone="muted" wrap text={T.list(one().names)} />
+            <Label size="xs" tone="muted" wrap text={few(one().names)} />
           </View>
         )}
       </Each>
@@ -69,17 +92,17 @@ function Outcome() {
 export function changed(got: Omit<Synced, "need_paste" | "skipped">) {
   const account = (one: { id: number; label: string }) => T.accountName(accountById().get(one.id)?.account ?? one);
   return [
-    got.linked.length && t("channels.site_linked", { n: got.linked.length, names: T.list(got.linked.map((one) => `${one.group} · ${account(one)}`)) }),
-    got.added.length && t("channels.site_added", { names: T.list(got.added.map((one) => `${one.group} · ${one.name}`)) }),
-    got.moved.length && t("channels.site_moved", { list: T.list(got.moved.map((one) => `${account(one)} ${one.from} → ${one.to}`)) }),
-    got.restored_groups.length && t("channels.site_groups_on", { names: T.list(got.restored_groups) }),
-    got.restored.length && t("channels.site_keys_on", { names: T.list(got.restored.map((one) => `${one.channel} · ${account(one)}`)) }),
-    got.removed.length && t("channels.site_removed", { names: T.list(got.removed) }),
-    got.ratios.length && t("channels.site_ratios", { list: T.list(got.ratios.map((one) => `${one.group} ${ratioText(one.from)} → ${ratioText(one.to)}`)) }),
-    got.groups.length && t("channels.site_groups_off", { names: T.list(got.groups) }),
-    got.accounts.length && t("channels.site_keys_off", { names: T.list(got.accounts.map((one) => `${one.channel} · ${account(one)}`)) }),
-    got.kept.length && t("channels.site_kept", { names: T.list(got.kept) }),
-    got.keyless.length && t("channels.site_keyless_named", { names: T.list(got.keyless) }),
+    got.linked.length && t("channels.site_linked", { n: got.linked.length, names: few(got.linked.map((one) => `${one.group} · ${account(one)}`)) }),
+    got.added.length && t("channels.site_added", { names: few(got.added.map((one) => `${one.group} · ${one.name}`)) }),
+    got.moved.length && t("channels.site_moved", { list: few(got.moved.map((one) => `${account(one)} ${one.from} → ${one.to}`)) }),
+    got.restored_groups.length && t("channels.site_groups_on", { names: few(got.restored_groups) }),
+    got.restored.length && t("channels.site_keys_on", { names: few(got.restored.map((one) => `${one.channel} · ${account(one)}`)) }),
+    got.removed.length && t("channels.site_removed", { names: few(got.removed) }),
+    got.ratios.length && t("channels.site_ratios", { list: few(got.ratios.map((one) => `${one.group} ${ratioText(one.from)} → ${ratioText(one.to)}`)) }),
+    got.groups.length && t("channels.site_groups_off", { names: few(got.groups) }),
+    got.accounts.length && t("channels.site_keys_off", { names: few(got.accounts.map((one) => `${one.channel} · ${account(one)}`)) }),
+    got.kept.length && t("channels.site_kept", { names: few(got.kept) }),
+    got.keyless.length && t("channels.site_keyless_named", { names: few(got.keyless) }),
   ].filter((one): one is string => !!one);
 }
 export const sync = (site: Pick<Site, "id" | "name" | "base_url">) => run(`site${site.id}`, async () => {

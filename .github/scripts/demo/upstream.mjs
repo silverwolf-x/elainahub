@@ -8,6 +8,18 @@ let rejectedAccount;
 const groups = Array.from({length:24}, (_, i) =>
   ['aurora','cedar','delta','harbor','meridian','pacific','ridge','summit'][i % 8] + '-' +
   ['production','research','batch'][Math.floor(i / 8)]);
+// 加分组要看的几种：trellis 能读明文、还有没导的；meridian 只让网页会话读明文，且有几百个没建密钥的分组。
+const extra = ['lagoon-production','lagoon-research','harbor-overflow'];
+const pool = Array.from({length:646}, (_, i) => 'pool-' + String(i+1).padStart(3,'0'));
+function siteTokens(name, list) {
+  // 站点只给打过码的密钥；网关靠它认出粘贴来的是哪一把。
+  const token = (group, i, more) => ({group, id:i+1, key:'demo-'+name+'-serv**********ice-'+(i+1), name:(group || 'ungrouped')+' service', status:1, ...more});
+  const own = name==='trellis' ? [...list, ...extra] : name==='meridian' ? groups.slice(0,3) : list;
+  const odd = name==='trellis' || name==='meridian' ? [['archive-retired',{status:2}], ['',{}]] : [];
+  return [...own.map((group,i)=>token(group,i)), ...odd.map(([group,more],i)=>token(group,own.length+i,more))];
+}
+const siteGroups = (name, list) => name==='trellis' ? [...list, ...extra, 'archive-retired', 'lagoon-batch', 'ridge-overflow'] :
+  name==='meridian' ? [...groups.slice(0,3), 'archive-retired', ...pool] : list;
 const quotas = [
   [0,35,'past','future'],[35,79,'unknown','future'],[79,80,'future','future'],
   [80,89,'future','future'],[82,90,'future','future'],[90,100,'future','past'],
@@ -45,9 +57,10 @@ function richRoute(req, res, path, token, body) {
   if(name==='redwood'&&siteState.expired&&route.startsWith('/api/'))
     return json(res,401,{success:false,message:'Access token expired'}),true;
   if(route==='/api/user/self') return ok({group:list[0],quota:18945200,used_quota:1350000}),true;
-  if(route==='/api/user/self/groups') return ok(Object.fromEntries(list.map((g,i)=>[g,{ratio:[0.6,1,1.25,2.4][i%4]}]))),true;
-  if(route==='/api/token/') return ok({total:list.length,items:list.map((group,i)=>({group,id:i+1,name:group+' service',status:1}))}),true;
-  if(route==='/api/token/batch/keys'&&name==='meridian') return json(res,403,{success:false}),true;
+  if(route==='/api/user/self/groups') return ok(Object.fromEntries(siteGroups(name,list).map((g,i)=>[g,{ratio:[0.6,1,1.25,2.4][i%4]}]))),true;
+  if(route==='/api/token/') { const items=siteTokens(name,list); return ok({total:items.length,items}),true; }
+  if(name==='meridian'&&(route==='/api/token/batch/keys'||/^\/api\/token\/\d+\/key$/.test(route)))
+    return json(res,403,{success:false,code:'BROWSER_SESSION_REQUIRED',message:'Browser session required'}),true;
   if(route==='/api/token/batch/keys') return ok({keys:Object.fromEntries(JSON.parse(body).ids.map(i=>[i,'demo-'+name+'-service-'+i]))}),true;
   if(route==='/api/user/models'){
     const group=new URL(req.url,'http://localhost').searchParams.get('group');

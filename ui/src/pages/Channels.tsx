@@ -7,6 +7,7 @@ import { Add, AddOverlays } from "./channels/Add";
 import { brandsOf, host, siteBrand } from "./channels/cells";
 import { Detail } from "./channels/Detail";
 import { cards, channelMenu, ChannelList, flip, flipSite, PlaceDialog, siteMenu, siteTestable, testSite } from "./channels/List";
+import { SiteAdd } from "./channels/Site";
 import { SiteDialogs, sync } from "./channels/SiteLogin";
 import { SitePage } from "./channels/SitePage";
 import { busy, find, groupOf, hear, load, loadPrints, loadToday, nameOf, phase, place, placeOf, problem, sites } from "./channels/state";
@@ -15,6 +16,8 @@ import { keyOf, test, testable, testing } from "./channels/test";
 const narrow = () => windowSize().width < 760;
 const channelAt = (at: ReturnType<typeof placeOf>) => ("id" in at ? find(at.id) : undefined);
 const siteAt = (at: ReturnType<typeof placeOf>) => (at.at === "one" ? sites().find((one) => one.id === at.id) : undefined);
+/** 正在给哪个站点添加分组。 */
+const addingTo = (at: ReturnType<typeof placeOf>) => (at.at === "add" ? sites().find((one) => one.id === at.id) : undefined);
 const one = () => channelAt(place());
 const site = () => siteAt(place());
 
@@ -34,8 +37,9 @@ export function ChannelsTitle() {
       <If when={!narrow() && one().name !== host(one().base_url)}>{address(() => one().base_url)}</If>
     </>
   );
+  /** 窄屏一行放不下“给谁添加分组”：动作写第一行，站点名写第二行。 */
   return (
-    <If when={place().at === "add" ? undefined : one()} else={<If when={site()} else={heading(t(place().at === "add" ? "channels.add_account" : place().at === "new" ? "channels.add" : place().at === "list" || phase() !== "ready" ? "nav.channels" : "channels.missing"))}>{(site) => own(site)}</If>}>
+    <If when={narrow() ? addingTo(place()) : undefined} else={<If when={place().at === "add" ? undefined : one()} else={<If when={site()} else={heading(addingTo(place()) ? t("channels.add_group_to", { name: addingTo(place())!.name }) : t(place().at === "add" ? "channels.add_account" : place().at === "new" ? "channels.add" : place().at === "list" || phase() !== "ready" ? "nav.channels" : "channels.missing"))}>{(site) => own(site)}</If>}>
       {(channel) => {
         const site = () => groupOf().get(channel().id)?.site.name;
         return (
@@ -49,6 +53,8 @@ export function ChannelsTitle() {
           </>
         );
       }}
+    </If>}>
+      {(site) => <View class="min-w-0 flex-1">{heading(t("channels.add_group"))}<Label size="xs" tone="muted" text={site().name} /></View>}
     </If>
   );
 }
@@ -117,7 +123,7 @@ export function Channels(props: { args: string[] }) {
       <If when={at().at === "list"}><ChannelList /></If>
       <If when={at().at === "new"}><Add /></If>
       <If when={mine()} else={
-        <If when={siteAt(at())} else={<If when={"id" in at()}><Empty icon="channels" title={t("channels.missing")}><Button text={t("channels.see_all")} onPress={() => go("channels")} /></Empty></If>}>
+        <If when={siteAt(at())} else={<If when={addingTo(at())} else={<If when={"id" in at()}><Empty icon="channels" title={t("channels.missing")}><Button text={t("channels.see_all")} onPress={() => go("channels")} /></Empty></If>}>{(site) => <Each of={[site().id]} key={(id) => id}>{() => <SiteAdd site={site()} />}</Each>}</If>}>
           {(site) => <Each of={[site().id]} key={(id) => id}>{() => <SitePage site={site()} gone={leave} />}</Each>}
         </If>
       }>

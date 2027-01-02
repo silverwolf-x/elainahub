@@ -533,7 +533,7 @@ export interface Site {
   why: { balance: "site.no_login" | "site.login_expired" | "site.not_checked" | "site.query_failed" | null; ratio: "site.no_login" | "site.no_ratio" | null };
 }
 /** 能导的一把密钥。id 是它在站点上的编号，粘贴来的是第几把。channel 是导进了哪个渠道。能用的也可能有 why：sub2api 没问到模型。 */
-export interface SiteKey { id: number; name: string; key_tail: string; group: string; platform: string; ratio: number | null; models: string[]; channel: number | null; usable: boolean; why: Said | null }
+export interface SiteKey { id: number; name: string; key_tail: string; group: string; platform: string; ratio: number | null; models: string[]; channel: number | null; usable: boolean; why: Said | null; /** 只有粘贴来的有：对上的是名单里哪一把。 */ token?: number | null }
 /** 导过的给编号就行；user 空着时 secret 是访问令牌；keys 是粘贴的密钥，一行一把，可以写“密钥,名称”。 */
 export type SiteSource = { id: number } | { base_url: string; user: string; secret: string; user_id?: number } | { base_url: string; keys: string };
 export interface Importing { done: number; total: number; failed: number }
@@ -545,11 +545,14 @@ export interface Synced {
   added: { name: string; group: string }[]; linked: { id: number; label: string; group: string }[]; need_paste: { name: string; group: string }[]; moved: { id: number; label: string; from: string; to: string }[];
   restored: SyncedAccount[]; restored_groups: string[]; accounts: SyncedAccount[]; groups: string[]; removed: string[]; kept: string[];
   ratios: { group: string; from: number | null; to: number }[]; keyless: string[]; skipped: Skipped[];
+  /** 站点上启用着、以前没选的密钥。 */
+  unpicked: { name: string; group: string }[];
 }
 export const getImporting = async () => (await call<{ importing: Importing | null }>("GET", "sites")).importing;
 export const stopImport = () => call("POST", "sites/stop");
-/** keyless 是有几个分组没有密钥。粘贴来的不知道是哪种站点，kind 是空的。 */
-export const lookSite = (from: SiteSource) => call<{ kind: Site["kind"]; base_url: string; keys: SiteKey[]; keyless: number }>("POST", "sites/look", from);
+/** reveal 是能不能读到完整密钥，null 是问不出来。keyless 是站点列出、没有任何密钥的分组。粘贴到没登录过的地址不知道是哪种站点，kind 是空的。 */
+export interface SiteListing { kind: Site["kind"]; base_url: string; reveal: boolean | null; keys: SiteKey[]; keyless: { group: string; ratio: number | null; platform: string }[] }
+export const lookSite = (from: SiteSource) => call<SiteListing>("POST", "sites/look", from);
 /** 登录来的用 tokens 说导哪几把，粘贴来的只交要导的那几行。几百把要好几分钟，最多等一小时。同地址有粘贴来的站点就给它补上登录，回答里多了同步的那几项。 */
 export const importSite = (from: SiteSource & { tokens?: number[] }) => call<{ id: number | null; channels: number[]; added: number; skipped: Skipped[] } & (Omit<Synced, "added"> | { linked?: undefined; need_paste?: undefined })>("POST", "sites/import", from, undefined, 3_600_000);
 /** 给粘贴来的站点补登录，或者换登录，接着同步一次。user 空着时 secret 是访问令牌。 */

@@ -9,8 +9,7 @@ import { accountMenu } from "./Account";
 import { AliasDialog, ChannelsDrawer } from "./Batch";
 import { AccountGuard, brandsOf, channelFaces, facesOf, Fleet, Gauge, groupLook, guardMark, host, Left, lowOf, marksOf, PrintIcon, printOf, pursesOf, ratioRange, ratioText, Recent, sharedBalance, sharedQuota, siteBrand, siteKind, StateMini, Today, usable, Windows, windowsOf } from "./cells";
 import { gather, order, place, placeAt, placing, scattered, toSiteTop } from "./order";
-import { pick } from "./Site";
-import { pasteKeys, SiteStep, sync } from "./SiteLogin";
+import { pick, SiteStep, sync } from "./SiteLogin";
 import { accountById, busy, byId, channels, groupOf, groupsIn, load, nameOf, place as where, prints, recentIn, recentOf, removeChannels, run, save, saveSite, type Seg, segs, sites, tally, today } from "./state";
 import { counted } from "./submit";
 import { keyOf, test, testable, testAll, testing } from "./test";
@@ -552,7 +551,7 @@ function GroupRow(props: { id: number }) {
 function EmptyRow(props: { row: string }) {
   let last = parts().get(props.row)!;
   const part = computed(() => (last = parts().get(props.row) ?? last));
-  return <View class="h-11 flex-row items-center gap-2 border-b border-line bg-background pl-19 pr-4"><Label tone="muted" text={t("channels.no_groups")} /><Button variant="ghost" size="sm" icon="plus" text={t("channels.add_group")} onPress={() => pick(part().site!)} /><If when={part().site!.can_sync}><Button variant="ghost" size="sm" icon="key" text={t("channels.site_paste")} onPress={() => pasteKeys(part().site!.base_url)} /></If></View>;
+  return <View class="h-11 flex-row items-center gap-2 border-b border-line bg-background pl-19 pr-4"><Label tone="muted" text={t("channels.no_groups")} /><Button variant="ghost" size="sm" icon="plus" text={t("channels.add_group")} onPress={() => pick(part().site!)} /></View>;
 }
 /** 展开后的一个账号，列和渠道对齐。改设置去详情。 */
 function AccountRow(props: { id: number }) {
@@ -825,8 +824,7 @@ export function SiteGroups(props: { site: Site }) {
     <Inside.Provider value={true}>
       <Card flush icon="channels" title={t("channels.site_groups_n", { n: ids().length })} note={left() ? t("channels.checking_n", { done: ids().length - left(), total: ids().length }) : undefined} actions={
         <>
-          <If when={props.site.can_sync}><Button size="sm" icon="plus" text={t("channels.add_group")} busy={busy()[`look${props.site.id}`]} onPress={() => pick(props.site)} /></If>
-          <Button size="sm" icon="key" text={t("channels.site_paste")} onPress={() => pasteKeys(props.site.base_url)} />
+          <Button size="sm" icon="plus" text={t("channels.add_group")} onPress={() => pick(props.site)} />
         </>
       }>
         <If when={ids().length} else={<Empty icon="channels" title={t("channels.no_groups")} />}>
