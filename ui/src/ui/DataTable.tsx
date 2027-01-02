@@ -46,7 +46,7 @@ export interface TableColumn<T> {
   cell?: (row: () => T) => JSX.Element;
   /** 第一行画药丸，一个都没有时写“–”。 */
   pills?: (row: T) => PillSpec[];
-  /** 第二行，小图标加字。 */
+  /** 第二行，小图标加字。给了就是这一列可能两行。 */
   second?: (row: () => T) => JSX.Element;
   /** 默认收起，在列设置里能打开。 */
   hidden?: boolean;
@@ -184,10 +184,12 @@ export function DataTable<T extends { id: string | number }>(props: {
           if (one.amount) return <Amount kind={one.amount.kind} digits={one.amount.digits} strong={one.amount.strong} tone={one.amount.tone?.(row())} value={one.amount.value(row())} />;
           return <Text class={`truncate min-w-0 shrink text-sm text-card-foreground ${center() ? "text-center" : ""}`}>{one.text?.(row()) ?? ""}</Text>;
         };
-        const lines = (one: TableColumn<T>) => (!props.twoLines || one.whole ? first(one) : (
+        /** 居中的表里，没有第二行的列整格居中；有的两行都占位，这一行没写第二行也和别的行上对齐。 */
+        const line = center() ? "w-full h-5 flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center";
+        const lines = (one: TableColumn<T>) => (!props.twoLines || one.whole || (center() && !one.second) ? first(one) : (
           <View class={`w-full ${center() ? "items-center" : isEnd(one) ? "items-end" : ""}`}>
-            <View class={center() ? "w-full h-5 flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{first(one)}</View>
-            <View class={center() ? "w-full flex-row items-center justify-center" : "h-5 max-w-full flex-row items-center"}>{one.second?.(row)}</View>
+            <View class={line}>{first(one)}</View>
+            <View class={line}>{one.second?.(row)}</View>
           </View>
         ));
         const box = `size-full justify-center ${pad} ${center() ? "items-center" : end ? "items-end" : "items-start"}`;

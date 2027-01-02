@@ -141,9 +141,8 @@ export const guardTip = (row: Row) => {
 /** 接口一栏按哪个值筛：独立搜索单独一项。 */
 export const apiOf = (row: Row) => (row.search_api ? "search" : row.protocol);
 export const apiPill = (row: Row): PillSpec & { tip: string } => (row.search_api ? { text: t("requests.search_api"), tip: t("requests.search_api_tip") } : protocolPill(row.protocol));
-const protocolHidden = () => !layout.isShown({ key: "protocol", hidden: fewerColumns() });
 /** 接口药丸已经写了“搜索”时不再标联网搜索；失败仍标。 */
-const searchMark = (row: Row, faced = !protocolHidden()) => (row.search_api && faced && !row.search?.failed ? "" : searchText(row));
+const searchMark = (row: Row, faced = separate("protocol")) => (row.search_api && faced && !row.search?.failed ? "" : searchText(row));
 
 const marks = (row: Row) => [guardTip(row), tierOf(row)?.tip, row.compact && compactLine(row), searchMark(row), renamed(row) && t("common.pair", { name: t("requests.upstream_name"), value: renamed(row) })].filter(Boolean);
 const marked = (row: Row, inline: boolean) => (inline && efforts(row).length) || guardTip(row) || tierOf(row) || row.compact || searchMark(row);
@@ -179,7 +178,7 @@ function ModelNotes(props: { row: Row }) {
   </View>;
 }
 const channelOf = (row: Row) => row.channel || t("requests.no_channel");
-/** 放不下全部列的宽度。这时渠道和模型从窄的起步，再多分余下的宽度：数字列变宽时先占这份余量，不把表格撑出框。 */
+/** 窄的内容区。这时渠道和模型从窄的起步，再多分余下的宽度：数字列变宽时先占这份余量，不把表格撑出框。 */
 export const fewerColumns = computed(() => pageWidth() < 1270);
 const nameShare = () => (fewerColumns() ? 4 : 1);
 /** 定宽用的文字最长多少，长名字不把别的列挤出去。格子里照写全文，拖宽能看全。 */
@@ -204,12 +203,16 @@ export function ProtocolConversion(props: { row: Row }) {
 }
 
 export const layout = createLayout("requests");
-const separate = (key: "effort" | "session") => layout.isShown({ key, hidden: true });
-const efforts = (r: Row) => {
-  const list: PillSpec[] = r.effort ? [effortPill(r.effort)] : [];
-  if (r.effort_sent && r.effort_sent !== r.effort) list.push({ ...effortPill(r.effort_sent), tip: t("requests.effort_sent", { name: r.effort_sent }) });
-  return list;
+/** 这一列现在显示着吗：收起时它的内容才写进别的格子。 */
+const separate = (key: "effort" | "session" | "protocol") => layout.isShown({ key });
+/** 发给上游的强度和客户端写的不一样时才有；空串是上游请求里没带。 */
+const sentEffort = (r: Row): PillSpec | undefined => {
+  if (r.effort_sent == null || r.effort_sent === (r.effort ?? "")) return undefined;
+  if (r.effort_sent) return { ...effortPill(r.effort_sent), tip: t("requests.effort_sent", { name: r.effort_sent }) };
+  return r.effort ? { text: t("requests.effort_unsent"), tip: t("requests.effort_unsent_tip") } : undefined;
 };
+const askedEffort = (r: Row) => (r.effort ? [effortPill(r.effort)] : []);
+const efforts = (r: Row) => [...askedEffort(r), ...[sentEffort(r)].filter((one) => one !== undefined)];
 const Efforts = (props: { row: Row }) => <Each of={efforts(props.row)} key={(p) => p.text}>{(p) => <Pill {...p()} />}</Each>;
 function statusText(r: Row) {
   if (!r.flying) return codeOf(r) ? String(codeOf(r)) : RESULT[r.result].text;
@@ -225,14 +228,14 @@ const modelText = (r: Row) => [
 ].filter(Boolean).join("   ");
 const costText = (r: Row) => (r.flying ? "" : r.cost_usd === null ? (filterOf(r.cost_state) ? costName(filterOf(r.cost_state)!) : "–") : T.joined(T.parts("money", r.cost_usd, 4)));
 const session: Column<Row> = {
-  key: "session", hidden: true, fit: (r) => [r.session ? short(r.session) : "–", subagentText(r)], fitPadding: 14, get title() { return t("requests.session"); },
+  key: "session", fit: (r) => [r.session ? short(r.session) : "–", subagentText(r)], fitPadding: 14, get title() { return t("requests.session"); },
   hint: (row) => [row.session ? only("session", row.session, short(row.session)) : t("requests.no_session_id"), row.class === "subagent" && t("requests.subagent_request")].filter(Boolean).join("\n"),
   press: (row) => (row.session ? toggle("session", row.session) : open(row.id)),
   cell: (row) => <Label text={row().session ? short(row().session!) : "–"} mono={!!row().session} tone={row().session ? "default" : "faint"} />,
   second: (row) => <If when={row().class === "subagent"}><Subagent /></If>,
 };
 
-/** 一列只放一件事，列名就是它的名字；相关的小字在第二行。内容区窄时次要的列默认不显示，在列设置里能打开。 */
+/** 一列只放一件事，列名就是它的名字；相关的小字在第二行。有第二行的列整列上对齐。默认只收起密钥，在列设置里能打开。 */
 export const columns: Column<Row>[] = [
   { key: "time", fit: (r) => [when(r.time_ms), `${statusText(r)} ${triesText(r)}`], fitPadding: 8, get title() { return t("requests.time"); }, get note() { return t("requests.time_note"); }, sort: true, text: (row) => when(row.time_ms), press: (row) => open(row.id, row.result === "ok" ? "top" : "tries"), hint: () => t("requests.see_detail"),
     second: (row) => (
@@ -244,10 +247,10 @@ export const columns: Column<Row>[] = [
   { key: "model", get share() { return nameShare(); }, fit: (r) => [clip(r.model), clip(modelText(r))], fitPadding: 24, get title() { return t("common.model"); }, get note() { return t("requests.model_note"); }, press: (row) => toggle("model", row.model), hint: (row) => [only("model", row.model, row.model), ...marks(row)].join("\n"),
     cell: (row) => <View class="max-w-full min-w-0 flex-row items-center gap-2"><Brand name={modelBrand(row().model)} /><Label strong center text={row().model} tip={row().model} /></View>,
     second: (row) => <ModelNotes row={row()} /> },
-  { key: "effort", hidden: true, fit: (r) => efforts(r).map((one) => one.text).concat("–"), fitPadding: 14, get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, pills: (row) => (row.effort ? [effortPill(row.effort)] : []),
+  { key: "effort", fit: (r) => efforts(r).map((one) => one.text).concat("–"), fitPadding: 14, get title() { return t("requests.effort_short"); }, get note() { return t("requests.effort_note"); }, pills: askedEffort,
     press: (row) => (row.effort == null ? open(row.id) : toggle("effort", row.effort || "unset")), hint: (row) => (row.effort == null ? t("requests.see_detail") : only("effort", row.effort || "unset", row.effort || t("requests.unset"))),
-    second: (row) => <If when={row().effort_sent && row().effort_sent !== row().effort ? row().effort_sent : undefined}>{(sent) => <Pill {...effortPill(sent())} tip={t("requests.effort_sent", { name: sent() })} />}</If> },
-  { key: "protocol", get hidden() { return fewerColumns(); }, fit: (r) => [direct(r).text, converted(r) ? `→ ${protocolPill(r.upstream_protocol!).text} →` : "", r.task_query ? t("requests.task_query") : ""], fitPadding: 14, get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, pills: (row) => [direct(row)],
+    second: (row) => <If when={sentEffort(row())}>{(sent) => <Pill {...sent()} />}</If> },
+  { key: "protocol", fit: (r) => [direct(r).text, converted(r) ? `→ ${protocolPill(r.upstream_protocol!).text} →` : "", r.task_query ? t("requests.task_query") : ""], fitPadding: 14, get title() { return t("common.api"); }, get note() { return t("requests.protocol_note"); }, pills: (row) => [direct(row)],
     press: (row) => toggle("protocol", apiOf(row)), hint: (row) => [only("protocol", apiOf(row), apiPill(row).text), row.search_api && apiPill(row).tip, converted(row) ? conversionTip(row, row.upstream_protocol!) : row.upstream_ws && t("ui.over_ws")].filter(Boolean).join("\n"),
     second: (row) => (
       <>
@@ -257,21 +260,21 @@ export const columns: Column<Row>[] = [
         <TaskQuery row={row()} />
       </>
     ) },
-  { key: "client", fit: (r) => [r.client || "–"], fitPadding: 21, get title() { return t("requests.client"); }, hidden: true, press: (row) => (row.client ? toggle("client", row.client) : open(row.id)), hint: (row) => (row.client ? only("client", row.client, row.client) : t("requests.see_detail")),
+  { key: "client", fit: (r) => [r.client || "–"], fitPadding: 21, get title() { return t("requests.client"); }, press: (row) => (row.client ? toggle("client", row.client) : open(row.id)), hint: (row) => (row.client ? only("client", row.client, row.client) : t("requests.see_detail")),
     cell: (row) => <If when={row().client} else={<Label tone="faint" text="–" />}>{(name) => <Client name={name()} />}</If> },
   { key: "key", get title() { return t("common.key"); }, hidden: true, text: (row) => row.key || row.plugin || "–", press: (row) => (row.key ? toggle("key", row.key) : open(row.id)), hint: (row) => (row.key ? only("key", row.key, row.key) : t("requests.see_detail")) },
-  { key: "input", get hidden() { return pageWidth() < 910; }, fit: (r) => [used(r) ? T.tokens(inputOf(r.usage)) : "", some(r.usage.cache_write, T.tokens)], fitPadding: 18, get title() { return t("common.input"); }, get note() { return t("requests.input_note"); }, sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
+  { key: "input", fit: (r) => [used(r) ? T.tokens(inputOf(r.usage)) : "", some(r.usage.cache_write, T.tokens)], fitPadding: 18, get title() { return t("common.input"); }, get note() { return t("requests.input_note"); }, sort: true, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
     amount: { kind: "tokens", value: (row) => (used(row) ? inputOf(row.usage) : null) },
     second: (row) => <If when={row().usage.cache_write}>{(n) => <Cached kind="write" text={T.tokens(n())} note={row().usage.cache_write_1h ? t("requests.of_1h", { n: T.tokens(row().usage.cache_write_1h) }) : undefined} />}</If> },
-  { key: "hit", get hidden() { return pageWidth() < 1120; }, fit: (r) => [T.percent(rateOf(r.usage) ?? 0, 1), some(r.usage.cache_read, T.tokens)], fitPadding: 18, get title() { return t("requests.hit_rate"); }, get note() { return `${t("common.cache_rate")}\n${t("requests.hit_note")}\n${T.bands("cache")}`; }, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
+  { key: "hit", fit: (r) => [T.percent(rateOf(r.usage) ?? 0, 1), some(r.usage.cache_read, T.tokens)], fitPadding: 18, get title() { return t("requests.hit_rate"); }, get note() { return `${t("common.cache_rate")}\n${t("requests.hit_note")}\n${T.bands("cache")}`; }, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
     amount: { kind: "percent", tone: (row) => T.level.cache(rateOf(row.usage)), value: (row) => rateOf(row.usage) },
     second: (row) => <If when={row().usage.cache_read}>{(n) => <Cached kind="read" text={T.tokens(n())} />}</If> },
-  { key: "output", get hidden() { return pageWidth() < 910; }, fit: (r) => [used(r) ? T.tokens(r.usage.output) : "", some(r.usage.reasoning, T.tokens)], fitPadding: 18, get title() { return t("common.output"); }, get note() { return t("requests.output_note"); }, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
+  { key: "output", fit: (r) => [used(r) ? T.tokens(r.usage.output) : "", some(r.usage.reasoning, T.tokens)], fitPadding: 18, get title() { return t("common.output"); }, get note() { return t("requests.output_note"); }, press: (row) => open(row.id, used(row) ? "cost" : "tries"), hint: () => t("requests.see_usage"),
     // 进行中的还没有用量，写收到了多少。
     cell: (row) => <If when={row().flying && row().bytes ? `${Math.ceil(row().bytes! / 1024)} KB` : undefined} else={<Amount kind="tokens" value={used(row()) ? row().usage.output : null} />}>{(size) => <Label tone="muted" text={size()} tip={t("requests.received", { size: size() })} />}</If>,
     second: (row) => <If when={row().usage.reasoning}>{(n) => <Mini icon="reasoning" text={T.tokens(n())} tip={t("requests.reasoning_tokens")} />}</If> },
   { key: "cost", fit: (r) => [costText(r), [r.cost_peak && t("models.peak"), r.cost_over && `>${T.contextK(r.cost_over)}`].filter(Boolean).join("   ")], fitPadding: 10, get title() { return t("common.cost"); }, get note() { return t("common.cost_note"); }, sort: true, press: (row) => open(row.id, "cost"), hint: () => t("requests.see_cost"), cell: (row) => <Money row={row()} />, second: (row) => <CostNotes row={row()} /> },
-  { key: "ttft", get hidden() { return pageWidth() < 1010; }, fit: (r) => [whole(r) ? t("ui.sync") : r.ttft_ms == null ? "" : T.duration(r.ttft_ms), separate("session") ? "" : subagentText(r)], fitPadding: 14, get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
+  { key: "ttft", fit: (r) => [whole(r) ? t("ui.sync") : r.ttft_ms == null ? "" : T.duration(r.ttft_ms), separate("session") ? "" : subagentText(r)], fitPadding: 14, get title() { return t("common.ttft"); }, get note() { return T.bands("first"); }, sort: true, press: (row) => open(row.id, "tries"), hint: (row) => [whole(row) && t("requests.no_ttft"), t("requests.see_tries")].filter(Boolean).join("\n"),
     // 流式的没等到首字就失败了、还在进行的，仍写“–”。
     cell: (row) => <If when={whole(row())} else={<Amount kind="time" digits={2} tone={T.level.first(row().ttft_ms)} value={row().ttft_ms} />}><Label size="xs" tone="muted" text={t("ui.sync")} /></If>,
     second: (row) => <If when={row().class === "subagent" && !separate("session")}><Subagent /></If> },
