@@ -133,7 +133,7 @@ fn many_requests_refresh_once_and_save_first() {
         spend: Default::default(),
     };
     let pool = Arc::new(Pool::new(secrets.clone(), Arc::new(Upstreams::new())));
-    pool.sync(std::slice::from_ref(&channel), "");
+    pool.sync(std::slice::from_ref(&channel), "", 3);
     {
         use base::accounts::InFlight;
         let account = pool.get(1).expect("account");
@@ -190,7 +190,7 @@ fn many_requests_refresh_once_and_save_first() {
     answer.notify_one();
     runtime.block_on(usage).expect("join").expect("usage");
     let restarted = Pool::new(secrets.clone(), Arc::new(Upstreams::new()));
-    restarted.sync(std::slice::from_ref(&channel), "");
+    restarted.sync(std::slice::from_ref(&channel), "", 3);
     let saved = rows.lock().expect("rows").values().cloned().collect();
     restarted.keep_health(saved, |_| {});
     assert!(matches!(restarted.views(&channel)[0].status, AccountStatus::Ready), "重启后又停用了");

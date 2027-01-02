@@ -154,7 +154,7 @@ impl Gateway {
         let store = Store::open(&data_dir, secrets.clone()).map_err(|e| Said::new("error.start.log_thread").with("detail", e.to_string()))?;
         let upstreams = Arc::new(Upstreams::new());
         let pool = Pool::new(secrets.clone(), upstreams.clone());
-        pool.sync(&config.channels, &config.proxy);
+        pool.sync(&config.channels, &config.proxy, config.auto_disable_times);
         let saved = store.health().unwrap_or_else(|e| {
             notices.raise(
                 "warn",
