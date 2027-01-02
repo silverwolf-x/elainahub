@@ -8,7 +8,7 @@ import { RING, WASH } from "../../ui/tokens";
 import { facesIn, presetBrand } from "./cells";
 import { follow, fromSettings, LoginDialog, loginTo } from "./Login";
 import { parsePaste, withScheme } from "./paste";
-import { choosing, SiteHome, SiteKeys } from "./Site";
+import { SiteImport } from "./Site";
 import { busy, discard, load, place, presets, run } from "./state";
 
 const narrow = () => windowSize().width < 760;
@@ -191,17 +191,18 @@ export function Add(props: { target?: Channel }) {
   const chosen = () => presets().find((one) => one.id === preset() && one.base_url);
   // 没有预设的渠道只收密钥。
   const owner = (): Preset => presets().find((one) => one.id === props.target?.preset) ?? { id: "", name: "", base_url: "", allow_private: false, logins: ["api_key"] };
+  /** 左边挑哪一家，右边填。 */
+  const page = (pane: () => JSX.Element) => (
+    <Page class={`pb-6 ${narrow() ? "" : "flex-row items-start gap-6"}`}>
+      <If when={!narrow() || !preset()}><Shelves /></If>
+      <If when={!narrow() || preset()}><View class={narrow() ? "" : "min-w-0 max-w-200 flex-1"}>{pane()}</View></If>
+    </Page>
+  );
   return (
     <If when={!props.target} else={<Page class="pb-6"><View class="w-full max-w-200"><Official preset={owner()} target={props.target} /></View></Page>}>
-      <If when={!(preset() === "site" && choosing())} else={<SiteKeys />}>
-        <Page class={`pb-6 ${narrow() ? "" : "flex-row items-start gap-6"}`}>
-          <If when={!narrow() || !preset()}><Shelves /></If>
-          <If when={!narrow() || preset()}>
-            <View class={narrow() ? "" : "min-w-0 max-w-200 flex-1"}>
-              <If when={preset() === "site"} else={<Each of={[chosen()]} key={(one) => one?.id ?? ""}>{(one) => <If when={one()} else={<Custom />}>{(found) => <Official preset={found()} />}</If>}</Each>}><SiteHome /></If>
-            </View>
-          </If>
-        </Page>
+      <If when={preset() === "site"} else={page(() => <Each of={[chosen()]} key={(one) => one?.id ?? ""}>{(one) => <If when={one()} else={<Custom />}>{(found) => <Official preset={found()} />}</If>}</Each>)}>
+        {/* 站点列出密钥以后占满整页。 */}
+        <SiteImport pane={page} />
       </If>
     </If>
   );
