@@ -284,8 +284,12 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
     let mut google = google.unwrap_or_default();
     let mut thinking = google.fields("thinking_config").unwrap_or_default();
     let level = thinking.text("thinking_level");
-    let budget = thinking.take("thinking_budget").and_then(|n| n.as_u64());
-    request.hide_thoughts = thinking.take("include_thoughts").and_then(|n| n.as_bool()) == Some(false);
+    let budget = thinking.take("thinking_budget");
+    // 负数是让模型自己定。
+    let dynamic = budget.as_ref().and_then(Node::as_f64).is_some_and(|n| n < 0.0);
+    let budget = budget.and_then(|n| n.as_u64());
+    let shown = thinking.take("include_thoughts").and_then(|n| n.as_bool());
+    request.hide_thoughts = shown == Some(false);
     context.losses.rest("extra_body.google.thinking_config.", thinking);
     context.losses.rest("extra_body.google.", google);
     context.losses.rest("extra_body.", extra.unwrap_or_default());
@@ -298,7 +302,7 @@ pub fn read<'a>(body: Node<'a>, context: &mut Context<'_>) -> Result<Request<'a>
         known
     });
     let budget = budget.or_else(|| nested.take("max_tokens").and_then(|n| n.as_u64()));
-    request.reasoning = (effort.is_some() || budget.is_some()).then_some(Reasoning { effort, budget });
+    request.reasoning = Reasoning::read(effort, budget, dynamic || shown == Some(true));
     if let Some(mut format) = body.fields("response_format") {
         let kind = format.text("type").unwrap_or_default();
         request.format = match &*kind {
