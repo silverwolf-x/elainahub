@@ -511,6 +511,7 @@ async fn forward_turn(
         error: None,
         lost: None,
         passing: false,
+        steered: None,
     };
     let snapshot = snapshot.clone();
     let mut task = Box::pin(async move {
@@ -741,8 +742,8 @@ enum Step {
     Exclude(u32, Next),
     /// 同一个候选再来一次，以及为什么。
     Same(Pick, &'static str),
-    /// `again` 是候选用尽后等一会儿还能再轮一遍。
-    Retry { pick: Pick, scope: Scope, unsent: bool, again: bool },
+    /// `then` 是原地重试用完后的下一步，`again` 是候选用尽后等一会儿还能再轮一遍。
+    Retry { pick: Pick, then: Next, unsent: bool, again: bool },
     /// 不再试了，交付手上最好的结果。
     Stop,
     Deliver(Box<Answer>, u8),
@@ -876,6 +877,8 @@ struct Flow {
     lost: Option<(StatusCode, Said)>,
     /// 上面留着的失败过会儿能好（限流、过载、断线），客户端可以重试。
     passing: bool,
+    /// 渠道的重试状态码让原候选重发时，当时的规则编号。重发又败在同一条上不再记冷却和失败，换候选时清掉。
+    steered: Option<u8>,
 }
 
 impl Flow {
@@ -923,6 +926,7 @@ impl Flow {
                 None => match self.choose(route, send_by).await {
                     Ok(pick) => {
                         retries = 0;
+                        self.steered = None;
                         let why = pick.why;
                         (pick, why)
                     }
@@ -970,7 +974,7 @@ impl Flow {
                 Step::Next => self.tried.insert(slot, false),
                 Step::Exclude(slot, next) => route.exclude(slot, next, &mut self.tried, false),
                 Step::Same(pick, why) => same = Some((pick, why)),
-                Step::Retry { pick, scope, unsent, again } => {
+                Step::Retry { pick, then, unsent, again } => {
                     let now = Instant::now();
                     let pinned = bound || self.log.compacts() == Some(CompactKind::Remote);
                     // 未发出的失败允许再轮一遍，但已经用掉的重发次数仍然计入。
@@ -994,12 +998,7 @@ impl Flow {
                         same = Some((pick, REPLAY));
                         retry_at = Some(now + recovery_delay);
                     } else {
-                        let next = match scope {
-                            Scope::Endpoint => Next::Endpoint,
-                            Scope::Route => Next::Route,
-                            _ => Next::Candidate,
-                        };
-                        route.exclude(slot, next, &mut self.tried, again);
+                        route.exclude(slot, then, &mut self.tried, again);
                         // 换别家时不受这个期限管，重新轮选时才算。
                         retry_by = None;
                         if again {
@@ -2403,7 +2402,8 @@ impl Flow {
         let http = self.log.this().status;
         let refused = matches!(decision.rule, 41 | 46 | 47 | 48) || (300..500).contains(&http) && http != 408;
         // 别的单次接口按次或按量收费，发出去过就不重发。搜索失败不收费，照常换渠道。
-        if (self.no_replay && !refused || self.api.is_some() && !search) && may_have_sent {
+        let billed = (self.no_replay && !refused || self.api.is_some() && !search) && may_have_sent;
+        if billed {
             decision.next = Next::Stop;
             self.empty = None;
             self.error = None;
@@ -2427,7 +2427,10 @@ impl Flow {
                 decision = classify(&Seen { renewed: true, ..seen });
             }
         }
-        self.log.punish(&decision);
+        // 一次请求在同一账号上只记一次，免得原地重发三次 401 就把账号停用。
+        if self.steered.take() != Some(decision.rule) {
+            self.log.punish(&decision);
+        }
         let pick = match self.end(outcome::ERROR, decision.rule) {
             Ok(pick) => pick,
             Err(step) => return step,
@@ -2475,6 +2478,24 @@ impl Flow {
             self.error = None;
             return Step::Next;
         }
+        let mut then = match decision.scope {
+            Scope::Endpoint => Next::Endpoint,
+            Scope::Route => Next::Route,
+            _ => Next::Candidate,
+        };
+        // 渠道自己定的状态码，在冷却记完之后才改，统计照内置规则。发出去过的按次收费接口仍然停下。
+        if !billed && rules::steer(&decision, &seen, pick.channel.retry_codes) {
+            // 内置规则本来停下的，重试用完改问下一个候选。
+            then = match decision.next {
+                Next::Stop => Next::Candidate,
+                next => next,
+            };
+            decision.next = Next::Retry;
+            self.steered = Some(decision.rule);
+            if may_have_sent {
+                self.empty = None;
+            }
+        }
         // 欠费、凭据失效只是这个账号的事。前面有账号过会儿能好时留着那个错误，客户端才知道可以重试。
         let keep = self.passing && decision.next != Next::Stop && matches!(decision.rule, 21 | 23 | 31 | 34 | 35);
         self.passing = keep || decision.next == Next::Retry || matches!(decision.rule, 20 | 22);
@@ -2501,7 +2522,7 @@ impl Flow {
         match decision.next {
             // 换新写法的已经在上面走了。
             Next::Stop | Next::CompactOnce => Step::Stop,
-            Next::Retry => Step::Retry { pick, scope: decision.scope, unsent, again },
+            Next::Retry => Step::Retry { pick, then, unsent, again },
             Next::Candidate => Step::Next,
             Next::Route | Next::Endpoint => Step::Exclude(pick.slot, decision.next),
             Next::RefreshOnce => Step::Same(self.renewed_pick(pick), "attempt.refresh"),
