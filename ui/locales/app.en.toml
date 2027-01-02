@@ -487,6 +487,8 @@ streak = "%{n}-day streak"
 peak = "Busiest day %{value} (%{date})"
 
 [requests]
+search_no_price = "Search has no price"
+search_times = "%{n}×"
 compare_same = "Same as the previous cell: %{value}"
 compare_empty = "Unspecified or unreported by upstream"
 compare_warning = "The upstream reported a different value than it received"
@@ -1113,6 +1115,12 @@ alias_covers = "Channels where this alias exists and will be replaced: %{n}."
 batch_saved = "Updated (%{what})"
 
 [models]
+search_chat = "In-conversation search"
+search_alone = "Codex standalone search"
+search_note = "In-conversation search is the model searching while it answers; Codex standalone search is a separate request Codex sends. USD per search; 0 means no extra charge, empty uses the price table"
+search_free = "No extra charge"
+search_invalid = "A search price must be a number from 0 to 1000000"
+per_call = "%{price} / search"
 auto_new = "Enable new models automatically"
 auto_new_help = "When off, only models switched on here and custom models are served; models added upstream later stay disabled"
 auto_on = "Turned on auto-enable for new models"
