@@ -124,7 +124,7 @@ try {
       result = error instanceof Failed ? "没过" : "没测到";
       basis = error.message;
     } finally { await run.chat?.close(); run.chat = undefined; }
-    checks.push({ item: cell.column + "-" + item, result, basis, requests: run.records.slice(from).map((r) => ({ id: String(r.id), path: r.protocol + " -> " + r.upstream_protocol, model: r.model, status: r.status, result: r.result, usage: r.usage, cost_usd: r.cost_usd })) });
+    checks.push({ item: cell.column + "-" + item, result, basis, requests: run.records.slice(from).map((r) => ({ id: String(r.id), path: r.protocol + " -> " + r.upstream_protocol, model: r.model, status: r.status, result: r.result, usage: r.usage, cost_usd: r.cost_usd, ...(r.search && { search: r.search }) })) });
     console.log("  " + result + "：" + basis);
   }
   const report = { cell: cell.id, time: new Date().toISOString(), client: version, gateway: hub.version, mode: opt.mode, rows: sides.map((side) => ({ row: rows[side], model: run[side].model })), sent: hub.sent.length, cost_usd: run.records.reduce((sum, r) => sum + (r.cost_usd ?? 0), 0), checks };

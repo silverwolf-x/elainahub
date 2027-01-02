@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { cleanEnv, lines, start } from "../process.mjs";
 
 // 只放行读文件、echo 和等待，其余命令一律拒绝。
-const SAFE = /^['"]?(Start-Sleep -Seconds \d+|sleep \d+|echo \w+|(Get-Content|cat|type)( -Raw)?( -LiteralPath| -Path)? ['"]?(\.[\\/])?[\w-]+\.txt['"]?( -Raw)?)['"]?$/i;
+const SAFE = /^['"]?(Start-Sleep -Seconds \d+|sleep \d+|echo \w+|(Get-Content|cat|type)( -Raw| -LiteralPath| -Path| -Encoding \w+)* ['"]?(\.[\\/])?[\w-]+\.txt['"]?( -Raw| -Encoding \w+)*)['"]?$/i;
 
 export default {
   command: "codex",
@@ -25,7 +25,9 @@ export default {
     const send = lines(child, (m) => {
       if (m.id !== undefined && m.method) {
         const command = String(m.params?.command ?? "").replace(/^.*?-Command\s+/, "");
-        return send({ id: m.id, result: { decision: m.method === "item/commandExecution/requestApproval" && SAFE.test(command) ? "accept" : "decline" } });
+        const allow = m.method === "item/commandExecution/requestApproval" && SAFE.test(command);
+        if (!allow) on?.declined(command || m.method);
+        return send({ id: m.id, result: { decision: allow ? "accept" : "decline" } });
       }
       if (m.id !== undefined) { waiting.get(m.id)?.(m); return waiting.delete(m.id); }
       const p = m.params ?? {};
@@ -55,7 +57,7 @@ export default {
       setModel: async (model) => { switched = model; },
       async compact() {
         let compacted = false;
-        const end = await begin({ text() {}, thought() {}, tool() {}, toolEnd() {}, compacted() { compacted = true; } }, () => rpc("thread/compact/start", { threadId: thread }));
+        const end = await begin({ text() {}, thought() {}, tool() {}, toolEnd() {}, declined() {}, compacted() { compacted = true; } }, () => rpc("thread/compact/start", { threadId: thread }));
         return { error: end.error ?? (compacted ? undefined : "客户端没报告压缩完成") };
       },
       delegate: (tasks) => "用 spawn_agent 工具同时启动 " + tasks.length + " 个子代理" + (childModel === model ? "" : "，model 参数填 " + childModel + "，不带历史") + "，等它们都完成：\n" + tasks.map((t, i) => i + 1 + ". " + t).join("\n"),

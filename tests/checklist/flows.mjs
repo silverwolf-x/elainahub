@@ -11,6 +11,7 @@ export class Failed extends Error {}
 const number = () => String(randomInt(1000, 10000));
 const COUNT = "不要调用工具。从 1 写到 1500，用空格分隔，不要省略。";
 const THINK = "不要调用工具。先仔细推理再回答：除以 7 余 3、除以 11 余 5、除以 13 余 7 的最小正整数是多少？最后一行只写这个数。";
+const ESSAY = "不要调用工具。写一段大约 200 字的短文，讲一片云。";
 const SEARCH = '用联网搜索工具搜一次 "Rust 1.0 release date"，回答日期并给出来源网址。只搜一次。';
 
 // 白底黑字的数字图，5 行 3 列点阵放大。
@@ -76,13 +77,13 @@ async function history(run, chat, { tool, image, search } = {}) {
   return values;
 }
 
-// 搜索真的执行过才算：网关记下搜索次数，或搜索工具的结果里有网址。
+// 只认网关记下的搜索次数。工具结果里有网址不算：上游没搜时，模型会凭记忆写一个出来。
 async function searched(run, chat, text) {
   const from = run.hub.sent.length;
   const turn = await say(chat, text);
-  const found = turn.records.some((r) => r.search?.count > 0) || turn.tools.some((t) => t.kind === "search" && /https?:\/\//.test(t.output));
+  const found = turn.records.some((r) => r.search?.count > 0 && !r.search.failed);
   if (!found && !run.hub.sent.slice(from).some((call) => call.search)) throw new NotTested("客户端没有发出搜索工具");
-  if (!found) throw new Failed("客户端带了搜索工具，但没有搜到结果，实得 " + JSON.stringify(turn.text.slice(-120)));
+  if (!found) throw new Failed("客户端带了搜索工具，但网关没有记到搜索，实得 " + JSON.stringify(turn.text.slice(-120)));
   return turn;
 }
 
@@ -105,7 +106,9 @@ async function delegated(run, { other = false, count = 1 } = {}) {
   return { turn, basis: "子代理读到的内容交回来了：" + Object.values(values).join("、") + (other ? "，其中 " + run.to.model + " 的请求 " + children + " 条" : "") };
 }
 
+// 先垫一段长文字：历史太短时客户端不肯压缩。
 async function compacted(chat) {
+  await say(chat, ESSAY);
   const { error } = await chat.compact();
   if (error) throw new Failed("压缩失败：" + error);
 }
@@ -224,7 +227,7 @@ export const FLOWS = {
     async (run) => { const chat = await openChat(run); await history(run, chat, { tool: true }); await compacted(chat); return "客户端报告压缩完成"; },
     async (run) => {
       const chat = await openChat(run, { auto: true }), values = await history(run, chat, { tool: true });
-      for (let n = 0; n < 3 && !chat.turns.some((t) => t.compacted); n++) await say(chat, "不要调用工具。写一段大约 200 字的短文，讲一片云。");
+      for (let n = 0; n < 3 && !chat.turns.some((t) => t.compacted); n++) await say(chat, ESSAY);
       const result = chat.turns.find((t) => t.compacted)?.compacted;
       if (!result?.auto) throw new NotTested("没触发自动压缩");
       if (result.error) throw new Failed("自动压缩失败：" + result.error);
@@ -234,7 +237,6 @@ export const FLOWS = {
     async (run) => {
       const chat = await openChat(run), values = await history(run, chat, { tool: true });
       await compacted(chat);
-      await say(chat, "不要调用工具。写一段大约 200 字的短文，讲一片云。");
       await compacted(chat);
       return "压缩两次后" + await recall(chat, values);
     },
@@ -263,7 +265,7 @@ export const FLOWS = {
     },
     async (run) => {
       const chat = await openChat(run, { needs: ["search"] }), code = await remember(chat), turn = await chat.ask(SEARCH);
-      if (!turn.tools.some((t) => t.kind === "search" && t.error)) throw new NotTested("没遇到真的搜索失败");
+      if (!turn.records.some((r) => r.search?.failed)) throw new NotTested("没遇到真的搜索失败");
       return "搜索报错后" + await recall(chat, { 暗号: code });
     },
   ],

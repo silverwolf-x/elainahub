@@ -56,6 +56,7 @@ export async function openChat(run, options) {
         if (tool?.kind === stopOn) clearTimeout(timer);
       },
       compacted(result) { turn.compacted = result; },
+      declined(command) { turn.declined = command; },
     };
     const end = await finish(session.prompt(on, text, images));
     clearTimeout(timer);
@@ -63,9 +64,10 @@ export async function openChat(run, options) {
     turn.error = turn.stopped ? undefined : end.error;
     turn.records = await collect();
     chat.turns.push(turn);
-    log("  " + JSON.stringify({ 问: text.slice(0, 40), 答: turn.text.slice(-60), 思考: turn.thought, 工具: turn.tools.map((t) => t.name), 按停: turn.stopped, 错误: turn.error, 请求: turn.records.map((r) => r.protocol + ">" + r.upstream_protocol + " " + r.status + " " + r.result) }));
+    log("  " + JSON.stringify({ 问: text.slice(0, 40), 答: turn.text.slice(-60), 思考: turn.thought, 工具: turn.tools.map((t) => t.kind === "search" ? t.name + "：" + t.output.slice(0, 300) : t.name), 按停: turn.stopped, 错误: turn.error, 请求: turn.records.map((r) => r.protocol + ">" + r.upstream_protocol + " " + r.status + " " + r.result) }));
     if (stopOn && !turn.stopped) throw new NotTested("没在" + NAMES[stopOn] + "时按到停" + (turn.error ? "：" + turn.error : stopOn === "thought" ? "，客户端没收到思考" : ""));
     if (turn.error && !turn.records.length) throw new Error("请求没有进网关，状态码 " + (hub.sent.at(-1)?.status ?? "无") + "：" + turn.error);
+    if (turn.declined) throw new NotTested("测试脚本没放行客户端的命令：" + turn.declined.slice(0, 200));
     const last = turn.records.at(-1);
     if (turn.error && last && !last.compact && (last.status === 429 || last.status >= 500 || [401, 402, 403].includes(last.status) || ACCOUNT.test(JSON.stringify(last.error) + turn.error)))
       throw new NotTested("上游拒绝，状态码 " + last.status + "：" + turn.error.slice(0, 200));
@@ -76,7 +78,8 @@ export async function openChat(run, options) {
     const end = await finish(session.compact());
     const records = await collect();
     log("  " + JSON.stringify({ 压缩: end.error ?? "完成", 请求: records.map((r) => r.status + " " + r.result + (r.compact ? " compact" : "")) }));
-    return { error: end.error ?? (records.length ? undefined : "没有发出压缩请求"), records };
+    if (!records.length) throw new NotTested("客户端没有发出压缩请求：" + (end.error ?? "没有报错"));
+    return { error: end.error };
   };
   chat.setModel = (model) => session.setModel(model);
   chat.delegate = session.delegate;
