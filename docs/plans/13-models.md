@@ -47,7 +47,7 @@
 - 先洗干净：小写，去掉厂商路径、方括号标签和 `free`，Claude 还去掉 `-thinking`（同型号同价；别家的 `-thinking` 是单独的型号，留着），点、下划线、冒号、空格都写成横线。洗完先查表，再试去掉末尾日期的。横线有没有都算同一个，但数字之间的不能少（`gpt-5-6` 不是 `gpt-56`）。
 - 默认正则由官方名生成，例如 `gpt-5.6-sol` 是 `gpt-?5-6-?sol`，只给人看和改。用户写了 `[name."…"] pattern` 才真的跑正则，匹配整个干净的名字；优先级是用户正则高于内置表，同时匹配两条就不归类。改过规则的内置模型，内置表认得的叫法仍归它，除非别的用户规则明确分走。归类预览和实际归类是同一个函数。
 - 价表里有带日期的版本，又没有用 `same` 说明是同一个模型时，这个名字不认别的日期（如 `gpt-4o`）。版本不同不合并。
-- `deepseek-v4-flash` 和 `deepseek-v4-flash-vision-exp` 归到 `deepseek-flash`。DeepSeek 的价格页（2026-12-28 查）写着这两个旧型号已下线，请求由 DeepSeek-V4.1-Flash-1214 处理，按 Flash 的价格收费。这份对照写在 `plugins/cost/src/litellm.rs` 的 `FLASH_NAMES`。
+- `deepseek-v4-flash` 和 `deepseek-v4-flash-vision-exp` 归到 `deepseek-flash`。DeepSeek 的价格页（2026-12-28 查）写着这两个旧型号已下线，请求由 DeepSeek-V4.1-Flash-1214 处理，按 Flash 的价格收费。这份对照写在 `plugins/cost/src/models_dev.rs` 的 `FLASH_NAMES`。
 - `enabled = false` 停用一个官方名和它的所有写法，请求时回 404。没归类的名字也能这样停用。自己定义的 `[[model]]` 不受影响。
 - 同一渠道有多个写法时，先用官方名，再用不带 `free` 和 `-thinking` 的。
 - 每次尝试记下官方名，存在 `attempt.official`，计价用它；官方名没有价时看原来的写法。用户给中转的写法单独写过价格时照用户的。SDK 里它在 `RecordView::try_officials`：`TryView` 是数组元素，加字段会让旧插件读错位。
@@ -92,26 +92,30 @@ Codex 的后台任务同样按卡 10 的类别走。
 
 - 官方渠道（预设里写了 `vendor`，地址是它的官方域名）没有模型列表时，不接价表里别家的模型。中转、不认识的地址、不认识的名字照旧。
 - 网关里存着 Codex 或 Claude 登录账号时，`/v1/models` 列出预设的 `login_names`。
-- 测试和探测挑价表里最便宜的模型（标准档输入价加输出价），都没有价钱才按名字挑。
+- 测试和探测挑价表里最便宜的模型（标准档输入价加输出价），都没有价钱才按名字挑。标了弃用的跳过。
 - 速度（`tokens_per_s`）只算流式请求。已经汇总的旧数据不重算。
 
 ## 模型能力
 
-从 LiteLLM 价表里和价格一起取，一次解析、同一份缓存和更新。存成每个型号的 `about`：`[context, output, can, efforts, thinks, effort, retires]`。`can` 和 `efforts` 是位集，名字和顺序在 `sdk` 的 `about` 模块。每个型号在插件和主程序各多几十字节，价表原文每个型号多约 45 字节。
+从 models.dev v2 里和价格一起取，一次解析、同一份缓存和更新。存成每个型号的 `about`：`[context, output, can, efforts, thinks, effort, wire, deprecated]`。`can`、`efforts` 和 `wire` 是位集，名字和顺序在 `sdk` 的 `about` 模块。每个型号在插件和主程序各多几十字节，价表原文每个型号多约 45 字节。
 
 | 字段 | 来源 |
 | --- | --- |
-| `context`、`output` | `max_input_tokens`；`max_output_tokens`，没有看 `max_tokens` |
-| `can` | `supports_vision`、`pdf_input`、`audio_input`、`audio_output`、`video_input`、`function_calling`、`parallel_function_calling`、`tool_choice`、`response_schema`（或 `native_structured_output`）、`web_search`、`prompt_caching`、`computer_use`；出图看 `supported_output_modalities` |
-| `efforts`、`effort` | 有 `reasoning_effort_levels` 用它。没有而有任一 `supports_{none,minimal,low,xhigh,max}_reasoning_effort` 时，以 low、medium、high 为底，true 的加上，false 的去掉。都没有是空。默认档看 `default_reasoning_effort`。参照 LiteLLM 的 [reasoning_effort_capability.py](https://github.com/BerriAI/litellm/blob/main/litellm/litellm_core_utils/reasoning_effort_capability.py)；它的 none、minimal 没写也算收，这里写 true 才算 |
-| `thinks` | `supports_reasoning` 写 false → no；否则 `thinking_always_on` → always，`thinking_on_by_default` → default，`supports_reasoning` 为 true 或有档位 → yes；都没有是不知道（null） |
-| `retires` | `deprecation_date` |
+| `context`、`output` | `limit.input`，没有看 `limit.context`；`limit.output` |
+| `can` | 识图、PDF、音频、视频和出图看 `modalities`；工具看 `capabilities.tools.supported`；按格式输出看 `capabilities.structured_output`；缓存看 `capabilities.cache`；联网搜索看有没有 `cost.web_search`。并行工具、指定工具和操作电脑没取到，一律留空，只影响模型页显示 |
+| `efforts`、`effort` | `capabilities.reasoning.effort` 列了哪几档就是哪几档，没列是空。默认档看 `capabilities.reasoning.default`，`type` 是 `effort` 才取 |
+| `thinks` | 看 `capabilities.reasoning`：`supported` 是 false → no；没有 `toggle`、档位里也没有 `none` → always（关不掉）；默认是开，或默认档不是 `none` → default；其余 → yes；没写 `supported` 是不知道（null） |
+| `wire` | 四位。`capabilities.temperature` 是 false → 不收采样参数；Gemini 有档位 → 写档位，只有 `budget` → 写预算；工具间思考见下面 |
+| `deprecated` | true 或 false，`status` 是 `deprecated` 就是 true。来源没有停用日期 |
 
-`GET /api/state` 的每个官方模型带 `about`，价表里没有是 null。`can` 只列写 true 的，没列出的意思是“价表没写支持”。同一型号带日期的写法并到主名字时，用主名字的能力。价格被扣下的型号，能力也沿用旧的。内嵌的 `prices.json` 和升级前存盘的价表没有 `about`，下次下载成功才有。
+- 自适应思考不看价表，按 Claude 版本号判断，4.6 起用，规则在转换插件里。
+- 工具间思考（`between_tools`）来源没写。换算代码里按型号名写了一行，只有 `claude-sonnet-5-5` 算支持。没有读官方 Models API，以后有别的型号支持要手工加。
+
+`GET /api/state` 的每个官方模型带 `about`，价表里没有是 null。`can` 只列写明支持的，没列出的意思是“价表没写支持”。同一型号带日期的写法并到主名字时，用主名字的能力。价格被扣下的型号，能力也沿用旧的。
 
 用法（只在协议转换时，同协议直通不改）：
 
-- 推理强度：上游不收客户端要的档位时换最近的一档，距离相同取低的。收哪几档以价表为准（按型号、每天更新），价表没写档位才用渠道的 `efforts`。要关掉推理而型号收 `none` 时直接写 `none`。都没写就照原样。`thinks` 是 no 时不写，记进丢掉的字段。
+- 推理强度：上游不收客户端要的档位时换最近的一档，距离相同取高的。收哪几档以价表为准（按型号、每 6 小时更新），价表没写档位才用渠道的 `efforts`。要关掉推理而型号收 `none` 时直接写 `none`。都没写就照原样。`thinks` 是 no 时不写，记进丢掉的字段。
 - 转成 Messages 而客户端没给输出上限：渠道的 `max_tokens`，其次价表的 `output`，最后插件设置。
 - 价表可能写错，不按能力拦请求。没写识图的模型，带图片照发。
 - `plugins/translate/src/models.rs` 的型号判断都留着：它们决定参数叫什么名字，价表没有这项信息；价表缺型号时也要靠它们。
