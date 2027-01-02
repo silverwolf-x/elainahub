@@ -2803,6 +2803,13 @@ impl Flow {
         } else {
             edited
         };
+        // Codex 客户端的正文都带 client_metadata；只有它会发 agent_message。
+        let edited = if edited.is_some() || self.upload.scan.codex_metadata() {
+            let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
+            adapt::codex_agent_plaintext(&raw).or(edited)
+        } else {
+            edited
+        };
         let edited = if self.guardian_wire && self.guardian_role == Some(guardian::Role::Reviewer) {
             let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
             let stripped = scan::rewrite_member(&raw, "service_tier", |_| None)
