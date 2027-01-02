@@ -46,7 +46,7 @@ how = { zh = "prices.json 里 models.dev 没有的旧型号，最后一次的价
 [[source]]
 repo = "https://github.com/sst/models.dev"
 license = "MIT"
-how = { zh = "价格和模型信息，每 24 小时更新一次；prices.json 用于离线回退", en = "Prices and model details, updated every 24 hours; prices.json is the offline fallback" }
+how = { zh = "价格和模型信息，定时更新；prices.json 用于离线回退", en = "Prices and model details, updated regularly; prices.json is the offline fallback" }
 
 # 直接取 models.dev 各家的公开模型表，src/models_dev.rs 换算。收哪几家两处要一致。
 [[feed]]
