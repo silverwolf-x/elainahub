@@ -128,7 +128,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGBREAK"]) process.on(signal, () =>
 
 const config = given.config ?? join(process.env.LOCALAPPDATA ?? "", "elainahub");
 const words = existsSync(join(config, "config.toml")) ? privateWords(readFileSync(join(config, "config.toml"), "utf8")) : [];
-let mask = veil([...words]);
+const mask = veil(words);
 let exe = resolve(given.gateway);
 if (/^\d+$/.test(given.gateway)) {
   try { await downloadBuild(given.gateway, join(dir, "app")); } catch (error) { quit("下载不到网关：" + error.message); }
@@ -155,7 +155,7 @@ const reports = [], out = resolve(given.out ?? join(top, (cells.length > 1 ? "�
 mkdirSync(dirname(out), { recursive: true });
 for (const [index, cell] of cells.entries()) {
   const place = join(dir, String(index));
-  reports.push(await runCell(cell, spec, place, (hub) => (mask = veil([...words, ...hub.secrets]))));
+  reports.push(await runCell(cell, spec, place, (hub) => veil(hub.secrets)));
   clean(place);
   writeFileSync(out, mask(JSON.stringify({ time: new Date().toISOString(), cells: reports }, null, 2)) + "\n"); // 每格写一次，中途停下也有结果。
 }

@@ -41,11 +41,16 @@ function hide({ url, key }) {
 }
 
 // 之后写到标准输出和错误输出的东西都过一遍，导入方自己的 console.log 和未捕获的报错也一样。
+// 可以多次调用，词只增不减，监听只挂一次。
+const secrets = new Set();
+let pattern;
+const mask = (text) => String(text).replace(pattern, "***");
 export function veil(words) {
-  const secrets = words.sort((a, b) => b.length - a.length);
-  const escaped = secrets.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const pattern = new RegExp([...escaped, "sk-[\\w*.-]{6,}"].join("|"), "gi");
-  const mask = (text) => String(text).replace(pattern, "***");
+  const first = !pattern;
+  words.forEach((word) => secrets.add(word));
+  const escaped = [...secrets].sort((a, b) => b.length - a.length).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  pattern = new RegExp([...escaped, "sk-[\\w*.-]{6,}"].join("|"), "gi");
+  if (!first) return mask;
   for (const stream of [process.stdout, process.stderr]) {
     const write = stream.write.bind(stream);
     stream.write = (chunk, ...rest) => write(mask(chunk), ...rest);
