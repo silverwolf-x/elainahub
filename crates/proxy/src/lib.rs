@@ -730,7 +730,8 @@ enum Unsendable {
     NoThinkingChange,
     Convert(Said),
     Reject(StatusCode, Said),
-    PrivateMetadata(Said),
+    /// 客户端正文不合规矩或读不出来，本地回 400，不发上游。
+    BadRequest(Said),
     /// 插件出错又不能跳过。
     Refused(Said),
 }
@@ -1340,7 +1341,7 @@ impl Flow {
                 self.log.end(outcome::ERROR, 14);
                 return Step::Reject(status, message);
             }
-            Err(Unsendable::PrivateMetadata(message)) => {
+            Err(Unsendable::BadRequest(message)) => {
                 self.log.end(outcome::ERROR, 1);
                 return Step::Reject(StatusCode::BAD_REQUEST, message);
             }
@@ -2493,10 +2494,7 @@ impl Flow {
             let (body, conversion) = converter.open(&opening)
                 .map_err(|why| Unsendable::Reject(StatusCode::BAD_REQUEST, why))?;
             let body = if claude {
-                match self.adapt_claude(&body, headers) {
-                    Some(adapted) => adapted,
-                    None => body,
-                }
+                self.adapt_claude(&body, headers)?.unwrap_or(body)
             } else {
                 body
             };
@@ -2634,10 +2632,7 @@ impl Flow {
                         let path = if same { path } else { native_path(target, model, stream) };
                         let fallback = (same && !converter.must_not_skip()).then_some(converter);
                         let body = if claude {
-                            match self.adapt_claude(&body, headers) {
-                                Some(adapted) => adapted,
-                                None => body,
-                            }
+                            self.adapt_claude(&body, headers)?.unwrap_or(body)
                         } else {
                             body
                         };
@@ -2690,13 +2685,10 @@ impl Flow {
         };
         let edited = if claude {
             match edited {
-                Some(body) => Some(match self.adapt_claude(&body, headers) {
-                    Some(adapted) => adapted,
-                    None => body,
-                }),
+                Some(body) => Some(self.adapt_claude(&body, headers)?.unwrap_or(body)),
                 None => {
                     let body = self.latest();
-                    self.adapt_claude(&body, headers)
+                    self.adapt_claude(&body, headers)?
                 }
             }
         } else {
@@ -2724,7 +2716,7 @@ impl Flow {
             let ids = adapt::codex_ids(&self.engine.app.secrets, account.id, &client, Some(session.as_bytes()), 0);
             let body = edited.unwrap_or_else(|| self.upload.whole());
             let derived = scan::rewrite_member(&body, "id", |_| Some(format!("\"{}\"", ids.session).into_bytes()))
-                .map_err(|()| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "id")))?;
+                .map_err(|()| Unsendable::BadRequest(Said::new("error.private_metadata").with("field", "id")))?;
             Some(derived.map_or(body, Bytes::from))
         } else {
             edited
@@ -2734,30 +2726,28 @@ impl Flow {
         Ok((path, body, Pipe::Direct))
     }
 
-    /// 给 Claude Code 适配改正文，正文没问题才补请求头，免得只改一半。改不了就整项跳过并记下原因。O(正文)。
-    fn adapt_claude(&mut self, body: &[u8], headers: &mut HeaderMap) -> Option<Bytes> {
+    /// 给 Claude Code 适配改正文，正文改好或确认不用改才补请求头，免得只改一半。
+    /// 正文不是 JSON 对象或 `system` 不合规矩时本地回 400；`metadata` 畸形时重建并记下字段名。O(正文)。
+    fn adapt_claude(&mut self, body: &[u8], headers: &mut HeaderMap) -> Result<Option<Bytes>, Unsendable> {
         let carried = adapt::carried_session(body);
         let session = {
             let record = self.log.record();
             scan::cache_session(&record.req).map(|session| session.into_owned())
         };
-        let account = self.log.account()?;
+        let Some(account) = self.log.account() else { return Ok(None) };
         let secrets = &self.engine.app.secrets;
         let session_id = adapt::claude_session_id(secrets, account.id, session.as_deref(), carried.as_deref());
         let user_id = adapt::claude_user_id(secrets, account.id, &session_id);
-        let adapted = match apart(body.len(), || adapt::claude_body(body, &user_id)) {
-            Ok(adapted) => adapted,
-            Err(invalid) => {
-                self.log.this().losses.push(invalid.into());
-                return None;
-            }
-        };
+        let adapted = apart(body.len(), || adapt::claude_body(body, &user_id)).map_err(Unsendable::BadRequest)?;
         adapt::claude_headers(headers);
         headers.insert("x-claude-code-session-id", HeaderValue::from_str(&session_id).expect("session UUID"));
         self.claude_adapted = true;
-        let (body, restore) = adapted?;
-        self.restore_tools = restore;
-        Some(body)
+        let Some(adapted) = adapted else { return Ok(None) };
+        if let Some(dropped) = adapted.dropped {
+            self.log.this().losses.push(dropped.into());
+        }
+        self.restore_tools = adapted.restore;
+        Ok(Some(adapted.body))
     }
 
     /// 正文的来源名跟请求头对齐。畸形的 `client_metadata` 随后由隐私过滤整块删掉，不会和请求头矛盾，所以只记原因。O(正文)。
@@ -2791,7 +2781,7 @@ impl Flow {
                 Ok(Some(body))
             }
             Ok(None) => Ok(None),
-            Err(message) => Err(Unsendable::PrivateMetadata(message)),
+            Err(message) => Err(Unsendable::BadRequest(message)),
         }
     }
 
@@ -2802,14 +2792,14 @@ impl Flow {
         let edited = if self.codex_request.active() {
             let input = edited.clone().unwrap_or_else(|| self.upload.whole());
             self.codex_request.project(&input, headers.get("x-openai-internal-codex-responses-lite")
-                .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"true"))).map_err(Unsendable::PrivateMetadata)?.or(edited)
+                .is_some_and(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"true"))).map_err(Unsendable::BadRequest)?.or(edited)
         } else {
             edited
         };
         let edited = if self.guardian_wire && self.guardian_role == Some(guardian::Role::Reviewer) {
             let raw = edited.clone().unwrap_or_else(|| self.upload.whole());
             let stripped = scan::rewrite_member(&raw, "service_tier", |_| None)
-                .map_err(|_| Unsendable::PrivateMetadata(Said::new("error.private_metadata").with("field", "service_tier")))?;
+                .map_err(|_| Unsendable::BadRequest(Said::new("error.private_metadata").with("field", "service_tier")))?;
             stripped.map(Bytes::from).or(edited)
         } else {
             if self.guardian_wire && self.guardian_role.is_none()
