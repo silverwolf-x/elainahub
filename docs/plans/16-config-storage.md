@@ -29,6 +29,7 @@ priority = 0                   # 相同即同层
 weight = 1
 strategy = "weighted"          # priority | weighted | least_used | least_inflight
 sticky = true
+retry_codes = ""               # 例如 "429, 500-599"，原地重试，用完换下一个候选
 proxy = ""
 allow_private = false
 aliases = { "sonnet" = "claude-sonnet-x" }
