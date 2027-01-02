@@ -7,7 +7,7 @@ use elaina_plugin::{Tokens, clock};
 use serde_json::Value as Json;
 
 use crate::names::key;
-use crate::table::{Model, Rates, Row, Table, Tier};
+use crate::table::{Model, Rates, Row, Table, Tier, date, nano, pico};
 
 const WEEK: i64 = 7 * 1440;
 /// 1970-01-01 是星期四。周一零点算 0。
@@ -76,10 +76,56 @@ fn listed<'a>(table: &'a Table, model: &str) -> Option<&'a Model> {
     }
 }
 
+/// 用户给一个模型写的价。没写的那几项用价表的。
+#[derive(Clone, Copy, Default)]
+struct Own {
+    rates: Option<Rates>,
+    search: Option<u64>,
+    alpha_search: Option<u64>,
+}
+
+impl Own {
+    /// `输入/输出/…` 一串文字，或 `{in, out, read?, write?, write_1h?, search?, alpha_search?}`；对象里可以只有搜索价。
+    fn read(value: &Json) -> Option<Own> {
+        let Some(all) = value.as_object() else {
+            // 只填一个 0 是确认免费。插件设置页把它存成数字。
+            let free = value.as_f64() == Some(0.0) || value.as_str().is_some_and(|t| t.trim() == "0");
+            let parts = if free { "0/0" } else { value.as_str()? }.split('/');
+            let prices: Vec<u64> = parts
+                .map(|p| p.trim().parse::<f64>().ok().filter(|v| (0.0..=1e6).contains(v)))
+                .map(|p| p.map(|dollars| (dollars * 1e6).round() as u64))
+                .collect::<Option<_>>()?;
+            if !(2..=5).contains(&prices.len()) {
+                return None;
+            }
+            let rest = |at: usize| prices.get(at).copied();
+            let rates = Rates { input: prices[0], output: prices[1], read: rest(2), write: rest(3), write_1h: rest(4) };
+            return Some(Own { rates: Some(rates), ..Own::default() });
+        };
+        const FIELDS: [&str; 7] = ["in", "out", "read", "write", "write_1h", "search", "alpha_search"];
+        if all.is_empty() || all.keys().any(|k| !FIELDS.contains(&k.as_str())) {
+            return None;
+        }
+        let token = |field| pico(value, field).ok();
+        let rates = if FIELDS[..5].iter().any(|field| all.contains_key(*field)) {
+            Some(Rates {
+                input: token("in")??,
+                output: token("out")??,
+                read: token("read")?,
+                write: token("write")?,
+                write_1h: token("write_1h")?,
+            })
+        } else {
+            None
+        };
+        Some(Own { rates, search: nano(value, "search").ok()?, alpha_search: nano(value, "alpha_search").ok()? })
+    }
+}
+
 /// 用户写的价格。键是模型，或 `渠道编号/模型`。
 #[derive(Default)]
 pub struct Manual {
-    rates: HashMap<String, Rates>,
+    rates: HashMap<String, Own>,
     searches: HashMap<u32, u64>,
     /// 配置里的原样，给界面看。
     pub own: Json,
@@ -89,20 +135,10 @@ impl Manual {
     pub fn parse(map: &Json, search: &Json) -> Result<Manual, String> {
         let mut all = HashMap::new();
         for (name, text) in map.as_object().into_iter().flatten() {
-            let bad = || elaina_plugin::said!("price_bad", model = name).to_string();
-            // 只填一个 0 是确认免费。插件设置页把它存成数字。
-            let free = text.as_f64() == Some(0.0) || text.as_str().is_some_and(|t| t.trim() == "0");
-            let parts = if free { "0/0" } else { text.as_str().ok_or_else(bad)? }.split('/');
-            let prices: Option<Vec<u64>> = parts
-                .map(|p| p.trim().parse::<f64>().ok().filter(|v| (0.0..=1e6).contains(v)))
-                .map(|p| p.map(|dollars| (dollars * 1e6).round() as u64))
-                .collect();
-            let prices = prices.filter(|p| (2..=5).contains(&p.len())).ok_or_else(bad)?;
-            let rest = |at: usize| prices.get(at).copied();
-            let rates = Rates { input: prices[0], output: prices[1], read: rest(2), write: rest(3), write_1h: rest(4) };
+            let own = Own::read(text).ok_or_else(|| elaina_plugin::said!("price_bad", model = name).to_string())?;
             let name = name.trim();
             let channel = name.split_once('/').and_then(|(id, model)| Some((id.parse::<u32>().ok()?, model)));
-            all.insert(channel.map_or_else(|| key(name), |(id, model)| format!("{id}/{}", key(model))), rates);
+            all.insert(channel.map_or_else(|| key(name), |(id, model)| format!("{id}/{}", key(model))), own);
         }
         let mut searches = HashMap::new();
         for (channel, usd) in search.as_object().into_iter().flatten() {
@@ -120,32 +156,40 @@ impl Manual {
         Ok(Manual { rates: all, searches, own: map.clone() })
     }
 
-    pub fn search(&self, channel: u32) -> Option<u64> {
-        self.searches.get(&channel).or_else(|| self.searches.get(&0)).copied()
+    /// 手写的每次搜索价。独立搜索先看按渠道写的那份，再看模型自己的。`names` 是这次尝试的几种写法。
+    pub fn search(&self, channel: u32, names: [Option<&str>; 2], alone: bool) -> Option<u64> {
+        let channel_wide = || self.searches.get(&channel).or_else(|| self.searches.get(&0)).copied();
+        alone.then(channel_wide).flatten().or_else(|| {
+            let of = |own: Own| own.alpha_search.filter(|_| alone).or(own.search);
+            names.into_iter().flatten().find_map(|name| self.find(channel, &key(name), of))
+        })
     }
 
     /// 用户给这个写法单独定过价。
     pub fn has(&self, channel: u32, model: &str) -> bool {
-        self.find(channel, &key(model)).is_some()
+        self.find(channel, &key(model), |own| own.rates).is_some()
     }
 
-    fn find(&self, channel: u32, model: &str) -> Option<Rates> {
+    /// 先看这个渠道写的，没写这一项再看不分渠道的。
+    fn find<T>(&self, channel: u32, model: &str, of: impl Fn(Own) -> Option<T>) -> Option<T> {
         if self.rates.is_empty() {
             return None;
         }
-        self.rates.get(&format!("{channel}/{model}")).or_else(|| self.rates.get(model)).copied()
+        let own = |name: &str| self.rates.get(name).copied().and_then(&of);
+        own(&format!("{channel}/{model}")).or_else(|| own(model))
     }
 }
 
 /// 这个名字有没有价：用户定的，或价表里的。O(1)。
 pub fn priced(manual: &Manual, table: &Table, channel: u32, model: &str) -> bool {
     let model = key(model);
-    manual.find(channel, &model).is_some() || listed(table, &model).is_some()
+    manual.find(channel, &model, |own| own.rates).is_some() || listed(table, &model).is_some()
 }
 
-/// 价表里这个型号每次搜索的价，单位纳美元。
-pub fn search_listed(table: &Table, model: &str) -> Option<u64> {
-    listed(table, &key(model))?.search
+/// 价表里这个型号每次搜索的价，单位纳美元。`alone` 是独立搜索接口。
+pub fn search_listed(table: &Table, model: &str, alone: bool) -> Option<u64> {
+    let model = listed(table, &key(model))?;
+    model.alpha_search.filter(|_| alone).or(model.search)
 }
 
 /// 查到的价，和给人看的来源说明。
@@ -154,12 +198,6 @@ pub struct Price {
     pub source: Arc<str>,
     pub note: String,
     pub over: Option<u64>,
-}
-
-/// Unix 毫秒 → `2026-12-28`。
-pub fn date(ms: i64) -> String {
-    let date = clock::date(ms);
-    format!("{}-{:02}-{:02}", date / 10_000, date / 100 % 100, date % 100)
 }
 
 /// 本机日期。
@@ -171,7 +209,7 @@ pub(crate) fn today() -> String {
 /// 时间 O(档数)。
 pub fn find(manual: &Manual, table: &Table, channel: u32, model: &str, terms: Terms, tokens: &Tokens) -> Option<Price> {
     let model = key(model);
-    if let Some(rates) = manual.find(channel, &model) {
+    if let Some(rates) = manual.find(channel, &model, |own| own.rates) {
         let note = if terms.late { format!("late own {}", today()) } else { String::new() };
         return Some(Price { rates, source: "manual".into(), note, over: None });
     }

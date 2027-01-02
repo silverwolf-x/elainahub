@@ -158,6 +158,8 @@ export interface Row {
   key: string; client: string;
   protocol: Protocol; upstream_protocol: Protocol | null;
   task_query: boolean;
+  /** 独立搜索接口 /alpha/search，接口一栏不算 Chat。 */
+  search_api: boolean;
   model: string; upstream_model: string; reported_model: string; model_mismatch: boolean;
   channel_id: number; channel: string; account_id: number; account: string;
   stream: boolean;
@@ -231,6 +233,8 @@ export interface Bill {
   pending?: boolean;
   /** 按次计费的搜索。 */
   search?: boolean;
+  /** 这次尝试里的搜索：次数、每次单价（null 是没有单价）、金额。 */
+  searches?: { count: number; per_call: number | null; usd: number | null };
   lines: { kind: "input" | "cache_read" | "cache_write" | "cache_write_1h" | "output"; tokens: number; per_million: number; usd: number }[];
 }
 /** first_text_ms 是首段正文交给客户端的时间，没有正文和旧记录是 null。 */
@@ -443,7 +447,7 @@ export function followHello() {
 export interface Member { channel_id: number; model: string; effort: string | null }
 export type Ability = "vision" | "pdf" | "audio_in" | "audio_out" | "video_in" | "image_out" | "tools" | "parallel_tools" | "tool_choice" | "schema" | "web_search" | "cache" | "computer";
 /** 价表对这个模型的说明。can 只列价表写 true 的；efforts 从低到高，空的是会思考但没写档位。 */
-export interface About { context: number | null; output: number | null; can: Ability[]; efforts: string[]; thinks: "no" | "yes" | "always" | "default" | null; effort: string | null; retires: string | null }
+export interface About { context: number | null; output: number | null; can: Ability[]; efforts: string[]; thinks: "no" | "yes" | "always" | "default" | null; effort: string | null; deprecated: boolean; released: string | null }
 export interface Official { official: string; vendor: string; pattern: string; builtin: boolean; changed: boolean; enabled: boolean; members: Member[]; about: About | null }
 export interface Loose { model: string; channel_ids: number[]; enabled: boolean; unsplit: boolean }
 /** 配置里的 [[model]]：别名和分组，targets 前面的先用。 */
@@ -451,9 +455,13 @@ export interface Target { upstream: number; model: string }
 export interface ModelsState { revision: number; auto_enable_models: boolean; names: Official[]; unnamed: Loose[]; channels: { id: number; name: string; enabled: boolean }[]; models: { name: string; targets: Target[] }[] }
 /** 一档价格，美元每百万 token。 */
 export interface Rate { in: number; out: number; read?: number; write?: number; write_1h?: number; over?: number; week?: unknown; tier?: string; from?: string }
-export interface PriceEntry extends Rate { more?: Rate[]; kept?: string }
+/** 搜索单价是美元/次。没有 search 是没有单价，0 是不另收费；没有 alpha_search 就用 search。 */
+export interface SearchPrices { search?: number; alpha_search?: number }
+export interface PriceEntry extends Rate, SearchPrices { more?: Rate[]; kept?: string }
+/** 手填的价：只有 token 价是“输入/输出/…”字符串（0 可能存成数字），带搜索单价的是对象。 */
+export type OwnPrice = string | number | (Partial<Pick<Rate, "in" | "out" | "read" | "write" | "write_1h">> & SearchPrices);
 export interface Held { name: string; known: boolean; changes: { tier?: string; over?: number; week?: boolean; field: string; old: number | null; new: number | null }[] }
-export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; own: Record<string, string> | null; fetched_ms: number | null; error: Said | null }
+export interface Prices { updated: string; models: Record<string, PriceEntry>; held: Held[] | null; own: Record<string, OwnPrice> | null; fetched_ms: number | null; error: Said | null }
 export const getModels = () => call<ModelsState>("GET", "state");
 export const getPrices = () => call<Prices>("GET", "prices");
 export const refreshPrices = () => call<Prices>("POST", "prices/refresh");
