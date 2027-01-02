@@ -607,6 +607,9 @@ fn cost_of_every_protocol_matches_hand_arithmetic() {
         // 高峰 1000×0.3 + 10×1.2，10:00 起减半
         (2 * hour - 1, "deepseek-flash", usage("default", 1000), 312_000),
         (2 * hour, "deepseek-flash", usage("default", 1000), 156_000),
+        // 08:00 本是高峰钟点，按空闲价 1000×0.15 + 10×0.6：2027-01-16 是周六，2027-02-05（周五）是春节假期
+        (24 * hour, "deepseek-flash", usage("default", 1000), 156_000),
+        (21 * 24 * hour, "deepseek-flash", usage("default", 1000), 156_000),
         // 1000×24 + 10×120，2027-03-01 起翻倍
         (march - 1, "gpt-6.2-astra", usage("ultrafast", 1000), 25_200_000),
         (march, "gpt-6.2-astra", usage("ultrafast", 1000), 50_400_000),
