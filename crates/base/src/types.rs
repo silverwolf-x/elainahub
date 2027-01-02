@@ -940,8 +940,6 @@ pub struct RequestRecord {
     pub body_rules: Vec<(u32, Box<str>)>,
     /// 这个请求在重发哪一条失败的，见 `resends`。
     pub resends: Option<u64>,
-    /// Responses WebSocket 的一轮：客户端那条连接的编号，也就是握手回的 `x-elaina-request-id`。
-    pub connection: Option<u64>,
     /// 服务这次请求的那组插件。写线程用同一组跑 `record`。
     pub plugins: Arc<Plugins>,
 }
@@ -971,7 +969,6 @@ impl RequestRecord {
             efforts: Vec::new(),
             body_rules: Vec::new(),
             resends: None,
-            connection: None,
             plugins,
         }
     }

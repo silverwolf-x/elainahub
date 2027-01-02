@@ -14,8 +14,6 @@ pub(crate) struct Settings {
 
 #[derive(Default)]
 pub(crate) struct Turn {
-    /// 客户端这条连接的编号，见 `Session::connection`。
-    pub(crate) connection: u64,
     pub(crate) replaying: bool,
     pub(crate) allow_interrupt: bool,
     pub(super) interrupt: Mutex<Option<oneshot::Sender<Interrupt>>>,

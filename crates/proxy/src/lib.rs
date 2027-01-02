@@ -203,7 +203,6 @@ async fn forward_turn(
     };
     let mut log = Log::new(app.clone(), RequestRecord::new(req, now_ms(), plugins.clone()), start);
     log.record().credentials = credentials;
-    log.record().connection = turn.as_ref().map(|turn| turn.connection);
     if ai_sdk && plugins.ai_sdk_converter().is_none() {
         return reject(log, StatusCode::SERVICE_UNAVAILABLE, Said::new("error.ai_sdk_converter"));
     }

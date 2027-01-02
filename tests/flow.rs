@@ -649,15 +649,13 @@ fn responses_inbound_websocket() {
     let url = gateway.url();
     let (base, token) = url.split_once("/#t=").expect("url");
     let address = base.trim_start_matches("http://");
-    let (connection, first, resent) = api.rt.block_on(async {
+    let (first, resent) = api.rt.block_on(async {
         timeout(Duration::from_secs(10), async {
             let (denied, _) = connect(address, "invalid").await;
             assert!(denied.starts_with("HTTP/1.1 401 "), "{denied}");
             let (handshake, mut socket) = connect(address, &key).await;
             assert!(handshake.starts_with("HTTP/1.1 101 "), "{handshake}");
             assert!(handshake.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{handshake}");
-            let connection = handshake.lines().find_map(|line| line.strip_prefix("x-elaina-request-id: "))
-                .expect("connection id").to_owned();
             socket.get_mut().write_all(&masked(9, b"ping")).await.expect("ping");
             assert_eq!(read(&mut socket).await, (0x8a, b"ping".to_vec()));
 
@@ -745,8 +743,7 @@ fn responses_inbound_websocket() {
                 .header("authorization", format!("Bearer {key}"))
                 .header("session-id", "flow-session")
                 .header("content-type", "application/json")
-                // 末尾的换行让 HTTP 的正文和 WebSocket 轮次转出的正文不同，免得那一轮也被当成重发接到链上。
-                .body(Bytes::from(format!("{}\n", pi_summary(input))).into()).unwrap();
+                .body(Bytes::from(pi_summary(input).to_string()).into()).unwrap();
             let reset = |account: &Value| Request::post(format!("http://{address}/api/accounts/{account}/reset"))
                 .header("host", address)
                 .header("x-elaina-admin", token)
@@ -799,7 +796,7 @@ fn responses_inbound_websocket() {
             assert_eq!(summary, "synthetic summary");
             socket.get_mut().write_all(&masked(8, &1000u16.to_be_bytes())).await.expect("close");
             assert_eq!(read(&mut socket).await, (0x88, 1000u16.to_be_bytes().to_vec()));
-            (connection, first, resent)
+            (first, resent)
         }).await.expect("Responses WebSocket timed out")
     });
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -814,24 +811,21 @@ fn responses_inbound_websocket() {
         assert!(Instant::now() < deadline, "Pi 摘要请求没有入账：{items:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // 旧编号搜到并进去的那一行；握手的编号搜到这条连接的每一轮，上游原样回的错误也在里面，同会话的 HTTP 请求不在。
+    // WebSocket 那一轮的 drain 转出的正文和 HTTP 的逐字节相同，也算原样重发：链是 HTTP 两次加这一轮。
+    // 按并进去的两个旧编号都搜到看得见的那一行，合计按整条链的原始请求算。
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let merged = api.admin(&gateway, "GET", &format!("/api/requests?q={first}"), json!(null));
-        let merged: Vec<String> = merged["items"].as_array().expect("merged").iter().map(|row| row["id"].to_string()).collect();
-        let turns = api.admin(&gateway, "GET", &format!("/api/requests?q={connection}"), json!(null));
-        let drained: Vec<Value> = turns["items"].as_array().expect("turns").iter()
-            .filter(|row| row["model"] == "pi-summary").map(|row| row["result"].clone()).collect();
-        if merged == [resent.clone()] && drained.len() == 2 {
-            assert_eq!(drained, [json!("ok"), json!("error")]);
-            // 同一条链用哪个编号搜，合计都是整条链的原始条数和失败数，显示一行。
-            for id in [&first, &resent] {
-                let totals = api.admin(&gateway, "GET", &format!("/api/requests/totals?q={id}"), json!(null));
-                assert_eq!([&totals["count"], &totals["failed"], &totals["rows"]], [2, 2, 1], "{id}: {totals}");
-            }
+        let found: Vec<_> = [&first, &resent].iter().map(|id| {
+            let rows = api.admin(&gateway, "GET", &format!("/api/requests?q={id}"), json!(null))["items"]
+                .as_array().expect("rows").clone();
+            let totals = api.admin(&gateway, "GET", &format!("/api/requests/totals?q={id}"), json!(null));
+            (rows, [totals["count"].clone(), totals["failed"].clone(), totals["rows"].clone()])
+        }).collect();
+        if found.iter().all(|(rows, totals)| rows.len() == 1 && *totals == [json!(3), json!(3), json!(1)]) {
+            assert_eq!(found[0].0[0]["id"], found[1].0[0]["id"]);
             break;
         }
-        assert!(Instant::now() < deadline, "{merged:?} {drained:?}");
+        assert!(Instant::now() < deadline, "{found:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
     let seen = seen.lock().expect("seen");

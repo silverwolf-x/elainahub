@@ -129,8 +129,6 @@ pub struct Parsed {
     pub unread: u32,
     /// 这个请求在重发哪一条。
     pub resends: Option<u64>,
-    /// 属于哪条 Responses WebSocket 连接。
-    pub connection: Option<u64>,
 }
 
 impl Parsed {
@@ -1219,7 +1217,6 @@ pub fn parse(r: RequestRecord, secrets: &Secrets) -> Parsed {
         unread,
         tries,
         resends: r.resends,
-        connection: r.connection,
     }
 }
 
