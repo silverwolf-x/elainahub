@@ -101,7 +101,10 @@ export default {
             await sleep(1000);
             if (!/Type your message/i.test(screen)) continue;
             const typed = screen.length;
-            terminal.write("\x15/compress");
+            // 清空和输入要分两次写，合在一起画面没变，说明不会重新弹出来。
+            terminal.write("\x15");
+            await sleep(500);
+            terminal.write("/compress");
             await sleep(1000);
             offered = /compress(es)? the context/i.test(screen.slice(typed));
           }

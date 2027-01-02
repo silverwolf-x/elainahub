@@ -46,6 +46,14 @@ function paragraphs(text) {
     .map((b) => b[0] === "[server]" ? b.filter((line) => !/^listen\s*=/.test(line)) : b);
 }
 
+// 请求被拒时留下工具名单，只有名字、类型、命名空间和所在位置，不留正文。
+function toolNames(text) {
+  let body;
+  try { body = JSON.parse(text); } catch { return "正文不是 JSON"; }
+  const list = (tools, at, namespace) => (tools ?? []).flatMap((t) => [{ at, type: t.type, name: t.name ?? t.function?.name, namespace: namespace ?? t.namespace }, ...list(t.tools, at, t.name)]);
+  return [...list(body.tools, "tools"), ...(Array.isArray(body.input) ? body.input : []).flatMap((item, i) => list(item.tools, "input[" + i + "] " + item.type))];
+}
+
 export async function gateway({ exe, config, dir, limit, mode }) {
   const data = join(dir, "data"), file = join(data, "config.toml");
   mkdirSync(data, { recursive: true });
@@ -133,7 +141,7 @@ export async function gateway({ exe, config, dir, limit, mode }) {
     incoming.on("data", (chunk) => chunks.push(chunk));
     incoming.on("end", () => {
       const body = Buffer.concat(chunks), text = body.toString();
-      const call = { path: incoming.url.split("?")[0], search: /"(type|name)"\s*:\s*"web_search|"google_?[sS]earch"\s*:/.test(text), snapshot: text.includes("state_snapshot") };
+      const call = { path: incoming.url.split("?")[0], snapshot: text.includes("state_snapshot") };
       if (incoming.method === "POST" && !/count_?tokens/i.test(call.path)) {
         if (hub.used + sent.length >= limit) trip("到了请求数上限 " + limit);
         if (hub.tripped) return void reply.writeHead(400, { "content-type": "application/json" }).end('{"error":{"message":"checklist: stopped"}}');
@@ -142,6 +150,7 @@ export async function gateway({ exe, config, dir, limit, mode }) {
       const { connection, host, ...headers } = incoming.headers;
       const out = request(base + incoming.url, { method: incoming.method, headers }, (answer) => {
         call.status = answer.statusCode;
+        if (call.status === 400) call.tools = toolNames(text);
         missing = answer.statusCode === 404 ? missing + 1 : 0;
         if (missing >= 4) trip("网关连续 4 次返回 404（没有渠道提供客户端要的模型）");
         reply.writeHead(answer.statusCode, answer.headers);

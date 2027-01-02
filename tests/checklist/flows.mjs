@@ -9,7 +9,8 @@ import { Broken, Failed, NotTested, Untriggered } from "./gateway.mjs";
 const number = () => String(randomInt(1000, 10000));
 const COUNT = "不要调用工具。从 1 写到 1500，用空格分隔，不要省略。";
 const THINK = "不要调用工具。先仔细推理再回答：除以 7 余 3、除以 11 余 5、除以 13 余 7 的最小正整数是多少？最后一行只写这个数。";
-const ESSAY = "不要调用工具。写一段大约 200 字的短文，讲一片云。";
+// 前面垫一长串数字：历史太短时，摘要比原文还长，客户端会放弃压缩。
+const ESSAY = "下面的数字只是占位，不用理会：" + Array.from({ length: 2000 }, (_, i) => i + 1).join(" ") + "\n不要调用工具。写一段大约 200 字的短文，讲一片云。";
 // 问训练数据里不会有的事，并点名工具，模型才不会凭记忆直接答。
 const searchFor = (chat) => "调用 " + chat.searchTool + " 工具，查询词填 \"Rust blog latest post\"。告诉我搜到的最新一篇文章的标题和网址。必须先调用工具，不许凭记忆回答；只搜一次。";
 
@@ -83,10 +84,10 @@ async function history(run, chat, { tool, image, search } = {}) {
 
 // 只认网关记下的搜索次数。工具结果里有网址不算：上游没搜时，模型会凭记忆写一个出来。
 async function searched(run, chat, text = searchFor(chat)) {
-  const from = run.hub.sent.length, turn = await say(chat, text);
+  const turn = await say(chat, text);
   if (turn.records.some((r) => r.search?.count > 0 && !r.search.failed)) return turn;
-  if (!run.hub.sent.slice(from).some((call) => call.search)) throw new Untriggered("模型没有发起联网搜索");
-  throw new Failed("客户端带了搜索工具，但网关没有记到搜索，实得 " + JSON.stringify(turn.text.slice(-120)));
+  if (!turn.tools.some((t) => t.kind === "search")) throw new Untriggered("模型没有发起联网搜索");
+  throw new Failed("模型调用了搜索工具，但网关没有记到搜索，实得 " + JSON.stringify(turn.text.slice(-120)));
 }
 
 async function interrupted(run, kind, prompt) {

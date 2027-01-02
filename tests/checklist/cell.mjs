@@ -132,6 +132,8 @@ export async function runCell(cell, spec, dir, onHub) {
     report.checks.push({ item: name, ...check });
   }
   Object.assign(report, { client: found?.version, gateway: hub?.version, sent: used + (hub && !hub.broken ? hub.sent.length : 0), cost_usd: records.reduce((sum, r) => sum + (r.cost_usd ?? 0), 0) });
+  const rejected = hub?.sent.filter((call) => call.tools).map(({ path, status, tools }) => ({ path, status, tools }));
+  if (rejected?.length) report.rejected = rejected;
   await hub?.close();
   return report;
 }

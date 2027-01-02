@@ -95,7 +95,7 @@ export async function openChat(run, options) {
   chat.compact = async () => {
     const end = await finish(session.compact());
     const records = await collect();
-    log("  " + JSON.stringify({ 压缩: end.error ?? "完成", 请求: records.map((r) => r.status + " " + r.result + (r.compact ? " compact" : "")) }));
+    log("  " + JSON.stringify({ 压缩: end.error ?? end.unmet ?? end.broken ?? end.crashed ?? (end.expired ? "超时" : "完成"), 请求: records.map((r) => r.status + " " + r.result + (r.compact ? " compact" : "")) }));
     if (end.crashed) throw new Broken("压缩", "客户端自己退出，" + end.crashed);
     if (end.unmet) throw new NotTested("客户端没有压缩：" + end.unmet);
     if (end.broken || end.expired) throw new Broken("压缩", end.broken ?? "超过 --timeout 的 " + timeout / 1000 + " 秒，没看到完成");
